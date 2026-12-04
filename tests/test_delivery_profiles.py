@@ -113,8 +113,7 @@ def test_profile_requires_registered_destination_and_persists_controls(tmp_path)
     assert store.active() == (profile,)
 
 
-def test_review_batch_cannot_auto_release_after_mode_switch(tmp_path):
-    repo = SQLiteRepository(tmp_path / "jobs.db")
+def _setup_review_batch(repo):
     destination = register(repo)
     profile_store = ClientDeliveryProfileStore(repo)
     review_profile = profile_store.upsert(
@@ -140,35 +139,98 @@ def test_review_batch_cannot_auto_release_after_mode_switch(tmp_path):
     )
     batch_store = DailyBatchStore(repo)
     candidate_ids = (posting.id,)
-    prepared = prepare_daily_batch(
-        repository=repo,
-        request=DailyBatchRequest(
-            client_id="client-a",
-            destination=destination.logical_uri,
-            destination_id=destination.destination_id,
-            destination_config_sha256=destination.config_sha256,
-            idempotency_key="review-mode-snapshot",
-            requested_quota=1,
-            include_needs_review=True,
-            evidence_scope_id="review-mode-snapshot",
-            evaluation_id="review-mode-snapshot",
-            candidate_job_ids=candidate_ids,
-            evidence_sha256=batch_store.evidence_digest("client-a", candidate_ids),
-        ),
+    request = DailyBatchRequest(
+        client_id="client-a",
+        destination=destination.logical_uri,
+        destination_id=destination.destination_id,
+        destination_config_sha256=destination.config_sha256,
+        idempotency_key="review-mode-snapshot",
+        requested_quota=1,
+        include_needs_review=True,
+        evidence_scope_id="review-mode-snapshot",
+        evaluation_id="review-mode-snapshot",
+        candidate_job_ids=candidate_ids,
+        evidence_sha256=batch_store.evidence_digest("client-a", candidate_ids),
     )
+    prepared = prepare_daily_batch(repository=repo, request=request)
     assert prepared.selected_count == 1
+    return review_profile, profile_store, batch_store, request, prepared
 
-    auto_profile = profile_store.update_controls(
-        review_profile,
-        delivery_mode="auto",
+
+def test_set_mode_keeps_pending_review_and_allows_switch_after_explicit_discard(
+    tmp_path, monkeypatch, capsys
+):
+    database = tmp_path / "jobs.db"
+    repo = SQLiteRepository(database)
+    profile, profiles, batches, request, pending = _setup_review_batch(repo)
+    monkeypatch.setattr(
+        sys, "argv", [
+            "job-scout", "delivery-profile", "set-mode", "--database", str(database),
+            "--profile-id", delivery_profile_control_id(profile.client_id, profile.destination_id),
+            "--delivery-mode", "auto",
+        ],
     )
+    with pytest.raises(SystemExit) as rejected:
+        cli.main()
+    assert rejected.value.code == 2
+    error = capsys.readouterr().err
+    assert "review-mode batch is unresolved" in error
+    assert "discard it if unpublished" in error
+    assert profiles.get(profile.client_id, profile.destination_id) == profile
+    assert batches.get(pending.batch_id) == pending
 
-    with pytest.raises(BatchConflict, match="review-mode batch"):
-        profile_store.guard_batch_release(
-            auto_profile,
-            prepared.batch_id,
-            gateway=FakeSheet(),
+    batches.discard_prepared(pending.batch_id, expected_generation_id=pending.generation_id)
+    cli.main()
+    assert json.loads(capsys.readouterr().out)["delivery_mode"] == "auto"
+    # A review runner can still have captured the old profile before the switch.
+    with pytest.raises(BatchConflict, match="Reload the delivery profile"):
+        prepare_daily_batch(repository=repo, request=request)
+    assert batches.recover_unresolved(request.client_id, request.destination) is None
+
+    # Unrelated edits using an old UI snapshot cannot reapply its old mode.
+    updated = profiles.update_controls(profile, daily_quota=75)
+    assert (updated.delivery_mode, updated.daily_quota) == ("auto", 75)
+
+
+def test_registration_cannot_upsert_auto_over_journaled_review_failure(tmp_path):
+    repo = SQLiteRepository(tmp_path / "jobs.db")
+    profile, profiles, batches, _, pending = _setup_review_batch(repo)
+    with repo.connect() as connection:
+        connection.execute(
+            "UPDATE daily_batches SET status='failed', export_before_sha256=?, "
+            "export_after_sha256=? WHERE batch_id=?",
+            ("a" * 64, "b" * 64, pending.batch_id),
         )
+
+    with pytest.raises(BatchConflict, match="reconcile an uncertain Sheet write"):
+        profiles.upsert(
+            client_id=profile.client_id,
+            destination_id=profile.destination_id,
+            sourcing_plan_id=profile.sourcing_plan_id,
+            daily_quota=profile.daily_quota,
+            status=profile.status,
+            delivery_mode="auto",
+            timezone=profile.timezone,
+        )
+    assert profiles.get(profile.client_id, profile.destination_id) == profile
+    assert batches.export_journal(
+        pending.batch_id, expected_generation_id=pending.generation_id
+    ) == ("a" * 64, "b" * 64)
+
+
+def test_legacy_review_batch_still_cannot_auto_release(tmp_path):
+    repo = SQLiteRepository(tmp_path / "jobs.db")
+    profile, profiles, _, _, pending = _setup_review_batch(repo)
+    # Already-mismatched databases can predate the transition safeguard.
+    with repo.connect() as connection:
+        connection.execute(
+            "UPDATE client_delivery_profiles SET delivery_mode='auto' "
+            "WHERE client_id=? AND destination_id=?",
+            (profile.client_id, profile.destination_id),
+        )
+    auto = profiles.get(profile.client_id, profile.destination_id)
+    with pytest.raises(BatchConflict, match="review-mode batch"):
+        profiles.guard_batch_release(auto, pending.batch_id, gateway=FakeSheet())
 
 
 def test_disabled_destination_cannot_be_activated(tmp_path):

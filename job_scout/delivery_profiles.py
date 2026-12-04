@@ -13,10 +13,10 @@ from hashlib import sha256
 from typing import Literal
 from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from job_scout.delivery_destinations import ClientSheetDestinationStore
-from job_scout.domain.daily_batch import BatchConflict
+from job_scout.delivery_destinations import ClientSheetDestinationStore, logical_destination
+from job_scout.domain.daily_batch import BatchConflict, DailyBatchRequest
 from job_scout.normalization.core import canonicalize_url
 
 PROFILE_SCHEMA = """
@@ -78,6 +78,10 @@ def delivery_profile_control_id(client_id: str, destination_id: str) -> str:
     """Return a stable non-identifying operator handle for public controls."""
     payload = f"jobsift-delivery-profile-v1\0{client_id}\0{destination_id}".encode()
     return sha256(payload).hexdigest()[:16]
+
+
+class PendingReviewBatchConflict(BatchConflict):
+    """An incompatible batch must be resolved before changing delivery mode."""
 
 
 class ClientDeliveryProfileStore:
@@ -149,6 +153,99 @@ class ClientDeliveryProfileStore:
             ).fetchall()
         return tuple(self._from_row(row) for row in rows)
 
+    @staticmethod
+    def guard_auto_mode_transition(
+        connection, client_id: str, destination_id: str, delivery_mode: str
+    ) -> None:
+        """Check the destination's unresolved batches under the caller's write lock.
+
+        Review preparation takes the same lock and re-reads the stored mode,
+        so neither ordering can leave a newly stranded review batch.
+        """
+        if delivery_mode != "auto":
+            return
+        current = connection.execute(
+            "SELECT delivery_mode FROM client_delivery_profiles "
+            "WHERE client_id=? AND destination_id=?",
+            (client_id, destination_id),
+        ).fetchone()
+        if current is not None and current["delivery_mode"] == "auto":
+            return
+        has_batches = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_batches'"
+        ).fetchone()
+        if has_batches is None:
+            return
+        batches = connection.execute(
+            "SELECT request_json FROM daily_batches "
+            "WHERE client_id=? AND destination=? AND status!='delivered' "
+            "AND (status='prepared' OR export_before_sha256 IS NOT NULL "
+            "OR export_after_sha256 IS NOT NULL)",
+            (client_id, logical_destination(destination_id)),
+        )
+        for row in batches:
+            try:
+                request = DailyBatchRequest.model_validate_json(row["request_json"])
+            except ValidationError:
+                raise BatchConflict(
+                    "Cannot switch to automatic delivery until the unresolved batch "
+                    "record can be verified."
+                ) from None
+            if request.include_needs_review:
+                raise PendingReviewBatchConflict(
+                    "Cannot switch to automatic delivery while a review-mode batch "
+                    "is unresolved. Release the reviewed batch, discard it if "
+                    "unpublished, or reconcile an uncertain Sheet write, then retry."
+                )
+
+    @staticmethod
+    def _select(connection, client_id: str, destination_id: str):
+        return connection.execute(
+            "SELECT * FROM client_delivery_profiles WHERE client_id=? AND destination_id=?",
+            (client_id, destination_id),
+        ).fetchone()
+
+    @classmethod
+    def write_prepared(cls, connection, value: ClientDeliveryProfile) -> None:
+        """Write a checked profile in the caller's transaction and write lock."""
+        row = connection.execute(
+            "SELECT * FROM client_sheet_destinations WHERE client_id=? AND destination_id=?",
+            (value.client_id, value.destination_id),
+        ).fetchone()
+        if row is None:
+            raise BatchConflict("client sheet destination not found")
+        destination = ClientSheetDestinationStore._from_row(row)
+        if value.status == "active" and destination.status != "ready":
+            raise BatchConflict("active profile requires a ready delivery destination")
+
+        cls.guard_auto_mode_transition(
+            connection, value.client_id, value.destination_id, value.delivery_mode
+        )
+        connection.execute(
+            "INSERT INTO client_delivery_profiles "
+            "(client_id,destination_id,sourcing_plan_id,daily_quota,status,"
+            "delivery_mode,timezone,created_at,updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(client_id,destination_id) DO UPDATE SET "
+            "sourcing_plan_id=excluded.sourcing_plan_id,"
+            "daily_quota=excluded.daily_quota,"
+            "status=excluded.status,"
+            "delivery_mode=excluded.delivery_mode,"
+            "timezone=excluded.timezone,"
+            "updated_at=excluded.updated_at",
+            (
+                value.client_id,
+                value.destination_id,
+                value.sourcing_plan_id,
+                value.daily_quota,
+                value.status,
+                value.delivery_mode,
+                value.timezone,
+                value.created_at.isoformat(),
+                value.updated_at.isoformat(),
+            ),
+        )
+
     def upsert(
         self,
         *,
@@ -160,57 +257,28 @@ class ClientDeliveryProfileStore:
         delivery_mode: Literal["review", "auto"],
         timezone: str,
     ) -> ClientDeliveryProfile:
-        destination = ClientSheetDestinationStore(self.repository).get(
-            client_id, destination_id, require_ready=False
-        )
-        if status == "active" and destination.status != "ready":
-            raise BatchConflict("active profile requires a ready delivery destination")
-        ZoneInfo(timezone)
-
-        now = datetime.now(UTC)
-        try:
-            existing = self.get(client_id, destination_id)
-            created_at = existing.created_at
-        except BatchConflict:
-            created_at = now
-
-        value = ClientDeliveryProfile(
-            client_id=client_id,
-            destination_id=destination_id,
-            sourcing_plan_id=sourcing_plan_id,
-            daily_quota=daily_quota,
-            status=status,
-            delivery_mode=delivery_mode,
-            timezone=timezone,
-            created_at=created_at,
-            updated_at=now,
-        )
+        # Initialize the destination schema before acquiring the common write lock.
+        ClientSheetDestinationStore(self.repository)
         with self.repository.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            connection.execute(
-                "INSERT INTO client_delivery_profiles "
-                "(client_id,destination_id,sourcing_plan_id,daily_quota,status,"
-                "delivery_mode,timezone,created_at,updated_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?) "
-                "ON CONFLICT(client_id,destination_id) DO UPDATE SET "
-                "sourcing_plan_id=excluded.sourcing_plan_id,"
-                "daily_quota=excluded.daily_quota,"
-                "status=excluded.status,"
-                "delivery_mode=excluded.delivery_mode,"
-                "timezone=excluded.timezone,"
-                "updated_at=excluded.updated_at",
-                (
-                    value.client_id,
-                    value.destination_id,
-                    value.sourcing_plan_id,
-                    value.daily_quota,
-                    value.status,
-                    value.delivery_mode,
-                    value.timezone,
-                    value.created_at.isoformat(),
-                    value.updated_at.isoformat(),
-                ),
+            now = datetime.now(UTC)
+            value = ClientDeliveryProfile(
+                client_id=client_id,
+                destination_id=destination_id,
+                sourcing_plan_id=sourcing_plan_id,
+                daily_quota=daily_quota,
+                status=status,
+                delivery_mode=delivery_mode,
+                timezone=timezone,
+                created_at=now,
+                updated_at=now,
             )
+            existing = self._select(connection, value.client_id, value.destination_id)
+            if existing is not None:
+                value = value.model_copy(
+                    update={"created_at": datetime.fromisoformat(existing["created_at"])}
+                )
+            self.write_prepared(connection, value)
         return value
 
     def update_controls(
@@ -222,15 +290,26 @@ class ClientDeliveryProfileStore:
         delivery_mode: Literal["review", "auto"] | None = None,
         timezone: str | None = None,
     ) -> ClientDeliveryProfile:
-        return self.upsert(
-            client_id=profile.client_id,
-            destination_id=profile.destination_id,
-            sourcing_plan_id=profile.sourcing_plan_id,
-            daily_quota=daily_quota if daily_quota is not None else profile.daily_quota,
-            status=status or profile.status,
-            delivery_mode=delivery_mode or profile.delivery_mode,
-            timezone=timezone or profile.timezone,
-        )
+        ClientSheetDestinationStore(self.repository)
+        with self.repository.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = self._select(connection, profile.client_id, profile.destination_id)
+            if row is None:
+                raise BatchConflict("client delivery profile not found")
+            current = self._from_row(row)
+            value = ClientDeliveryProfile(
+                client_id=current.client_id,
+                destination_id=current.destination_id,
+                sourcing_plan_id=current.sourcing_plan_id,
+                daily_quota=daily_quota if daily_quota is not None else current.daily_quota,
+                status=status if status is not None else current.status,
+                delivery_mode=delivery_mode if delivery_mode is not None else current.delivery_mode,
+                timezone=timezone if timezone is not None else current.timezone,
+                created_at=current.created_at,
+                updated_at=datetime.now(UTC),
+            )
+            self.write_prepared(connection, value)
+        return value
 
     def public_status(
         self,
@@ -257,16 +336,7 @@ class ClientDeliveryProfileStore:
         destination_id: str,
         status: Literal["active", "paused"],
     ) -> ClientDeliveryProfile:
-        current = self.get(client_id, destination_id)
-        return self.upsert(
-            client_id=current.client_id,
-            destination_id=current.destination_id,
-            sourcing_plan_id=current.sourcing_plan_id,
-            daily_quota=current.daily_quota,
-            status=status,
-            delivery_mode=current.delivery_mode,
-            timezone=current.timezone,
-        )
+        return self.update_controls(self.get(client_id, destination_id), status=status)
 
     @staticmethod
     def _day_window(profile: ClientDeliveryProfile, now: datetime | None = None) -> tuple[datetime, datetime]:

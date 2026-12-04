@@ -8,8 +8,9 @@ import pytest
 
 from job_scout.delivery_destinations import ClientSheetDestinationStore
 from job_scout.delivery_profiles import ClientDeliveryProfileStore
-from job_scout.domain.daily_batch import DailyBatchCounts, DailyBatchRequest
+from job_scout.domain.daily_batch import BatchConflict, DailyBatchCounts, DailyBatchRequest
 from job_scout.domain.models import Job, JobLifecycle
+from job_scout.orchestration.daily_batch import prepare_daily_batch
 from job_scout.storage.daily_batches import DailyBatchStore
 from job_scout.storage.inventory_runs import InventoryRunStore
 from job_scout.storage.migrate_to_postgres import migrate
@@ -446,6 +447,61 @@ def migration_database():
     finally:
         with psycopg.connect(POSTGRES_URL, autocommit=True) as connection:
             connection.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+
+
+def test_postgres_review_batch_and_auto_transition_share_storage_guard(migration_database):
+    class Sheet:
+        def sheet_metadata(self, _spreadsheet_id):
+            return [{"sheet_id": 1, "title": "Jobs"}]
+
+        def read_rows(self, _spreadsheet_id, _tab):
+            return [["URL"]]
+
+    repo = PostgresRepository(migration_database)
+    destination = ClientSheetDestinationStore(repo).register_google_sheet(
+        client_id="mode-test",
+        destination_id="jobs",
+        display_name="Mode test",
+        spreadsheet="test123",
+        tab_name="Jobs",
+        column_mapping={"Job Link": "URL"},
+        gateway=Sheet(),
+    )
+    profiles = ClientDeliveryProfileStore(repo)
+    profile = profiles.upsert(
+        client_id=destination.client_id,
+        destination_id=destination.destination_id,
+        sourcing_plan_id="mode-test",
+        daily_quota=5,
+        status="active",
+        delivery_mode="review",
+        timezone="UTC",
+    )
+    batches = DailyBatchStore(repo)
+    request = DailyBatchRequest(
+        client_id=profile.client_id,
+        destination=destination.logical_uri,
+        destination_id=profile.destination_id,
+        destination_config_sha256=destination.config_sha256,
+        idempotency_key="review-mode",
+        requested_quota=1,
+        include_needs_review=True,
+        evidence_scope_id="review-mode",
+        evaluation_id="review-mode",
+        candidate_job_ids=(),
+        evidence_sha256=batches.evidence_digest(profile.client_id, ()),
+    )
+    batch = prepare_daily_batch(repository=repo, request=request)
+    with pytest.raises(BatchConflict, match="review-mode batch is unresolved"):
+        profiles.update_controls(profile, delivery_mode="auto")
+    assert profiles.get(profile.client_id, profile.destination_id) == profile
+    assert batches.get(batch.batch_id) == batch
+
+    batches.discard_prepared(batch.batch_id, expected_generation_id=batch.generation_id)
+    assert profiles.update_controls(profile, delivery_mode="auto").delivery_mode == "auto"
+    with pytest.raises(BatchConflict, match="Reload the delivery profile"):
+        prepare_daily_batch(repository=repo, request=request)
+    assert batches.recover_unresolved(profile.client_id, destination.logical_uri) is None
 
 
 def test_verified_sqlite_to_postgres_migration_preserves_rows_and_identity_sequences(

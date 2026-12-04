@@ -107,6 +107,11 @@ Only confirmed `strong_match` and `possible_match` decisions are selectable
 in auto mode; `needs_review` remains excluded from automatic delivery. Use this
 only after the client's SearchBrief and destination mapping are proven.
 
+You cannot switch to auto while the destination has an unresolved batch prepared
+in review mode. First release it after review or discard it if it is unpublished.
+If a Sheet write may already have happened, reconcile it instead. The mode switch
+will not publish or discard the pending batch for you.
+
 ## Quota behaviour
 
 The quota is a daily ceiling, not "rows per run".
