@@ -16,6 +16,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from functools import partial
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -38,6 +39,9 @@ from job_scout.normalization.location import normalize_location
 LIMIT = 20
 CAP_TOTAL = 2000
 RETRIES = 2
+_HPE_BOARD_ID = "hpe.wd5.myworkdayjobs.com:hpe:wfmathpe"
+_HPE_DETAIL_SPACING_SECONDS = 2.0
+_HPE_MAX_RETRY_WAIT_SECONDS = 15.0
 USER_AGENT = "JobSift/0.1 (+https://github.com/NicoCipher/JobSift)"
 _REMOTE_TYPES = {
     "remote": RemoteStatus.REMOTE,
@@ -83,6 +87,7 @@ class _DetailResult:
     path: str
     job: Job | None
     error: str | None
+    throttled: bool = False
 
 
 @dataclass
@@ -352,8 +357,30 @@ class WorkdayCollector:
             else (None, _RequestFailure("parse", "response is not an object"))
         )
 
+    @staticmethod
+    def _retry_after_seconds(value: str | None) -> float:
+        if not value:
+            return 0.0
+        value = value.strip()
+        if value.isascii() and value.isdecimal():
+            digits = value.lstrip("0")
+            # Any value this long already exceeds the local wait budget.
+            return float("inf") if len(digits) > 3 else float(digits or "0")
+        try:
+            retry_at = parsedate_to_datetime(value)
+        except (TypeError, ValueError, OverflowError):
+            return 0.0
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=UTC)
+        return max(0.0, (retry_at - datetime.now(UTC)).total_seconds())
+
     def _request(
-        self, method: str, url: str, *, payload: dict[str, Any] | None = None
+        self,
+        method: str,
+        url: str,
+        *,
+        payload: dict[str, Any] | None = None,
+        pace_hpe_detail: bool = False,
     ) -> tuple[httpx.Response | None, _RequestFailure | None]:
         """Make one serial CXS request with bounded transient retries.
 
@@ -362,6 +389,7 @@ class WorkdayCollector:
         wrapper makes request-level failures explicit collector evidence.
         """
         failure = _RequestFailure("parse", "request did not run")
+        throttled = False
         for attempt in range(RETRIES + 1):
             try:
                 response = (
@@ -377,8 +405,27 @@ class WorkdayCollector:
                 failure = _RequestFailure(
                     "http_status", f"HTTP {response.status_code}", response.status_code
                 )
+            if pace_hpe_detail and failure.status_code == 429:
+                throttled = True
             if attempt < RETRIES:
-                self._pause()
+                if pace_hpe_detail:
+                    retry_after = (
+                        self._retry_after_seconds(response.headers.get("Retry-After"))
+                        if failure.status_code == 429 else 0.0
+                    )
+                    wait = max(self.delay, _HPE_DETAIL_SPACING_SECONDS * (2**attempt), retry_after)
+                    # Do not retry earlier than the provider asks. Defer this
+                    # entire detail batch if waiting would exceed our budget.
+                    if wait > _HPE_MAX_RETRY_WAIT_SECONDS:
+                        return None, failure
+                    time.sleep(wait)
+                else:
+                    self._pause()
+        if throttled and failure.status_code != 429:
+            # A later transient error is not evidence the throttle cleared.
+            return None, _RequestFailure(
+                failure.category, f"HTTP 429 followed by {failure.message}", 429
+            )
         return None, failure
 
     @staticmethod
@@ -431,10 +478,15 @@ class WorkdayCollector:
         target: SourceTarget,
         path: str,
     ) -> _DetailResult:
-        response, failure = self._request("get", f"{self._base(config)}{quote(path, safe='/')}")
+        pace_hpe = config.board_id == _HPE_BOARD_ID
+        response, failure = self._request(
+            "get", f"{self._base(config)}{quote(path, safe='/')}", pace_hpe_detail=pace_hpe
+        )
         if response is None:
             assert failure is not None
-            result = _DetailResult(path, None, f"detail {path}: {failure.message}")
+            result = _DetailResult(
+                path, None, f"detail {path}: {failure.message}", failure.status_code == 429
+            )
         elif response.status_code != 200:
             result = _DetailResult(path, None, f"detail {path}: HTTP {response.status_code}")
         else:
@@ -447,7 +499,8 @@ class WorkdayCollector:
                 result = _DetailResult(path, None, f"detail {path}: {type(exc).__name__}")
             else:
                 result = _DetailResult(path, job, None)
-        self._pause()
+        if not pace_hpe:
+            self._pause()
         return result
 
     def _resolve_details(
@@ -459,30 +512,42 @@ class WorkdayCollector:
         jobs: dict[str, Job] = {}
         path_ids: dict[str, str] = {}
         errors: list[str] = []
-        self.last_counts["detail_attempts"] = (
-            int(self.last_counts["detail_attempts"]) + len(paths)
-        )
+        attempts = 0
         resolver = partial(self._resolve_detail, config, target)
-        if self.detail_concurrency == 1 or len(paths) <= 1:
-            results = map(resolver, paths)
-            for detail in results:
-                if detail.error is not None:
-                    errors.append(detail.error)
-                    continue
-                assert detail.job is not None
-                path_ids[detail.path] = detail.job.source_job_id
-                jobs.setdefault(detail.job.source_job_id, detail.job)
+
+        def record(detail: _DetailResult) -> None:
+            nonlocal attempts
+            attempts += 1
+            if detail.error is not None:
+                errors.append(detail.error)
+                return
+            assert detail.job is not None
+            path_ids[detail.path] = detail.job.source_job_id
+            jobs.setdefault(detail.job.source_job_id, detail.job)
+
+        if config.board_id == _HPE_BOARD_ID:
+            # This board throttled under production's concurrent detail reads.
+            # The serial route prevents queued work from ignoring a 429.
+            for index, path in enumerate(paths):
+                if index:
+                    time.sleep(max(self.delay, _HPE_DETAIL_SPACING_SECONDS))
+                resolved = resolver(path)
+                record(resolved)
+                if resolved.throttled:
+                    deferred = len(paths) - index - 1
+                    self.last_counts["rate_limit_deferred_details"] = deferred
+                    if deferred:
+                        errors.append(f"HPE rate limit: deferred {deferred} remaining details")
+                    break
+        elif self.detail_concurrency == 1 or len(paths) <= 1:
+            for resolved in map(resolver, paths):
+                record(resolved)
         else:
             with ThreadPoolExecutor(max_workers=self.detail_concurrency) as executor:
-                # executor.map yields in input order, preserving deterministic
-                # provider-ID dedupe and error ordering while requests run concurrently.
-                for detail in executor.map(resolver, paths):
-                    if detail.error is not None:
-                        errors.append(detail.error)
-                        continue
-                    assert detail.job is not None
-                    path_ids[detail.path] = detail.job.source_job_id
-                    jobs.setdefault(detail.job.source_job_id, detail.job)
+                # Keep deterministic provider-ID dedupe and error ordering.
+                for resolved in executor.map(resolver, paths):
+                    record(resolved)
+        self.last_counts["detail_attempts"] = int(self.last_counts["detail_attempts"]) + attempts
         return list(jobs.values()), errors, path_ids
 
     @staticmethod

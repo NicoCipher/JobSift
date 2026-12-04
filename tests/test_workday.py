@@ -535,3 +535,86 @@ def test_path_hydration_rejects_invalid_paths_without_network() -> None:
     assert result.jobs == []
     assert result.errors == ["path hydration contains 1 invalid externalPath values"]
 
+
+HPE_CONFIG = WorkdayTargetConfig(
+    host="hpe.wd5.myworkdayjobs.com", tenant="hpe", site="wfmathpe"
+)
+HPE_TARGET = SourceTarget(board_id=HPE_CONFIG.board_id, company="HPE", workday=HPE_CONFIG)
+
+
+def test_hpe_detail_requests_stay_serial_and_honor_retry_after(monkeypatch) -> None:
+    waits = []
+    requests = []
+    paths = [f"/job/Remote/Software-Engineer_R{i}" for i in range(17)]
+    current_thread = threading.get_ident()
+    monkeypatch.setattr(workday.time, "sleep", waits.append)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert threading.get_ident() == current_thread
+        path = request.url.path.split("/wfmathpe", 1)[1]
+        requests.append(path)
+        if path == paths[2] and requests.count(path) == 1:
+            return httpx.Response(429, headers={"Retry-After": "7"})
+        info = detail(path)
+        info["jobPostingInfo"]["externalUrl"] = f"https://{HPE_CONFIG.host}/wfmathpe{path}"
+        return httpx.Response(200, json=info)
+
+    collector = WorkdayCollector(
+        httpx.Client(transport=httpx.MockTransport(handler)), delay=0, detail_concurrency=8
+    )
+    result = collector.hydrate_paths(HPE_TARGET, paths)
+
+    assert result.status is CollectionStatus.SUCCESS
+    assert requests == paths[:3] + paths[2:]
+    assert waits == [2.0, 2.0, 7.0] + [2.0] * 14
+    assert [job.source_job_id for job in result.jobs] == [f"R{i}" for i in range(17)]
+    assert collector.last_counts["detail_attempts"] == 17
+
+
+@pytest.mark.parametrize(
+    ("headers", "codes", "expected_waits"),
+    [
+        ({}, [429, 429, 429], [2.0, 4.0]),
+        ({"Retry-After": "60"}, [429], []),
+        ({"Retry-After": "9" * 5000}, [429], []),
+        ({"Retry-After": "nonsense"}, [429, 503, 503], [2.0, 4.0]),
+    ],
+)
+def test_hpe_persistent_429_defers_without_treating_collection_as_complete(
+    monkeypatch, headers, codes, expected_waits
+) -> None:
+    waits = []
+    requests = []
+    monkeypatch.setattr(workday.time, "sleep", waits.append)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.path)
+        return httpx.Response(codes[len(requests) - 1], headers=headers)
+
+    collector = WorkdayCollector(
+        httpx.Client(transport=httpx.MockTransport(handler)), delay=0, detail_concurrency=4
+    )
+    result = collector.hydrate_paths(HPE_TARGET, ["/job/A", "/job/B", "/job/C"])
+
+    assert result.status is CollectionStatus.PARTIAL
+    assert result.jobs == []
+    assert len(requests) == len(codes)
+    assert all(path.endswith("/job/A") for path in requests)
+    assert waits == expected_waits
+    assert collector.last_counts["detail_attempts"] == 1
+    assert collector.last_counts["rate_limit_deferred_details"] == 2
+    assert "HTTP 429" in result.errors[0]
+
+
+def test_retry_after_accepts_http_date_and_expired_or_invalid_values(monkeypatch) -> None:
+    from datetime import UTC, datetime
+
+    class Frozen(datetime):
+        @classmethod
+        def now(cls, tz):
+            return datetime(2026, 12, 4, 2, 0, tzinfo=UTC).astimezone(tz)
+
+    monkeypatch.setattr(workday, "datetime", Frozen)
+    assert WorkdayCollector._retry_after_seconds("Fri, 04 Dec 2026 02:00:08 GMT") == 8
+    assert WorkdayCollector._retry_after_seconds("Fri, 04 Dec 2026 01:59:55 GMT") == 0
+    assert WorkdayCollector._retry_after_seconds(None) == 0
