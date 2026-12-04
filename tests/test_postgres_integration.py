@@ -763,3 +763,202 @@ def test_postgres_bulk_upsert_skips_payload_rewrite_for_timestamp_only_observati
     assert after_change is not None
     refreshed = Job.model_validate_json(after_change["payload_json"])
     assert str(refreshed.apply_url) == "https://apply.payload-churn.example/jobs/1"
+
+
+def test_postgres_lean_inventory_preserves_matching_and_batch(migration_database, tmp_path):
+    from job_scout.domain.models import RemoteStatus, SearchBrief, WorkModeRule
+    from job_scout.sourcing_plan import (
+        RecentInventorySnapshot,
+        evaluate_recent_inventory,
+        load_recent_inventory_snapshot,
+    )
+
+    repo = PostgresRepository(migration_database)
+    now = datetime(2026, 12, 4, 12, tzinfo=UTC)
+    body = "Build Python services. Experience with Python is required."
+    template = Job(
+        id="eligible",
+        source="greenhouse",
+        source_job_id="eligible",
+        source_board_id="projection-board",
+        title="Software Engineer",
+        company="Projection QA",
+        description_text=body,
+        description_html="<p>Must remain in storage.</p>" * 1200,
+        job_url="https://example.com/eligible",
+        canonical_url="https://example.com/eligible",
+        posted_at=now - timedelta(hours=1),
+        discovered_at=now,
+        last_seen_at=now,
+        remote_status=RemoteStatus.REMOTE,
+        content_fingerprint="projection-qa",
+        raw_metadata={"banner": "not matching evidence" * 1000},
+    )
+
+    def variant(id_, **changes):
+        return Job.model_validate(
+            {
+                **template.model_dump(),
+                "id": id_,
+                "source_job_id": id_,
+                "job_url": f"https://example.com/{id_}",
+                "canonical_url": f"https://example.com/{id_}",
+                **changes,
+            }
+        )
+
+    rows = [
+        template,
+        variant("reviewable", remote_status=RemoteStatus.UNKNOWN),
+        variant("nonmatching", description_text="No required skill here."),
+        variant("old", posted_at=now - timedelta(hours=73)),
+        variant("closed"),
+        variant("unknown-age", posted_at=None),
+    ]
+    repo.upsert_jobs(rows)
+    with repo.connect() as connection:
+        connection.execute("UPDATE jobs SET lifecycle='closed' WHERE id='closed'")
+        # Reproduce the old full-record read independently.
+        full_rows = connection.execute(
+            "SELECT j.payload_json FROM jobs j "
+            "LEFT JOIN job_retention_evidence e ON e.job_id=j.id "
+            "WHERE j.lifecycle!='closed' AND "
+            "COALESCE(NULLIF(e.posted_at,''), "
+            "NULLIF(j.payload_json::jsonb->>'posted_at',''), "
+            "j.first_seen_at)::timestamptz >= ?::timestamptz ORDER BY j.id",
+            ((now - timedelta(hours=72)).isoformat(),),
+        ).fetchall()
+    full = RecentInventorySnapshot(
+        evaluated_at=now, retention_hours=72,
+        jobs=tuple(Job.model_validate_json(row["payload_json"]) for row in full_rows),
+    )
+    lean = load_recent_inventory_snapshot(repository=repo, evaluated_at=now)
+
+    assert [job.id for job in lean.jobs] == [
+        "eligible", "nonmatching", "reviewable", "unknown-age"
+    ]
+    assert [j.model_dump(exclude={"description_html", "raw_metadata"}, exclude_unset=True) for j in lean.jobs] == [
+        j.model_dump(exclude={"description_html", "raw_metadata"}, exclude_unset=True) for j in full.jobs
+    ]
+    assert all(j.description_html is None and j.raw_metadata == {} for j in lean.jobs)
+    assert sum(len(job.model_dump_json()) for job in lean.jobs) < (
+        sum(len(job.model_dump_json()) for job in full.jobs) // 10
+    )
+    brief = SearchBrief(
+        client_id="projection-client",
+        target_roles=["Software Engineer"],
+        work_mode=WorkModeRule(modes=[RemoteStatus.REMOTE], intent="must", unknown_policy="review"),
+        must_have_terms=["Python"],
+    )
+    outcomes = []
+    for label, snapshot in (("full", full), ("projected", lean), ("direct", None)):
+        report, ids = evaluate_recent_inventory(
+            repository=repo,
+            brief=brief,
+            evaluated_at=now,
+            match_scope_id="projection-revision",
+            snapshot=snapshot,
+        )
+        evidence_sha256 = DailyBatchStore(repo).evidence_digest(
+            brief.client_id, ids, match_scope_id="projection-revision"
+        )
+        request = DailyBatchRequest(
+            client_id=brief.client_id,
+            destination=str(tmp_path / f"{label}.csv"),
+            requested_quota=3,
+            idempotency_key=label,
+            evidence_scope_id="projection-evidence",
+            evaluation_id=label,
+            candidate_job_ids=ids,
+            evidence_sha256=evidence_sha256,
+            match_scope_id="projection-revision",
+            max_posting_age_hours=72,
+            unknown_posting_age_policy="reject",
+            freshness_evaluated_at=now,
+        )
+        result = prepare_daily_batch(repository=repo, request=request)
+        outcomes.append((report, ids, evidence_sha256, result.counts, result.items))
+
+    assert outcomes[0] == outcomes[1] == outcomes[2]
+    assert outcomes[0][1] == ("eligible", "reviewable", "unknown-age")
+    assert [item.representative_job_id for item in outcomes[0][-1]] == ["eligible"]
+    with repo.connect() as connection:
+        stored = connection.execute("SELECT payload_json FROM jobs WHERE id='eligible'").fetchone()
+    assert stored["payload_json"] == full_rows[0]["payload_json"]
+    assert json.loads(stored["payload_json"])["description_html"] == template.description_html
+    assert json.loads(stored["payload_json"])["raw_metadata"] == template.raw_metadata
+
+
+@pytest.mark.parametrize(
+    ("field", "bad_value"), [("raw_metadata", []), ("description_html", 7)]
+)
+def test_postgres_lean_inventory_does_not_hide_invalid_omitted_fields(
+    migration_database, field, bad_value
+):
+    from pydantic import ValidationError
+
+    from job_scout.sourcing_plan import load_recent_inventory_snapshot
+
+    repo = PostgresRepository(migration_database)
+    now = datetime(2026, 12, 4, 12, tzinfo=UTC)
+    job = Job(
+        id="invalid-field",
+        source="greenhouse",
+        source_job_id="invalid-field",
+        source_board_id="projection-board",
+        title="Software Engineer",
+        company="Projection QA",
+        job_url="https://example.com/invalid-field",
+        canonical_url="https://example.com/invalid-field",
+        posted_at=now,
+        discovered_at=now,
+        last_seen_at=now,
+        content_fingerprint="invalid-field",
+    )
+    repo.upsert_job(job)
+    payload = job.model_dump(mode="json")
+    payload[field] = bad_value
+    with repo.connect() as connection:
+        connection.execute(
+            "UPDATE jobs SET payload_json=? WHERE id=?", (json.dumps(payload), job.id)
+        )
+
+    with pytest.raises(ValidationError, match=field):
+        load_recent_inventory_snapshot(repository=repo, evaluated_at=now)
+
+
+def test_postgres_lean_inventory_keeps_jsonb_incompatible_payload(migration_database):
+    from job_scout.sourcing_plan import load_recent_inventory_snapshot
+
+    repo = PostgresRepository(migration_database)
+    now = datetime(2026, 12, 4, 12, tzinfo=UTC)
+    job = Job(
+        id="escaped-nul",
+        source="greenhouse",
+        source_job_id="escaped-nul",
+        source_board_id="projection-board",
+        title="Software Engineer",
+        company="Projection QA",
+        job_url="https://example.com/escaped-nul",
+        canonical_url="https://example.com/escaped-nul",
+        posted_at=now,
+        discovered_at=now,
+        last_seen_at=now,
+        content_fingerprint="escaped-nul",
+        raw_metadata={"provider_value": "before\x00after"},
+    )
+    repo.upsert_job(job)
+    # The old read trusts separate retention evidence without requiring a
+    # JSONB cast of a provider payload that is valid for the Python model.
+    with repo.connect() as connection:
+        connection.execute(
+            "INSERT INTO job_retention_evidence (job_id,posted_at) VALUES (?,?) "
+            "ON CONFLICT(job_id) DO UPDATE SET posted_at=excluded.posted_at",
+            (job.id, now.isoformat()),
+        )
+
+    snapshot = load_recent_inventory_snapshot(repository=repo, evaluated_at=now)
+
+    assert len(snapshot.jobs) == 1
+    assert snapshot.jobs[0].id == job.id
+    assert snapshot.jobs[0].raw_metadata == job.raw_metadata

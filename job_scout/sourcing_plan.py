@@ -613,13 +613,39 @@ def evaluate_inventory_run(
     )
 
 
+# Shared-inventory matching and funnel diagnostics consume normalized evidence,
+# not the provider report or rendered HTML. Batch assembly still reads the
+# unchanged stored jobs. Keep the original payload for unexpected types so
+# dropping these fields cannot hide a validation failure. The safe projection
+# also falls back for valid Python JSON that jsonb cannot represent (e.g. NUL).
+_POSTGRES_MATCH_INVENTORY_SQL = """
+SELECT CASE
+    WHEN jsonb_typeof(payload) = 'object'
+      AND COALESCE(jsonb_typeof(payload->'description_html'), 'null') IN ('null','string')
+      AND COALESCE(jsonb_typeof(payload->'raw_metadata'), 'object') = 'object'
+    THEN (payload - ARRAY['description_html', 'raw_metadata'])::text
+    ELSE j.payload_json
+END AS payload_json
+FROM jobs j
+LEFT JOIN job_retention_evidence e ON e.job_id=j.id
+CROSS JOIN LATERAL (
+    SELECT CASE WHEN pg_input_is_valid(j.payload_json, 'jsonb')
+        THEN j.payload_json::jsonb END AS payload
+) decoded
+WHERE j.lifecycle!='closed'
+  AND COALESCE(NULLIF(e.posted_at,''), NULLIF(j.payload_json::jsonb->>'posted_at',''),
+               j.first_seen_at)::timestamptz >= ?::timestamptz
+ORDER BY j.id
+"""
+
+
 def load_recent_inventory_snapshot(
     *,
     repository: SQLiteRepository,
     retention_hours: int = 72,
     evaluated_at: datetime | None = None,
 ) -> RecentInventorySnapshot:
-    """Load retained active payloads once so many clients can share one DB read."""
+    """Load the recent matching snapshot once so active clients share one read."""
     if retention_hours < 1:
         raise ValueError("retention_hours must be at least 1")
     evaluation_time = evaluated_at or datetime.now(UTC)
@@ -637,13 +663,7 @@ def load_recent_inventory_snapshot(
             # the wire. TEXT timestamps are canonical ISO-8601 values in this
             # schema, so timestamptz casts preserve the existing retention rule.
             cursor = connection.execute(
-                "SELECT j.payload_json FROM jobs j "
-                "LEFT JOIN job_retention_evidence e ON e.job_id=j.id "
-                "WHERE j.lifecycle!='closed' AND "
-                "COALESCE(NULLIF(e.posted_at,''), "
-                "NULLIF(j.payload_json::jsonb->>'posted_at',''), "
-                "j.first_seen_at)::timestamptz >= ?::timestamptz "
-                "ORDER BY j.id",
+                _POSTGRES_MATCH_INVENTORY_SQL,
                 (cutoff.isoformat(),),
             )
             for row in cursor:
@@ -721,13 +741,7 @@ def evaluate_recent_inventory(
         if snapshot is None:
             if getattr(connection, "is_postgres", False):
                 cursor = connection.execute(
-                    "SELECT j.payload_json FROM jobs j "
-                    "LEFT JOIN job_retention_evidence e ON e.job_id=j.id "
-                    "WHERE j.lifecycle!='closed' AND "
-                    "COALESCE(NULLIF(e.posted_at,''), "
-                    "NULLIF(j.payload_json::jsonb->>'posted_at',''), "
-                    "j.first_seen_at)::timestamptz >= ?::timestamptz "
-                    "ORDER BY j.id",
+                    _POSTGRES_MATCH_INVENTORY_SQL,
                     (cutoff.isoformat(),),
                 )
                 jobs = tuple(
