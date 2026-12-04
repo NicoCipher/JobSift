@@ -23,6 +23,7 @@ from job_scout.delivery_destinations import (
 from job_scout.delivery_profiles import (
     ClientDeliveryProfile,
     ClientDeliveryProfileStore,
+    PendingReviewBatchConflict,
     delivery_profile_control_id,
 )
 from job_scout.domain.daily_batch import BatchConflict
@@ -49,6 +50,8 @@ def _safe_failure(error: Exception) -> tuple[str, str]:
         return error.code, str(error)
     if isinstance(error, ValidationError):
         return "VALIDATION_ERROR", "Some client setup fields are invalid."
+    if isinstance(error, PendingReviewBatchConflict):
+        return "PENDING_REVIEW_BATCH", str(error)
     if isinstance(error, BatchConflict):
         return (
             "SHEET_OR_STATE_ERROR",
@@ -449,30 +452,7 @@ def _activate_operator_client(
             created_at=profile_created_at,
             updated_at=now,
         )
-        connection.execute(
-            "INSERT INTO client_delivery_profiles "
-            "(client_id,destination_id,sourcing_plan_id,daily_quota,status,"
-            "delivery_mode,timezone,created_at,updated_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?) "
-            "ON CONFLICT(client_id,destination_id) DO UPDATE SET "
-            "sourcing_plan_id=excluded.sourcing_plan_id,"
-            "daily_quota=excluded.daily_quota,"
-            "status=excluded.status,"
-            "delivery_mode=excluded.delivery_mode,"
-            "timezone=excluded.timezone,"
-            "updated_at=excluded.updated_at",
-            (
-                profile.client_id,
-                profile.destination_id,
-                profile.sourcing_plan_id,
-                profile.daily_quota,
-                profile.status,
-                profile.delivery_mode,
-                profile.timezone,
-                profile.created_at.isoformat(),
-                profile.updated_at.isoformat(),
-            ),
-        )
+        ClientDeliveryProfileStore.write_prepared(connection, profile)
 
         result = {
             "client_name": client_name,

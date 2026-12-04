@@ -661,6 +661,24 @@ class DailyBatchStore:
                 if stored_request_json != request_json:
                     raise BatchConflict("idempotency key reused with incompatible request")
                 return self._load(c, old["batch_id"])
+            if request.include_needs_review and request.destination_id is not None:
+                # Mode transitions and new batch creation share this write lock.
+                # The runner may have selected review mode from a stale snapshot.
+                has_profiles = c.execute(
+                    "SELECT 1 FROM sqlite_master "
+                    "WHERE type='table' AND name='client_delivery_profiles'"
+                ).fetchone()
+                if has_profiles is not None:
+                    profile = c.execute(
+                        "SELECT delivery_mode FROM client_delivery_profiles "
+                        "WHERE client_id=? AND destination_id=?",
+                        (request.client_id, request.destination_id),
+                    ).fetchone()
+                    if profile is not None and profile["delivery_mode"] == "auto":
+                        raise BatchConflict(
+                            "Cannot prepare a review-mode batch for automatic "
+                            "delivery. Reload the delivery profile and retry."
+                        )
             candidates = self._candidates(
                 c,
                 request.client_id,
