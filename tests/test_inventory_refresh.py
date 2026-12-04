@@ -1,6 +1,8 @@
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
+
 from job_scout import inventory_refresh
 from job_scout.storage.inventory_runs import InventoryRunStore
 from job_scout.storage.sqlite import SQLiteRepository
@@ -129,6 +131,53 @@ def test_fast_provider_rotation_covers_every_target_within_six_cohorts():
         assert (
             provider.worst_case_full_coverage_cohorts
             <= inventory_refresh.FAST_PROVIDER_COVERAGE_COHORTS
+        )
+
+
+def test_fast_provider_capacity_canary_expands_only_approved_fast_board_coverage():
+    registry = inventory_refresh.load_production_registry(REGISTRY)
+    baseline = inventory_refresh.default_refresh_limits(registry, workday_limit=25)
+    canary = inventory_refresh.default_refresh_limits(
+        registry, workday_limit=25, fast_provider_coverage_cohorts=5
+    )
+    assert baseline == {"greenhouse": 111, "ashby": 102, "workday": 25, "lever": 40}
+    assert canary == {"greenhouse": 133, "ashby": 122, "workday": 25, "lever": 48}
+    proof = inventory_refresh.build_coverage_proof(registry, limits=canary)
+    assert all(
+        p.worst_case_full_coverage_cohorts <= 5 for p in proof.providers
+        if p.source != "workday"
+    )
+
+    selection_state = {t.target_identity: {} for t in registry.targets}
+    canary_plan, subset, manifest = inventory_refresh.build_refresh_plan(
+        registry=registry,
+        cohort=0,
+        limits=canary,
+        selection_state=selection_state,
+        yield_state={},
+    )
+    baseline_plan, baseline_subset, _ = inventory_refresh.build_refresh_plan(
+        registry=registry,
+        cohort=0,
+        limits=baseline,
+        selection_state=selection_state,
+        yield_state={},
+    )
+    assert {t.target_identity for t in baseline_subset.targets} <= {
+        t.target_identity for t in subset.targets
+    } <= {t.target_identity for t in registry.targets}
+    assert canary_plan.total_targets == baseline_plan.total_targets + 50
+    assert canary_plan.total_shards <= inventory_refresh.MAX_REFRESH_SHARDS
+    assert len(manifest.shards) == canary_plan.total_shards
+    assert canary_plan.workday_detail_concurrency == baseline_plan.workday_detail_concurrency
+
+
+@pytest.mark.parametrize("invalid", [0, 4, 7, True, 5.0])
+def test_fast_provider_coverage_rejects_non_canary_overrides(invalid):
+    registry = inventory_refresh.load_production_registry(REGISTRY)
+    with pytest.raises(ValueError, match="coverage must be 5 or 6"):
+        inventory_refresh.default_refresh_limits(
+            registry, fast_provider_coverage_cohorts=invalid
         )
 
 
@@ -689,6 +738,8 @@ def test_live_refresh_workflow_uses_refresh_collector_contract():
     assert "--yield-extra-budget" in workflow
     assert "inputs.yield_extra_budget" in workflow
     assert "YIELD_EXTRA_BUDGET" in workflow
+    assert "github.event_name == 'workflow_dispatch' && inputs.fast_provider_coverage_cohorts || '6'" in workflow
+    assert '--fast-provider-coverage-cohorts "$FAST_PROVIDER_COVERAGE_COHORTS"' in workflow
     assert '--database "$JOBSIFT_DATABASE"' in workflow
     assert "--plan-dir config/sourcing_plans" in workflow
     assert "JOBSIFT_PERSISTENCE_BACKEND: postgres" in workflow

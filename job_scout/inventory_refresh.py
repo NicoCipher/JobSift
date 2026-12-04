@@ -89,6 +89,7 @@ DEFAULT_WORKDAY_DETAIL_CONCURRENCY = 4
 # horizon so the live registry can still be swept within roughly one day even
 # when only a handful of scheduled runs actually start.
 FAST_PROVIDER_COVERAGE_COHORTS = 6
+FAST_PROVIDER_COVERAGE_OPTIONS = (5, FAST_PROVIDER_COVERAGE_COHORTS)
 MAX_REFRESH_TARGETS = 600
 WORKDAY_RAMP_LEVELS = (1, 5, 10, 20, 25)
 
@@ -214,18 +215,26 @@ def default_refresh_limits(
     registry: ProductionSourceRegistry,
     *,
     workday_limit: int | None = None,
+    fast_provider_coverage_cohorts: int = FAST_PROVIDER_COVERAGE_COHORTS,
 ) -> dict[str, int]:
     """Size fast-provider cohorts for broad freshness coverage, not old fixed caps.
 
     Greenhouse, Ashby, Lever, and SmartRecruiters are cheap enough to sweep much
     more aggressively than Workday. Their per-run limits therefore scale with the
     live approved registry so every target is selected within at most
-    FAST_PROVIDER_COVERAGE_COHORTS logical cohorts. Existing historical limits
-    remain floors for small registries.
+    the configured number of logical cohorts. Existing historical limits
+    remain floors for small registries. The five-cohort option is a bounded
+    manual canary; scheduled refresh keeps the six-cohort default.
 
     Workday stays on the explicit guarded ramp because large Workday boards can
     still dominate runtime even with index-first hydration.
     """
+
+    if (
+        type(fast_provider_coverage_cohorts) is not int
+        or fast_provider_coverage_cohorts not in FAST_PROVIDER_COVERAGE_OPTIONS
+    ):
+        raise ValueError("fast provider coverage must be 5 or 6 cohorts")
 
     limits: dict[str, int] = {}
     for source in PROVIDERS:
@@ -241,7 +250,7 @@ def default_refresh_limits(
             limits[source] = min(requested, count)
             continue
 
-        coverage_floor = math.ceil(count / FAST_PROVIDER_COVERAGE_COHORTS)
+        coverage_floor = math.ceil(count / fast_provider_coverage_cohorts)
         limits[source] = min(
             count,
             max(DEFAULT_LIMITS[source], coverage_floor),
@@ -1257,6 +1266,13 @@ def main() -> None:
         help="Bounded concurrent Workday detail reads per target.",
     )
     plan.add_argument(
+        "--fast-provider-coverage-cohorts",
+        type=int,
+        choices=FAST_PROVIDER_COVERAGE_OPTIONS,
+        default=FAST_PROVIDER_COVERAGE_COHORTS,
+        help="Logical cohorts for the approved non-Workday coverage floor.",
+    )
+    plan.add_argument(
         "--yield-extra-budget",
         type=int,
         choices=range(YIELD_PRIORITY_EXTRA_BUDGET + 1),
@@ -1392,6 +1408,7 @@ def main() -> None:
             limits = default_refresh_limits(
                 registry,
                 workday_limit=args.workday_limit,
+                fast_provider_coverage_cohorts=args.fast_provider_coverage_cohorts,
             )
             workday_briefs = resolve_active_workday_brief_bindings(
                 repository=planning_repository,
