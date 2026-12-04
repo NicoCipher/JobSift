@@ -23,14 +23,16 @@ registered destination ID remains the duplicate-history boundary.
 
 ## Automatic sourcing
 
-`Refresh Live Job Inventory` runs hourly at minute 17.
+`Refresh Live Job Inventory` requests scheduled starts at minutes 17 and 47 UTC.
+The durable scheduler selects an outstanding hourly cohort; trigger times are
+not a guarantee that GitHub starts or completes a run.
 
 Each run:
 
-1. selects a rotating 100-target cohort from the production-approved ATS registry,
+1. selects an oldest-due cohort from the production-approved ATS registry,
 2. collects the cohort in parallel shards,
 3. validates the complete shard artifact set before persistence,
-4. persists the shared inventory to Turso,
+4. persists the shared inventory to Postgres,
 5. prunes full payloads beyond the 72-hour retention window,
 6. reconciles every active client's existing Sheet links,
 7. evaluates the retained shared inventory against each client's SearchBrief,
@@ -38,6 +40,16 @@ Each run:
 
 The cohort rotates automatically, so JobSift does not wait for an operator to
 start sourcing before fresh jobs can exist.
+
+Scheduled runs retain the six-cohort fast-provider coverage floor. The manual
+`fast_provider_coverage_cohorts=5` canary raises the fairness allocation for
+approved Greenhouse, Ashby, Lever and SmartRecruiters boards where it was limited
+by the six-cohort floor. It does not change Workday settings, admission rules,
+the yield bonus ceiling, validation, write serialization or the 50-link batch
+limit. A manual refresh is live and can deliver to active destinations. Compare
+canary and baseline with identical Workday and yield settings, and check actual
+fresh eligible groups, runtime, provider errors and delivered rows before
+considering scheduled promotion.
 
 SearchBrief quality rules are not changed to satisfy quota. Posting freshness,
 unknown-age rejection, matching, practical dedupe, historical suppression and
