@@ -563,3 +563,44 @@ def test_capped_partition_overlap_is_partial(monkeypatch) -> None:
     assert result.coverage_mode == "capped_partial"
     assert any("overlap by externalPath" in error for error in result.errors)
 
+
+
+@pytest.mark.parametrize("retry_after,recovered", [("7", True), ("120", False)])
+def test_hpe_listing_rate_limit_resumes_same_page_or_defers(monkeypatch, retry_after, recovered):
+    from job_scout.collectors.workday import HPE_BOARD_ID
+    from job_scout.production_registry import load_production_registry
+
+    registry = load_production_registry(Path("config/source_registries/production_active_v1.json"))
+    target = next(
+        t for t in registry.targets if t.source == "workday"
+        and t.source_target().board_id == HPE_BOARD_ID
+    )
+    requests = []
+    sleeps = []
+    monkeypatch.setattr("job_scout.workday_index.time.sleep", sleeps.append)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        offset = json.loads(request.content)["offset"]
+        requests.append(offset)
+        if offset == 20 and requests.count(20) == 1:
+            return httpx.Response(429, headers={"Retry-After": retry_after})
+        rows = range(offset, min(21, offset + 20))
+        return httpx.Response(200, json={
+            "total": 21,
+            "jobPostings": [{"externalPath": f"/job/Software-Engineer_R{i}"} for i in rows],
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = WorkdayIndexScanner(client, delay=0).scan(target)
+
+    if recovered:
+        assert requests == [0, 20, 20]
+        assert sleeps == [2.0, 7.0, 2.0]
+        assert result.status is CollectionStatus.SUCCESS
+        assert len(result.postings) == 21
+    else:
+        assert requests == [0, 20]
+        assert sleeps == [2.0]
+        assert result.status is CollectionStatus.RATE_LIMITED
+        assert result.provider_rows_seen == 20
+        assert "broad offset 20: HTTP 429" in result.errors

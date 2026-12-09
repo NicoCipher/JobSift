@@ -261,6 +261,18 @@ jobs:
             --output refresh-result/report.json
           echo "Persist shared inventory: $((SECONDS - started))s" >> "$GITHUB_STEP_SUMMARY"
 
+      # A successful inventory cohort stays complete even if Sheets is
+      # unavailable. Delivery retries reuse the existing profile batch journal
+      # instead of rerunning that same collection.
+      - name: Mark scheduled cohort complete
+        if: ${{ github.event_name == 'schedule' }}
+        run: |
+          python -m job_scout.inventory_refresh schedule-complete \
+            --database "$JOBSIFT_DATABASE" \
+            --cohort "${{ needs.plan.outputs.cohort }}" \
+            --fan-in-report refresh-result/report.json \
+            --output refresh-result/schedule-complete.json
+
       - name: Configure Google credentials
         run: |
           printf '%s' "$GOOGLE_SERVICE_ACCOUNT_JSON" > "$RUNNER_TEMP/google-service-account.json"
@@ -272,15 +284,6 @@ jobs:
           started=$SECONDS
           python -m job_scout.profile_delivery_runner
           echo "Deliver active profiles: $((SECONDS - started))s" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Mark scheduled cohort complete
-        if: ${{ github.event_name == 'schedule' }}
-        run: |
-          python -m job_scout.inventory_refresh schedule-complete \
-            --database "$JOBSIFT_DATABASE" \
-            --cohort "${{ needs.plan.outputs.cohort }}" \
-            --fan-in-report refresh-result/report.json \
-            --output refresh-result/schedule-complete.json
 
       # Retention cleanup is housekeeping, not part of logical cohort completion.
       # A cleanup failure is surfaced by this run and retried on a later mutation run

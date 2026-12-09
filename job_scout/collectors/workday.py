@@ -39,9 +39,9 @@ from job_scout.normalization.location import normalize_location
 LIMIT = 20
 CAP_TOTAL = 2000
 RETRIES = 2
-_HPE_BOARD_ID = "hpe.wd5.myworkdayjobs.com:hpe:wfmathpe"
-_HPE_DETAIL_SPACING_SECONDS = 2.0
-_HPE_MAX_RETRY_WAIT_SECONDS = 15.0
+HPE_BOARD_ID = "hpe.wd5.myworkdayjobs.com:hpe:wfmathpe"
+HPE_REQUEST_SPACING_SECONDS = 2.0
+HPE_MAX_RETRY_WAIT_SECONDS = 15.0
 USER_AGENT = "JobSift/0.1 (+https://github.com/NicoCipher/JobSift)"
 _REMOTE_TYPES = {
     "remote": RemoteStatus.REMOTE,
@@ -64,6 +64,23 @@ _COUNTRY_ALIASES = {
     "india": "India",
 }
 _HOST = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*")
+
+
+def workday_retry_after_seconds(value: str | None) -> float:
+    if not value:
+        return 0.0
+    value = value.strip()
+    if value.isascii() and value.isdecimal():
+        digits = value.lstrip("0")
+        # Any value this long already exceeds the local wait budget.
+        return float("inf") if len(digits) > 3 else float(digits or "0")
+    try:
+        retry_at = parsedate_to_datetime(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    if retry_at.tzinfo is None:
+        retry_at = retry_at.replace(tzinfo=UTC)
+    return max(0.0, (retry_at - datetime.now(UTC)).total_seconds())
 
 
 @dataclass(frozen=True)
@@ -357,22 +374,7 @@ class WorkdayCollector:
             else (None, _RequestFailure("parse", "response is not an object"))
         )
 
-    @staticmethod
-    def _retry_after_seconds(value: str | None) -> float:
-        if not value:
-            return 0.0
-        value = value.strip()
-        if value.isascii() and value.isdecimal():
-            digits = value.lstrip("0")
-            # Any value this long already exceeds the local wait budget.
-            return float("inf") if len(digits) > 3 else float(digits or "0")
-        try:
-            retry_at = parsedate_to_datetime(value)
-        except (TypeError, ValueError, OverflowError):
-            return 0.0
-        if retry_at.tzinfo is None:
-            retry_at = retry_at.replace(tzinfo=UTC)
-        return max(0.0, (retry_at - datetime.now(UTC)).total_seconds())
+    _retry_after_seconds = staticmethod(workday_retry_after_seconds)
 
     def _request(
         self,
@@ -413,10 +415,10 @@ class WorkdayCollector:
                         self._retry_after_seconds(response.headers.get("Retry-After"))
                         if failure.status_code == 429 else 0.0
                     )
-                    wait = max(self.delay, _HPE_DETAIL_SPACING_SECONDS * (2**attempt), retry_after)
+                    wait = max(self.delay, HPE_REQUEST_SPACING_SECONDS * (2**attempt), retry_after)
                     # Do not retry earlier than the provider asks. Defer this
                     # entire detail batch if waiting would exceed our budget.
-                    if wait > _HPE_MAX_RETRY_WAIT_SECONDS:
+                    if wait > HPE_MAX_RETRY_WAIT_SECONDS:
                         return None, failure
                     time.sleep(wait)
                 else:
@@ -478,7 +480,7 @@ class WorkdayCollector:
         target: SourceTarget,
         path: str,
     ) -> _DetailResult:
-        pace_hpe = config.board_id == _HPE_BOARD_ID
+        pace_hpe = config.board_id == HPE_BOARD_ID
         response, failure = self._request(
             "get", f"{self._base(config)}{quote(path, safe='/')}", pace_hpe_detail=pace_hpe
         )
@@ -525,12 +527,12 @@ class WorkdayCollector:
             path_ids[detail.path] = detail.job.source_job_id
             jobs.setdefault(detail.job.source_job_id, detail.job)
 
-        if config.board_id == _HPE_BOARD_ID:
+        if config.board_id == HPE_BOARD_ID:
             # This board throttled under production's concurrent detail reads.
             # The serial route prevents queued work from ignoring a 429.
             for index, path in enumerate(paths):
                 if index:
-                    time.sleep(max(self.delay, _HPE_DETAIL_SPACING_SECONDS))
+                    time.sleep(max(self.delay, HPE_REQUEST_SPACING_SECONDS))
                 resolved = resolver(path)
                 record(resolved)
                 if resolved.throttled:
