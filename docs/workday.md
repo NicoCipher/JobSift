@@ -17,7 +17,7 @@ boards may wrap to page one at that offset. Repeated page signatures, malformed
 paths, missing details and individual normalization failures return a `partial`
 collection instead of asserting completeness.
 
-## HPE detail throttling
+## HPE listing and detail throttling
 
 The HPE Workday board serves detail requests serially, with at least two seconds
 between requests. A transient failure gets at most two retries. An HTTP 429
@@ -27,6 +27,13 @@ defers the remaining details in that collection. The result remains partial,
 with attempted and deferred path counts available in shard telemetry. It cannot
 authorize removal of previously retained HPE records. Other Workday boards keep
 their configured detail concurrency.
+
+The production HPE index uses the same two-second spacing for list requests.
+A short `Retry-After` is respected at the failed page; a wait beyond the budget
+or exhausted retries leaves the target rate-limited. A non-throttled partial
+index gets one fresh scan rather than a full-board detail fallback. Only a
+complete scan can authorize filtering or hydration. An unresolved index is
+reported as incomplete and cannot authorize invalidation of retained jobs.
 
 ## Capped-board coverage
 

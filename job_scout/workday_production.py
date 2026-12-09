@@ -9,13 +9,14 @@ coverage. Incomplete index evidence falls back to the legacy full collector.
 from __future__ import annotations
 
 import hashlib
+import time
 from collections import defaultdict
 from collections.abc import Callable
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
-from job_scout.collectors.workday import WorkdayCollector
+from job_scout.collectors.workday import HPE_BOARD_ID, HPE_REQUEST_SPACING_SECONDS, WorkdayCollector
 from job_scout.delivery_profiles import ClientDeliveryProfileStore
 from job_scout.domain.models import (
     CollectionResult,
@@ -298,9 +299,18 @@ class IndexFirstWorkdayCollector:
         if production_target is None:
             raise ValueError("Workday refresh target is outside the planned production registry")
 
+        is_hpe = target.board_id == HPE_BOARD_ID
+        scans = 1
         scanner = self.scanner_factory()
         try:
             index = scanner.scan(production_target)
+            if is_hpe and index.status is CollectionStatus.PARTIAL:
+                # A moving board can drop or repeat a row between pages. Start
+                # one fresh index rather than hydrating from conflicting evidence.
+                # RATE_LIMITED is not retried here: the page retry already ran.
+                time.sleep(HPE_REQUEST_SPACING_SECONDS)
+                index = scanner.scan(production_target)
+                scans += 1
         finally:
             self._close(scanner)
 
@@ -314,6 +324,24 @@ class IndexFirstWorkdayCollector:
             "index_coverage_mode": index.coverage_mode,
         }
 
+        if is_hpe:
+            index_counts["index_scans"] = scans
+        if is_hpe and index.status is not CollectionStatus.SUCCESS:
+            # Do not start a second, high-volume full collector on this board.
+            # A non-success artifact still blocks any retained-job invalidation.
+            self.last_counts = {
+                **index_counts,
+                "fallback_full_collection": False,
+                "index_errors": len(index.errors),
+                "index_deferred": True,
+            }
+            return CollectionResult(
+                source=self.source,
+                target=target,
+                status=index.status,
+                errors=index.errors,
+                raw_postings_received=index.provider_rows_seen,
+            )
         if index.status is not CollectionStatus.SUCCESS:
             # Negative filtering is unsafe when list coverage is incomplete. Preserve
             # the old semantics instead of silently losing unseen candidate paths.

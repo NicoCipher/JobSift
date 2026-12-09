@@ -498,3 +498,69 @@ def test_retained_workday_postgres_reads_title_scalars_not_full_payload():
     assert len(queries) == 1
     assert "payload_json::jsonb->>'title'" in queries[0]
     assert "source_board_id,source_job_id,payload_json FROM jobs" not in queries[0]
+
+
+@pytest.mark.parametrize(
+    ("first_status", "second_status", "expected_scans", "expected_status"),
+    [
+        (CollectionStatus.PARTIAL, CollectionStatus.SUCCESS, 2, CollectionStatus.SUCCESS),
+        (CollectionStatus.PARTIAL, CollectionStatus.PARTIAL, 2, CollectionStatus.PARTIAL),
+        (CollectionStatus.PARTIAL, CollectionStatus.RATE_LIMITED, 2, CollectionStatus.RATE_LIMITED),
+        (CollectionStatus.RATE_LIMITED, CollectionStatus.SUCCESS, 1, CollectionStatus.RATE_LIMITED),
+    ],
+)
+def test_hpe_incomplete_index_restarts_only_once_and_never_full_collects(
+    monkeypatch, first_status, second_status, expected_scans, expected_status
+):
+    registry = load_production_registry(REGISTRY)
+    target = next(
+        t for t in registry.targets
+        if t.source == "workday"
+        and t.source_target().board_id == workday_production.HPE_BOARD_ID
+    )
+    partial_path = WorkdayIndexPosting(
+        external_path="/job/Software-Engineer_Unconfirmed",
+        title="Software Engineer",
+        posted_on="Posted Today",
+    )
+    verified_path = WorkdayIndexPosting(
+        external_path="/job/Software-Engineer_Confirmed",
+        title="Software Engineer",
+        posted_on="Posted Today",
+    )
+    remaining = iter([first_status, second_status])
+    scans = []
+    sleeps = []
+    monkeypatch.setattr(workday_production.time, "sleep", sleeps.append)
+
+    class Scanner:
+        def scan(self, actual_target):
+            assert actual_target == target
+            status = next(remaining)
+            scans.append(status)
+            return _index_result(
+                target.target_identity,
+                [verified_path if status is CollectionStatus.SUCCESS else partial_path],
+                status=status,
+                errors=[] if status is CollectionStatus.SUCCESS else ["incomplete listing"],
+            )
+
+    hydrator = FakeHydrator()
+    collector = workday_production.IndexFirstWorkdayCollector(
+        registry=registry,
+        briefs=[SearchBrief(client_id="client-a", target_roles=["Software Engineer"])],
+        detail_concurrency=4,
+        scanner_factory=Scanner,
+        hydration_factory=lambda _: hydrator,
+    )
+    result = collector.collect(target.source_target())
+    assert result.status is expected_status
+    assert len(scans) == expected_scans == collector.last_counts["index_scans"]
+    assert sleeps == ([2.0] if expected_scans == 2 else [])
+    assert not hydrator.full_called
+    if expected_status is CollectionStatus.SUCCESS:
+        assert hydrator.paths == [verified_path.external_path]
+    else:
+        assert hydrator.paths is None
+        assert result.jobs == []
+        assert collector.last_counts["index_deferred"] is True

@@ -17,6 +17,12 @@ from urllib.parse import quote, urlsplit
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from job_scout.collectors.workday import (
+    HPE_BOARD_ID,
+    HPE_MAX_RETRY_WAIT_SECONDS,
+    HPE_REQUEST_SPACING_SECONDS,
+    workday_retry_after_seconds,
+)
 from job_scout.domain.models import CollectionStatus, SearchBrief
 from job_scout.normalization.core import normalize_title
 from job_scout.production_registry import (
@@ -217,6 +223,7 @@ class _QueryResult(BaseModel):
     errors: list[str]
     facets: list[dict[str, Any]]
     initial_status: CollectionStatus | None = None
+    rate_limited: bool = False
 
     @property
     def complete(self) -> bool:
@@ -333,7 +340,10 @@ class WorkdayIndexScanner:
         self,
         url: str,
         payload: dict[str, Any],
+        *,
+        pace_hpe: bool = False,
     ) -> tuple[httpx.Response | None, CollectionStatus | None, str | None]:
+        throttled = False
         for attempt in range(RETRIES + 1):
             try:
                 response = self.client.post(url, json=payload)
@@ -357,9 +367,22 @@ class WorkdayIndexScanner:
                     error = f"HTTP {response.status_code}"
                 else:
                     return None, CollectionStatus.PROVIDER_ERROR, f"HTTP {response.status_code}"
+            throttled |= status is CollectionStatus.RATE_LIMITED
             if attempt < RETRIES:
-                self._pause(attempt + 1)
+                if pace_hpe:
+                    retry_after = (
+                        workday_retry_after_seconds(response.headers.get("Retry-After"))
+                        if status is CollectionStatus.RATE_LIMITED else 0.0
+                    )
+                    wait = max(self.delay, HPE_REQUEST_SPACING_SECONDS * 2**attempt, retry_after)
+                    if wait > HPE_MAX_RETRY_WAIT_SECONDS:
+                        return None, status, error
+                    time.sleep(wait)
+                else:
+                    self._pause(attempt + 1)
                 continue
+            if pace_hpe and throttled and status is not CollectionStatus.RATE_LIMITED:
+                return None, CollectionStatus.RATE_LIMITED, f"HTTP 429 followed by {error}"
             return None, status, error
         raise AssertionError("unreachable")
 
@@ -379,6 +402,8 @@ class WorkdayIndexScanner:
         initial_status: CollectionStatus | None = None
         provider_rows_seen = 0
         offset = 0
+        pace_hpe = target.source_target().board_id == HPE_BOARD_ID
+        rate_limited = False
 
         while first_total is None or offset < first_total:
             response, status, request_error = self._request(
@@ -389,8 +414,10 @@ class WorkdayIndexScanner:
                     "offset": offset,
                     "searchText": "",
                 },
+                pace_hpe=pace_hpe,
             )
             if response is None:
+                rate_limited = status is CollectionStatus.RATE_LIMITED
                 initial_status = status if offset == 0 else None
                 errors.append(f"{scope} offset {offset}: {request_error}")
                 break
@@ -454,7 +481,10 @@ class WorkdayIndexScanner:
                 errors.append(f"{scope} offset {offset}: empty page before declared total")
                 break
             offset += LIMIT
-            self._pause()
+            if pace_hpe:
+                time.sleep(max(self.delay, HPE_REQUEST_SPACING_SECONDS))
+            else:
+                self._pause()
 
         paths = [posting.external_path for posting in postings]
         if first_total is not None and len(postings) != first_total:
@@ -471,6 +501,7 @@ class WorkdayIndexScanner:
             errors=errors,
             facets=result_facets,
             initial_status=initial_status,
+            rate_limited=rate_limited,
         )
 
     @staticmethod
@@ -545,6 +576,8 @@ class WorkdayIndexScanner:
             )
 
         errors = list(broad.errors)
+        hpe = target.source_target().board_id == HPE_BOARD_ID
+        rate_limited = broad.rate_limited
         provider_rows_seen = broad.provider_rows_seen
         merged: dict[str, WorkdayIndexPosting] = {}
         self._merge(merged, broad.postings, errors)
@@ -553,7 +586,7 @@ class WorkdayIndexScanner:
         ]
         coverage_mode = "broad"
 
-        if broad.total == CAP_TOTAL:
+        if broad.total == CAP_TOTAL and not (hpe and rate_limited):
             partitions, partition_error = self._partitions(broad.facets)
             if partition_error:
                 errors.append(partition_error)
@@ -582,6 +615,10 @@ class WorkdayIndexScanner:
                     seen_partition_paths.update(partition_paths)
                     self._merge(merged, result.postings, errors)
                     errors.extend(result.errors)
+                    if hpe and result.rate_limited:
+                        rate_limited = True
+                        partition_complete = False
+                        break
                     if result.total != partition.advertised_count or not result.complete:
                         partition_complete = False
                         errors.append(
@@ -609,9 +646,12 @@ class WorkdayIndexScanner:
 
         completed_at = utc_now()
         postings = [merged[path] for path in sorted(merged)]
+        status = CollectionStatus.PARTIAL if errors else CollectionStatus.SUCCESS
+        if hpe and rate_limited:
+            status = CollectionStatus.RATE_LIMITED
         return WorkdayIndexTargetResult(
             target_identity=target.target_identity,
-            status=CollectionStatus.PARTIAL if errors else CollectionStatus.SUCCESS,
+            status=status,
             started_at=started_at,
             completed_at=completed_at,
             runtime_ms=max(0, round((time.perf_counter() - started_clock) * 1000)),
