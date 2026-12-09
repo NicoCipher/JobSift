@@ -774,7 +774,7 @@ def test_live_refresh_delivers_before_retention_cleanup():
     prune = workflow.index("python -m job_scout.inventory_refresh prune")
 
     assert "--skip-retention" in workflow[fan_in:deliver]
-    assert fan_in < deliver < complete < prune
+    assert fan_in < complete < deliver < prune
     assert "if: ${{ always() }}" in workflow[prune_step:prune]
 
 
@@ -791,7 +791,7 @@ def test_live_refresh_workflow_enforces_logical_scheduler_contract():
     prune = workflow.index("Prune stale inventory")
 
     scheduler_block = workflow[resolver:build]
-    completion_block = workflow[complete:prune]
+    completion_block = workflow[complete:workflow.index("Configure Google credentials")]
 
     assert '- cron: "17,47 * * * *"' in workflow
     assert "2,17,32,47" not in workflow
@@ -823,6 +823,7 @@ def test_live_refresh_workflow_enforces_logical_scheduler_contract():
     assert '--cohort "${{ needs.plan.outputs.cohort }}"' in completion_block
     assert "--fan-in-report refresh-result/report.json" in completion_block
     assert "schedule-complete" not in scheduler_block
+    assert complete < workflow.index("Configure Google credentials") < prune
 
 
 def test_profile_mutation_workflows_queue_all_pending_changes():
