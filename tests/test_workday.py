@@ -566,7 +566,7 @@ def test_hpe_detail_requests_stay_serial_and_honor_retry_after(monkeypatch) -> N
 
     assert result.status is CollectionStatus.SUCCESS
     assert requests == paths[:3] + paths[2:]
-    assert waits == [2.0, 2.0, 7.0] + [2.0] * 14
+    assert waits == [2.0, 2.0, 20.0] + [2.0] * 14
     assert [job.source_job_id for job in result.jobs] == [f"R{i}" for i in range(17)]
     assert collector.last_counts["detail_attempts"] == 17
 
@@ -574,10 +574,11 @@ def test_hpe_detail_requests_stay_serial_and_honor_retry_after(monkeypatch) -> N
 @pytest.mark.parametrize(
     ("headers", "codes", "expected_waits"),
     [
-        ({}, [429, 429, 429], [2.0, 4.0]),
-        ({"Retry-After": "60"}, [429], []),
+        ({}, [429, 429, 429], [20.0, 40.0]),
+        ({"Retry-After": "60"}, [429, 429], [60.0]),
+        ({"Retry-After": "91"}, [429], []),
         ({"Retry-After": "9" * 5000}, [429], []),
-        ({"Retry-After": "nonsense"}, [429, 503, 503], [2.0, 4.0]),
+        ({"Retry-After": "nonsense"}, [429, 503, 503], [20.0, 40.0]),
     ],
 )
 def test_hpe_persistent_429_defers_without_treating_collection_as_complete(
@@ -604,6 +605,56 @@ def test_hpe_persistent_429_defers_without_treating_collection_as_complete(
     assert collector.last_counts["detail_attempts"] == 1
     assert collector.last_counts["rate_limit_deferred_details"] == 2
     assert "HTTP 429" in result.errors[0]
+
+
+def test_hpe_honors_longer_retry_after_and_resumes_the_same_detail(monkeypatch) -> None:
+    waits = []
+    requests = []
+    paths = ["/job/Software-Engineer_R1", "/job/Software-Engineer_R2"]
+    monkeypatch.setattr(workday.time, "sleep", waits.append)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.split("/wfmathpe", 1)[1]
+        requests.append(path)
+        if len(requests) == 1:
+            return httpx.Response(429, headers={"Retry-After": "60"})
+        payload = detail(path)
+        payload["jobPostingInfo"]["externalUrl"] = f"https://{HPE_CONFIG.host}/wfmathpe{path}"
+        return httpx.Response(200, json=payload)
+
+    collector = WorkdayCollector(httpx.Client(transport=httpx.MockTransport(handler)), delay=0)
+    result = collector.hydrate_paths(HPE_TARGET, paths)
+    assert requests == [paths[0], *paths]
+    assert waits == [60.0, 2.0]
+    assert result.status is CollectionStatus.SUCCESS
+    assert len(result.jobs) == 2
+    assert collector.last_counts["hpe_detail_429_responses"] == 1
+    assert collector.last_counts["hpe_detail_retry_wait_seconds"] == 60.0
+
+
+def test_hpe_retry_budget_is_shared_by_all_detail_paths(monkeypatch) -> None:
+    waits = []
+    requests = []
+    paths = ["/job/Software-Engineer_R1", "/job/Software-Engineer_R2", "/job/Unattempted"]
+    monkeypatch.setattr(workday.time, "sleep", waits.append)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.split("/wfmathpe", 1)[1]
+        requests.append(path)
+        if requests.count(path) == 1:
+            return httpx.Response(429, headers={"Retry-After": "60"})
+        payload = detail(path)
+        payload["jobPostingInfo"]["externalUrl"] = f"https://{HPE_CONFIG.host}/wfmathpe{path}"
+        return httpx.Response(200, json=payload)
+
+    collector = WorkdayCollector(httpx.Client(transport=httpx.MockTransport(handler)), delay=0)
+    result = collector.hydrate_paths(HPE_TARGET, paths)
+    assert requests == [paths[0], paths[0], paths[1]]
+    assert waits == [60.0, 2.0]
+    assert result.status is CollectionStatus.PARTIAL
+    assert [job.source_job_id for job in result.jobs] == ["R1"]
+    assert collector.last_counts["hpe_detail_retry_budget_exhausted"] is True
+    assert collector.last_counts["rate_limit_deferred_details"] == 1
 
 
 def test_retry_after_accepts_http_date_and_expired_or_invalid_values(monkeypatch) -> None:
