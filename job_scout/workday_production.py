@@ -30,10 +30,15 @@ from job_scout.production_registry import ProductionSourceRegistry, ProductionTa
 from job_scout.search_brief import load_search_brief
 from job_scout.sourcing_plan import load_sourcing_plan
 from job_scout.workday_index import (
+    LIMIT as WORKDAY_INDEX_PAGE_LIMIT,
+)
+from job_scout.workday_index import (
     WorkdayIndexScanner,
     definitely_older_than_72h,
     role_title_candidate,
 )
+
+HPE_POST_SCAN_DETAIL_COOLDOWN_SECONDS = 20.0
 
 
 class WorkdayBriefBinding(BaseModel):
@@ -398,6 +403,14 @@ class IndexFirstWorkdayCollector:
                 raw_postings_received=len(index.postings),
             )
 
+        if is_hpe and index.provider_rows_seen > WORKDAY_INDEX_PAGE_LIMIT:
+            # Space the first detail request away from a long list request series.
+            # This is HPE only; neither incomplete scans nor empty candidate sets
+            # reach the detail collector.
+            time.sleep(HPE_POST_SCAN_DETAIL_COOLDOWN_SECONDS)
+            index_counts["hpe_post_scan_cooldown_seconds"] = (
+                HPE_POST_SCAN_DETAIL_COOLDOWN_SECONDS
+            )
         hydrator = self._hydrator()
         try:
             result = hydrator.hydrate_paths(target, candidate_paths)

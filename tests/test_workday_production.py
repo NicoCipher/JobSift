@@ -564,3 +564,50 @@ def test_hpe_incomplete_index_restarts_only_once_and_never_full_collects(
         assert hydrator.paths is None
         assert result.jobs == []
         assert collector.last_counts["index_deferred"] is True
+
+
+
+@pytest.mark.parametrize("recent_candidates", [0, 6])
+def test_hpe_complete_large_index_cools_only_before_needed_details(monkeypatch, recent_candidates):
+    registry = load_production_registry(REGISTRY)
+    target = next(
+        t for t in registry.targets
+        if t.source == "workday"
+        and t.source_target().board_id == workday_production.HPE_BOARD_ID
+    )
+    rows = [
+        WorkdayIndexPosting(
+            external_path=f"/job/Software-Engineer_R{number}",
+            title="Software Engineer",
+            posted_on="Posted Today" if number < recent_candidates else "Posted 30+ Days Ago",
+        )
+        for number in range(1644)
+    ]
+    scanner = FakeScanner(_index_result(target.target_identity, rows))
+    waits = []
+
+    class CheckingHydrator(FakeHydrator):
+        def hydrate_paths(self, target, paths):
+            assert scanner.closed
+            assert waits == [20.0]
+            return super().hydrate_paths(target, paths)
+
+    hydrator = CheckingHydrator()
+    monkeypatch.setattr(workday_production.time, "sleep", waits.append)
+    collector = workday_production.IndexFirstWorkdayCollector(
+        registry=registry,
+        briefs=[SearchBrief(client_id="client-a", target_roles=["Software Engineer"])],
+        detail_concurrency=4,
+        scanner_factory=lambda: scanner,
+        hydration_factory=lambda _: hydrator,
+    )
+    result = collector.collect(target.source_target())
+    assert result.status is CollectionStatus.SUCCESS
+    assert result.raw_postings_received == 1644
+    assert collector.last_counts["candidate_paths"] == recent_candidates
+    if recent_candidates:
+        assert hydrator.paths == [row.external_path for row in rows[:recent_candidates]]
+        assert collector.last_counts["hpe_post_scan_cooldown_seconds"] == 20.0
+    else:
+        assert hydrator.paths is None
+        assert waits == []

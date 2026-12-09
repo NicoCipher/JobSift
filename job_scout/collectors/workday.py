@@ -41,7 +41,11 @@ CAP_TOTAL = 2000
 RETRIES = 2
 HPE_BOARD_ID = "hpe.wd5.myworkdayjobs.com:hpe:wfmathpe"
 HPE_REQUEST_SPACING_SECONDS = 2.0
-HPE_MAX_RETRY_WAIT_SECONDS = 15.0
+HPE_MAX_RETRY_WAIT_SECONDS = 15.0  # List-index page budget.
+# Detail reads follow a long list scan. They have a separate, bounded wait
+# allowance shared by the whole target, not a fresh allowance for each path.
+HPE_DETAIL_THROTTLE_BACKOFF_SECONDS = 20.0
+HPE_DETAIL_RETRY_BUDGET_SECONDS = 90.0
 USER_AGENT = "JobSift/0.1 (+https://github.com/NicoCipher/JobSift)"
 _REMOTE_TYPES = {
     "remote": RemoteStatus.REMOTE,
@@ -146,7 +150,7 @@ class WorkdayCollector:
         )
         self.delay = delay
         self.detail_concurrency = detail_concurrency
-        self.last_counts: dict[str, int | str | bool] = {}
+        self.last_counts: dict[str, int | float | str | bool] = {}
         self.last_path_ids: dict[str, str] = {}
 
     def collect(self, target: SourceTarget) -> CollectionResult:
@@ -407,20 +411,30 @@ class WorkdayCollector:
                 failure = _RequestFailure(
                     "http_status", f"HTTP {response.status_code}", response.status_code
                 )
+            retry_after = 0.0
             if pace_hpe_detail and failure.status_code == 429:
                 throttled = True
+                self.last_counts["hpe_detail_429_responses"] = (
+                    int(self.last_counts.get("hpe_detail_429_responses", 0)) + 1
+                )
+                retry_after = self._retry_after_seconds(response.headers.get("Retry-After"))
             if attempt < RETRIES:
                 if pace_hpe_detail:
-                    retry_after = (
-                        self._retry_after_seconds(response.headers.get("Retry-After"))
-                        if failure.status_code == 429 else 0.0
+                    # Keep the slower schedule once a throttle has been seen.
+                    # A following timeout/5xx does not reset it to a fast retry.
+                    backoff = (
+                        HPE_DETAIL_THROTTLE_BACKOFF_SECONDS
+                        if throttled else HPE_REQUEST_SPACING_SECONDS
                     )
-                    wait = max(self.delay, HPE_REQUEST_SPACING_SECONDS * (2**attempt), retry_after)
-                    # Do not retry earlier than the provider asks. Defer this
-                    # entire detail batch if waiting would exceed our budget.
-                    if wait > HPE_MAX_RETRY_WAIT_SECONDS:
+                    wait = max(self.delay, backoff * (2**attempt), retry_after)
+                    spent = float(self.last_counts.get("hpe_detail_retry_wait_seconds", 0.0))
+                    if spent + wait > HPE_DETAIL_RETRY_BUDGET_SECONDS:
+                        self.last_counts["hpe_detail_retry_budget_exhausted"] = True
+                        if throttled and failure.status_code != 429:
+                            break
                         return None, failure
                     time.sleep(wait)
+                    self.last_counts["hpe_detail_retry_wait_seconds"] = spent + wait
                 else:
                     self._pause()
         if throttled and failure.status_code != 429:

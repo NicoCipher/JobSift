@@ -19,14 +19,20 @@ collection instead of asserting completeness.
 
 ## HPE listing and detail throttling
 
-The HPE Workday board serves detail requests serially, with at least two seconds
-between requests. A transient failure gets at most two retries. An HTTP 429
-honors a valid `Retry-After` header when the wait is within the 15-second
-per-retry budget. A longer wait, or a throttle that persists through the retries,
-defers the remaining details in that collection. The result remains partial,
-with attempted and deferred path counts available in shard telemetry. It cannot
-authorize removal of previously retained HPE records. Other Workday boards keep
-their configured detail concurrency.
+The HPE Workday board serves detail requests serially, with at least two
+seconds between paths. After a complete multi-page index, the adapter waits
+20 seconds before requesting candidate details, based on the observed throttle
+at the first detail after a 1,644-row scan. It does not wait when details are
+unnecessary. The database pass still uses freshly verified provider details.
+
+A transient detail failure gets at most two retries of the same path. Once
+HTTP 429 is observed, retries wait at least 20 then 40 seconds and never less
+than a valid `Retry-After`. Total retry sleep is capped at 90 seconds for the
+whole HPE detail batch. If a wait would exceed the remaining allowance, or the
+429 persists, remaining paths are deferred and the collection stays partial.
+Telemetry includes observed 429s, retry-wait time, budget exhaustion and
+deferred paths. A partial result cannot authorize retained-job invalidation.
+Other boards keep their existing pacing and concurrency.
 
 The production HPE index uses the same two-second spacing for list requests.
 A short `Retry-After` is respected at the failed page; a wait beyond the budget
