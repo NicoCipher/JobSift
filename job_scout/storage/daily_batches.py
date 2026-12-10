@@ -60,6 +60,10 @@ CREATE TABLE IF NOT EXISTS daily_batch_candidates (
 """
 
 
+class _ScopedObservationExpired(BatchConflict):
+    """A degraded inventory window closed before release."""
+
+
 def canonical(value) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
@@ -786,12 +790,16 @@ class DailyBatchStore:
             )
             return self._load(c, batch_id)
 
-    def _verify_selected(self, c, result):
+    @staticmethod
+    def _verify_observation_window(result):
         expires_at = result.request.observation_expires_at
         if expires_at is not None and datetime.now(UTC) >= expires_at:
-            raise BatchConflict(
+            raise _ScopedObservationExpired(
                 "prepared posting is no longer fresh at delivery: source observation expired"
             )
+
+    def _verify_selected(self, c, result):
+        self._verify_observation_window(result)
         candidates = self._candidates(
             c,
             result.request.client_id,
@@ -916,6 +924,7 @@ class DailyBatchStore:
                         )
                     ]
                     before, after = plan(rows)
+                    self._verify_observation_window(result)
                     c.execute(
                         "UPDATE daily_batches SET export_before_sha256=?, "
                         "export_after_sha256=?, error=NULL WHERE batch_id=?",
@@ -947,7 +956,23 @@ class DailyBatchStore:
                         raise RetryableDestinationConflict(
                             "degraded refresh append is uncertain; reconcile before retry"
                         )
-                    self._verify_selected(c, result)
+                    try:
+                        self._verify_selected(c, result)
+                        self._verify_observation_window(result)
+                    except _ScopedObservationExpired as error:
+                        # Only this invocation created the scoped journal and no
+                        # invocation can send an existing scoped journal. We hold
+                        # the write lock and have not called publish, so clear it
+                        # and record the stale failure in the same transaction.
+                        if not journal_created:
+                            raise
+                        c.execute(
+                            "UPDATE daily_batches SET status='failed', error=?, "
+                            "export_before_sha256=NULL, export_after_sha256=NULL "
+                            "WHERE batch_id=? AND generation_id=?",
+                            (str(error), batch_id, generation_id),
+                        )
+                        return self._load(c, batch_id)
                 rows = [
                     json.loads(r[0])
                     for r in c.execute(

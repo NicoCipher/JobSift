@@ -79,8 +79,10 @@ reconciled when its committed Sheet state is visible but won't be appended
 from this path. A potentially dispatched degraded batch is never appended
 again unless the original invocation is still making its first attempt.
 A subsequent invocation may reconcile the verified after-state; otherwise
-it stops for operator review. A pre-write crash after journaling can leave
-a destination blocked rather than risk duplicate rows.
+it stops for operator review. If the original worker observes expiry before
+calling the publisher, it can clear the journal while holding the write lock
+and let the next refresh prepare fresh work. A crash after the journal
+commits can still leave a destination blocked rather than risk duplicate rows.
 
 Inventory continuation is not proof of delivery. Check the fan-in report
 for `hpe_deferred`, and separately check the client result for published rows,

@@ -501,3 +501,71 @@ def test_missing_journal_cannot_be_published_by_reconcile_only(tmp_path):
             reconcile_only=True,
         )
     assert gateway.append_calls == 0
+
+
+@pytest.mark.parametrize("expiry_phase", ["plan", "inspect"])
+def test_degraded_batch_expiring_before_dispatch_leaves_no_blocking_journal(
+    tmp_path, monkeypatch, expiry_phase,
+):
+    from datetime import timedelta
+
+    from job_scout.export.batch_sheets import ClientSheetPublisher
+    from job_scout.storage import daily_batches
+
+    now = datetime.now(UTC)
+    deadline = now + timedelta(minutes=1)
+    clock = now
+
+    class ControlledClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock.astimezone(tz)
+
+    original = getattr(ClientSheetPublisher, expiry_phase)
+
+    def advance_when_reading_sheet(self, *args):
+        nonlocal clock
+        result = original(self, *args)
+        if expiry_phase == "inspect":
+            assert all(store.export_journal(
+                scoped.batch_id, expected_generation_id=scoped.generation_id,
+            ))
+        clock = deadline
+        return result
+
+    repo = SQLiteRepository(tmp_path / "jobs.db")
+    gateway = FakeClientSheet()
+    destination = register(repo, gateway)
+    baseline = prepared(repo, destination)
+    store = DailyBatchStore(repo)
+    store.discard_prepared(baseline.batch_id, expected_generation_id=baseline.generation_id)
+    request = baseline.request.model_copy(update={
+        "completeness": "partial",
+        "observation_expires_at": deadline,
+    })
+    scoped = prepare_daily_batch(repository=repo, request=request)
+    with monkeypatch.context() as patch:
+        patch.setattr(daily_batches, "datetime", ControlledClock)
+        patch.setattr(ClientSheetPublisher, expiry_phase, advance_when_reading_sheet)
+        result = finalize_daily_batch(
+            repository=repo, batch_id=scoped.batch_id, sheets_gateway=gateway,
+        )
+
+    assert result.status == "failed"
+    assert "source observation expired" in result.error
+    assert store.export_journal(scoped.batch_id, expected_generation_id=scoped.generation_id) == (
+        None, None,
+    )
+    assert store.recover_unresolved(CLIENT, destination.logical_uri) is None
+    assert gateway.append_calls == 0
+
+    fresh_request = request.model_copy(update={
+        "observation_expires_at": datetime.now(UTC) + timedelta(hours=1),
+    })
+    fresh = prepare_daily_batch(repository=repo, request=fresh_request)
+    assert fresh.generation_id != scoped.generation_id
+    assert finalize_daily_batch(
+        repository=repo, batch_id=fresh.batch_id, sheets_gateway=gateway,
+    ).status == "delivered"
+    assert gateway.append_calls == 1
+    assert len(gateway.values) == 2
