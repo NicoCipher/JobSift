@@ -427,3 +427,77 @@ def test_logical_destination_keeps_duplicate_history_stable_when_physical_mappin
 
     assert result.selected_count == 0
     assert result.counts.previously_delivered_groups == 1
+
+
+def test_degraded_append_is_not_retried_while_outcome_is_unknown(tmp_path):
+    from datetime import timedelta
+
+    class DelayedSheet(FakeClientSheet):
+        def append_table_rows(self, spreadsheet_id, tab, rows):
+            self.append_calls += 1
+            self.delayed = [row.copy() for row in rows]
+            raise OSError("timed out; append may still be pending")
+
+    repo = SQLiteRepository(tmp_path / "jobs.db")
+    gateway = DelayedSheet()
+    destination = register(repo, gateway)
+    baseline = prepared(repo, destination)
+    scoped = prepare_daily_batch(
+        repository=repo,
+        request=baseline.request.model_copy(update={
+            "idempotency_key": "degraded",
+            "completeness": "partial",
+            "observation_expires_at": datetime.now(UTC) + timedelta(hours=1),
+        }),
+    )
+    kwargs = {"repository": repo, "batch_id": scoped.batch_id, "sheets_gateway": gateway}
+    assert finalize_daily_batch(**kwargs).status == "failed"
+
+    # No visible row yet is not proof that the first request failed.
+    with pytest.raises(BatchConflict, match="append is uncertain"):
+        finalize_daily_batch(**kwargs)
+    with pytest.raises(BatchConflict, match="not confirmed"):
+        finalize_daily_batch(**kwargs, reconcile_only=True)
+    assert gateway.append_calls == 1
+    assert len(gateway.values) == 1
+
+    # A later verified read closes the journal without invoking append again.
+    gateway.values.extend(gateway.delayed)
+    assert finalize_daily_batch(**kwargs, reconcile_only=True).status == "delivered"
+    assert gateway.append_calls == 1
+
+
+def test_degraded_scope_expiry_blocks_unpublished_batch_before_sheet_append(tmp_path):
+    from datetime import timedelta
+
+    repo = SQLiteRepository(tmp_path / "jobs.db")
+    gateway = FakeClientSheet()
+    destination = register(repo, gateway)
+    baseline = prepared(repo, destination)
+    scoped = prepare_daily_batch(
+        repository=repo,
+        request=baseline.request.model_copy(update={
+            "idempotency_key": "expired-degraded",
+            "completeness": "partial",
+            "observation_expires_at": datetime.now(UTC) - timedelta(seconds=1),
+        }),
+    )
+    result = finalize_daily_batch(
+        repository=repo, batch_id=scoped.batch_id, sheets_gateway=gateway,
+    )
+    assert result.status == "failed"
+    assert "source observation expired" in result.error
+    assert gateway.append_calls == 0
+
+
+def test_missing_journal_cannot_be_published_by_reconcile_only(tmp_path):
+    repo = SQLiteRepository(tmp_path / "jobs.db")
+    gateway = FakeClientSheet()
+    destination = register(repo, gateway)
+    batch = prepared(repo, destination)
+    with pytest.raises(BatchConflict, match="no journaled append"):
+        finalize_daily_batch(
+            repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway,
+            reconcile_only=True,
+        )
+    assert gateway.append_calls == 0

@@ -6,8 +6,27 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
+from job_scout.collectors.workday import HPE_BOARD_ID
 from job_scout.domain.models import Job
 from job_scout.retention import retention_basis
+
+HPE_TARGET_ID = f"workday:{HPE_BOARD_ID}"
+
+
+def latest_hpe_observation(connection):
+    """Read the newest committed HPE attempt without treating a partial index as liveness."""
+    if not connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inventory_target_observations'"
+    ).fetchone():
+        return None
+    return connection.execute(
+        "SELECT o.status,o.completed_at FROM inventory_target_observations o "
+        "JOIN inventory_runs r ON r.run_id=o.run_id "
+        "WHERE o.target_identity=? AND r.status!='running' "
+        "ORDER BY o.completed_at DESC,o.run_id DESC LIMIT 1",
+        (HPE_TARGET_ID,),
+    ).fetchone()
+
 
 INVENTORY_RUN_SCHEMA = """
 CREATE TABLE IF NOT EXISTS inventory_runs (

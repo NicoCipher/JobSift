@@ -9,6 +9,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from job_scout.collectors.workday import HPE_BOARD_ID
 from job_scout.domain.models import CollectionStatus, Job
 from job_scout.production_registry import (
     CollectionShardManifest,
@@ -113,6 +114,7 @@ class FanInReport(BaseModel):
     persisted_at: datetime
     status: Literal["success", "partial", "failure"]
     replayed: bool
+    hpe_deferred: bool = False
     metrics: FanInMetrics
 
 
@@ -271,6 +273,7 @@ def persist_shard_artifacts(
     payload_retention_hours: int | None = None,
     invalidated_identities: list[StorageIdentity] | None = None,
     now: Callable[[], datetime] = utc_now,
+    allow_hpe_deferral: bool = False,
 ) -> FanInReport:
     """Validate the complete artifact set before making any inventory-run mutation."""
     if not artifacts:
@@ -293,14 +296,41 @@ def persist_shard_artifacts(
     for source, board_id, source_job_id in invalidation_values:
         if not source or not board_id or not source_job_id:
             raise ValueError("fan-in invalidation identity contains a blank value")
+    jobs_by_identity, membership_keys, normalized_records = _prepare_jobs(
+        registry=registry,
+        artifacts=ordered,
+    )
+    observed_job_count = len(jobs_by_identity)
+    targets = {target.target_identity: target.source_target() for target in registry.targets}
+    failed = [t for a in ordered for t in a.targets if t.status is not CollectionStatus.SUCCESS]
+    hpe_failures = [
+        t for t in failed if t.source == "workday"
+        and targets[t.target_identity].board_id == HPE_BOARD_ID
+    ]
+    hpe_deferred = allow_hpe_deferral and bool(hpe_failures)
+    if hpe_deferred:
+        if len(failed) != len(hpe_failures) or any(
+            t.status not in {CollectionStatus.PARTIAL, CollectionStatus.RATE_LIMITED}
+            for t in hpe_failures
+        ) or len(failed) == sum(len(a.targets) for a in ordered):
+            raise ValueError("HPE deferral requires successful coverage of every other target")
+        # Validate all payloads above, including those we will withhold. On an
+        # incomplete HPE board neither positive mutations nor closures are safe.
+        hpe_board = ("workday", HPE_BOARD_ID)
+        invalidation_values = [
+            identity for identity in invalidation_values if identity[:2] != hpe_board
+        ]
+        jobs_by_identity = {
+            identity: job for identity, job in jobs_by_identity.items()
+            if identity[:2] != hpe_board
+        }
+        membership_keys = [
+            membership for membership in membership_keys if membership[1] in jobs_by_identity
+        ]
     _validate_invalidation_coverage(
         registry=registry,
         artifacts=ordered,
         invalidated_identities=invalidation_values,
-    )
-    jobs_by_identity, membership_keys, normalized_records = _prepare_jobs(
-        registry=registry,
-        artifacts=ordered,
     )
     distinct_memberships = list(dict.fromkeys(membership_keys))
     retained_identities = set(jobs_by_identity)
@@ -332,7 +362,7 @@ def persist_shard_artifacts(
     metrics = _metrics(
         artifacts=ordered,
         normalized_job_records=normalized_records,
-        unique_normalized_jobs=len(jobs_by_identity),
+        unique_normalized_jobs=observed_job_count,
         inventory_memberships=len(retained_memberships),
     )
     status = _status(metrics)
@@ -350,7 +380,8 @@ def persist_shard_artifacts(
             NAMESPACE_URL,
             "inventory-fanin:"
             f"{registry.registry_id}:{manifest.manifest_sha256}:{artifact_set_sha}:"
-            f"retention-hours={retention_identity}:invalidations={invalidation_identity}",
+            f"retention-hours={retention_identity}:invalidations={invalidation_identity}"
+        + (":hpe-deferred-v1" if hpe_deferred else ""),
         )
     )
     registry_sha = sha256_json(registry.model_dump(mode="json"))
@@ -385,6 +416,7 @@ def persist_shard_artifacts(
             persisted_at=existing.completed_at,
             status=existing.status,
             replayed=True,
+            hpe_deferred=hpe_deferred,
             metrics=replay_metrics,
         )
 
@@ -421,5 +453,6 @@ def persist_shard_artifacts(
         persisted_at=persisted_at,
         status=status,
         replayed=False,
+        hpe_deferred=hpe_deferred,
         metrics=metrics,
     )

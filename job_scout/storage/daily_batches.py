@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
+from job_scout.collectors.workday import HPE_BOARD_ID
 from job_scout.dedupe.resolver import DEDUPE_VERSION
 from job_scout.domain.daily_batch import (
     BatchConflict,
@@ -25,6 +26,7 @@ from job_scout.domain.models import Job, JobMatch, MatchDecision
 from job_scout.normalization.company import employer_key
 from job_scout.posting_freshness import posting_freshness_disposition
 from job_scout.storage.factory import postgres_database_url
+from job_scout.storage.inventory_runs import latest_hpe_observation
 
 if TYPE_CHECKING:
     from job_scout.storage.sqlite import SQLiteRepository
@@ -785,6 +787,11 @@ class DailyBatchStore:
             return self._load(c, batch_id)
 
     def _verify_selected(self, c, result):
+        expires_at = result.request.observation_expires_at
+        if expires_at is not None and datetime.now(UTC) >= expires_at:
+            raise BatchConflict(
+                "prepared posting is no longer fresh at delivery: source observation expired"
+            )
         candidates = self._candidates(
             c,
             result.request.client_id,
@@ -801,6 +808,15 @@ class DailyBatchStore:
             result.request.client_id,
             result.request.destination,
         )
+        if result.request.destination_id is not None and any(
+            (v.job.source, v.job.source_board_id) == ("workday", HPE_BOARD_ID)
+            for v in candidates
+        ):
+            hpe = latest_hpe_observation(c)
+            if hpe is not None and hpe["status"] != "success":
+                raise BatchConflict(
+                    "prepared posting is no longer fresh at delivery: HPE refresh incomplete"
+                )
         for v in candidates:
             freshness = posting_freshness_disposition(
                 posted_at=v.job.posted_at,
@@ -865,9 +881,11 @@ class DailyBatchStore:
         publish,
         *,
         expected_generation_id: str | None = None,
+        reconcile_only: bool = False,
     ):
         """Journal and deliver only the exact generation that was guarded."""
         generation_id = expected_generation_id
+        journal_created = False
         try:
             with self.repository.connect() as c:
                 c.execute("BEGIN IMMEDIATE")
@@ -885,6 +903,8 @@ class DailyBatchStore:
                 journal = c.execute(
                     "SELECT export_after_sha256 FROM daily_batches WHERE batch_id=?", (batch_id,)
                 ).fetchone()[0]
+                if reconcile_only and journal is None:
+                    raise RetryableDestinationConflict("no journaled append to reconcile")
                 if journal is None:
                     self._verify_selected(c, result)
                     rows = [
@@ -901,6 +921,7 @@ class DailyBatchStore:
                         "export_after_sha256=?, error=NULL WHERE batch_id=?",
                         (before, after, batch_id),
                     )
+                    journal_created = True
             with self.repository.connect() as c:
                 c.execute("BEGIN IMMEDIATE")
                 result = self._load(c, batch_id)
@@ -913,9 +934,18 @@ class DailyBatchStore:
                 before, after = row["export_before_sha256"], row["export_after_sha256"]
                 current = inspect()
                 if current != after:
+                    if reconcile_only:
+                        raise RetryableDestinationConflict("journaled append is not confirmed")
                     if current != before:
                         raise BatchConflict(
                             "destination differs from both journal states; reconcile"
+                        )
+                    if result.request.observation_expires_at is not None and not journal_created:
+                        # An unchanged read cannot rule out a delayed Sheets append.
+                        # A later invocation can reconcile the after state, but may
+                        # never send this scoped batch a second time.
+                        raise RetryableDestinationConflict(
+                            "degraded refresh append is uncertain; reconcile before retry"
                         )
                     self._verify_selected(c, result)
                 rows = [
@@ -925,7 +955,10 @@ class DailyBatchStore:
                         (batch_id,),
                     )
                 ]
-                publish(rows, before, after)
+                if not reconcile_only and (
+                    current != after or result.request.observation_expires_at is None
+                ):
+                    publish(rows, before, after)
                 now = datetime.now(UTC).isoformat()
                 selected_ids = [
                     item.representative_job_id for item in result.items

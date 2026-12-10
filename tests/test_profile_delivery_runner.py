@@ -145,7 +145,7 @@ def test_profile_runner_uses_durable_operator_brief_without_repo_plan(tmp_path, 
     monkeypatch.setattr(
         profile_delivery_runner, "GoogleSheetsGateway", lambda: object()
     )
-    snapshot = object()
+    snapshot = SimpleNamespace(jobs=())
     monkeypatch.setattr(
         profile_delivery_runner,
         "load_recent_inventory_snapshot",
@@ -210,7 +210,7 @@ def test_profile_runner_loads_inventory_payloads_once_for_many_clients(
         },
     )
     repository = object()
-    snapshot = object()
+    snapshot = SimpleNamespace(jobs=())
     loads = []
     seen_snapshots = []
 

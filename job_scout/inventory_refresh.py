@@ -8,7 +8,7 @@ import json
 import math
 import time
 from collections import Counter
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from itertools import pairwise
 from pathlib import Path
@@ -39,7 +39,11 @@ from job_scout.shard_collection import (
 from job_scout.shard_fanin import persist_shard_artifacts
 from job_scout.source_discovery import overlay_admitted_targets
 from job_scout.storage.factory import create_repository
-from job_scout.storage.inventory_runs import InventoryRunStore
+from job_scout.storage.inventory_runs import (
+    HPE_TARGET_ID,
+    InventoryRunStore,
+    latest_hpe_observation,
+)
 from job_scout.storage.refresh_schedule import InventoryRefreshScheduleStore
 from job_scout.storage.source_discovery import SourceDiscoveryStore
 from job_scout.workday_production import (
@@ -598,6 +602,9 @@ def build_observed_coverage_report(
 def load_target_selection_state(
     repository,
     registry: ProductionSourceRegistry,
+    *,
+    defer_recent_hpe_failure: bool = False,
+    now: datetime | None = None,
 ) -> dict[str, dict[str, str | None]]:
     """Load durable fairness timestamps for the current approved registry.
 
@@ -625,6 +632,14 @@ def load_target_selection_state(
             "FROM source_discovery_targets"
         ).fetchall()
 
+        if defer_recent_hpe_failure and HPE_TARGET_ID in approved:
+            observation = latest_hpe_observation(connection)
+            if observation is not None and observation["status"] in {"partial", "rate_limited"}:
+                completed = datetime.fromisoformat(observation["completed_at"])
+                age = (now or datetime.now(UTC)) - completed
+                if timedelta(0) <= age < timedelta(hours=1):
+                    state[HPE_TARGET_ID]["retry_deferred"] = "yes"
+
     for row in observed_rows:
         target_identity = row["target_identity"]
         if target_identity in state:
@@ -641,7 +656,7 @@ def load_target_selection_state(
 def _selection_due_key(
     target,
     selection_state: dict[str, dict[str, str | None]],
-) -> tuple[datetime, str, str]:
+) -> tuple[bool, datetime, str, str]:
     value = selection_state.get(target.target_identity, {})
     raw_due = value.get("last_observed_at") or value.get("first_discovered_at")
     if raw_due:
@@ -650,6 +665,7 @@ def _selection_due_key(
     else:
         due = datetime.min.replace(tzinfo=UTC)
     return (
+        value.get("retry_deferred") == "yes",
         due,
         hashlib.sha256(target.target_identity.encode()).hexdigest(),
         target.target_identity,
@@ -976,7 +992,18 @@ def complete_scheduled_cohort(
     fan_in_payload = json.loads(fan_in_report.read_text(encoding="utf-8"))
     fan_in = fan_in_payload.get("fan_in")
     fan_in_status = fan_in.get("status") if isinstance(fan_in, dict) else None
-    if fan_in_status != "success":
+    hpe_deferred = (
+        fan_in_status == "partial" and isinstance(fan_in, dict)
+        and fan_in.get("hpe_deferred") is True
+    )
+    if hpe_deferred:
+        run = InventoryRunStore(repository).get(fan_in.get("run_id", ""))
+        if (
+            run is None or run.status != "partial" or run.completed_at is None
+            or run.plan_id.rsplit("-", 2)[-2:-1] != [str(cohort)]
+        ):
+            raise ValueError("deferred cohort has no committed partial inventory receipt")
+    if fan_in_status != "success" and not hpe_deferred:
         return {
             "cohort": cohort,
             "marked_completed": False,
@@ -989,6 +1016,7 @@ def complete_scheduled_cohort(
         "cohort": cohort,
         "marked_completed": changed,
         "fan_in_status": fan_in_status,
+        "hpe_deferred": hpe_deferred,
         "last_completed_cohort": store.next_due().last_completed_cohort,
     }
 
@@ -1282,6 +1310,8 @@ def main() -> None:
         ),
     )
 
+    plan.add_argument("--defer-recent-hpe-failure", action="store_true")
+
     collect = commands.add_parser("collect")
     collect.add_argument("--registry", type=Path, required=True)
     collect.add_argument("--manifest", type=Path, required=True)
@@ -1300,6 +1330,7 @@ def main() -> None:
     fan_in.add_argument("--output", type=Path, required=True)
     fan_in.add_argument("--retention-hours", type=int, default=72)
     fan_in.add_argument("--skip-retention", action="store_true")
+    fan_in.add_argument("--allow-hpe-deferral", action="store_true")
 
     verify_profiles = commands.add_parser("verify-profile-snapshot")
     verify_profiles.add_argument("--refresh-plan", type=Path, required=True)
@@ -1430,6 +1461,7 @@ def main() -> None:
             selection_state = load_target_selection_state(
                 planning_repository,
                 registry,
+                defer_recent_hpe_failure=args.defer_recent_hpe_failure,
             )
             yield_state = load_target_yield_state(
                 planning_repository,
@@ -1589,6 +1621,13 @@ def main() -> None:
             refresh_plan=refresh_plan,
         )
 
+        if args.allow_hpe_deferral:
+            if refresh_plan is None:
+                raise ValueError("HPE deferral requires the bound refresh plan")
+            parent_targets = {t.target_identity: t for t in parent_registry.targets}
+            if any(parent_targets.get(t.target_identity) != t for t in registry.targets):
+                raise ValueError("HPE deferral cannot persist targets outside the approved registry")
+
         artifact_paths = sorted(args.artifacts_dir.glob("*.json"))
         if not artifact_paths:
             raise ValueError("no shard artifact files found")
@@ -1655,6 +1694,7 @@ def main() -> None:
             artifacts=artifacts,
             payload_retention_hours=args.retention_hours,
             invalidated_identities=invalidated_identities,
+            allow_hpe_deferral=args.allow_hpe_deferral,
         )
         fan_in_seconds = time.perf_counter() - fan_in_started
         print(
@@ -1664,7 +1704,8 @@ def main() -> None:
                     "elapsed_ms": round(fan_in_seconds * 1000),
                     "normalized_jobs": report.metrics.unique_normalized_jobs,
                     "inventory_memberships": report.metrics.inventory_memberships,
-                    "invalidated_retained_jobs": len(invalidated_identities),
+                    "requested_retained_invalidations": len(invalidated_identities),
+                    "hpe_deferred": report.hpe_deferred,
                     "replayed": report.replayed,
                 },
                 sort_keys=True,
