@@ -611,3 +611,30 @@ def test_hpe_complete_large_index_cools_only_before_needed_details(monkeypatch, 
     else:
         assert hydrator.paths is None
         assert waits == []
+
+
+def test_throttled_itw_index_does_not_restart_full_collection():
+    registry = load_production_registry(REGISTRY)
+    target = next(
+        t for t in registry.targets if t.source == "workday"
+        and t.source_target().board_id == workday_production.ITW_BOARD_ID
+    )
+    index = _index_result(
+        target.target_identity, [],
+        status=CollectionStatus.RATE_LIMITED,
+        errors=["broad offset 160: HTTP 429"],
+    )
+    hydrator = FakeHydrator()
+    collector = workday_production.IndexFirstWorkdayCollector(
+        registry=registry,
+        briefs=[SearchBrief(client_id="client-a", target_roles=["Software Engineer"])],
+        detail_concurrency=4,
+        scanner_factory=lambda: FakeScanner(index),
+        hydration_factory=lambda _: hydrator,
+    )
+    result = collector.collect(target.source_target())
+    assert result.status is CollectionStatus.RATE_LIMITED
+    assert result.errors == index.errors
+    assert not collector.last_counts["fallback_full_collection"]
+    assert not hydrator.full_called
+    assert hydrator.paths is None

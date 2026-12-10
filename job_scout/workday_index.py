@@ -35,6 +35,9 @@ from job_scout.production_registry import (
 )
 from job_scout.search_brief import load_search_brief
 
+ITW_BOARD_ID = "itw.wd5.myworkdayjobs.com:itw:external"
+_PACED_LISTING_BOARDS = frozenset((HPE_BOARD_ID, ITW_BOARD_ID))
+
 LIMIT = 20
 CAP_TOTAL = 2000
 RETRIES = 2
@@ -341,7 +344,7 @@ class WorkdayIndexScanner:
         url: str,
         payload: dict[str, Any],
         *,
-        pace_hpe: bool = False,
+        pace_listing: bool = False,
     ) -> tuple[httpx.Response | None, CollectionStatus | None, str | None]:
         throttled = False
         for attempt in range(RETRIES + 1):
@@ -369,7 +372,7 @@ class WorkdayIndexScanner:
                     return None, CollectionStatus.PROVIDER_ERROR, f"HTTP {response.status_code}"
             throttled |= status is CollectionStatus.RATE_LIMITED
             if attempt < RETRIES:
-                if pace_hpe:
+                if pace_listing:
                     retry_after = (
                         workday_retry_after_seconds(response.headers.get("Retry-After"))
                         if status is CollectionStatus.RATE_LIMITED else 0.0
@@ -381,7 +384,7 @@ class WorkdayIndexScanner:
                 else:
                     self._pause(attempt + 1)
                 continue
-            if pace_hpe and throttled and status is not CollectionStatus.RATE_LIMITED:
+            if pace_listing and throttled and status is not CollectionStatus.RATE_LIMITED:
                 return None, CollectionStatus.RATE_LIMITED, f"HTTP 429 followed by {error}"
             return None, status, error
         raise AssertionError("unreachable")
@@ -402,7 +405,7 @@ class WorkdayIndexScanner:
         initial_status: CollectionStatus | None = None
         provider_rows_seen = 0
         offset = 0
-        pace_hpe = target.source_target().board_id == HPE_BOARD_ID
+        pace_listing = target.source_target().board_id in _PACED_LISTING_BOARDS
         rate_limited = False
 
         while first_total is None or offset < first_total:
@@ -414,7 +417,7 @@ class WorkdayIndexScanner:
                     "offset": offset,
                     "searchText": "",
                 },
-                pace_hpe=pace_hpe,
+                pace_listing=pace_listing,
             )
             if response is None:
                 rate_limited = status is CollectionStatus.RATE_LIMITED
@@ -481,7 +484,7 @@ class WorkdayIndexScanner:
                 errors.append(f"{scope} offset {offset}: empty page before declared total")
                 break
             offset += LIMIT
-            if pace_hpe:
+            if pace_listing:
                 time.sleep(max(self.delay, HPE_REQUEST_SPACING_SECONDS))
             else:
                 self._pause()
@@ -576,7 +579,7 @@ class WorkdayIndexScanner:
             )
 
         errors = list(broad.errors)
-        hpe = target.source_target().board_id == HPE_BOARD_ID
+        paced = target.source_target().board_id in _PACED_LISTING_BOARDS
         rate_limited = broad.rate_limited
         provider_rows_seen = broad.provider_rows_seen
         merged: dict[str, WorkdayIndexPosting] = {}
@@ -586,7 +589,7 @@ class WorkdayIndexScanner:
         ]
         coverage_mode = "broad"
 
-        if broad.total == CAP_TOTAL and not (hpe and rate_limited):
+        if broad.total == CAP_TOTAL and not (paced and rate_limited):
             partitions, partition_error = self._partitions(broad.facets)
             if partition_error:
                 errors.append(partition_error)
@@ -615,7 +618,7 @@ class WorkdayIndexScanner:
                     seen_partition_paths.update(partition_paths)
                     self._merge(merged, result.postings, errors)
                     errors.extend(result.errors)
-                    if hpe and result.rate_limited:
+                    if paced and result.rate_limited:
                         rate_limited = True
                         partition_complete = False
                         break
@@ -647,7 +650,7 @@ class WorkdayIndexScanner:
         completed_at = utc_now()
         postings = [merged[path] for path in sorted(merged)]
         status = CollectionStatus.PARTIAL if errors else CollectionStatus.SUCCESS
-        if hpe and rate_limited:
+        if paced and rate_limited:
             status = CollectionStatus.RATE_LIMITED
         return WorkdayIndexTargetResult(
             target_identity=target.target_identity,
