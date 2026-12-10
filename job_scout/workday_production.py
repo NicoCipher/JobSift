@@ -30,13 +30,13 @@ from job_scout.production_registry import ProductionSourceRegistry, ProductionTa
 from job_scout.search_brief import load_search_brief
 from job_scout.sourcing_plan import load_sourcing_plan
 from job_scout.workday_index import (
-    LIMIT as WORKDAY_INDEX_PAGE_LIMIT,
-)
-from job_scout.workday_index import (
     ITW_BOARD_ID,
     WorkdayIndexScanner,
     definitely_older_than_72h,
     role_title_candidate,
+)
+from job_scout.workday_index import (
+    LIMIT as WORKDAY_INDEX_PAGE_LIMIT,
 )
 
 HPE_POST_SCAN_DETAIL_COOLDOWN_SECONDS = 20.0
