@@ -33,6 +33,7 @@ from job_scout.workday_index import (
     LIMIT as WORKDAY_INDEX_PAGE_LIMIT,
 )
 from job_scout.workday_index import (
+    ITW_BOARD_ID,
     WorkdayIndexScanner,
     definitely_older_than_72h,
     role_title_candidate,
@@ -331,8 +332,11 @@ class IndexFirstWorkdayCollector:
 
         if is_hpe:
             index_counts["index_scans"] = scans
-        if is_hpe and index.status is not CollectionStatus.SUCCESS:
-            # Do not start a second, high-volume full collector on this board.
+        itw_throttled = (
+            target.board_id == ITW_BOARD_ID and index.status is CollectionStatus.RATE_LIMITED
+        )
+        if (is_hpe and index.status is not CollectionStatus.SUCCESS) or itw_throttled:
+            # Do not restart a throttled ITW scan at page zero with a second collector.
             # A non-success artifact still blocks any retained-job invalidation.
             self.last_counts = {
                 **index_counts,

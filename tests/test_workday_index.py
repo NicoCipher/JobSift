@@ -566,14 +566,18 @@ def test_capped_partition_overlap_is_partial(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize("retry_after,recovered", [("7", True), ("120", False)])
-def test_hpe_listing_rate_limit_resumes_same_page_or_defers(monkeypatch, retry_after, recovered):
-    from job_scout.collectors.workday import HPE_BOARD_ID
+@pytest.mark.parametrize(
+    "board", ["hpe.wd5.myworkdayjobs.com:hpe:wfmathpe", "itw.wd5.myworkdayjobs.com:itw:external"]
+)
+def test_paced_listing_rate_limit_resumes_same_page_or_stops(
+    monkeypatch, retry_after, recovered, board,
+):
     from job_scout.production_registry import load_production_registry
 
     registry = load_production_registry(Path("config/source_registries/production_active_v1.json"))
     target = next(
         t for t in registry.targets if t.source == "workday"
-        and t.source_target().board_id == HPE_BOARD_ID
+        and t.source_target().board_id == board
     )
     requests = []
     sleeps = []
