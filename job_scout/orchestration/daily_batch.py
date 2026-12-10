@@ -246,6 +246,7 @@ def finalize_daily_batch(
     batch_id: str,
     sheets_gateway: SheetsGateway | None = None,
     expected_generation_id: str | None = None,
+    reconcile_only: bool = False,
 ) -> DailyBatchResult:
     store = DailyBatchStore(repository)
     result = store.get(batch_id)
@@ -254,6 +255,8 @@ def finalize_daily_batch(
     )
     if result.status == "delivered":
         return result
+    if reconcile_only and not result.request.destination.startswith("client-sheet:"):
+        raise ValueError("reconcile-only is supported for registered client Sheets")
     if result.request.destination.startswith("gsheet:"):
         try:
             publisher = BatchSheetPublisher(result, sheets_gateway or GoogleSheetsGateway())
@@ -295,6 +298,7 @@ def finalize_daily_batch(
                 publisher.inspect,
                 publisher.publish,
                 expected_generation_id=generation_id,
+                reconcile_only=reconcile_only,
             )
         except RetryableDestinationConflict:
             raise

@@ -962,3 +962,31 @@ def test_postgres_lean_inventory_keeps_jsonb_incompatible_payload(migration_data
     assert len(snapshot.jobs) == 1
     assert snapshot.jobs[0].id == job.id
     assert snapshot.jobs[0].raw_metadata == job.raw_metadata
+
+
+def test_postgres_deferred_hpe_preserves_retained_identity_and_commits_healthy_jobs(
+    migration_database,
+):
+    from test_hpe_degraded_delivery import _input
+
+    from job_scout.collectors.workday import HPE_BOARD_ID
+    from job_scout.shard_fanin import persist_shard_artifacts
+    from job_scout.storage.inventory_runs import latest_hpe_observation
+
+    at = datetime.now(UTC)
+    repo = PostgresRepository(migration_database)
+    registry, manifest, artifacts, rows = _input(12, at=at)
+    hpe = rows[HPE_BOARD_ID]
+    repo.upsert_job(hpe)
+    report = persist_shard_artifacts(
+        repository=repo, registry=registry, manifest=manifest, artifacts=artifacts,
+        invalidated_identities=[("workday", HPE_BOARD_ID, hpe.source_job_id)],
+        now=lambda: at, allow_hpe_deferral=True,
+    )
+    assert report.status == "partial" and report.hpe_deferred
+    assert set(InventoryRunStore(repo).job_ids(report.run_id)) == {rows["a"].id, rows["b"].id}
+    with repo.connect() as connection:
+        assert latest_hpe_observation(connection)["status"] == "partial"
+        assert connection.execute(
+            "SELECT lifecycle FROM jobs WHERE id=?", (hpe.id,)
+        ).fetchone()[0] != "closed"

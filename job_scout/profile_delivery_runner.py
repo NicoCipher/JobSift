@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 
+from job_scout.collectors.workday import HPE_BOARD_ID
 from job_scout.delivery_profiles import (
     ClientDeliveryProfileStore,
     delivery_profile_control_id,
@@ -13,8 +15,10 @@ from job_scout.delivery_profiles import (
 from job_scout.export.batch_sheets import GoogleSheetsGateway
 from job_scout.live_runner import LiveRunnerConfig, run_once
 from job_scout.operator_clients import OperatorClientStore
+from job_scout.shard_fanin import FanInReport
 from job_scout.sourcing_plan import load_recent_inventory_snapshot, load_sourcing_plan
 from job_scout.storage.factory import create_repository
+from job_scout.storage.inventory_runs import latest_hpe_observation
 
 # Backward-compatible module attribute for older callers/tests; runtime uses create_repository.
 SQLiteRepository = create_repository
@@ -86,6 +90,7 @@ def run_active_profiles(
     reports_dir: Path,
     retention_hours: int = 72,
     control_id: str | None = None,
+    degraded_refresh: FanInReport | None = None,
 ) -> list[dict[str, object]]:
     repository = create_repository(database_path)
     profile_store = ClientDeliveryProfileStore(repository)
@@ -125,6 +130,20 @@ def run_active_profiles(
                 repository=repository,
                 retention_hours=retention_hours,
             )
+            if any(
+                (job.source, job.source_board_id) == ("workday", HPE_BOARD_ID)
+                for job in recent_inventory_snapshot.jobs
+            ):
+                with repository.connect() as connection:
+                    hpe = latest_hpe_observation(connection)
+                if hpe is not None and hpe["status"] != "success":
+                    recent_inventory_snapshot = replace(
+                        recent_inventory_snapshot,
+                        jobs=tuple(
+                            job for job in recent_inventory_snapshot.jobs
+                            if (job.source, job.source_board_id) != ("workday", HPE_BOARD_ID)
+                        ),
+                    )
         return recent_inventory_snapshot
 
     for profile in profiles:
@@ -172,6 +191,7 @@ def run_active_profiles(
                     profile_managed=True,
                     max_profile_batch_size=50,
                     source_before_delivery=False,
+                    degraded_refresh=degraded_refresh,
                 ),
                 repository=repository,
                 recent_inventory_snapshot_loader=shared_inventory_snapshot,
@@ -200,12 +220,18 @@ def main() -> None:
     control_id = os.getenv("JOBSIFT_PROFILE_CONTROL_ID", "").strip() or None
     if retention_hours < 1:
         raise ValueError("JOBSIFT_INVENTORY_RETENTION_HOURS must be at least 1")
+    report_path = os.getenv("JOBSIFT_FAN_IN_REPORT")
+    report = None
+    if report_path:
+        raw = json.loads(Path(report_path).read_text(encoding="utf-8"))
+        report = FanInReport.model_validate(raw["fan_in"])
     results = run_active_profiles(
         database_path=database_path,
         plan_dir=plan_dir,
         reports_dir=reports_dir,
         retention_hours=retention_hours,
         control_id=control_id,
+        degraded_refresh=report if report is not None and report.hpe_deferred else None,
     )
     print(json.dumps({"profiles": results}, sort_keys=True))
     failed_actions = {
@@ -214,6 +240,8 @@ def main() -> None:
         "partial_sourcing_blocked",
         "release_blocked_quota",
         "release_blocked_profile",
+        "degraded_pending_batch",
+        "degraded_observation_expired",
     }
     if any(
         result.get("action") in failed_actions or result.get("batch_status") == "failed"

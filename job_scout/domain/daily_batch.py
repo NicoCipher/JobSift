@@ -35,6 +35,7 @@ class DailyBatchRequest(BatchModel):
     max_posting_age_hours: int | None = Field(default=None, ge=1, le=24 * 30)
     unknown_posting_age_policy: UnknownEligibilityPolicy = UnknownEligibilityPolicy.REVIEW
     freshness_evaluated_at: datetime | None = None
+    observation_expires_at: datetime | None = None
     evidence_scope_id: str
     evaluation_id: str
     candidate_job_ids: tuple[str, ...]
@@ -80,6 +81,12 @@ class DailyBatchRequest(BatchModel):
             raise ValueError("revision ID must not be blank")
         if self.max_posting_age_hours is not None and self.freshness_evaluated_at is None:
             raise ValueError("posting freshness requires an explicit evaluation timestamp")
+        if self.observation_expires_at is not None and (
+            self.observation_expires_at.utcoffset() is None
+            or self.completeness != "partial"
+            or self.destination_id is None
+        ):
+            raise ValueError("scoped observations require a UTC-aware partial client batch")
         if (self.destination_id is None) != (self.destination_config_sha256 is None):
             raise ValueError(
                 "client destination attribution requires both destination ID and config hash"

@@ -8,7 +8,7 @@ import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -18,9 +18,14 @@ from job_scout.delivery_profiles import ClientDeliveryProfileStore
 from job_scout.domain.daily_batch import BatchConflict, DailyBatchRequest, DailyBatchResult
 from job_scout.domain.models import SearchBrief
 from job_scout.export.batch_csv import destination_lock, file_digest, plan_csv, publish_csv
-from job_scout.export.batch_sheets import GoogleSheetsGateway, sheet_destination
+from job_scout.export.batch_sheets import (
+    ClientSheetPublisher,
+    GoogleSheetsGateway,
+    sheet_destination,
+)
 from job_scout.orchestration.daily_batch import finalize_daily_batch, prepare_daily_batch
 from job_scout.search_brief import load_search_brief
+from job_scout.shard_fanin import FanInReport
 from job_scout.sourcing_plan import (
     RecentInventorySnapshot,
     SourcingPlan,
@@ -86,8 +91,16 @@ class LiveRunnerConfig:
     max_profile_batch_size: int | None = None
     source_before_delivery: bool = True
     manual_export: bool = False
+    degraded_refresh: FanInReport | None = None
 
     def __post_init__(self) -> None:
+        if self.degraded_refresh is not None and (
+            not self.profile_managed
+            or self.source_before_delivery
+            or not self.degraded_refresh.hpe_deferred
+            or self.degraded_refresh.status != "partial"
+        ):
+            raise ValueError("degraded delivery requires a persisted HPE-deferred profile run")
         if self.manual_export and (
             self.auto_release
             or self.discard_prepared
@@ -516,9 +529,59 @@ def run_once(
                 raise ValueError("max_profile_batch_size must be at least 1")
             effective_quota = min(effective_quota, config.max_profile_batch_size)
         profile_auto_release = profile.delivery_mode == "auto"
+    degraded = config.degraded_refresh
+    observation_expires_at = None
+    if degraded is not None:
+        run = InventoryRunStore(repository).get(degraded.run_id)
+        if (
+            run is None or run.status != "partial"
+            or run.completed_at != degraded.persisted_at
+            or run.started_at != degraded.collection_started_at
+            or run.plan_id != degraded.inventory_plan_id
+        ):
+            raise ValueError("degraded delivery report does not match its committed run")
+        # Use the earliest observation bound, not the time this worker started.
+        observed_now = datetime.now(UTC)
+        if run.started_at > observed_now:
+            raise ValueError("degraded delivery observation starts in the future")
+        observation_expires_at = run.started_at + timedelta(hours=1)
+        if observed_now >= observation_expires_at:
+            return {"action": "degraded_observation_expired"}
+        if not profile_auto_release:
+            return {"action": "degraded_review_deferred"}
     unresolved = _unresolved_batch(
         repository, client_id=brief.client_id, destination=destination
     )
+
+    if degraded is not None and unresolved is not None:
+        # Reconcile-only when the append already landed. Never allow a degraded
+        # run to publish an older pending batch outside its observed job set.
+        _before, after = store.export_journal(
+            unresolved.batch_id, expected_generation_id=unresolved.generation_id
+        )
+        if after is None:
+            return {"action": "degraded_pending_batch", "batch_id": unresolved.batch_id}
+        gateway = GoogleSheetsGateway()
+        publisher = ClientSheetPublisher(unresolved, gateway, destination_record)
+        if publisher.inspect() != after:
+            return {"action": "degraded_pending_batch", "batch_id": unresolved.batch_id}
+        # The writer rechecks the after digest under its lock and cannot append.
+        recovered = finalize_daily_batch(
+            repository=repository, batch_id=unresolved.batch_id,
+            expected_generation_id=unresolved.generation_id,
+            sheets_gateway=gateway, reconcile_only=True,
+        )
+        if recovered.status != "delivered":
+            return _batch_payload(store, recovered, action="degraded_pending_batch")
+        delivered_today = profile_store.delivered_today(profile)
+        effective_quota = max(0, profile.daily_quota - delivered_today)
+        if config.max_profile_batch_size is not None:
+            effective_quota = min(effective_quota, config.max_profile_batch_size)
+        unresolved = _unresolved_batch(
+            repository, client_id=brief.client_id, destination=destination
+        )
+        if unresolved is not None:
+            return {"action": "degraded_pending_batch", "batch_id": unresolved.batch_id}
 
     while unresolved is not None:
         # A stale manual CSV batch can be discarded only if its generation-bound
@@ -808,7 +871,21 @@ def run_once(
     # can run outside the delivery critical path without widening eligibility.
     retention = None
 
-    if report is not None:
+    if degraded is not None:
+        evaluated_at = datetime.now(UTC)
+        evaluation = evaluate_inventory_run(
+            repository=repository, run_id=degraded.run_id, brief=brief,
+            retention_hours=config.inventory_retention_hours,
+            evaluated_at=evaluated_at, match_scope_id=match_scope_id,
+        )
+        candidate_ids = InventoryRunStore(repository).active_job_ids(
+            degraded.run_id, retention_hours=config.inventory_retention_hours,
+            evaluated_at=evaluated_at,
+        )
+        scope = f"{plan_id}:{degraded.run_id}"
+        failures = ("workday:hpe_deferred",)
+        completeness = "partial"
+    elif report is not None:
         evaluation = evaluate_inventory_run(
             repository=repository,
             run_id=report.run_id,
@@ -890,6 +967,7 @@ def run_once(
             if brief.posting_freshness.max_age_hours is not None
             else None
         ),
+        observation_expires_at=observation_expires_at,
         evidence_scope_id=scope,
         evaluation_id=evaluation_id,
         candidate_job_ids=candidate_ids,

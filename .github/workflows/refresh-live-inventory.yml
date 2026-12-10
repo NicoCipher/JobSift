@@ -115,8 +115,13 @@ jobs:
           FAST_PROVIDER_COVERAGE_COHORTS: ${{ github.event_name == 'workflow_dispatch' && inputs.fast_provider_coverage_cohorts || '6' }}
           YIELD_EXTRA_BUDGET: ${{ github.event_name == 'workflow_dispatch' && inputs.yield_extra_budget || '100' }}
           LOGICAL_COHORT: ${{ steps.schedule.outputs.cohort }}
+          REFRESH_EVENT: ${{ github.event_name }}
         run: |
-          python -m job_scout.inventory_refresh plan \
+          defer_args=()
+          if [ "$REFRESH_EVENT" = schedule ]; then
+            defer_args+=(--defer-recent-hpe-failure)
+          fi
+          python -m job_scout.inventory_refresh plan "${defer_args[@]}" \
             --registry config/source_registries/production_active_v1.json \
             --database "$JOBSIFT_DATABASE" \
             --plan-dir config/sourcing_plans \
@@ -235,7 +240,6 @@ jobs:
       - name: Validate persistent runtime
         run: |
           test -n "$NEON_DATABASE_URL" || { echo "Missing NEON_DATABASE_URL secret"; exit 1; }
-          test -n "$GOOGLE_SERVICE_ACCOUNT_JSON" || { echo "Missing GOOGLE_SERVICE_ACCOUNT_JSON secret"; exit 1; }
 
       - name: Verify active profile snapshot
         run: |
@@ -246,10 +250,16 @@ jobs:
             --repo-root .
 
       - name: Persist shared inventory
+        env:
+          REFRESH_EVENT: ${{ github.event_name }}
         run: |
           mkdir -p refresh-result
           started=$SECONDS
-          python -m job_scout.inventory_refresh fan-in \
+          defer_args=()
+          if [ "$REFRESH_EVENT" = schedule ]; then
+            defer_args+=(--allow-hpe-deferral)
+          fi
+          python -m job_scout.inventory_refresh fan-in "${defer_args[@]}" \
             --registry refresh-plan/registry.json \
             --parent-registry refresh-plan/parent-registry.json \
             --manifest refresh-plan/manifest.json \
@@ -275,11 +285,14 @@ jobs:
 
       - name: Configure Google credentials
         run: |
+          test -n "$GOOGLE_SERVICE_ACCOUNT_JSON" || { echo "Missing GOOGLE_SERVICE_ACCOUNT_JSON secret"; exit 1; }
           printf '%s' "$GOOGLE_SERVICE_ACCOUNT_JSON" > "$RUNNER_TEMP/google-service-account.json"
           chmod 600 "$RUNNER_TEMP/google-service-account.json"
           echo "GOOGLE_APPLICATION_CREDENTIALS=$RUNNER_TEMP/google-service-account.json" >> "$GITHUB_ENV"
 
       - name: Deliver to active client profiles
+        env:
+          JOBSIFT_FAN_IN_REPORT: refresh-result/report.json
         run: |
           started=$SECONDS
           python -m job_scout.profile_delivery_runner

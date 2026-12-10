@@ -55,6 +55,39 @@ SearchBrief quality rules are not changed to satisfy quota. Posting freshness,
 unknown-age rejection, matching, practical dedupe, historical suppression and
 the per-employer cap remain authoritative.
 
+## Scheduled HPE degradation
+
+A scheduled refresh can advance with a **partial** receipt if the unchanged,
+complete shard manifest validates, HPE alone reports a partial or rate-limited
+result, and every other selected target succeeds. Missing, invalid or
+misbound artifacts, other failed targets, and database errors still fail
+closed. The partial receipt does not certify HPE. It preserves existing HPE
+records and applies neither upserts nor invalidations from that board.
+A later unrelated normal refresh cannot ship stored HPE rows while its latest
+observed result is incomplete. HPE can resume after a successful observation.
+
+For the next hour, the scheduled planner prefers other due Workday targets
+where enough alternatives exist; it adds no provider calls or retries. Normal
+hourly rotation then applies again. Manual inventory dispatch doesn't opt in
+to degraded persistence or the scheduling cooldown.
+
+During a degraded refresh the same serialized publisher uses only jobs
+observed and persisted in that specific run. This scope expires one hour
+after collection began and is checked again before a new append. Review-mode
+profiles wait for a normal run; an existing unresolved batch can be
+reconciled when its committed Sheet state is visible but won't be appended
+from this path. A potentially dispatched degraded batch is never appended
+again unless the original invocation is still making its first attempt.
+A subsequent invocation may reconcile the verified after-state; otherwise
+it stops for operator review. If the original worker observes expiry before
+calling the publisher, it can clear the journal while holding the write lock
+and let the next refresh prepare fresh work. A crash after the journal
+commits can still leave a destination blocked rather than risk duplicate rows.
+
+Inventory continuation is not proof of delivery. Check the fan-in report
+for `hpe_deferred`, and separately check the client result for published rows,
+an expired scope, quota, review, or a batch requiring reconciliation.
+
 ## Existing Sheet rows
 
 Before preparing a client batch, JobSift reads the registered Sheet and records
