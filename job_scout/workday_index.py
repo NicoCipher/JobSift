@@ -37,6 +37,12 @@ from job_scout.search_brief import load_search_brief
 
 ITW_BOARD_ID = "itw.wd5.myworkdayjobs.com:itw:external"
 _PACED_LISTING_BOARDS = frozenset((HPE_BOARD_ID, ITW_BOARD_ID))
+TERMINAL_LISTING_STATUSES = frozenset({
+    CollectionStatus.RATE_LIMITED,
+    CollectionStatus.FORBIDDEN,
+    CollectionStatus.AUTHENTICATION_FAILURE,
+    CollectionStatus.INVALID_TARGET,
+})
 
 LIMIT = 20
 CAP_TOTAL = 2000
@@ -226,7 +232,7 @@ class _QueryResult(BaseModel):
     errors: list[str]
     facets: list[dict[str, Any]]
     initial_status: CollectionStatus | None = None
-    rate_limited: bool = False
+    terminal_status: CollectionStatus | None = None
 
     @property
     def complete(self) -> bool:
@@ -372,19 +378,21 @@ class WorkdayIndexScanner:
                     return None, CollectionStatus.PROVIDER_ERROR, f"HTTP {response.status_code}"
             throttled |= status is CollectionStatus.RATE_LIMITED
             if attempt < RETRIES:
-                if pace_listing:
+                if pace_listing or throttled:
                     retry_after = (
                         workday_retry_after_seconds(response.headers.get("Retry-After"))
                         if status is CollectionStatus.RATE_LIMITED else 0.0
                     )
                     wait = max(self.delay, HPE_REQUEST_SPACING_SECONDS * 2**attempt, retry_after)
                     if wait > HPE_MAX_RETRY_WAIT_SECONDS:
+                        if throttled and status is not CollectionStatus.RATE_LIMITED:
+                            return None, CollectionStatus.RATE_LIMITED, f"HTTP 429 followed by {error}"
                         return None, status, error
                     time.sleep(wait)
                 else:
                     self._pause(attempt + 1)
                 continue
-            if pace_listing and throttled and status is not CollectionStatus.RATE_LIMITED:
+            if throttled and status is not CollectionStatus.RATE_LIMITED:
                 return None, CollectionStatus.RATE_LIMITED, f"HTTP 429 followed by {error}"
             return None, status, error
         raise AssertionError("unreachable")
@@ -406,7 +414,7 @@ class WorkdayIndexScanner:
         provider_rows_seen = 0
         offset = 0
         pace_listing = target.source_target().board_id in _PACED_LISTING_BOARDS
-        rate_limited = False
+        terminal_status = None
 
         while first_total is None or offset < first_total:
             response, status, request_error = self._request(
@@ -420,7 +428,7 @@ class WorkdayIndexScanner:
                 pace_listing=pace_listing,
             )
             if response is None:
-                rate_limited = status is CollectionStatus.RATE_LIMITED
+                terminal_status = status if status in TERMINAL_LISTING_STATUSES else None
                 initial_status = status if offset == 0 else None
                 errors.append(f"{scope} offset {offset}: {request_error}")
                 break
@@ -504,7 +512,7 @@ class WorkdayIndexScanner:
             errors=errors,
             facets=result_facets,
             initial_status=initial_status,
-            rate_limited=rate_limited,
+            terminal_status=terminal_status,
         )
 
     @staticmethod
@@ -579,8 +587,7 @@ class WorkdayIndexScanner:
             )
 
         errors = list(broad.errors)
-        paced = target.source_target().board_id in _PACED_LISTING_BOARDS
-        rate_limited = broad.rate_limited
+        terminal_status = broad.terminal_status
         provider_rows_seen = broad.provider_rows_seen
         merged: dict[str, WorkdayIndexPosting] = {}
         self._merge(merged, broad.postings, errors)
@@ -589,7 +596,7 @@ class WorkdayIndexScanner:
         ]
         coverage_mode = "broad"
 
-        if broad.total == CAP_TOTAL and not (paced and rate_limited):
+        if broad.total == CAP_TOTAL and terminal_status is None:
             partitions, partition_error = self._partitions(broad.facets)
             if partition_error:
                 errors.append(partition_error)
@@ -618,8 +625,8 @@ class WorkdayIndexScanner:
                     seen_partition_paths.update(partition_paths)
                     self._merge(merged, result.postings, errors)
                     errors.extend(result.errors)
-                    if paced and result.rate_limited:
-                        rate_limited = True
+                    if result.terminal_status is not None:
+                        terminal_status = result.terminal_status
                         partition_complete = False
                         break
                     if result.total != partition.advertised_count or not result.complete:
@@ -650,8 +657,8 @@ class WorkdayIndexScanner:
         completed_at = utc_now()
         postings = [merged[path] for path in sorted(merged)]
         status = CollectionStatus.PARTIAL if errors else CollectionStatus.SUCCESS
-        if paced and rate_limited:
-            status = CollectionStatus.RATE_LIMITED
+        if terminal_status is not None:
+            status = terminal_status
         return WorkdayIndexTargetResult(
             target_identity=target.target_identity,
             status=status,
@@ -1005,3 +1012,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
