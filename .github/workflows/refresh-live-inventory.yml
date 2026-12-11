@@ -176,7 +176,7 @@ jobs:
           # Scheduled production is promoted to 25 after the successful guarded
           # index-first Workday run at 25. Manual dispatch remains available for staged tests.
           WORKDAY_TARGETS: ${{ steps.trigger.outputs.mode == 'manual' && inputs.workday_targets || '25' }}
-          WORKDAY_DETAIL_CONCURRENCY: ${{ steps.trigger.outputs.mode == 'manual' && inputs.workday_detail_concurrency || '4' }}
+          WORKDAY_DETAIL_CONCURRENCY: ${{ steps.trigger.outputs.mode == 'manual' && inputs.workday_detail_concurrency || (github.event_name == 'schedule' && '8' || '4') }}
           FAST_PROVIDER_COVERAGE_COHORTS: ${{ steps.trigger.outputs.mode == 'manual' && inputs.fast_provider_coverage_cohorts || '6' }}
           YIELD_EXTRA_BUDGET: ${{ steps.trigger.outputs.mode == 'manual' && inputs.yield_extra_budget || '100' }}
           LOGICAL_COHORT: ${{ steps.schedule.outputs.cohort }}
