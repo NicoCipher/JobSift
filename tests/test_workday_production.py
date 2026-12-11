@@ -5,12 +5,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
-from job_scout import workday_production
+from job_scout import workday_index, workday_production
 from job_scout.domain.models import CollectionResult, CollectionStatus, SearchBrief
 from job_scout.production_registry import load_production_registry
-from job_scout.workday_index import WorkdayIndexPosting, WorkdayIndexTargetResult
+from job_scout.workday_index import ITW_BOARD_ID, WorkdayIndexPosting, WorkdayIndexTargetResult
 
 REGISTRY = Path("config/source_registries/production_active_v1.json")
 NOW = datetime(2026, 10, 3, 12, 0, tzinfo=UTC)
@@ -617,7 +618,7 @@ def test_throttled_itw_index_does_not_restart_full_collection():
     registry = load_production_registry(REGISTRY)
     target = next(
         t for t in registry.targets if t.source == "workday"
-        and t.source_target().board_id == workday_production.ITW_BOARD_ID
+        and t.source_target().board_id == ITW_BOARD_ID
     )
     index = _index_result(
         target.target_identity, [],
@@ -638,3 +639,108 @@ def test_throttled_itw_index_does_not_restart_full_collection():
     assert not collector.last_counts["fallback_full_collection"]
     assert not hydrator.full_called
     assert hydrator.paths is None
+
+
+
+@pytest.mark.parametrize(
+    ("mode", "code", "expected_status", "expected_requests", "expected_rows"),
+    [
+        ("first", 429, CollectionStatus.RATE_LIMITED, [("broad", 0)], 0),
+        ("late", 429, CollectionStatus.RATE_LIMITED, [("broad", 0), ("broad", 20)], 20),
+        ("partition", 429, CollectionStatus.RATE_LIMITED, [("broad", 0), ("a", 0)], 20),
+        ("first", 403, CollectionStatus.FORBIDDEN, [("broad", 0)], 0),
+        ("first", 404, CollectionStatus.INVALID_TARGET, [("broad", 0)], 0),
+        ("late", 403, CollectionStatus.FORBIDDEN, [("broad", 0), ("broad", 20)], 20),
+        ("late", 401, CollectionStatus.AUTHENTICATION_FAILURE, [("broad", 0), ("broad", 20)], 20),
+    ],
+)
+def test_terminal_listing_never_restarts_production_collector(
+    monkeypatch, mode, code, expected_status, expected_requests, expected_rows
+):
+    registry = load_production_registry(REGISTRY)
+    board = next(
+        t for t in registry.targets
+        if t.target_identity == "workday:ncr.wd1.myworkdayjobs.com:ncr:ext_us"
+    )
+    calls, waits = [], []
+    hydrator = FakeHydrator()
+    monkeypatch.setattr(workday_index.time, "sleep", waits.append)
+    if mode == "partition":
+        monkeypatch.setattr(workday_index, "CAP_TOTAL", 20)
+
+    def handler(request):
+        assert request.method == "POST"
+        payload = json.loads(request.content)
+        group = (payload["appliedFacets"].get("jobFamilyGroup") or ["broad"])[0]
+        offset = payload["offset"]
+        calls.append((group, offset))
+        if mode == "first" or group != "broad" or offset:
+            return httpx.Response(code, headers={"Retry-After": "60"})
+        return httpx.Response(200, json={
+            "total": 20 if mode == "partition" else 21,
+            "facets": [{"facetParameter": "jobFamilyGroup", "values": [
+                {"id": "a", "count": 14}, {"id": "b", "count": 10},
+            ]}],
+            "jobPostings": [
+                {"externalPath": f"/job/Engineer_R{i}", "title": "Engineer"}
+                for i in range(20)
+            ],
+        })
+
+    collector = workday_production.IndexFirstWorkdayCollector(
+        registry=registry,
+        briefs=[SearchBrief(client_id="fixture", target_roles=["Engineer"])],
+        detail_concurrency=4,
+        scanner_factory=lambda: workday_index.WorkdayIndexScanner(
+            httpx.Client(transport=httpx.MockTransport(handler)), delay=0
+        ),
+        hydration_factory=lambda _: hydrator,
+    )
+    result = collector.collect(board.source_target())
+
+    assert calls == expected_requests
+    assert waits == []
+    assert result.status is expected_status
+    assert result.raw_postings_received == expected_rows
+    assert result.jobs == []
+    assert result.errors
+    assert not hydrator.full_called and hydrator.paths is None
+    assert collector.last_counts["fallback_full_collection"] is False
+
+
+def test_short_retry_after_recovers_same_listing_page_without_fallback(monkeypatch):
+    registry = load_production_registry(REGISTRY)
+    board = next(t for t in registry.targets
+                 if t.target_identity == "workday:ncr.wd1.myworkdayjobs.com:ncr:ext_us")
+    calls, waits = [], []
+    hydrator = FakeHydrator()
+    monkeypatch.setattr(workday_index.time, "sleep", waits.append)
+
+    def handler(request):
+        offset = json.loads(request.content)["offset"]
+        calls.append(offset)
+        if offset == 20 and calls.count(offset) == 1:
+            return httpx.Response(429, headers={"Retry-After": "8"})
+        return httpx.Response(200, json={
+            "total": 21,
+            "jobPostings": [
+                {"externalPath": f"/job/Engineer_R{i}", "title": "Engineer"}
+                for i in range(offset, min(offset + 20, 21))
+            ],
+        })
+
+    collector = workday_production.IndexFirstWorkdayCollector(
+        registry=registry,
+        briefs=[],
+        detail_concurrency=4,
+        scanner_factory=lambda: workday_index.WorkdayIndexScanner(
+            httpx.Client(transport=httpx.MockTransport(handler)), delay=0
+        ),
+        hydration_factory=lambda _: hydrator,
+    )
+    result = collector.collect(board.source_target())
+    assert calls == [0, 20, 20]
+    assert waits == [8.0]
+    assert result.status is CollectionStatus.SUCCESS
+    assert result.raw_postings_received == 21
+    assert hydrator.paths is None and not hydrator.full_called
