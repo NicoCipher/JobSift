@@ -44,7 +44,7 @@ from job_scout.storage.inventory_runs import (
     InventoryRunStore,
     latest_hpe_observation,
 )
-from job_scout.storage.refresh_schedule import InventoryRefreshScheduleStore
+from job_scout.storage.refresh_schedule import InventoryRefreshScheduleStore, ScheduleRecoveryBlocked
 from job_scout.storage.source_discovery import SourceDiscoveryStore
 from job_scout.workday_production import (
     IndexFirstWorkdayCollector,
@@ -1381,10 +1381,20 @@ def main() -> None:
         if args.command == "schedule-prepare":
             args.database.parent.mkdir(parents=True, exist_ok=True)
             repository = create_repository(args.database)
-            payload = prepare_scheduled_cohort(
-                repository=repository,
-                max_lag_hours=args.max_lag_hours,
-            )
+            try:
+                payload = prepare_scheduled_cohort(
+                    repository=repository,
+                    max_lag_hours=args.max_lag_hours,
+                )
+            except ScheduleRecoveryBlocked as exc:
+                _write_json(args.recovery_output, {
+                    "recovered": False,
+                    "reason": "active_inventory_receipt",
+                    "active_count": exc.active_count,
+                    "lag_hours": exc.lag_hours,
+                    "limit_hours": exc.limit_hours,
+                })
+                raise
             recovery = payload.pop("recovery")
             _write_json(args.output, payload)
             _write_json(args.recovery_output, recovery)
@@ -1773,3 +1783,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
