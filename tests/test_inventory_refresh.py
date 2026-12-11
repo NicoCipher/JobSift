@@ -738,7 +738,7 @@ def test_live_refresh_workflow_uses_refresh_collector_contract():
     assert "--yield-extra-budget" in workflow
     assert "inputs.yield_extra_budget" in workflow
     assert "YIELD_EXTRA_BUDGET" in workflow
-    assert "github.event_name == 'workflow_dispatch' && inputs.fast_provider_coverage_cohorts || '6'" in workflow
+    assert "steps.trigger.outputs.mode == 'manual' && inputs.fast_provider_coverage_cohorts || '6'" in workflow
     assert '--fast-provider-coverage-cohorts "$FAST_PROVIDER_COVERAGE_COHORTS"' in workflow
     assert '--database "$JOBSIFT_DATABASE"' in workflow
     assert "--plan-dir config/sourcing_plans" in workflow
@@ -819,7 +819,7 @@ def test_live_refresh_workflow_enforces_logical_scheduler_contract():
     ]
     assert "if: ${{ needs.plan.outputs.should_run == 'true' }}" in workflow[collect:persist]
     assert "needs.plan.outputs.should_run == 'true'" in workflow[persist:complete]
-    assert "if: ${{ github.event_name == 'schedule' }}" in completion_block
+    assert "if: ${{ needs.plan.outputs.mode == 'scheduled' }}" in completion_block
     assert '--cohort "${{ needs.plan.outputs.cohort }}"' in completion_block
     assert "--fan-in-report refresh-result/report.json" in completion_block
     assert "schedule-complete" not in scheduler_block
