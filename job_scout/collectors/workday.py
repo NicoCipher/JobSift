@@ -46,6 +46,16 @@ HPE_MAX_RETRY_WAIT_SECONDS = 15.0  # List-index page budget.
 # allowance shared by the whole target, not a fresh allowance for each path.
 HPE_DETAIL_THROTTLE_BACKOFF_SECONDS = 20.0
 HPE_DETAIL_RETRY_BUDGET_SECONDS = 90.0
+# These three exact boards returned detail 429s in native run 156.
+# Scope pacing to observed providers, not all Workday traffic.
+PACED_WORKDAY_DETAIL_BOARDS = frozenset({
+    "kiongroup.wd3.myworkdayjobs.com:kiongroup:kiongroup",
+    "ncr.wd1.myworkdayjobs.com:ncr:ext_us",
+    "transamerica.wd5.myworkdayjobs.com:transamerica:US",
+})
+PACED_DETAIL_SPACING_SECONDS = 1.0
+PACED_DETAIL_BACKOFF_SECONDS = 5.0
+PACED_DETAIL_RETRY_BUDGET_SECONDS = 40.0
 USER_AGENT = "JobSift/0.1 (+https://github.com/NicoCipher/JobSift)"
 _REMOTE_TYPES = {
     "remote": RemoteStatus.REMOTE,
@@ -380,13 +390,23 @@ class WorkdayCollector:
 
     _retry_after_seconds = staticmethod(workday_retry_after_seconds)
 
+    @staticmethod
+    def _detail_pacing(board_id: str) -> tuple[str, float, float, float] | None:
+        if board_id == HPE_BOARD_ID:
+            return ("hpe", HPE_REQUEST_SPACING_SECONDS, HPE_DETAIL_THROTTLE_BACKOFF_SECONDS,
+                    HPE_DETAIL_RETRY_BUDGET_SECONDS)
+        if board_id in PACED_WORKDAY_DETAIL_BOARDS:
+            return ("paced_workday", PACED_DETAIL_SPACING_SECONDS,
+                    PACED_DETAIL_BACKOFF_SECONDS, PACED_DETAIL_RETRY_BUDGET_SECONDS)
+        return None
+
     def _request(
         self,
         method: str,
         url: str,
         *,
         payload: dict[str, Any] | None = None,
-        pace_hpe_detail: bool = False,
+        detail_pacing: tuple[str, float, float, float] | None = None,
     ) -> tuple[httpx.Response | None, _RequestFailure | None]:
         """Make one serial CXS request with bounded transient retries.
 
@@ -412,29 +432,26 @@ class WorkdayCollector:
                     "http_status", f"HTTP {response.status_code}", response.status_code
                 )
             retry_after = 0.0
-            if pace_hpe_detail and failure.status_code == 429:
+            if detail_pacing is not None and failure.status_code == 429:
                 throttled = True
-                self.last_counts["hpe_detail_429_responses"] = (
-                    int(self.last_counts.get("hpe_detail_429_responses", 0)) + 1
-                )
+                count_key = f"{detail_pacing[0]}_detail_429_responses"
+                self.last_counts[count_key] = int(self.last_counts.get(count_key, 0)) + 1
                 retry_after = self._retry_after_seconds(response.headers.get("Retry-After"))
             if attempt < RETRIES:
-                if pace_hpe_detail:
-                    # Keep the slower schedule once a throttle has been seen.
-                    # A following timeout/5xx does not reset it to a fast retry.
-                    backoff = (
-                        HPE_DETAIL_THROTTLE_BACKOFF_SECONDS
-                        if throttled else HPE_REQUEST_SPACING_SECONDS
-                    )
+                if detail_pacing is not None:
+                    # A later timeout or 5xx must not reset the slower retry policy.
+                    label, spacing, throttle_backoff, budget = detail_pacing
+                    backoff = throttle_backoff if throttled else spacing
                     wait = max(self.delay, backoff * (2**attempt), retry_after)
-                    spent = float(self.last_counts.get("hpe_detail_retry_wait_seconds", 0.0))
-                    if spent + wait > HPE_DETAIL_RETRY_BUDGET_SECONDS:
-                        self.last_counts["hpe_detail_retry_budget_exhausted"] = True
+                    wait_key = f"{label}_detail_retry_wait_seconds"
+                    spent = float(self.last_counts.get(wait_key, 0.0))
+                    if spent + wait > budget:
+                        self.last_counts[f"{label}_detail_retry_budget_exhausted"] = True
                         if throttled and failure.status_code != 429:
                             break
                         return None, failure
                     time.sleep(wait)
-                    self.last_counts["hpe_detail_retry_wait_seconds"] = spent + wait
+                    self.last_counts[wait_key] = spent + wait
                 else:
                     self._pause()
         if throttled and failure.status_code != 429:
@@ -494,9 +511,9 @@ class WorkdayCollector:
         target: SourceTarget,
         path: str,
     ) -> _DetailResult:
-        pace_hpe = config.board_id == HPE_BOARD_ID
+        detail_pacing = self._detail_pacing(config.board_id)
         response, failure = self._request(
-            "get", f"{self._base(config)}{quote(path, safe='/')}", pace_hpe_detail=pace_hpe
+            "get", f"{self._base(config)}{quote(path, safe='/')}", detail_pacing=detail_pacing
         )
         if response is None:
             assert failure is not None
@@ -515,7 +532,7 @@ class WorkdayCollector:
                 result = _DetailResult(path, None, f"detail {path}: {type(exc).__name__}")
             else:
                 result = _DetailResult(path, job, None)
-        if not pace_hpe:
+        if detail_pacing is None:
             self._pause()
         return result
 
@@ -541,19 +558,20 @@ class WorkdayCollector:
             path_ids[detail.path] = detail.job.source_job_id
             jobs.setdefault(detail.job.source_job_id, detail.job)
 
-        if config.board_id == HPE_BOARD_ID:
-            # This board throttled under production's concurrent detail reads.
+        detail_pacing = self._detail_pacing(config.board_id)
+        if detail_pacing is not None:
             # The serial route prevents queued work from ignoring a 429.
             for index, path in enumerate(paths):
                 if index:
-                    time.sleep(max(self.delay, HPE_REQUEST_SPACING_SECONDS))
+                    time.sleep(max(self.delay, detail_pacing[1]))
                 resolved = resolver(path)
                 record(resolved)
                 if resolved.throttled:
                     deferred = len(paths) - index - 1
                     self.last_counts["rate_limit_deferred_details"] = deferred
                     if deferred:
-                        errors.append(f"HPE rate limit: deferred {deferred} remaining details")
+                        provider = "HPE" if config.board_id == HPE_BOARD_ID else "Workday"
+                        errors.append(f"{provider} rate limit: deferred {deferred} remaining details")
                     break
         elif self.detail_concurrency == 1 or len(paths) <= 1:
             for resolved in map(resolver, paths):
@@ -751,3 +769,4 @@ class WorkdayCollector:
         self, target: SourceTarget, status: CollectionStatus, message: str
     ) -> CollectionResult:
         return CollectionResult(source=self.source, target=target, status=status, errors=[message])
+

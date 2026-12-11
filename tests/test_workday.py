@@ -669,3 +669,71 @@ def test_retry_after_accepts_http_date_and_expired_or_invalid_values(monkeypatch
     assert WorkdayCollector._retry_after_seconds("Fri, 04 Dec 2026 02:00:08 GMT") == 8
     assert WorkdayCollector._retry_after_seconds("Fri, 04 Dec 2026 01:59:55 GMT") == 0
     assert WorkdayCollector._retry_after_seconds(None) == 0
+
+
+
+@pytest.mark.parametrize(
+    ("host", "tenant", "site"),
+    [
+        ("transamerica.wd5.myworkdayjobs.com", "transamerica", "US"),
+        ("kiongroup.wd3.myworkdayjobs.com", "kiongroup", "kiongroup"),
+        ("ncr.wd1.myworkdayjobs.com", "ncr", "ext_us"),
+    ],
+)
+def test_observed_throttled_boards_serialize_and_respect_provider_retry_after(
+    monkeypatch, host, tenant, site
+) -> None:
+    config = WorkdayTargetConfig(host=host, tenant=tenant, site=site)
+    target = SourceTarget(board_id=config.board_id, company=tenant, workday=config)
+    paths = [f"/job/Remote/Software-Engineer_R{i}" for i in range(4)]
+    calls, waits = [], []
+    monkeypatch.setattr(workday.time, "sleep", waits.append)
+
+    def handler(request):
+        path = "/job/" + request.url.path.partition("/job/")[2]
+        calls.append(path)
+        if len(calls) == 1:
+            return httpx.Response(429, headers={"Retry-After": "8"})
+        payload = detail(path)
+        payload["jobPostingInfo"]["externalUrl"] = f"https://{host}/{site}{path}"
+        return httpx.Response(200, json=payload)
+
+    collector = WorkdayCollector(
+        httpx.Client(transport=httpx.MockTransport(handler)), delay=0, detail_concurrency=4
+    )
+    result = collector.hydrate_paths(target, paths)
+    assert calls == [paths[0], *paths]
+    assert waits == [8.0, 1.0, 1.0, 1.0]
+    assert result.status is CollectionStatus.SUCCESS
+    assert [job.source_job_id for job in result.jobs] == [f"R{i}" for i in range(4)]
+
+
+@pytest.mark.parametrize("retry_after", ["41", "86400"])
+def test_over_budget_non_hpe_throttle_leaves_partial_result_and_stops_requests(
+    monkeypatch, retry_after
+) -> None:
+    config = WorkdayTargetConfig(host="ncr.wd1.myworkdayjobs.com", tenant="ncr", site="ext_us")
+    target = SourceTarget(board_id=config.board_id, company="NCR", workday=config)
+    paths = [f"/job/Remote/Software-Engineer_R{i}" for i in range(8)]
+    calls, waits = [], []
+    monkeypatch.setattr(workday.time, "sleep", waits.append)
+
+    def handler(request):
+        path = request.url.path.split("/ext_us", 1)[1]
+        calls.append(path)
+        if path == paths[0]:
+            payload = detail(path)
+            payload["jobPostingInfo"]["externalUrl"] = f"https://{config.host}/ext_us{path}"
+            return httpx.Response(200, json=payload)
+        return httpx.Response(429, headers={"Retry-After": retry_after})
+
+    collector = WorkdayCollector(
+        httpx.Client(transport=httpx.MockTransport(handler)), delay=0, detail_concurrency=4
+    )
+    result = collector.hydrate_paths(target, paths)
+    assert calls == paths[:2]
+    assert waits == [1.0]
+    assert result.status is CollectionStatus.PARTIAL
+    assert [job.source_job_id for job in result.jobs] == ["R0"]
+    assert collector.last_counts["rate_limit_deferred_details"] == 6
+    assert collector.last_counts["paced_workday_detail_retry_budget_exhausted"] is True
