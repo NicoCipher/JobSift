@@ -1,8 +1,18 @@
 name: Refresh Live Job Inventory
+run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.timer_backup && format('JobSift backup timer {0}', inputs.timer_slot) || 'Refresh Live Job Inventory' }}
 
 on:
   workflow_dispatch:
     inputs:
+      timer_backup:
+        description: "Authorize the dedicated backup timer principal only"
+        required: false
+        default: false
+        type: boolean
+      timer_slot:
+        description: "UTC backup slot supplied by the timer"
+        required: false
+        type: string
       workday_targets:
         description: "Guarded Workday targets per hourly refresh (1, 5, 10, 20, or 25)"
         required: false
@@ -73,8 +83,25 @@ jobs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       should_run: ${{ steps.matrix.outputs.should_run }}
       cohort: ${{ steps.schedule.outputs.cohort }}
+      mode: ${{ steps.trigger.outputs.mode }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Determine authorized refresh mode
+        id: trigger
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          DEFAULT_BRANCH: main
+          BACKUP_SLOT: ${{ inputs.timer_slot }}
+          BACKUP_REQUESTED: ${{ inputs.timer_backup || false }}
+          BACKUP_ENABLED: ${{ vars.JOBSIFT_BACKUP_TIMER_ENABLED }}
+          BACKUP_ACTOR_ID: ${{ vars.JOBSIFT_BACKUP_TIMER_ACTOR_ID }}
+          ACTOR_ID: ${{ github.actor_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          ORIGINAL_ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        run: bash scripts/resolve-inventory-refresh-trigger.sh >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-python@v5
         with:
@@ -89,7 +116,7 @@ jobs:
         run: |
           test -n "$NEON_DATABASE_URL" || { echo "Missing NEON_DATABASE_URL secret"; exit 1; }
           mkdir -p refresh-plan
-          if [ "${{ github.event_name }}" = "schedule" ]; then
+          if [ "${{ steps.trigger.outputs.mode }}" = "scheduled" ]; then
             python -m job_scout.inventory_refresh schedule-prepare \
               --database "$JOBSIFT_DATABASE" \
               --max-lag-hours 24 \
@@ -110,15 +137,15 @@ jobs:
         env:
           # Scheduled production is promoted to 25 after the successful guarded
           # index-first Workday run at 25. Manual dispatch remains available for staged tests.
-          WORKDAY_TARGETS: ${{ github.event_name == 'workflow_dispatch' && inputs.workday_targets || '25' }}
-          WORKDAY_DETAIL_CONCURRENCY: ${{ github.event_name == 'workflow_dispatch' && inputs.workday_detail_concurrency || '4' }}
-          FAST_PROVIDER_COVERAGE_COHORTS: ${{ github.event_name == 'workflow_dispatch' && inputs.fast_provider_coverage_cohorts || '6' }}
-          YIELD_EXTRA_BUDGET: ${{ github.event_name == 'workflow_dispatch' && inputs.yield_extra_budget || '100' }}
+          WORKDAY_TARGETS: ${{ steps.trigger.outputs.mode == 'manual' && inputs.workday_targets || '25' }}
+          WORKDAY_DETAIL_CONCURRENCY: ${{ steps.trigger.outputs.mode == 'manual' && inputs.workday_detail_concurrency || '4' }}
+          FAST_PROVIDER_COVERAGE_COHORTS: ${{ steps.trigger.outputs.mode == 'manual' && inputs.fast_provider_coverage_cohorts || '6' }}
+          YIELD_EXTRA_BUDGET: ${{ steps.trigger.outputs.mode == 'manual' && inputs.yield_extra_budget || '100' }}
           LOGICAL_COHORT: ${{ steps.schedule.outputs.cohort }}
-          REFRESH_EVENT: ${{ github.event_name }}
+          REFRESH_MODE: ${{ steps.trigger.outputs.mode }}
         run: |
           defer_args=()
-          if [ "$REFRESH_EVENT" = schedule ]; then
+          if [ "$REFRESH_MODE" = scheduled ]; then
             defer_args+=(--defer-recent-hpe-failure)
           fi
           python -m job_scout.inventory_refresh plan "${defer_args[@]}" \
@@ -251,12 +278,12 @@ jobs:
 
       - name: Persist shared inventory
         env:
-          REFRESH_EVENT: ${{ github.event_name }}
+          REFRESH_MODE: ${{ needs.plan.outputs.mode }}
         run: |
           mkdir -p refresh-result
           started=$SECONDS
           defer_args=()
-          if [ "$REFRESH_EVENT" = schedule ]; then
+          if [ "$REFRESH_MODE" = scheduled ]; then
             defer_args+=(--allow-hpe-deferral)
           fi
           python -m job_scout.inventory_refresh fan-in "${defer_args[@]}" \
@@ -275,7 +302,7 @@ jobs:
       # unavailable. Delivery retries reuse the existing profile batch journal
       # instead of rerunning that same collection.
       - name: Mark scheduled cohort complete
-        if: ${{ github.event_name == 'schedule' }}
+        if: ${{ needs.plan.outputs.mode == 'scheduled' }}
         run: |
           python -m job_scout.inventory_refresh schedule-complete \
             --database "$JOBSIFT_DATABASE" \
@@ -331,7 +358,7 @@ jobs:
       JOBSIFT_DATABASE: /tmp/jobsift-operator-state.sqlite3
       JOBSIFT_PERSISTENCE_BACKEND: postgres
       NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
-      JOBSIFT_CONTROL_REQUEST_ID: ${{ github.event_name == 'workflow_dispatch' && inputs.control_request_id || '' }}
+      JOBSIFT_CONTROL_REQUEST_ID: ${{ needs.plan.outputs.mode == 'manual' && inputs.control_request_id || '' }}
       JOBSIFT_PROVISIONING_KEY: ${{ secrets.JOBSIFT_PROVISIONING_KEY }}
 
     steps:

@@ -1,0 +1,23 @@
+# JobSift inventory backup trigger (disabled by default)
+
+This change only prepares a second way to ask the existing inventory workflow
+to run. It does not configure a timer or change native GitHub cron, grants,
+collection limits, completeness checks, delivery journal, or sheet destination.
+
+A proposed timer may request UTC slots ending in :25 or :55. The same logical
+hourly cohort and writer queue as native runs determine eligible work. A backup
+is ignored unless explicitly enabled, started before its 20-minute window closes,
+on the default branch and in the first run attempt, from the dedicated approved
+identity. Normal manual and scheduled runs do not require backup variables.
+
+Do not configure variables or deploy a timer as part of this PR. Before a
+separate rollout, verify the timer's attributable identity using a disposable
+target, ensure it declines when a matching native run is already in flight, and
+use one durable dispatch intent per workflow and slot. A lost/ambiguous dispatch
+response is reconciled read-only, not blindly retried. Record native runs,
+timer runs, and ambiguous outcomes separately.
+
+Acceptance after approval: prove one automatic delivery to the existing
+JobSift client Sheet and a later automatic healthy run without duplicates.
+Stopping the external timer and clearing the enable variable prevents new
+backup starts; it does not stop a run that already passed the guard.
