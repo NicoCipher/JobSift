@@ -1,6 +1,6 @@
-from datetime import UTC, datetime, timedelta
 import json
 import sys
+from datetime import UTC, datetime, timedelta
 
 import pytest
 

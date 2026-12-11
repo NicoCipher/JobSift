@@ -44,7 +44,10 @@ from job_scout.storage.inventory_runs import (
     InventoryRunStore,
     latest_hpe_observation,
 )
-from job_scout.storage.refresh_schedule import InventoryRefreshScheduleStore, ScheduleRecoveryBlocked
+from job_scout.storage.refresh_schedule import (
+    InventoryRefreshScheduleStore,
+    ScheduleRecoveryBlocked,
+)
 from job_scout.storage.source_discovery import SourceDiscoveryStore
 from job_scout.workday_production import (
     IndexFirstWorkdayCollector,
