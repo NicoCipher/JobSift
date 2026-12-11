@@ -132,6 +132,44 @@ jobs:
           echo "should_run=$should_run" >> "$GITHUB_OUTPUT"
           echo "cohort=$cohort" >> "$GITHUB_OUTPUT"
 
+      # An early failure produces no worker plan. Preserve a small proof
+      # separate from collection inputs and never copy stderr or credentials.
+      - name: Record failed schedule preparation
+        if: ${{ failure() && steps.schedule.outcome == 'failure' && steps.trigger.outputs.mode == 'scheduled' }}
+        env:
+          PROOF_RUN_ID: ${{ github.run_id }}
+          PROOF_RUN_ATTEMPT: ${{ github.run_attempt }}
+          PROOF_REF_SHA: ${{ github.sha }}
+        run: |
+          mkdir -p schedule-diagnostic
+          python - <<'PYTHON'
+          import json, os
+          from pathlib import Path
+          evidence = {
+              "schema_version": 1,
+              "stage": "schedule_prepare",
+              "status": "failed",
+              "run_id": int(os.environ["PROOF_RUN_ID"]),
+              "run_attempt": int(os.environ["PROOF_RUN_ATTEMPT"]),
+              "commit": os.environ["PROOF_REF_SHA"],
+              "delivery_attempted": False,
+          }
+          Path("schedule-diagnostic/failure.json").write_text(
+              json.dumps(evidence, sort_keys=True) + "\n", encoding="utf-8"
+          )
+          PYTHON
+
+      - name: Upload schedule preparation failure proof
+        if: ${{ failure() && steps.schedule.outcome == 'failure' && steps.trigger.outputs.mode == 'scheduled' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: jobsift-schedule-failed-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            schedule-diagnostic/failure.json
+            refresh-plan/schedule-recovery.json
+          if-no-files-found: error
+          retention-days: 2
+
       - name: Build rotating refresh cohort
         if: ${{ steps.schedule.outputs.should_run == 'true' }}
         env:
@@ -376,3 +414,4 @@ jobs:
         run: |
           test -n "$NEON_DATABASE_URL" || { echo "Missing NEON_DATABASE_URL secret"; exit 1; }
           python -m job_scout.operator_snapshot
+

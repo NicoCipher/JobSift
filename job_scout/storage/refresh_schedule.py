@@ -30,6 +30,15 @@ class ScheduledCohortDecision:
     last_completed_cohort: int | None
 
 
+class ScheduleRecoveryBlocked(RuntimeError):
+    """An active inventory receipt makes cursor recovery unsafe."""
+
+    def __init__(self, active_count: int, lag_hours: int, limit_hours: int):
+        super().__init__("cannot recover stale schedule while an inventory run is active")
+        self.active_count = active_count
+        self.lag_hours = lag_hours
+        self.limit_hours = limit_hours
+
 class InventoryRefreshScheduleStore:
     """Tracks completed logical UTC-hour cohorts independently of trigger timing."""
 
@@ -100,9 +109,7 @@ class InventoryRefreshScheduleStore:
             ).fetchone()
             active_count = int(active["active_count"])
             if active_count:
-                raise RuntimeError(
-                    "cannot recover stale schedule while an inventory run is active"
-                )
+                raise ScheduleRecoveryBlocked(active_count, lag_hours, max_lag_hours)
 
             skipped = current - last_completed - 1
             if skipped < 1:
@@ -212,3 +219,4 @@ class InventoryRefreshScheduleStore:
                 (cohort, completed.isoformat(), self.schedule_key),
             )
         return True
+
