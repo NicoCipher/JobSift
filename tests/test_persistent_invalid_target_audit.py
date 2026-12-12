@@ -1,9 +1,8 @@
 import json
-from zipfile import ZipFile
-
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from zipfile import ZipFile
 
 from scripts.audit_persistent_invalid_targets import repeated_invalid_targets
 
