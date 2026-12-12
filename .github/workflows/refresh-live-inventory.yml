@@ -61,7 +61,7 @@ on:
     # starts (from four) while retaining spare capacity to catch up after a
     # dropped event or failed cohort. The persistent scheduler selects the
     # oldest due hour and prevents duplicate completion.
-    - cron: "17,47 * * * *"
+    - cron: "19,49 * * * *"
 
 permissions:
   contents: read
