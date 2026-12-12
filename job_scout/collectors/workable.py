@@ -59,7 +59,7 @@ def _original_day(row: dict) -> date | None:
 
 
 class WorkableCollector:
-    """Public candidate only; deliberately not registered in production selectors."""
+    """Bounded collector for explicitly approved public Workable boards."""
 
     source = "workable"
 
@@ -223,7 +223,7 @@ class WorkableCollector:
             if isinstance(workplace, str)
             else RemoteStatus.UNKNOWN
         )
-        if remote is RemoteStatus.REMOTE and detail.get("remote") is False:
+        if remote is RemoteStatus.REMOTE and detail.get("remote") is not True:
             remote = RemoteStatus.UNKNOWN
 
         def public_locations(items: object) -> tuple[list[str], set[str]]:
@@ -306,7 +306,7 @@ class WorkableCollector:
             description_html=content or None,
             description_text=description,
             job_url=url,
-            apply_url=url + "apply/",
+            apply_url=url + "apply/" if detail else None,
             canonical_url=url,
             location_text=location,
             eligible_countries=countries,

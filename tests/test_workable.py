@@ -4,13 +4,17 @@ import httpx
 import pytest
 from pydantic import BaseModel, ValidationError
 
+from job_scout import inventory_refresh
 from job_scout.collectors.workable import WorkableCollector
 from job_scout.domain.daily_batch import DailyBatchRequest
 from job_scout.domain.models import CollectionStatus, RemoteStatus, SearchBrief, SourceTarget
-from job_scout.orchestration.daily_batch import prepare_daily_batch
-from job_scout.production_registry import ProductionTarget
+from job_scout.export.batch_sheets import SHEET_COLUMNS, sheet_destination
+from job_scout.orchestration.daily_batch import finalize_daily_batch, prepare_daily_batch
+from job_scout.production_registry import ProductionSourceRegistry, ProductionTarget
+from job_scout.shard_fanin import persist_shard_artifacts
 from job_scout.sourcing_plan import SourcingPlan, collect_inventory_plan, evaluate_inventory_run
 from job_scout.storage.daily_batches import DailyBatchStore
+from job_scout.storage.inventory_runs import InventoryRunStore
 from job_scout.storage.sqlite import SQLiteRepository
 
 NOW = datetime(2026, 12, 12, 19, tzinfo=UTC)
@@ -250,3 +254,147 @@ def test_workable_uses_shared_inventory_and_blocks_republish_at_delivery(tmp_pat
         provider="workable",
     )
     assert prepared.counts.unknown_age_suppressed_groups == 1
+
+
+def _workable_canary_registry():
+    return ProductionSourceRegistry(
+        registry_id="fixture-workable-canary",
+        target_universe_git_blob_sha="0" * 40,
+        health_manifest_sha256="1" * 64,
+        health_evidence_updated_at=NOW.isoformat(),
+        target_counts_by_source={"workable": 1},
+        targets=[
+            ProductionTarget(
+                target_identity="workable:flosum",
+                source="workable",
+                coordinates={"board": "flosum"},
+                company_hint="Flosum",
+                health_current_postings=2,
+                health_inventory_exact=True,
+            ),
+        ],
+    )
+
+
+class _LostResponseSheet:
+    def __init__(self):
+        self.values = [SHEET_COLUMNS.copy()]
+        self.appends = 0
+
+    def read_rows(self, spreadsheet_id, tab):
+        assert (spreadsheet_id, tab) == ("fake-only", "Jobs")
+        return [row.copy() for row in self.values]
+
+    def append_rows(self, spreadsheet_id, tab, rows):
+        assert (spreadsheet_id, tab) == ("fake-only", "Jobs")
+        self.appends += 1
+        self.values.extend([row.copy() for row in rows])
+        raise OSError("response lost after committed append")
+
+
+def test_workable_real_shard_fanin_and_sheet_retry(tmp_path, monkeypatch):
+    registry = _workable_canary_registry()
+    plan, selected, manifest = inventory_refresh.build_refresh_plan(registry=registry, cohort=10)
+    old = {**ROW, "shortcode": "001122AABB", "created_at": "2026-01-01"}
+
+    def serve(req):
+        if "/api/v1/" in req.url.path:
+            return httpx.Response(200, json={"jobs": [ROW, old]})
+        assert req.url.path.endswith(CODE)
+        return httpx.Response(200, json=DETAIL)
+
+    def collector_factory(source):
+        assert source == "workable"
+        return WorkableCollector(
+            httpx.Client(transport=httpx.MockTransport(serve)), clock=lambda: NOW
+        )
+
+    monkeypatch.setattr(inventory_refresh, "default_collector_factory", collector_factory)
+    artifact = inventory_refresh.collect_refresh_shard(
+        registry=selected,
+        manifest=manifest,
+        plan=plan,
+        shard_id="workable-000",
+    )
+    repo = SQLiteRepository(tmp_path / "canary.sqlite")
+    evidence = {
+        "repository": repo,
+        "registry": selected,
+        "manifest": manifest,
+        "artifacts": [artifact],
+        "now": lambda: NOW,
+        "payload_retention_hours": 72,
+    }
+    run = persist_shard_artifacts(**evidence)
+    assert run.status == "success"
+    assert persist_shard_artifacts(**evidence).replayed
+    assert run.metrics.postings_with_trustworthy_timestamps == 1
+    ids = InventoryRunStore(repo).job_ids(run.run_id)
+    assert len(ids) == 2
+    brief = SearchBrief(client_id="fake", target_roles=[ROLE_NAME])
+    evaluate_inventory_run(
+        repository=repo, run_id=run.run_id, brief=brief, retention_hours=72, evaluated_at=NOW
+    )
+    request = DailyBatchRequest(
+        client_id=brief.client_id,
+        destination=sheet_destination("fake-only", "Jobs"),
+        idempotency_key="canary",
+        requested_quota=10,
+        evidence_scope_id=run.run_id,
+        evaluation_id="fake-eval",
+        candidate_job_ids=ids,
+        max_posting_age_hours=72,
+        unknown_posting_age_policy="reject",
+        freshness_evaluated_at=NOW,
+        evidence_sha256=DailyBatchStore(repo).evidence_digest(brief.client_id, ids),
+        completeness="complete",
+    )
+    batch = prepare_daily_batch(repository=repo, request=request)
+    assert batch.selected_count == 1
+    assert batch.counts.unknown_age_suppressed_groups == 1
+    sheet = _LostResponseSheet()
+    args = {"repository": repo, "batch_id": batch.batch_id, "sheets_gateway": sheet}
+    assert finalize_daily_batch(**args).status == "failed"
+    assert finalize_daily_batch(**args).status == "delivered"
+    assert sheet.appends == 1
+    assert len(sheet.values) == 2
+    assert (
+        prepare_daily_batch(
+            repository=repo, request=request.model_copy(update={"idempotency_key": "next-canary"})
+        ).selected_count
+        == 0
+    )
+
+
+def test_workable_partial_never_authorizes_inventory_closure(tmp_path, monkeypatch):
+    plan, registry, manifest = inventory_refresh.build_refresh_plan(
+        registry=_workable_canary_registry(), cohort=10
+    )
+
+    def serve(request):
+        if "/api/v1/" in request.url.path:
+            return httpx.Response(200, json={"jobs": [ROW]})
+        return httpx.Response(429, headers={"Retry-After": "300"})
+
+    monkeypatch.setattr(
+        inventory_refresh,
+        "default_collector_factory",
+        lambda _source: WorkableCollector(
+            httpx.Client(transport=httpx.MockTransport(serve)), clock=lambda: NOW
+        ),
+    )
+    artifact = inventory_refresh.collect_refresh_shard(
+        registry=registry, manifest=manifest, plan=plan, shard_id="workable-000"
+    )
+    target = artifact.targets[0]
+    assert target.status is CollectionStatus.PARTIAL
+    assert target.jobs[0].posted_at is None
+    assert target.jobs[0].apply_url is None
+    with pytest.raises(ValueError, match="requires successful authoritative"):
+        persist_shard_artifacts(
+            repository=SQLiteRepository(tmp_path / "partial.sqlite"),
+            registry=registry,
+            manifest=manifest,
+            artifacts=[artifact],
+            invalidated_identities=[("workable", "flosum", "known-old")],
+        )

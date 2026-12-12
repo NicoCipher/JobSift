@@ -1,8 +1,8 @@
 # Workable shadow integration
 
 This draft adds a collector and bounded read-only harness for Flosum, Methods,
-LawnStarter, and Moneyfarm. It is deliberately not wired into scheduled
-inventory or source admission. Nothing is published and no data store is opened.
+LawnStarter, and Moneyfarm. It is not enabled in scheduled
+inventory. The read-only harness publishes nothing and opens no data store.
 
 - The Workable-hosted widget exposure is the board input. The SPI endpoint in
   the [Workable help page](https://help.workable.com/hc/en-us/articles/115012771647-Using-the-Workable-API-to-create-a-careers-page)
@@ -30,3 +30,20 @@ tests. Next: evaluate address/remote corroboration and date semantics against
 the real application page, then test source admission, planner/fan-in and the
 existing matcher and dedupe before any release. Breezy HR is next; do not lower
 freshness or role constraints just to make a board appear productive.
+
+## Release-candidate validation
+
+The typed registry now recognizes only the four named Workable boards. The
+existing active registry and workflows are unchanged, so none is selected
+automatically yet. The actual inventory planner, refresh shard, manifest and
+fan-in path were used with a disposable inventory. A simulated Sheet append
+committed but its reply was lost: retry recovered the original row without a
+second append. The next batch selected zero duplicates. A throttled board
+could not authorize a closure. Workable gets one fairness slot per refresh
+and does not participate in the existing yield bonus.
+
+Do not opt into the main cohort until a bounded canary shows a new provider
+timeout cannot stop existing sources and an eligible public application is
+verified as accepting. Missing or uncertain publication evidence stays
+ineligible. Never add an ATS board by silently replacing frozen health
+evidence.
