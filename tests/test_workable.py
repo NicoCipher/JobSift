@@ -5,6 +5,7 @@ import pytest
 from pydantic import BaseModel, ValidationError
 
 from job_scout import inventory_refresh
+from job_scout.ats_canary import persist_workable_canary
 from job_scout.collectors.workable import WorkableCollector
 from job_scout.domain.daily_batch import DailyBatchRequest
 from job_scout.domain.models import CollectionStatus, RemoteStatus, SearchBrief, SourceTarget
@@ -75,7 +76,7 @@ def test_first_publication_needs_three_independent_fields_and_exact_detail():
     assert job.posted_at == datetime(2026, 12, 12, tzinfo=UTC)
     assert job.remote_status == RemoteStatus.REMOTE
     assert job.eligible_countries == {"United States"}
-    assert str(job.apply_url) == f"https://apply.workable.com/j/{CODE}/apply/"
+    assert str(job.apply_url) == f"https://apply.workable.com/flosum/j/{CODE}/apply"
     assert job.id == collect()[0].jobs[0].id
 
 
@@ -397,4 +398,27 @@ def test_workable_partial_never_authorizes_inventory_closure(tmp_path, monkeypat
             manifest=manifest,
             artifacts=[artifact],
             invalidated_identities=[("workable", "flosum", "known-old")],
+        )
+
+    # A valid optional failure cannot create an inventory receipt, unlike a
+    # primary collection. A mismatched artifact must still reject.
+    addon_repo = SQLiteRepository(tmp_path / "optional.sqlite")
+    scope = {
+        "repository": addon_repo,
+        "registry": registry,
+        "manifest": manifest,
+        "artifact": artifact,
+    }
+    assert persist_workable_canary(**scope) is None
+    with addon_repo.connect() as conn:
+        assert (
+            conn.execute("SELECT name FROM sqlite_master WHERE name='inventory_runs'").fetchone()
+            is None
+        )
+    with pytest.raises(ValueError):
+        persist_workable_canary(
+            **{
+                **scope,
+                "artifact": artifact.model_copy(update={"shard_id": "workable-001"}),
+            }
         )

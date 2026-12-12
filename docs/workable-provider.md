@@ -47,3 +47,15 @@ timeout cannot stop existing sources and an eligible public application is
 verified as accepting. Missing or uncertain publication evidence stays
 ineligible. Never add an ATS board by silently replacing frozen health
 evidence.
+
+The exact public listing and application routes are board-qualified:
+`https://apply.workable.com/<board>/j/<shortcode>[/apply]`. The generic
+shortcode routes issue a redirect, so the candidate keeps the confirmed
+same-board canonical endpoints directly. A 200 on the generic application
+shell alone does not prove the provider is accepting applications.
+
+The optional canary persistence function only accepts one validated Workable
+artifact for one approved board. An incomplete provider response contributes
+no records, receipt, or closures and never participates in primary fan-in.
+It is not yet wired into the workflow. Keep a single publisher and preserve
+the main cohort's completion criteria when adding that stage.

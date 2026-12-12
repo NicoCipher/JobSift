@@ -271,7 +271,7 @@ class WorkableCollector:
                         posted = start
             except ValueError:
                 pass
-        url = f"{_ORIGIN}/j/{code}/"
+        url = f"{_ORIGIN}/{board}/j/{code}"
         facts = {
             "board": board,
             "code": code,
@@ -306,7 +306,7 @@ class WorkableCollector:
             description_html=content or None,
             description_text=description,
             job_url=url,
-            apply_url=url + "apply/" if detail else None,
+            apply_url=url + "/apply" if detail else None,
             canonical_url=url,
             location_text=location,
             eligible_countries=countries,
