@@ -24,13 +24,13 @@ from job_scout.incremental_collection import (
     snapshot_incremental_target_state,
 )
 from job_scout.production_registry import (
+    PROVIDERS,
     CollectionShardManifest,
     ProductionSourceRegistry,
     build_shard_manifest,
     load_production_registry,
     sha256_json,
 )
-from job_scout.shard_benchmark import PROVIDERS
 from job_scout.shard_collection import (
     ShardCollectionArtifact,
     collect_shard,
@@ -74,6 +74,8 @@ DEFAULT_LIMITS = {
     "workday": 1,
     "lever": 19,
     "smartrecruiters": 7,
+    "workable": 1,
+    "breezy": 1,
 }
 DEFAULT_SHARDS = {
     "greenhouse": 6,
@@ -81,6 +83,8 @@ DEFAULT_SHARDS = {
     "workday": 1,
     "lever": 4,
     "smartrecruiters": 2,
+    "workable": 1,
+    "breezy": 1,
 }
 MAX_TARGETS_PER_SHARD = {
     "greenhouse": 20,
@@ -88,6 +92,8 @@ MAX_TARGETS_PER_SHARD = {
     "workday": 1,
     "lever": 10,
     "smartrecruiters": 10,
+    "workable": 1,
+    "breezy": 1,
 }
 MAX_REFRESH_SHARDS = 128
 DEFAULT_WORKDAY_DETAIL_CONCURRENCY = 4

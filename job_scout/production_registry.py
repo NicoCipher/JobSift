@@ -12,7 +12,13 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from job_scout.domain.models import LeverTargetConfig, SourceTarget, WorkdayTargetConfig
 
-PROVIDERS = ("greenhouse", "ashby", "workday", "lever", "smartrecruiters")
+# Selection is explicit: recognizing a provider does not add any targets.
+ProductionProvider = Literal[
+    "greenhouse", "ashby", "workday", "lever", "smartrecruiters", "workable", "breezy"
+]
+PROVIDERS = ("greenhouse", "ashby", "workday", "lever", "smartrecruiters", "workable", "breezy")
+WORKABLE_ALLOWED_BOARDS = frozenset({"flosum", "methods", "lawnstarter", "moneyfarm"})
+BREEZY_ALLOWED_BOARDS = frozenset({"bitdeer", "uvation", "next-generation-inc", "nationsbenefits"})
 
 
 def canonical_json(value: Any) -> str:
@@ -27,7 +33,7 @@ class ProductionTarget(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     target_identity: str
-    source: Literal["greenhouse", "ashby", "workday", "lever", "smartrecruiters"]
+    source: ProductionProvider
     coordinates: dict[str, str]
     company_hint: str | None = None
     health_classification: Literal["active"] = "active"
@@ -36,7 +42,7 @@ class ProductionTarget(BaseModel):
 
     @model_validator(mode="after")
     def verify_identity(self) -> ProductionTarget:
-        if self.source in {"greenhouse", "ashby", "smartrecruiters"}:
+        if self.source in {"greenhouse", "ashby", "smartrecruiters", "workable", "breezy"}:
             if set(self.coordinates) != {"board"}:
                 raise ValueError(f"{self.source} target requires board coordinates")
             if self.source == "smartrecruiters" and not re.fullmatch(
@@ -44,6 +50,10 @@ class ProductionTarget(BaseModel):
             ):
                 raise ValueError("invalid SmartRecruiters company identifier")
             board = self.coordinates["board"]
+            if self.source == "breezy" and board not in BREEZY_ALLOWED_BOARDS:
+                raise ValueError("Breezy board is not in the approved rollout")
+            if self.source == "workable" and board not in WORKABLE_ALLOWED_BOARDS:
+                raise ValueError("Workable board is not in the approved rollout")
             if self.source == "smartrecruiters":
                 board = board.casefold()
             expected = f"{self.source}:{board}"
@@ -66,7 +76,7 @@ class ProductionTarget(BaseModel):
     def source_target(self) -> SourceTarget:
         company = self.company_hint
         assert company is not None
-        if self.source in {"greenhouse", "ashby", "smartrecruiters"}:
+        if self.source in {"greenhouse", "ashby", "smartrecruiters", "workable", "breezy"}:
             board = self.coordinates["board"]
             if self.source == "smartrecruiters":
                 board = board.casefold()
@@ -89,6 +99,7 @@ class ProductionSourceRegistry(BaseModel):
     approval_policy: Literal["health-active-only"] = "health-active-only"
     target_counts_by_source: dict[str, int]
     targets: list[ProductionTarget]
+
     @model_validator(mode="after")
     def verify_registry(self) -> ProductionSourceRegistry:
         identities = [target.target_identity for target in self.targets]
@@ -106,7 +117,7 @@ class CollectionShard(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     shard_id: str
-    source: Literal["greenhouse", "ashby", "workday", "lever", "smartrecruiters"]
+    source: ProductionProvider
     target_identities: list[str]
 
 
@@ -133,9 +144,7 @@ class CollectionShardManifest(BaseModel):
         actual_targets = dict(
             sorted(
                 Counter(
-                    shard.source
-                    for shard in self.shards
-                    for _ in shard.target_identities
+                    shard.source for shard in self.shards for _ in shard.target_identities
                 ).items()
             )
         )

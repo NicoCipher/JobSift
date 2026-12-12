@@ -102,6 +102,7 @@ class BreezyCollector:
         )
         self._owns = client is None
         self.budget = budget
+        self.detail_budget_exhausted = False
         self.clock = clock or (lambda: datetime.now(UTC))
 
     def close(self):
@@ -119,6 +120,7 @@ class BreezyCollector:
         )
 
     def collect(self, target: SourceTarget) -> CollectionResult:
+        self.detail_budget_exhausted = False
         board = target.board_id.strip().casefold()
         if not _SLUG.fullmatch(board) or board.endswith("-"):
             return self._result(
@@ -148,6 +150,13 @@ class BreezyCollector:
             rows = None
         if not isinstance(rows, list):
             return self._result(target, CollectionStatus.PARSE_FAILURE, error="invalid Breezy feed")
+        if len(rows) > 1500:
+            return self._result(
+                target,
+                CollectionStatus.PARTIAL,
+                error="Breezy board exceeds row budget",
+                raw=len(rows),
+            )
         jobs, seen = [], set()
         errors, calls = 0, 0
         now, throttled = self.clock(), False
@@ -174,7 +183,10 @@ class BreezyCollector:
             desc = None
             detail_ok = False
             if published and timedelta(0) <= now - published <= timedelta(hours=72):
-                if calls >= self.budget or throttled:
+                if throttled:
+                    errors += 1
+                elif calls >= self.budget:
+                    self.detail_budget_exhausted = True
                     errors += 1
                 else:
                     calls += 1
@@ -286,5 +298,10 @@ class BreezyCollector:
             CollectionStatus.PARTIAL if errors else CollectionStatus.SUCCESS,
             jobs=jobs,
             raw=len(rows),
-            error=f"{errors} incomplete rows" if errors else None,
+            error=(
+                f"{errors} incomplete rows"
+                + ("; detail budget exhausted" if self.detail_budget_exhausted else "")
+            )
+            if errors
+            else None,
         )

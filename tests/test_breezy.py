@@ -4,11 +4,13 @@ import httpx
 import pytest
 from pydantic import BaseModel, ValidationError
 
+from job_scout import inventory_refresh
 from job_scout.collectors.breezy import BreezyCollector
 from job_scout.domain.daily_batch import DailyBatchRequest
 from job_scout.domain.models import CollectionStatus, RemoteStatus, SearchBrief, SourceTarget
 from job_scout.orchestration.daily_batch import prepare_daily_batch
-from job_scout.production_registry import ProductionTarget
+from job_scout.production_registry import ProductionSourceRegistry, ProductionTarget
+from job_scout.shard_fanin import persist_shard_artifacts
 from job_scout.sourcing_plan import SourcingPlan, collect_inventory_plan, evaluate_inventory_run
 from job_scout.storage.daily_batches import DailyBatchStore
 from job_scout.storage.sqlite import SQLiteRepository
@@ -191,7 +193,7 @@ def _run_preview_inventory(tmp_path, *, factory, target, provider):
         completeness="complete",
     )
     prepared = prepare_daily_batch(repository=repo, request=request)
-    assert prepared.counts.selected_groups == 1 and not output.exists()
+    assert prepared.counts.selected_groups == 0 and not output.exists()
     with pytest.raises(ValidationError):
         ProductionTarget(
             target_identity=f"{provider}:probe",
@@ -226,4 +228,80 @@ def test_breezy_uses_shared_inventory_and_suppresses_an_old_reactivated_role(tmp
         target=TARGET,
         provider="breezy",
     )
-    assert prepared.counts.stale_posting_suppressed_groups == 1
+    assert prepared.counts.provider_paused_suppressed_groups == 2
+
+
+def test_breezy_rotates_a_board_in_disposable_inventory_without_a_publish_scope(
+    tmp_path, monkeypatch
+):
+    target = ProductionTarget(
+        target_identity="breezy:uvation",
+        source="breezy",
+        coordinates={"board": "uvation"},
+        company_hint="Uvation",
+    )
+    registry = ProductionSourceRegistry(
+        registry_id="breezy-test",
+        target_universe_git_blob_sha="a" * 40,
+        health_manifest_sha256="b" * 64,
+        health_evidence_updated_at=NOW.isoformat(),
+        target_counts_by_source={"breezy": 1},
+        targets=[target],
+    )
+    plan, selected, manifest = inventory_refresh.build_refresh_plan(registry=registry, cohort=1)
+    monkeypatch.setattr(
+        inventory_refresh,
+        "default_collector_factory",
+        lambda _: BreezyCollector(
+            httpx.Client(
+                transport=httpx.MockTransport(
+                    lambda req: (
+                        httpx.Response(200, json=[ROW])
+                        if req.url.path == "/json"
+                        else httpx.Response(200, text=page())
+                    )
+                )
+            ),
+            clock=lambda: NOW,
+        ),
+    )
+    artifact = inventory_refresh.collect_refresh_shard(
+        registry=selected,
+        manifest=manifest,
+        plan=plan,
+        shard_id="breezy-000",
+    )
+    repo = SQLiteRepository(tmp_path / "inventory.sqlite")
+    report = persist_shard_artifacts(
+        repository=repo,
+        registry=selected,
+        manifest=manifest,
+        artifacts=[artifact],
+        payload_retention_hours=72,
+        now=lambda: NOW,
+    )
+    assert report.status == "success"
+    assert report.metrics.postings_with_trustworthy_timestamps == 1
+    assert report.metrics.inventory_memberships == 1
+
+
+def test_breezy_budget_exhaustion_reports_itself_and_stays_partial():
+    rows = [
+        {**ROW, "id": f"123456789{i:03d}", "friendly_id": f"123456789{i:03d}-senior-engineer"}
+        for i in range(9)
+    ]
+    calls = []
+
+    def serve(req):
+        calls.append(req.url.path)
+        if req.url.path == "/json":
+            return httpx.Response(200, json=rows)
+        slug = req.url.path.rsplit("/", 1)[-1]
+        return httpx.Response(200, text=page().replace(FRIENDLY, slug))
+
+    with httpx.Client(transport=httpx.MockTransport(serve)) as client:
+        result = BreezyCollector(client, budget=8, clock=lambda: NOW).collect(TARGET)
+    assert len(calls) == 9
+    assert result.status is CollectionStatus.PARTIAL
+    assert "detail budget exhausted" in result.errors[0]
+    assert sum(job.apply_url is not None for job in result.jobs) == 8

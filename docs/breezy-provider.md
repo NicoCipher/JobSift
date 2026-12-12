@@ -22,3 +22,17 @@ Use `python -m validation.breezy_provider_v1.run` for bounded read-only review.
 Use `python -m pytest -q tests/test_breezy.py` offline. Before any admission,
 verify repeat observations, source registry/fan-in and authoritative closure,
 and existing matcher/delivery dedupe against a disposable dataset.
+
+### Production-shaped test, without activation
+
+Only the exact four reviewed boards are recognized in an isolated registry.
+The real refresh planner, shard and verified fan-in passed on a disposable
+database. No board was added to the live roster or workflow, and Breezy is
+explicitly blocked at the publisher. A ninth fresh-looking candidate after
+eight detail reads yields a partial board and explicit budget exhaustion,
+not a claim of zero available jobs. The native pilot should share the same
+one-board budget as Workable rather than starting a parallel writer.
+
+A repeat read confirmed that Bitdeer's apparently recent rows resolved to
+original public posting dates in November 2024 and July 2026. Uvation had no
+newly corroborated original dates on this pass. Neither result was delivered.

@@ -11,13 +11,16 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from job_scout.collectors.ashby import AshbyCollector
 from job_scout.collectors.base import JobCollector
+from job_scout.collectors.breezy import BreezyCollector
 from job_scout.collectors.greenhouse import GreenhouseCollector
 from job_scout.collectors.lever import LeverCollector
 from job_scout.collectors.smartrecruiters import SmartRecruitersCollector
+from job_scout.collectors.workable import WorkableCollector
 from job_scout.collectors.workday import WorkdayCollector
 from job_scout.domain.models import CollectionStatus, Job
 from job_scout.production_registry import (
     CollectionShardManifest,
+    ProductionProvider,
     ProductionSourceRegistry,
     ProductionTarget,
     sha256_json,
@@ -35,6 +38,8 @@ def default_collector_factory(source: str) -> JobCollector:
         "workday": WorkdayCollector,
         "lever": LeverCollector,
         "smartrecruiters": SmartRecruitersCollector,
+        "workable": WorkableCollector,
+        "breezy": BreezyCollector,
     }[source]()
 
 
@@ -81,7 +86,7 @@ class ShardTargetResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     target_identity: str
-    source: Literal["greenhouse", "ashby", "workday", "lever", "smartrecruiters"]
+    source: ProductionProvider
     status: CollectionStatus
     started_at: datetime
     completed_at: datetime
@@ -134,7 +139,7 @@ class ShardCollectionArtifact(BaseModel):
     registry_sha256: str
     shard_manifest_sha256: str
     shard_id: str
-    source: Literal["greenhouse", "ashby", "workday", "lever", "smartrecruiters"]
+    source: ProductionProvider
     started_at: datetime
     completed_at: datetime
     metrics: ShardCollectionMetrics
