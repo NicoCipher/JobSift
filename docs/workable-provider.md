@@ -59,3 +59,22 @@ artifact for one approved board. An incomplete provider response contributes
 no records, receipt, or closures and never participates in primary fan-in.
 It is not yet wired into the workflow. Keep a single publisher and preserve
 the main cohort's completion criteria when adding that stage.
+
+## Optional native stage
+
+The single-board canary step is inactive unless
+`JOBSIFT_WORKABLE_CANARY_ENABLED` is set to `true`. It runs only on the first
+attempt of a scheduled native refresh, after the matching primary cohort
+completes with full fan-in and before the existing publisher. It will not
+activate from a manual or backup dispatch, attempt retry, or degraded primary
+receipt. It has a 50-second total timeout and a bounded detail request count.
+It never opens an inventory writer on an incomplete provider response and
+does not invoke any publisher. The primary completion decision is unchanged.
+
+The public board and exact detail must agree that a listing is public and
+published before it can have an application URL. Workable documents that
+[published jobs accept applications and non-public jobs do not](https://help.workable.com/hc/en-us/articles/115011883727-Managing-job-statuses-draft-published-internal-confidential-archived).
+On Dec 12 the exact observed LawnStarter job rendered a real application
+form in a browser, although it was for Latin America, not the US brief.
+No application was sent. A posting timestamp still requires independent
+same-day creation/publication detail corroboration.

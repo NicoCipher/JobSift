@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import argparse
+import json
 from collections.abc import Callable
 from datetime import UTC, datetime
+from pathlib import Path
+
+import httpx
 
 from job_scout.ats_canary import persist_workable_canary
+from job_scout.collectors.workable import WorkableCollector
 from job_scout.domain.models import CollectionStatus
 from job_scout.production_registry import (
     WORKABLE_ALLOWED_BOARDS,
@@ -15,6 +21,7 @@ from job_scout.production_registry import (
     sha256_json,
 )
 from job_scout.shard_collection import collect_shard
+from job_scout.storage.factory import create_repository
 
 _COMPANIES = {
     "flosum": "Flosum",
@@ -123,3 +130,43 @@ def collect_workable_canary(
         "persisted": result is not None,
         "inventory_run_id": result.run_id if result else None,
     }
+
+
+def core_cohort_completed(receipt: object, cohort: int) -> bool:
+    return (
+        isinstance(receipt, dict)
+        and type(receipt.get("cohort")) is int
+        and receipt["cohort"] == cohort
+        and receipt.get("marked_completed") is True
+        and receipt.get("fan_in_status") == "success"
+        and receipt.get("hpe_deferred") is False
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cohort", type=int, required=True)
+    parser.add_argument("--board-policy-blob-sha", required=True)
+    parser.add_argument("--primary-completion", type=Path, required=True)
+    parser.add_argument("--database", type=Path, required=True)
+    args = parser.parse_args()
+    receipt = json.loads(args.primary_completion.read_text(encoding="utf-8"))
+    if not core_cohort_completed(receipt, args.cohort):
+        print(json.dumps({"status": "skipped_primary_not_completed"}))
+        return
+    with httpx.Client(
+        timeout=httpx.Timeout(5, connect=3),
+        follow_redirects=False,
+        headers={"User-Agent": "JobSift source verification (public read only)"},
+    ) as client:
+        result = collect_workable_canary(
+            logical_cohort=args.cohort,
+            board_policy_blob_sha=args.board_policy_blob_sha,
+            collector=WorkableCollector(client, detail_budget=8),
+            open_repository=lambda: create_repository(args.database),
+        )
+    print(json.dumps(result, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

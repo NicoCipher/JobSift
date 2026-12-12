@@ -17,7 +17,7 @@ from job_scout.sourcing_plan import SourcingPlan, collect_inventory_plan, evalua
 from job_scout.storage.daily_batches import DailyBatchStore
 from job_scout.storage.inventory_runs import InventoryRunStore
 from job_scout.storage.sqlite import SQLiteRepository
-from job_scout.workable_canary_runner import collect_workable_canary
+from job_scout.workable_canary_runner import collect_workable_canary, core_cohort_completed
 
 NOW = datetime(2026, 12, 12, 19, tzinfo=UTC)
 TARGET = SourceTarget(board_id="Flosum", company="Flosum")
@@ -472,3 +472,25 @@ def test_workable_optional_runner_persists_only_bound_board(tmp_path):
     assert result["known_publication"] == 1
     assert len(calls) == 2 and all("/lawnstarter" in url for url in calls)
     assert len(InventoryRunStore(repo).job_ids(result["inventory_run_id"])) == 1
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"cohort": 11},
+        {"marked_completed": False},
+        {"fan_in_status": "partial"},
+        {"hpe_deferred": True},
+        {"cohort": "10"},
+        {"marked_completed": 1},
+    ],
+)
+def test_optional_workable_stage_cannot_run_after_core_degradation(change):
+    receipt = {
+        "cohort": 10,
+        "marked_completed": True,
+        "fan_in_status": "success",
+        "hpe_deferred": False,
+    }
+    assert core_cohort_completed(receipt, 10)
+    assert not core_cohort_completed({**receipt, **change}, 10)
