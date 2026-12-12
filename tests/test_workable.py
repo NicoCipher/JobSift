@@ -1,9 +1,17 @@
 from datetime import UTC, datetime
 
 import httpx
+import pytest
+from pydantic import BaseModel, ValidationError
 
 from job_scout.collectors.workable import WorkableCollector
-from job_scout.domain.models import CollectionStatus, RemoteStatus, SourceTarget
+from job_scout.domain.daily_batch import DailyBatchRequest
+from job_scout.domain.models import CollectionStatus, RemoteStatus, SearchBrief, SourceTarget
+from job_scout.orchestration.daily_batch import prepare_daily_batch
+from job_scout.production_registry import ProductionTarget
+from job_scout.sourcing_plan import SourcingPlan, collect_inventory_plan, evaluate_inventory_run
+from job_scout.storage.daily_batches import DailyBatchStore
+from job_scout.storage.sqlite import SQLiteRepository
 
 NOW = datetime(2026, 12, 12, 19, tzinfo=UTC)
 TARGET = SourceTarget(board_id="Flosum", company="Flosum")
@@ -139,3 +147,106 @@ def test_structured_country_codes_and_verified_details_cannot_expand_scope():
     }
     result, _ = collect(rows=[row], detail=detail)
     assert result.jobs[0].eligible_countries == {"Mexico"}
+
+
+ROLE_NAME = "Software Engineer"
+
+
+def _run_preview_inventory(tmp_path, *, factory, target, provider):
+    # This test-only plan subclass deliberately cannot be loaded through the
+    # enabled-production registry's target union.
+    class PreviewTarget(BaseModel):
+        source: str
+        target_identity: str
+        company: str
+
+        def source_target(self):
+            return target
+
+    class PreviewPlan(SourcingPlan):
+        targets: list[PreviewTarget]
+
+    repo = SQLiteRepository(tmp_path / "jobs.sqlite")
+    output = tmp_path / "never-published.csv"
+    brief = SearchBrief(client_id="isolated-test", target_roles=[ROLE_NAME])
+    plan = PreviewPlan(
+        plan_id=f"{provider}-preview",
+        search_brief="only-a-test",
+        database=str(tmp_path / "jobs.sqlite"),
+        csv=str(output),
+        targets=[
+            PreviewTarget(
+                source=provider,
+                target_identity=f"{provider}:{target.board_id.casefold()}",
+                company=target.company,
+            )
+        ],
+    )
+    first = collect_inventory_plan(
+        plan, repository=repo, reports_dir=tmp_path, collector_factory=factory
+    )
+    second = collect_inventory_plan(
+        plan, repository=repo, reports_dir=tmp_path, collector_factory=factory
+    )
+    assert first.status == second.status == "success"
+    assert first.total_new == second.total_unchanged == 2
+    full = evaluate_inventory_run(
+        repository=repo,
+        run_id=second.run_id,
+        brief=brief,
+        retention_hours=24 * 1500,
+        evaluated_at=NOW,
+    )
+    assert full.total_evaluated == 2 and full.total_matched == 2
+    with repo.connect() as conn:
+        ids = tuple(row[0] for row in conn.execute("SELECT id FROM jobs"))
+        assert len(ids) == 2
+    request = DailyBatchRequest(
+        client_id=brief.client_id,
+        destination=str(output),
+        idempotency_key="preview",
+        requested_quota=10,
+        max_posting_age_hours=72,
+        unknown_posting_age_policy="reject",
+        freshness_evaluated_at=NOW,
+        evidence_scope_id=second.run_id,
+        evaluation_id="evaluation",
+        candidate_job_ids=ids,
+        evidence_sha256=DailyBatchStore(repo).evidence_digest(brief.client_id, ids),
+        completeness="complete",
+    )
+    prepared = prepare_daily_batch(repository=repo, request=request)
+    assert prepared.counts.selected_groups == 1 and not output.exists()
+    with pytest.raises(ValidationError):
+        ProductionTarget(
+            target_identity=f"{provider}:probe",
+            source=provider,
+            coordinates={"board": "probe"},
+            company_hint="Probe",
+        )
+    return prepared
+
+
+def test_workable_uses_shared_inventory_and_blocks_republish_at_delivery(tmp_path):
+    repost = {
+        **ROW,
+        "shortcode": "1234567890",
+        "title": "Software Engineer, Database",
+        "created_at": "2026-02-24",
+    }
+
+    def handle(req):
+        if "/api/v1/" in req.url.path:
+            return httpx.Response(200, json={"jobs": [ROW, repost]})
+        assert req.url.path.endswith(CODE)
+        return httpx.Response(200, json=DETAIL)
+
+    prepared = _run_preview_inventory(
+        tmp_path,
+        factory=lambda _source: WorkableCollector(
+            httpx.Client(transport=httpx.MockTransport(handle)), clock=lambda: NOW
+        ),
+        target=TARGET,
+        provider="workable",
+    )
+    assert prepared.counts.unknown_age_suppressed_groups == 1
