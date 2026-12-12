@@ -204,6 +204,43 @@ def test_incomplete_index_falls_back_to_legacy_full_collection():
     assert hydrator.paths is None
     assert collector.last_counts["fallback_full_collection"] is True
     assert collector.last_counts["index_errors"] == 1
+    assert collector.last_counts["index_http_429_errors"] == 0
+    assert collector.last_counts["index_http_5xx_errors"] == 1
+    assert "HTTP 503" not in str(collector.last_counts)
+
+
+def test_full_fallback_preserves_first_stage_numeric_evidence_without_error_text():
+    registry, production_target = _target()
+    first_errors = ["broad offset 0: HTTP 503", "broad offset 20: response is not JSON"]
+    probe = _index_result(production_target.target_identity, [],
+                          status=CollectionStatus.PROVIDER_ERROR, errors=first_errors)
+
+    class ThrottledFallback(FakeHydrator):
+        def collect(self, target):
+            self.full_called = True
+            return CollectionResult(source="workday", target=target,
+                                    status=CollectionStatus.RATE_LIMITED,
+                                    errors=["broad offset 0: HTTP 429"])
+
+    hydrator = ThrottledFallback()
+    collector = workday_production.IndexFirstWorkdayCollector(
+        registry=registry,
+        briefs=[SearchBrief(client_id="fixture", target_roles=["Engineer"])],
+        detail_concurrency=4,
+        scanner_factory=lambda: FakeScanner(probe),
+        hydration_factory=lambda _: hydrator,
+    )
+
+    result = collector.collect(production_target.source_target())
+
+    assert result.status is CollectionStatus.RATE_LIMITED
+    assert result.errors == ["broad offset 0: HTTP 429"]
+    assert hydrator.full_called
+    assert collector.last_counts["index_status"] == "provider_error"
+    assert collector.last_counts["index_errors"] == 2
+    assert collector.last_counts["index_http_429_errors"] == 0
+    assert collector.last_counts["index_http_5xx_errors"] == 1
+    assert all(error not in str(collector.last_counts) for error in first_errors)
 
 
 def test_active_profile_bindings_ignore_unbound_example_plans(tmp_path, monkeypatch):

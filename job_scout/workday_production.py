@@ -9,6 +9,7 @@ coverage. Incomplete index evidence falls back to the legacy full collector.
 from __future__ import annotations
 
 import hashlib
+import re
 import time
 from collections import defaultdict
 from collections.abc import Callable
@@ -329,6 +330,17 @@ class IndexFirstWorkdayCollector:
             "index_unique_postings": len(index.postings),
             "index_coverage_mode": index.coverage_mode,
         }
+
+        if index.errors:
+            # Keep bounded first-stage evidence even when the fallback owns the
+            # final status. Do not persist error text, URLs or response bodies.
+            http_codes = [
+                int(match.group(1))
+                for error in index.errors
+                if (match := re.search(r" offset [0-9]+: HTTP ([45][0-9]{2})(?= |$)", error))
+            ]
+            index_counts["index_http_429_errors"] = http_codes.count(429)
+            index_counts["index_http_5xx_errors"] = sum(code >= 500 for code in http_codes)
 
         if is_hpe:
             index_counts["index_scans"] = scans
