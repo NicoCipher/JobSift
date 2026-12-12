@@ -1,0 +1,32 @@
+# Workable shadow integration
+
+This draft adds a collector and bounded read-only harness for Flosum, Methods,
+LawnStarter, and Moneyfarm. It is deliberately not wired into scheduled
+inventory or source admission. Nothing is published and no data store is opened.
+
+- The Workable-hosted widget exposure is the board input. The SPI endpoint in
+  the [Workable help page](https://help.workable.com/hc/en-us/articles/115012771647-Using-the-Workable-API-to-create-a-careers-page)
+  returned 401 on all four cohorts, so this proof used the public listing and
+  public Workable-hosted job page detail JSON. No credentials or redirects.
+- Use the stable shortcode and Workable-hosted application path. The widget
+  repeats a shortcode across locations. Merge matching rows, fetch detail
+  once, and quarantine contradictory original dates or identities.
+- Leave timestamps unknown when the created day differs from the listed day,
+  when detail does not corroborate the same UTC publication day, or when no
+  detail is verified. A February-created role listed again in November is not
+  a fresh November role. This still needs a controlled publication/repost
+  lifecycle proof before automatic delivery.
+- Explicit public/published detail, stable ID, and explicit workplace are
+  required before positive freshness and remote evidence. Hidden locations
+  cannot become eligibility evidence. A 429 stops further detail calls on this
+  board. Partial collections cannot signal absence-based closure.
+- At 19:16 UTC Dec 12, all four boards responded (433 raw rows including
+  repeats). Five corroborated jobs were within 72h, all five were rejected by
+  the existing US software-remote brief. No links went to any sheet.
+
+Run `python -m validation.workable_provider_v1.run` for a bounded live
+read-only retest, or `python -m pytest -q tests/test_workable.py` for offline
+tests. Next: evaluate address/remote corroboration and date semantics against
+the real application page, then test source admission, planner/fan-in and the
+existing matcher and dedupe before any release. Breezy HR is next; do not lower
+freshness or role constraints just to make a board appear productive.
