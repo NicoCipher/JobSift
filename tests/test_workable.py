@@ -17,6 +17,7 @@ from job_scout.sourcing_plan import SourcingPlan, collect_inventory_plan, evalua
 from job_scout.storage.daily_batches import DailyBatchStore
 from job_scout.storage.inventory_runs import InventoryRunStore
 from job_scout.storage.sqlite import SQLiteRepository
+from job_scout.workable_canary_runner import collect_workable_canary
 
 NOW = datetime(2026, 12, 12, 19, tzinfo=UTC)
 TARGET = SourceTarget(board_id="Flosum", company="Flosum")
@@ -422,3 +423,52 @@ def test_workable_partial_never_authorizes_inventory_closure(tmp_path, monkeypat
                 "artifact": artifact.model_copy(update={"shard_id": "workable-001"}),
             }
         )
+
+
+def test_workable_optional_runner_defers_without_opening_database(tmp_path):
+    path = tmp_path / "never.db"
+
+    def no_open():
+        pytest.fail("optional failure must not open an inventory database")
+
+    with httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(429, headers={"Retry-After": "300"})
+        )
+    ) as client:
+        result = collect_workable_canary(
+            logical_cohort=4,
+            board_policy_blob_sha="a" * 40,
+            clock=lambda: NOW,
+            collector=WorkableCollector(client, clock=lambda: NOW),
+            open_repository=no_open,
+        )
+    assert result["status"] == "rate_limited"
+    assert result["board"] == "flosum"
+    assert result["persisted"] is False
+    assert not path.exists()
+
+
+def test_workable_optional_runner_persists_only_bound_board(tmp_path):
+    calls = []
+
+    def serve(req):
+        calls.append(str(req.url))
+        if "/api/v1/" in req.url.path:
+            return httpx.Response(200, json={"jobs": [ROW]})
+        assert req.url.path.endswith(CODE)
+        return httpx.Response(200, json=DETAIL)
+
+    repo = SQLiteRepository(tmp_path / "workable-canary.sqlite")
+    with httpx.Client(transport=httpx.MockTransport(serve)) as client:
+        result = collect_workable_canary(
+            logical_cohort=5,
+            board_policy_blob_sha="a" * 40,
+            clock=lambda: NOW,
+            collector=WorkableCollector(client, clock=lambda: NOW),
+            open_repository=lambda: repo,
+        )
+    assert result["board"] == "lawnstarter" and result["persisted"]
+    assert result["known_publication"] == 1
+    assert len(calls) == 2 and all("/lawnstarter" in url for url in calls)
+    assert len(InventoryRunStore(repo).job_ids(result["inventory_run_id"])) == 1
