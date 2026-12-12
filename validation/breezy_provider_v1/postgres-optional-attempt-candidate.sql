@@ -5,6 +5,8 @@ create table optional_ats_attempts (
  provider text not null,
  board text not null,
  completed_at timestamptz,
+ completed_inventory_run_id text unique,
+ check ((completed_at is null) = (completed_inventory_run_id is null)),
  reserved_at timestamptz not null default clock_timestamp(),
  check ((provider='workable' and board in ('flosum','methods','lawnstarter','moneyfarm'))
      or (provider='breezy' and board in ('bitdeer','uvation','next-generation-inc','nationsbenefits')))
@@ -43,4 +45,36 @@ begin
 end
 $reserve$;
 revoke all on function reserve_optional_ats_attempt(bigint,jsonb,boolean,boolean) from public;
+
+-- Distinguish an attempted board from durable normalized inventory evidence.
+-- A successful empty observation may complete, but that is not delivery.
+create function complete_optional_ats_attempt(p_cohort bigint,p_inventory_run text)
+returns boolean language plpgsql volatile set search_path='' as $complete$
+declare
+ v_attempt public.optional_ats_attempts%rowtype;
+ v_updated integer;
+begin
+ if p_inventory_run is null or length(p_inventory_run)>100 then return false; end if;
+ select * into v_attempt from public.optional_ats_attempts where cohort=p_cohort for update;
+ if not found then return false; end if;
+ if v_attempt.completed_inventory_run_id is not null then
+  return v_attempt.completed_inventory_run_id=p_inventory_run;
+ end if;
+ if not exists(
+  select from public.inventory_runs r
+   join public.inventory_target_observations o on o.run_id=r.run_id
+  where r.run_id=p_inventory_run and r.status='success' and r.completed_at is not null
+   and r.plan_id ~ ('^'||v_attempt.provider||'-canary-'||p_cohort||'-[0-9a-f]{16}$')
+   and o.source=v_attempt.provider and o.status='success'
+   and o.target_identity=(v_attempt.provider||':'||v_attempt.board)
+   and not exists(select from public.inventory_target_observations other
+      where other.run_id=r.run_id and other.target_identity<>o.target_identity)
+ ) then return false; end if;
+ update public.optional_ats_attempts set completed_at=clock_timestamp(),completed_inventory_run_id=p_inventory_run
+  where cohort=p_cohort and completed_at is null;
+ get diagnostics v_updated=row_count;
+ return v_updated=1;
+end
+$complete$;
+revoke all on function complete_optional_ats_attempt(bigint,text) from public;
 commit;
