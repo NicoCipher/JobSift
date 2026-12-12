@@ -305,3 +305,51 @@ def test_breezy_budget_exhaustion_reports_itself_and_stays_partial():
     assert result.status is CollectionStatus.PARTIAL
     assert "detail budget exhausted" in result.errors[0]
     assert sum(job.apply_url is not None for job in result.jobs) == 8
+
+
+def test_reserved_breezy_uses_real_fan_in_and_emits_exact_registry_receipt(tmp_path):
+    from job_scout.breezy_canary_runner import collect_reserved_breezy
+    from job_scout.canary_slot import CanarySlot
+    from job_scout.storage.inventory_runs import InventoryRunStore
+
+    repo = SQLiteRepository(tmp_path / "breezy-reserved.sqlite")
+
+    def route(req):
+        assert req.url.host == "bitdeer.breezy.hr"
+        return (
+            httpx.Response(200, json=[ROW])
+            if req.url.path == "/json"
+            else httpx.Response(200, text=page())
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(route)) as client:
+        result = collect_reserved_breezy(
+            cohort=508,
+            slot=CanarySlot("breezy", "bitdeer"),
+            board_policy_blob_sha="a" * 40,
+            collector=BreezyCollector(client, budget=8, clock=lambda: NOW),
+            open_repository=lambda: repo,
+            clock=lambda: NOW,
+        )
+    assert result["persisted"] is True and result["known_publication"] == 1
+    receipt = InventoryRunStore(repo).get(result["inventory_run_id"])
+    assert receipt.status == "success" and receipt.plan_id.startswith("breezy-canary-508-")
+
+
+def test_reserved_breezy_partial_never_opens_database():
+    from job_scout.breezy_canary_runner import collect_reserved_breezy
+    from job_scout.canary_slot import CanarySlot
+
+    def no_db():
+        raise AssertionError("partial Breezy result opened the repository")
+
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(429))) as client:
+        result = collect_reserved_breezy(
+            cohort=508,
+            slot=CanarySlot("breezy", "bitdeer"),
+            board_policy_blob_sha="a" * 40,
+            collector=BreezyCollector(client, budget=8, clock=lambda: NOW),
+            open_repository=no_db,
+            clock=lambda: NOW,
+        )
+    assert result["persisted"] is False and result["inventory_run_id"] is None
