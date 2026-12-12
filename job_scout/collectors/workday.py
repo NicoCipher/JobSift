@@ -46,9 +46,15 @@ HPE_MAX_RETRY_WAIT_SECONDS = 15.0  # List-index page budget.
 # allowance shared by the whole target, not a fresh allowance for each path.
 HPE_DETAIL_THROTTLE_BACKOFF_SECONDS = 20.0
 HPE_DETAIL_RETRY_BUDGET_SECONDS = 90.0
-# These three exact boards returned detail 429s in native run 156.
+# These exact boards returned detail 429s in native runs 156 and 176.
 # Scope pacing to observed providers, not all Workday traffic.
 PACED_WORKDAY_DETAIL_BOARDS = frozenset({
+    "abbott.wd5.myworkdayjobs.com:abbott:abbottcareers",
+    "duckcreek.wd1.myworkdayjobs.com:duckcreek:duckcreekcareers",
+    "fifththird.wd5.myworkdayjobs.com:fifththird:53careers",
+    "greystar.wd1.myworkdayjobs.com:greystar:external",
+    "mckesson.wd3.myworkdayjobs.com:mckesson:external_careers",
+    "relx.wd3.myworkdayjobs.com:relx:relx",
     "kiongroup.wd3.myworkdayjobs.com:kiongroup:kiongroup",
     "ncr.wd1.myworkdayjobs.com:ncr:ext_us",
     "transamerica.wd5.myworkdayjobs.com:transamerica:US",

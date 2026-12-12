@@ -678,6 +678,12 @@ def test_retry_after_accepts_http_date_and_expired_or_invalid_values(monkeypatch
         ("transamerica.wd5.myworkdayjobs.com", "transamerica", "US"),
         ("kiongroup.wd3.myworkdayjobs.com", "kiongroup", "kiongroup"),
         ("ncr.wd1.myworkdayjobs.com", "ncr", "ext_us"),
+        ("abbott.wd5.myworkdayjobs.com", "abbott", "abbottcareers"),
+        ("duckcreek.wd1.myworkdayjobs.com", "duckcreek", "duckcreekcareers"),
+        ("fifththird.wd5.myworkdayjobs.com", "fifththird", "53careers"),
+        ("greystar.wd1.myworkdayjobs.com", "greystar", "external"),
+        ("mckesson.wd3.myworkdayjobs.com", "mckesson", "external_careers"),
+        ("relx.wd3.myworkdayjobs.com", "relx", "relx"),
     ],
 )
 def test_observed_throttled_boards_serialize_and_respect_provider_retry_after(
@@ -737,3 +743,12 @@ def test_over_budget_non_hpe_throttle_leaves_partial_result_and_stops_requests(
     assert [job.source_job_id for job in result.jobs] == ["R0"]
     assert collector.last_counts["rate_limit_deferred_details"] == 6
     assert collector.last_counts["paced_workday_detail_retry_budget_exhausted"] is True
+
+def test_new_detail_throttle_scope_does_not_pace_unobserved_or_listing_only_boards() -> None:
+    for host, tenant, site in [
+        ("destinationpet.wd1.myworkdayjobs.com", "destinationpet", "external"),
+        ("alto.wd1.myworkdayjobs.com", "alto", "FuzeHealthCareerSite"),
+        ("abbott.wd5.myworkdayjobs.com", "abbott", "another_career_site"),
+    ]:
+        config = WorkdayTargetConfig(host=host, tenant=tenant, site=site)
+        assert WorkdayCollector._detail_pacing(config.board_id) is None
