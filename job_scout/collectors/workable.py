@@ -77,6 +77,7 @@ class WorkableCollector:
         )
         self._owns_client = client is None
         self.detail_budget = detail_budget
+        self.detail_budget_exhausted = False
         self.clock = clock or (lambda: datetime.now(UTC))
 
     def close(self) -> None:
@@ -94,6 +95,7 @@ class WorkableCollector:
         )
 
     def collect(self, target: SourceTarget) -> CollectionResult:
+        self.detail_budget_exhausted = False
         board = target.board_id.strip().casefold()
         if _BOARD.fullmatch(board) is None or board.endswith("-"):
             return self._result(
@@ -172,7 +174,10 @@ class WorkableCollector:
                 original is not None
                 and now - timedelta(hours=72) <= datetime.combine(original, time.min, UTC) <= now
             ):
-                if calls >= self.detail_budget or throttled:
+                if throttled:
+                    failures += 1
+                elif calls >= self.detail_budget:
+                    self.detail_budget_exhausted = True
                     failures += 1
                 else:
                     calls += 1
@@ -203,7 +208,10 @@ class WorkableCollector:
         return self._result(
             target,
             CollectionStatus.PARTIAL if failures else CollectionStatus.SUCCESS,
-            error=f"{failures} listing rows incomplete; no absence-based closure"
+            error=(
+                f"{failures} listing rows incomplete; no absence-based closure"
+                + ("; detail budget exhausted" if self.detail_budget_exhausted else "")
+            )
             if failures
             else None,
             jobs=jobs,

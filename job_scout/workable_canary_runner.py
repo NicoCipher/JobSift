@@ -77,6 +77,7 @@ def collect_workable_canary(
         "raw_postings": observed.raw_postings_received,
         "known_publication": sum(job.posted_at is not None for job in observed.jobs),
         "persisted": False,
+        "detail_budget_exhausted": bool(getattr(collector, "detail_budget_exhausted", False)),
     }
     if observed.status is not CollectionStatus.SUCCESS:
         return metrics

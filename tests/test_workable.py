@@ -3,13 +3,13 @@ from datetime import UTC, datetime
 import httpx
 import pytest
 from pydantic import BaseModel, ValidationError
+from test_client_sheet_destinations import CLIENT, FakeClientSheet, register
 
 from job_scout import inventory_refresh
 from job_scout.ats_canary import persist_workable_canary
 from job_scout.collectors.workable import WorkableCollector
 from job_scout.domain.daily_batch import DailyBatchRequest
 from job_scout.domain.models import CollectionStatus, RemoteStatus, SearchBrief, SourceTarget
-from job_scout.export.batch_sheets import SHEET_COLUMNS, sheet_destination
 from job_scout.orchestration.daily_batch import finalize_daily_batch, prepare_daily_batch
 from job_scout.production_registry import ProductionSourceRegistry, ProductionTarget
 from job_scout.shard_fanin import persist_shard_artifacts
@@ -222,7 +222,7 @@ def _run_preview_inventory(tmp_path, *, factory, target, provider):
         completeness="complete",
     )
     prepared = prepare_daily_batch(repository=repo, request=request)
-    assert prepared.counts.selected_groups == 1 and not output.exists()
+    assert prepared.counts.selected_groups == 0 and not output.exists()
     with pytest.raises(ValidationError):
         ProductionTarget(
             target_identity=f"{provider}:probe",
@@ -255,7 +255,7 @@ def test_workable_uses_shared_inventory_and_blocks_republish_at_delivery(tmp_pat
         target=TARGET,
         provider="workable",
     )
-    assert prepared.counts.unknown_age_suppressed_groups == 1
+    assert prepared.counts.provider_paused_suppressed_groups == 2
 
 
 def _workable_canary_registry():
@@ -276,22 +276,6 @@ def _workable_canary_registry():
             ),
         ],
     )
-
-
-class _LostResponseSheet:
-    def __init__(self):
-        self.values = [SHEET_COLUMNS.copy()]
-        self.appends = 0
-
-    def read_rows(self, spreadsheet_id, tab):
-        assert (spreadsheet_id, tab) == ("fake-only", "Jobs")
-        return [row.copy() for row in self.values]
-
-    def append_rows(self, spreadsheet_id, tab, rows):
-        assert (spreadsheet_id, tab) == ("fake-only", "Jobs")
-        self.appends += 1
-        self.values.extend([row.copy() for row in rows])
-        raise OSError("response lost after committed append")
 
 
 def test_workable_real_shard_fanin_and_sheet_retry(tmp_path, monkeypatch):
@@ -333,13 +317,21 @@ def test_workable_real_shard_fanin_and_sheet_retry(tmp_path, monkeypatch):
     assert run.metrics.postings_with_trustworthy_timestamps == 1
     ids = InventoryRunStore(repo).job_ids(run.run_id)
     assert len(ids) == 2
-    brief = SearchBrief(client_id="fake", target_roles=[ROLE_NAME])
+    brief = SearchBrief(client_id=CLIENT, target_roles=[ROLE_NAME])
     evaluate_inventory_run(
         repository=repo, run_id=run.run_id, brief=brief, retention_hours=72, evaluated_at=NOW
     )
+    sheet = FakeClientSheet()
+    destination = register(repo, sheet)
+    monkeypatch.setenv("JOBSIFT_WORKABLE_CANARY_ENABLED", "true")
+    monkeypatch.setenv("JOBSIFT_WORKABLE_PUBLISH_ENABLED", "true")
+    monkeypatch.setenv("JOBSIFT_WORKABLE_PUBLISH_CLIENT_ID", CLIENT)
+    monkeypatch.setenv("JOBSIFT_WORKABLE_PUBLISH_DESTINATION_ID", destination.destination_id)
     request = DailyBatchRequest(
         client_id=brief.client_id,
-        destination=sheet_destination("fake-only", "Jobs"),
+        destination=destination.logical_uri,
+        destination_id=destination.destination_id,
+        destination_config_sha256=destination.config_sha256,
         idempotency_key="canary",
         requested_quota=10,
         evidence_scope_id=run.run_id,
@@ -354,11 +346,12 @@ def test_workable_real_shard_fanin_and_sheet_retry(tmp_path, monkeypatch):
     batch = prepare_daily_batch(repository=repo, request=request)
     assert batch.selected_count == 1
     assert batch.counts.unknown_age_suppressed_groups == 1
-    sheet = _LostResponseSheet()
+    sheet.uncertain = True
     args = {"repository": repo, "batch_id": batch.batch_id, "sheets_gateway": sheet}
     assert finalize_daily_batch(**args).status == "failed"
+    monkeypatch.setenv("JOBSIFT_WORKABLE_CANARY_ENABLED", "false")
     assert finalize_daily_batch(**args).status == "delivered"
-    assert sheet.appends == 1
+    assert sheet.append_calls == 1
     assert len(sheet.values) == 2
     assert (
         prepare_daily_batch(
@@ -494,3 +487,29 @@ def test_optional_workable_stage_cannot_run_after_core_degradation(change):
     }
     assert core_cohort_completed(receipt, 10)
     assert not core_cohort_completed({**receipt, **change}, 10)
+
+
+def test_ninth_fresh_workable_role_defers_board_without_opening_db():
+    detail_reads = 0
+
+    def serve(req):
+        nonlocal detail_reads
+        if "/api/v1/" in req.url.path:
+            return httpx.Response(
+                200, json={"jobs": [{**ROW, "shortcode": f"ABCDEF{i:04d}"} for i in range(9)]}
+            )
+        detail_reads += 1
+        return httpx.Response(200, json={**DETAIL, "shortcode": req.url.path.rsplit("/", 1)[-1]})
+
+    with httpx.Client(transport=httpx.MockTransport(serve)) as client:
+        result = collect_workable_canary(
+            logical_cohort=5,
+            board_policy_blob_sha="a" * 40,
+            clock=lambda: NOW,
+            collector=WorkableCollector(client, detail_budget=8, clock=lambda: NOW),
+            open_repository=lambda: pytest.fail("partial cohort must not open repository"),
+        )
+    assert detail_reads == 8
+    assert result["raw_postings"] == 9 and result["known_publication"] == 8
+    assert result["status"] == "partial" and result["detail_budget_exhausted"]
+    assert result["persisted"] is False

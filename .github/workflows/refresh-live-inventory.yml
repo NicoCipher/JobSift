@@ -372,6 +372,10 @@ jobs:
       - name: Deliver to active client profiles
         env:
           JOBSIFT_FAN_IN_REPORT: refresh-result/report.json
+          JOBSIFT_WORKABLE_CANARY_ENABLED: ${{ vars.JOBSIFT_WORKABLE_CANARY_ENABLED }}
+          JOBSIFT_WORKABLE_PUBLISH_ENABLED: ${{ needs.plan.outputs.mode == 'scheduled' && github.event_name == 'schedule' && vars.JOBSIFT_WORKABLE_PUBLISH_ENABLED == 'true' }}
+          JOBSIFT_WORKABLE_PUBLISH_CLIENT_ID: ${{ vars.JOBSIFT_WORKABLE_PUBLISH_CLIENT_ID }}
+          JOBSIFT_WORKABLE_PUBLISH_DESTINATION_ID: ${{ vars.JOBSIFT_WORKABLE_PUBLISH_DESTINATION_ID }}
         run: |
           started=$SECONDS
           python -m job_scout.profile_delivery_runner

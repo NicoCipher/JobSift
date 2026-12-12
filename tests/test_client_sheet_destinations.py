@@ -204,9 +204,7 @@ def test_client_owned_sheet_recovers_uncertain_append_while_client_edits_unowned
     batch = prepared(repo, destination)
 
     gateway.uncertain = True
-    failed = finalize_daily_batch(
-        repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway
-    )
+    failed = finalize_daily_batch(repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway)
     assert failed.status == "failed"
     assert gateway.append_calls == 1
     assert len(gateway.values) == 2
@@ -226,7 +224,6 @@ def test_client_owned_sheet_recovers_uncertain_append_while_client_edits_unowned
     assert gateway.values[1][5] == batch.batch_id
 
 
-
 def test_client_sheet_prejournal_batch_marker_is_retryable(tmp_path):
     repo = SQLiteRepository(tmp_path / "jobs.db")
     gateway = FakeClientSheet()
@@ -238,9 +235,7 @@ def test_client_sheet_prejournal_batch_marker_is_retryable(tmp_path):
     )
 
     with pytest.raises(BatchConflict, match="batch marker"):
-        finalize_daily_batch(
-            repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway
-        )
+        finalize_daily_batch(repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway)
 
     current = DailyBatchStore(repo).get(batch.batch_id)
     assert current.status == "prepared"
@@ -254,6 +249,7 @@ def test_client_sheet_prejournal_batch_marker_is_retryable(tmp_path):
     )
     assert delivered.status == "delivered"
     assert gateway.append_calls == 1
+
 
 def test_disabled_sheet_reenables_only_after_exact_identity_and_header_verification(tmp_path):
     repo = SQLiteRepository(tmp_path / "jobs.db")
@@ -293,9 +289,7 @@ def test_header_or_tab_identity_drift_fails_closed(tmp_path):
 
     gateway.values[0][0] = "Position"
     with pytest.raises(BatchConflict, match="header"):
-        finalize_daily_batch(
-            repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway
-        )
+        finalize_daily_batch(repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway)
     assert DailyBatchStore(repo).get(batch.batch_id).status == "prepared"
     assert gateway.append_calls == 0
 
@@ -314,9 +308,7 @@ def test_header_or_tab_identity_drift_fails_closed(tmp_path):
     batch2 = prepared(repo2, destination2)
     gateway2.title = "Renamed Jobs"
     with pytest.raises(BatchConflict, match="renamed"):
-        finalize_daily_batch(
-            repository=repo2, batch_id=batch2.batch_id, sheets_gateway=gateway2
-        )
+        finalize_daily_batch(repository=repo2, batch_id=batch2.batch_id, sheets_gateway=gateway2)
     assert DailyBatchStore(repo2).get(batch2.batch_id).status == "prepared"
     assert gateway2.append_calls == 0
 
@@ -338,9 +330,7 @@ def test_destination_reconfiguration_after_prepare_cannot_change_frozen_delivery
     )
     assert changed.config_sha256 != original.config_sha256
 
-    failed = finalize_daily_batch(
-        repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway
-    )
+    failed = finalize_daily_batch(repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway)
     assert failed.status == "failed"
     assert "changed after batch preparation" in (failed.error or "")
     assert gateway.append_calls == 0
@@ -361,16 +351,20 @@ def test_registration_carries_legacy_sheet_delivery_history_into_logical_destina
             "SELECT group_id FROM posting_delivery_groups WHERE job_id=?",
             (posting.id,),
         ).fetchone()[0]
-        assert connection.execute(
-            "SELECT 1 FROM group_deliveries "
-            "WHERE group_id=? AND client_id=? AND destination=?",
-            (group, CLIENT, destination.logical_uri),
-        ).fetchone() is not None
-        assert connection.execute(
-            "SELECT 1 FROM exports "
-            "WHERE job_id=? AND client_id=? AND destination=?",
-            (posting.id, CLIENT, destination.logical_uri),
-        ).fetchone() is not None
+        assert (
+            connection.execute(
+                "SELECT 1 FROM group_deliveries WHERE group_id=? AND client_id=? AND destination=?",
+                (group, CLIENT, destination.logical_uri),
+            ).fetchone()
+            is not None
+        )
+        assert (
+            connection.execute(
+                "SELECT 1 FROM exports WHERE job_id=? AND client_id=? AND destination=?",
+                (posting.id, CLIENT, destination.logical_uri),
+            ).fetchone()
+            is not None
+        )
 
     request = DailyBatchRequest(
         client_id=CLIENT,
@@ -396,7 +390,9 @@ def test_logical_destination_keeps_duplicate_history_stable_when_physical_mappin
     first_destination = register(repo, gateway)
     first = prepared(repo, first_destination)
     assert (
-        finalize_daily_batch(repository=repo, batch_id=first.batch_id, sheets_gateway=gateway).status
+        finalize_daily_batch(
+            repository=repo, batch_id=first.batch_id, sheets_gateway=gateway
+        ).status
         == "delivered"
     )
 
@@ -444,11 +440,13 @@ def test_degraded_append_is_not_retried_while_outcome_is_unknown(tmp_path):
     baseline = prepared(repo, destination)
     scoped = prepare_daily_batch(
         repository=repo,
-        request=baseline.request.model_copy(update={
-            "idempotency_key": "degraded",
-            "completeness": "partial",
-            "observation_expires_at": datetime.now(UTC) + timedelta(hours=1),
-        }),
+        request=baseline.request.model_copy(
+            update={
+                "idempotency_key": "degraded",
+                "completeness": "partial",
+                "observation_expires_at": datetime.now(UTC) + timedelta(hours=1),
+            }
+        ),
     )
     kwargs = {"repository": repo, "batch_id": scoped.batch_id, "sheets_gateway": gateway}
     assert finalize_daily_batch(**kwargs).status == "failed"
@@ -476,14 +474,18 @@ def test_degraded_scope_expiry_blocks_unpublished_batch_before_sheet_append(tmp_
     baseline = prepared(repo, destination)
     scoped = prepare_daily_batch(
         repository=repo,
-        request=baseline.request.model_copy(update={
-            "idempotency_key": "expired-degraded",
-            "completeness": "partial",
-            "observation_expires_at": datetime.now(UTC) - timedelta(seconds=1),
-        }),
+        request=baseline.request.model_copy(
+            update={
+                "idempotency_key": "expired-degraded",
+                "completeness": "partial",
+                "observation_expires_at": datetime.now(UTC) - timedelta(seconds=1),
+            }
+        ),
     )
     result = finalize_daily_batch(
-        repository=repo, batch_id=scoped.batch_id, sheets_gateway=gateway,
+        repository=repo,
+        batch_id=scoped.batch_id,
+        sheets_gateway=gateway,
     )
     assert result.status == "failed"
     assert "source observation expired" in result.error
@@ -497,7 +499,9 @@ def test_missing_journal_cannot_be_published_by_reconcile_only(tmp_path):
     batch = prepared(repo, destination)
     with pytest.raises(BatchConflict, match="no journaled append"):
         finalize_daily_batch(
-            repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway,
+            repository=repo,
+            batch_id=batch.batch_id,
+            sheets_gateway=gateway,
             reconcile_only=True,
         )
     assert gateway.append_calls == 0
@@ -505,7 +509,9 @@ def test_missing_journal_cannot_be_published_by_reconcile_only(tmp_path):
 
 @pytest.mark.parametrize("expiry_phase", ["plan", "inspect"])
 def test_degraded_batch_expiring_before_dispatch_leaves_no_blocking_journal(
-    tmp_path, monkeypatch, expiry_phase,
+    tmp_path,
+    monkeypatch,
+    expiry_phase,
 ):
     from datetime import timedelta
 
@@ -527,9 +533,12 @@ def test_degraded_batch_expiring_before_dispatch_leaves_no_blocking_journal(
         nonlocal clock
         result = original(self, *args)
         if expiry_phase == "inspect":
-            assert all(store.export_journal(
-                scoped.batch_id, expected_generation_id=scoped.generation_id,
-            ))
+            assert all(
+                store.export_journal(
+                    scoped.batch_id,
+                    expected_generation_id=scoped.generation_id,
+                )
+            )
         clock = deadline
         return result
 
@@ -539,33 +548,149 @@ def test_degraded_batch_expiring_before_dispatch_leaves_no_blocking_journal(
     baseline = prepared(repo, destination)
     store = DailyBatchStore(repo)
     store.discard_prepared(baseline.batch_id, expected_generation_id=baseline.generation_id)
-    request = baseline.request.model_copy(update={
-        "completeness": "partial",
-        "observation_expires_at": deadline,
-    })
+    request = baseline.request.model_copy(
+        update={
+            "completeness": "partial",
+            "observation_expires_at": deadline,
+        }
+    )
     scoped = prepare_daily_batch(repository=repo, request=request)
     with monkeypatch.context() as patch:
         patch.setattr(daily_batches, "datetime", ControlledClock)
         patch.setattr(ClientSheetPublisher, expiry_phase, advance_when_reading_sheet)
         result = finalize_daily_batch(
-            repository=repo, batch_id=scoped.batch_id, sheets_gateway=gateway,
+            repository=repo,
+            batch_id=scoped.batch_id,
+            sheets_gateway=gateway,
         )
 
     assert result.status == "failed"
     assert "source observation expired" in result.error
     assert store.export_journal(scoped.batch_id, expected_generation_id=scoped.generation_id) == (
-        None, None,
+        None,
+        None,
     )
     assert store.recover_unresolved(CLIENT, destination.logical_uri) is None
     assert gateway.append_calls == 0
 
-    fresh_request = request.model_copy(update={
-        "observation_expires_at": datetime.now(UTC) + timedelta(hours=1),
-    })
+    fresh_request = request.model_copy(
+        update={
+            "observation_expires_at": datetime.now(UTC) + timedelta(hours=1),
+        }
+    )
     fresh = prepare_daily_batch(repository=repo, request=fresh_request)
     assert fresh.generation_id != scoped.generation_id
-    assert finalize_daily_batch(
-        repository=repo, batch_id=fresh.batch_id, sheets_gateway=gateway,
-    ).status == "delivered"
+    assert (
+        finalize_daily_batch(
+            repository=repo,
+            batch_id=fresh.batch_id,
+            sheets_gateway=gateway,
+        ).status
+        == "delivered"
+    )
     assert gateway.append_calls == 1
     assert len(gateway.values) == 2
+
+
+def _retained_workable_batch(repo, gateway, *, idem="test-provider-pause"):
+    destination = register(repo, gateway)
+    postings = [
+        job(),
+        job().model_copy(
+            update={
+                "id": "workable-retained",
+                "source": "workable",
+                "source_board_id": "lawnstarter",
+                "source_job_id": "AABBCCDDEE",
+                "title": "Platform Engineer",
+                "company": "LawnStarter",
+                "employer_id": "lawnstarter",
+                "job_url": "https://apply.workable.com/lawnstarter/j/AABBCCDDEE",
+                "canonical_url": "https://apply.workable.com/lawnstarter/j/AABBCCDDEE",
+                "content_fingerprint": "different-workable-posting",
+            }
+        ),
+    ]
+    postings[1] = Job.model_validate(postings[1].model_dump(mode="python"))
+    for posting in postings:
+        seed(repo, posting)
+    ids = tuple(posting.id for posting in postings)
+    return prepare_daily_batch(
+        repository=repo,
+        request=DailyBatchRequest(
+            client_id=CLIENT,
+            destination=destination.logical_uri,
+            destination_id=destination.destination_id,
+            destination_config_sha256=destination.config_sha256,
+            idempotency_key=idem,
+            requested_quota=5,
+            evidence_scope_id="scope",
+            evaluation_id="eval",
+            candidate_job_ids=ids,
+            evidence_sha256=DailyBatchStore(repo).evidence_digest(CLIENT, ids),
+        ),
+    )
+
+
+def _enable_exact_workable_profile(monkeypatch):
+    for key, value in {
+        "JOBSIFT_WORKABLE_CANARY_ENABLED": "true",
+        "JOBSIFT_WORKABLE_PUBLISH_ENABLED": "true",
+        "JOBSIFT_WORKABLE_PUBLISH_CLIENT_ID": CLIENT,
+        "JOBSIFT_WORKABLE_PUBLISH_DESTINATION_ID": "primary-jobs",
+    }.items():
+        monkeypatch.setenv(key, value)
+
+
+def test_workable_rollback_leaves_retained_rows_but_delivers_established_provider(
+    tmp_path, monkeypatch
+):
+    _enable_exact_workable_profile(monkeypatch)
+    monkeypatch.setenv("JOBSIFT_WORKABLE_CANARY_ENABLED", "false")
+    repo = SQLiteRepository(tmp_path / "jobs.db")
+    gateway = FakeClientSheet()
+    batch = _retained_workable_batch(repo, gateway)
+    assert batch.counts.provider_paused_suppressed_groups == 1
+    assert [item.representative_job_id for item in batch.items] == ["job-1"]
+    assert (
+        finalize_daily_batch(
+            repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway
+        ).status
+        == "delivered"
+    )
+    assert gateway.append_calls == 1 and len(gateway.values) == 2
+    with repo.connect() as conn:
+        assert conn.execute("SELECT id FROM jobs WHERE id='workable-retained'").fetchone()
+
+
+def test_workable_rollback_blocks_prepublished_batch_for_wrong_profile(tmp_path, monkeypatch):
+    _enable_exact_workable_profile(monkeypatch)
+    repo = SQLiteRepository(tmp_path / "jobs.db")
+    gateway = FakeClientSheet()
+    batch = _retained_workable_batch(repo, gateway)
+    assert batch.selected_count == 2
+    monkeypatch.setenv("JOBSIFT_WORKABLE_PUBLISH_DESTINATION_ID", "another-destination")
+    blocked = finalize_daily_batch(repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway)
+    assert blocked.status == "failed" and "provider publication paused" in blocked.error
+    assert gateway.append_calls == 0
+
+
+def test_workable_rollback_never_replays_ambiguous_unconfirmed_append(tmp_path, monkeypatch):
+    class NotYetVisible(FakeClientSheet):
+        def append_table_rows(self, spreadsheet_id, tab, rows):
+            self.append_calls += 1
+            raise OSError("append response lost before readback")
+
+    from job_scout.domain.daily_batch import RetryableDestinationConflict
+
+    _enable_exact_workable_profile(monkeypatch)
+    repo = SQLiteRepository(tmp_path / "jobs.db")
+    gateway = NotYetVisible()
+    batch = _retained_workable_batch(repo, gateway)
+    assert batch.selected_count == 2
+    args = {"repository": repo, "batch_id": batch.batch_id, "sheets_gateway": gateway}
+    assert finalize_daily_batch(**args).status == "failed"
+    monkeypatch.setenv("JOBSIFT_WORKABLE_PUBLISH_ENABLED", "false")
+    with pytest.raises(RetryableDestinationConflict, match="journaled append is not confirmed"):
+        finalize_daily_batch(**args)
+    assert gateway.append_calls == 1 and len(gateway.values) == 1

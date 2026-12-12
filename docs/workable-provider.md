@@ -78,3 +78,21 @@ On Dec 12 the exact observed LawnStarter job rendered a real application
 form in a browser, although it was for Latin America, not the US brief.
 No application was sent. A posting timestamp still requires independent
 same-day creation/publication detail corroboration.
+
+### Publication and rollback
+
+Collection permission does not authorize a Sheet append. Workable may only
+be published when the native delivery step has both canary and separate
+publication flags enabled and exactly the configured registered client and
+destination match. The defaults keep all retained Workable rows out of new
+batches; established-provider rows remain eligible. A previously prepared
+unpublished Workable batch is blocked. For a journaled batch, turning off
+publication allows only confirmed read-back reconciliation; it never sends a
+new append. An ambiguous append stays unresolved rather than being resent or
+deleted. This applies to the next invocation; it does not retract a request
+already sent by a running job.
+
+The optional detail budget remains eight. A ninth fresh lead is explicitly
+reported as budget exhaustion and defers the whole board; no database is
+opened for that incomplete observation. Do not treat this as zero available
+vacancies or silently raise the budget.
