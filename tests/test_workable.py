@@ -119,3 +119,23 @@ def test_empty_valid_response_is_distinct_from_errors_and_invalid_board():
     assert repeat.jobs[0].eligible_countries == {"United States", "Canada"}
     conflict, requests = collect(rows=[ROW, {**ROW, "published_on": "2026-12-11"}])
     assert conflict.status == CollectionStatus.PARTIAL and not conflict.jobs and len(requests) == 1
+
+
+def test_structured_country_codes_and_verified_details_cannot_expand_scope():
+    row = {
+        **ROW,
+        "locations": [
+            {"country": "Mexico", "countryCode": "MX", "hidden": False},
+            {"country": "United States", "countryCode": "MX", "hidden": False},
+        ],
+    }
+    detail = {
+        **DETAIL,
+        "locations": [
+            {"country": "Mexico", "countryCode": "MX", "hidden": False},
+            {"country": "United States", "countryCode": "US", "hidden": False},
+            {"country": "Nigeria", "countryCode": "NG", "hidden": True},
+        ],
+    }
+    result, _ = collect(rows=[row], detail=detail)
+    assert result.jobs[0].eligible_countries == {"Mexico"}

@@ -17,7 +17,7 @@ from job_scout.domain.models import (
     SourceTarget,
 )
 from job_scout.normalization.core import content_fingerprint, html_to_text
-from job_scout.normalization.location import normalize_location
+from job_scout.normalization.country_codes import country_name
 
 _ORIGIN = "https://apply.workable.com"
 _BOARD = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62})", re.ASCII)
@@ -225,20 +225,39 @@ class WorkableCollector:
         )
         if remote is RemoteStatus.REMOTE and detail.get("remote") is False:
             remote = RemoteStatus.UNKNOWN
-        locations = row.get("locations")
-        texts = []
-        if isinstance(locations, list):
-            for x in locations:
-                if not isinstance(x, dict) or x.get("hidden") is not False:
+
+        def public_locations(items: object) -> tuple[list[str], set[str]]:
+            texts: list[str] = []
+            countries: set[str] = set()
+            if not isinstance(items, list):
+                return texts, countries
+            for item in items:
+                if not isinstance(item, dict) or item.get("hidden") is not False:
                     continue
                 text = ", ".join(
-                    v.strip()
-                    for k in ("city", "region", "country")
-                    if isinstance(v := x.get(k), str) and v.strip()
+                    value.strip()
+                    for key in ("city", "region", "country")
+                    if isinstance(value := item.get(key), str) and value.strip()
                 )
                 if text:
                     texts.append(text)
-        countries = {country for text in texts for country in normalize_location(text).countries}
+                code = item.get("countryCode")
+                label = item.get("country")
+                from_code = country_name(code) if isinstance(code, str) else None
+                from_label = country_name(label) if isinstance(label, str) else None
+                # Use explicit ISO identifiers, never free-text regional guesses.
+                if from_code and from_label and from_code != from_label:
+                    continue
+                if country := from_code or from_label:
+                    countries.add(country)
+            return texts, countries
+
+        texts, countries = public_locations(row.get("locations"))
+        detail_locations = detail.get("locations")
+        if isinstance(detail_locations, list):
+            detail_texts, detail_countries = public_locations(detail_locations)
+            texts = detail_texts
+            countries = countries & detail_countries if countries else detail_countries
         location = "; ".join(dict.fromkeys(texts)) or None
         date_evidence = detail.get("published")
         posted = None
