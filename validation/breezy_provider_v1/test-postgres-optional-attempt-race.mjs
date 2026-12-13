@@ -33,6 +33,9 @@ try {
   const reserve=(c,n,data=receipt(n))=>c.query("select * from reserve_optional_ats_attempt($1,$2,true,true)",[n,data]);
   assert.equal((await reserve(observer,500,{...receipt(500),hpe_deferred:true})).rowCount,0);
   assert.equal((await reserve(observer,501)).rowCount,0);
+  assert.equal((await reserve(observer,500,{...receipt(500),fan_in_status:"partial"})).rowCount,0);
+  assert.equal((await reserve(observer,500,{...receipt(500),cohort:499})).rowCount,0);
+  assert.equal((await reserve(observer,500,{...receipt(500),marked_completed:false})).rowCount,0);
   await a.query("begin");
   assert.deepEqual((await reserve(a,500)).rows,[{provider:"workable",board:"flosum"}]);
   const second=reserve(b,500);
@@ -58,8 +61,20 @@ try {
    insert into inventory_target_observations values
     ('core','breezy:bitdeer','breezy','success'),('other','breezy:uvation','breezy','success'),
     ('exact','breezy:bitdeer','breezy','success');`);
-  for(const [cohort,run] of [[509,"exact"],[508,"core"],[508,"other"],[508,"missing"]])
-    assert.equal(await complete(cohort,run),false);
+  await observer.query(`insert into inventory_runs values
+    ('multi','breezy-canary-508-22bbccddeeff1122','success','2026-12-12T22:40:00Z'),
+    ('partial','breezy-canary-508-33bbccddeeff1122','success','2026-12-12T22:40:00Z'),
+    ('wrong-source','breezy-canary-508-44bbccddeeff1122','success','2026-12-12T22:40:00Z'),
+    ('uncommitted-receipt','breezy-canary-508-55bbccddeeff1122','success',null),
+    ('retained-only','breezy-canary-508-66bbccddeeff1122','success','2026-12-12T22:40:00Z');
+    insert into inventory_target_observations values
+    ('multi','breezy:bitdeer','breezy','success'),('multi','breezy:uvation','breezy','success'),
+    ('partial','breezy:bitdeer','breezy','partial'),
+    ('wrong-source','breezy:bitdeer','workable','success'),
+    ('uncommitted-receipt','breezy:bitdeer','breezy','success');`);
+  for(const [cohort,run] of [[509,"exact"],[508,"core"],[508,"other"],[508,"missing"],
+    [508,"multi"],[508,"partial"],[508,"wrong-source"],[508,"uncommitted-receipt"],[508,"retained-only"]])
+    assert.equal(await complete(cohort,run),false, "False completion from "+run);
   assert.equal(await complete(508,"exact"),true);
   assert.equal(await complete(508,"exact"),true);
   assert.equal(await complete(508,"other"),false);
