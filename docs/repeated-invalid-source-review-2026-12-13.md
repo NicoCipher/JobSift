@@ -56,3 +56,31 @@ overlay and check stable employer identity before a proposed release.
 4. Require separate approval for production admission or retirement of an
    active route. Verify whether the proposed changes actually reduce repeated
    invalid fetches and improve healthy completion without increasing spend.
+
+
+## Exact collector shadow and newest admission check
+
+At 14:10 UTC the existing Ashby collector from exact main was run over captured
+public response bodies using an in-process mock transport, with no open
+network path from the collector and no persistence or publisher call.
+
+| Exact board | Received / normalized / unique | Within 72h by `publishedAt` only | Original dates verified |
+| --- | ---: | ---: | ---: |
+| Hightouch `hightouch-inc` | 81 / 81 / 81 | 3 | 0 |
+| Apollo.io `apollo` | 28 / 28 / 28 | 0 | 0 |
+| TrueLayer `truelayer` | 5 / 5 / 5 | 0 | 0 |
+
+The raw feeds contained only `publishedAt` as posting-time evidence.
+[Official Ashby semantics](https://developers.ashbyhq.com/docs/public-job-posting-api)
+describe last publication, whereas the pinned collector copied that value to
+`posted_at`. Normalization success, current public listings, and a last
+publication in the window are not proof of a fresh original posting.
+Do not admit these replacements to the publishable shared inventory without
+a date-evidence hold, or simply relabel the three Hightouch timestamps fresh.
+
+A subsequent [source-discovery run](https://github.com/NicoCipher/JobSift/actions/runs/49118075577)
+checked 300 existing targets, admitted zero new targets, and reported the
+full 894-target dynamic overlay. None of the three new identities was in it.
+Common Crawl returned 504 twice and its circuit breaker skipped seven
+remaining searches, including Ashby. The index failure is not an employer
+feed failure and is not permission to switch routes in production.
