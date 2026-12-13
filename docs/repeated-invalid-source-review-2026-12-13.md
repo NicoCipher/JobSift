@@ -84,3 +84,29 @@ full 894-target dynamic overlay. None of the three new identities was in it.
 Common Crawl returned 504 twice and its circuit breaker skipped seven
 remaining searches, including Ashby. The index failure is not an employer
 feed failure and is not permission to switch routes in production.
+
+## Which replacements could deliver now?
+
+The three Hightouch records within the 72-hour last-publication window were
+Account Executive (Sydney), Deal Desk Manager (EMEA), and Director, Commercial
+Legal. None is a software engineering match. Apollo.io and TrueLayer had no
+records in that window even by last publication. All three boards therefore had
+zero verified deliverable jobs in this snapshot. Replacing a broken route and
+improving what reaches the Sheet are separate goals; do not spend extra
+verification on these three off-brief roles.
+
+The pinned selection code checks elapsed age against `posted_at` after a
+provider-level hold. The final selected-candidate check rereads current
+evidence, but the frozen-row publisher's provider hold only sees
+`Job Platform`. A new exact board hold must follow immutable provenance across
+both selection and the final append/retry; neither a platform name nor an
+unbound employer label certifies a particular board. Continue to permit
+reconciliation of an already-proven append without sending a second write.
+
+For an isolated test, make the newly seen exact Ashby route return a plausible
+republished software posting and verify it cannot publish on last-publish time
+alone. Exercise official first-publication proof for the same stable posting
+ID, stale proof, a different board with the same employer hint, an independent
+existing Ashby delivery, a previously prepared generation, and a lost reply.
+Compare raw inventory, held records, and exact new destination rows separately.
+Keep all existing boards, journals, history and live schedules unchanged.
