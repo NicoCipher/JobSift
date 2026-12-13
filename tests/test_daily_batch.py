@@ -1177,3 +1177,40 @@ def test_manual_csv_crossing_freshness_cutoff_after_journal_is_safely_retried(
     assert discarded.status == "failed"
     assert store.recover_unresolved(CLIENT, str(path.resolve())) is None
     assert not path.exists()
+
+
+def test_historical_replay_separates_template_peer_from_exact_sighting(repo, tmp_path):
+    from validation.historical_suppression_v1.replay import explain_historical_blocks
+
+    template = {
+        "description_text": "Maintain production Linux systems and resolve support requests. " * 12,
+        "country": "United States",
+        "remote_status": "remote",
+    }
+    old = posting(1, **template, posted_at=NOW - timedelta(days=45))
+    new = posting(2, **template, posted_at=NOW)
+    observed = posting(3, posted_at=NOW)
+    path = tmp_path / "out.csv"
+    seed(repo, [old, new, observed])
+    history(repo, old)
+    repo.observe_destination_links(
+        client_id=CLIENT, destination=str(path), links=[str(observed.canonical_url)]
+    )
+    assert repo.delivery_group_id(old.id) == repo.delivery_group_id(new.id)
+    result = prepare(repo, request(repo, path, [old, new, observed]))
+    assert result.selected_count == 0
+    with repo.connect() as connection:
+        counts = explain_historical_blocks(
+            connection, batch_id=result.batch_id, client_id=CLIENT, destination=str(path)
+        )
+        with pytest.raises(ValueError, match="does not belong"):
+            explain_historical_blocks(
+                connection, batch_id=result.batch_id, client_id="other", destination=str(path)
+            )
+    assert counts == {
+        "blocked_postings": 3,
+        "direct_import": 1,
+        "direct_observed": 1,
+        "group_only": 1,
+        "unresolved": 0,
+    }
