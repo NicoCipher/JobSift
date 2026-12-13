@@ -28,6 +28,7 @@ from job_scout.export.batch_sheets import (
 )
 from job_scout.export.csv_exporter import export_row
 from job_scout.posting_freshness import posting_freshness_disposition
+from job_scout.provider_delivery_policy import source_publish_allowed
 from job_scout.storage.daily_batches import DailyBatchStore
 from job_scout.storage.sqlite import SQLiteRepository
 
@@ -55,6 +56,8 @@ def _delivery_priority_key(candidate):
 
 
 def _freshness_disposition(request, candidate) -> str | None:
+    if not source_publish_allowed(candidate.job.source, request):
+        return "provider_publication_paused"
     return posting_freshness_disposition(
         posted_at=candidate.job.posted_at,
         max_age_hours=request.max_posting_age_hours,
@@ -99,7 +102,9 @@ def _assemble(request, candidates):
             continue
         reasons = {candidate_freshness[v.job.id] for v in members}
         suppressed_reason[group] = (
-            "posting_time_invalid"
+            "provider_publication_paused"
+            if reasons == {"provider_publication_paused"}
+            else "posting_time_invalid"
             if "posting_time_invalid" in reasons
             else "posting_age_unknown"
             if "posting_age_unknown" in reasons
@@ -211,6 +216,9 @@ def _assemble(request, candidates):
         stale_posting_suppressed_groups=len(stale_groups),
         unknown_age_suppressed_groups=len(unknown_age_groups),
         invalid_time_suppressed_groups=len(invalid_time_groups),
+        provider_paused_suppressed_groups=sum(
+            reason == "provider_publication_paused" for reason in suppressed_reason.values()
+        ),
         company_cap_suppressed_groups=len(company_cap_groups),
         selected_groups=len(selected),
     )

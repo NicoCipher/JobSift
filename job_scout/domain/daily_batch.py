@@ -113,6 +113,7 @@ class DailyBatchCounts(BatchModel):
     stale_posting_suppressed_groups: int = Field(default=0, ge=0)
     unknown_age_suppressed_groups: int = Field(default=0, ge=0)
     invalid_time_suppressed_groups: int = Field(default=0, ge=0)
+    provider_paused_suppressed_groups: int = Field(default=0, ge=0)
     company_cap_suppressed_groups: int = Field(default=0, ge=0)
     selected_groups: int = Field(ge=0)
 
@@ -149,6 +150,7 @@ class DailyBatchCounts(BatchModel):
                 + self.stale_posting_suppressed_groups
                 + self.unknown_age_suppressed_groups
                 + self.invalid_time_suppressed_groups
+                + self.provider_paused_suppressed_groups
                 + self.company_cap_suppressed_groups
                 > self.fresh_eligible_groups
             )

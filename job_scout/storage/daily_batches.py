@@ -25,6 +25,7 @@ from job_scout.domain.daily_batch import (
 from job_scout.domain.models import Job, JobMatch, MatchDecision
 from job_scout.normalization.company import employer_key
 from job_scout.posting_freshness import posting_freshness_disposition
+from job_scout.provider_delivery_policy import source_publish_allowed
 from job_scout.storage.factory import postgres_database_url
 from job_scout.storage.inventory_runs import latest_hpe_observation
 
@@ -881,6 +882,10 @@ class DailyBatchStore:
             )
             return self._load(c, batch_id)
 
+    @staticmethod
+    def _providers_allowed(result, rows):
+        return all(source_publish_allowed(row.get("Job Platform", ""), result.request) for row in rows)
+
     def finalize(
         self,
         batch_id,
@@ -915,14 +920,13 @@ class DailyBatchStore:
                     raise RetryableDestinationConflict("no journaled append to reconcile")
                 if journal is None:
                     self._verify_selected(c, result)
-                    rows = [
-                        json.loads(r[0])
-                        for r in c.execute(
-                            "SELECT export_row_json FROM daily_batch_items WHERE batch_id=? "
-                            "ORDER BY ordinal",
-                            (batch_id,),
+                    rows = self._frozen_rows(c, result)
+                    if not self._providers_allowed(result, rows):
+                        # There is no external append journal; the existing
+                        # stale-unpublished path may safely prepare a new batch.
+                        raise BatchConflict(
+                            "prepared posting is no longer fresh at delivery: provider publication paused"
                         )
-                    ]
                     before, after = plan(rows)
                     self._verify_observation_window(result)
                     c.execute(
@@ -942,7 +946,13 @@ class DailyBatchStore:
                 ).fetchone()
                 before, after = row["export_before_sha256"], row["export_after_sha256"]
                 current = inspect()
+                rows = self._frozen_rows(c, result)
+                provider_paused = not self._providers_allowed(result, rows)
                 if current != after:
+                    if provider_paused:
+                        raise RetryableDestinationConflict(
+                            "provider publication paused; journaled append is not confirmed"
+                        )
                     if reconcile_only:
                         raise RetryableDestinationConflict("journaled append is not confirmed")
                     if current != before:
@@ -973,15 +983,17 @@ class DailyBatchStore:
                             (str(error), batch_id, generation_id),
                         )
                         return self._load(c, batch_id)
-                rows = [
-                    json.loads(r[0])
-                    for r in c.execute(
-                        "SELECT export_row_json FROM daily_batch_items WHERE batch_id=? ORDER BY ordinal",
-                        (batch_id,),
-                    )
-                ]
-                if not reconcile_only and (
-                    current != after or result.request.observation_expires_at is None
+                mapped_sheet_already_confirmed = (
+                    current == after and result.request.destination.startswith("client-sheet://")
+                )
+                # The exact registered Sheet image proves the prior append. Do
+                # not enter another read-and-append path, which could observe a
+                # stale pre-image and write a second time. CSV fsync is unchanged.
+                if (
+                    not mapped_sheet_already_confirmed
+                    and not reconcile_only
+                    and not provider_paused
+                    and (current != after or result.request.observation_expires_at is None)
                 ):
                     publish(rows, before, after)
                 now = datetime.now(UTC).isoformat()

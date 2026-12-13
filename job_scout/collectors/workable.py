@@ -1,0 +1,326 @@
+from __future__ import annotations
+
+import hashlib
+import re
+import uuid
+from collections.abc import Callable
+from datetime import UTC, date, datetime, time, timedelta
+
+import httpx
+
+from job_scout.domain.models import (
+    CollectionResult,
+    CollectionStatus,
+    EmploymentType,
+    Job,
+    RemoteStatus,
+    SourceTarget,
+)
+from job_scout.normalization.core import content_fingerprint, html_to_text
+from job_scout.normalization.country_codes import country_name
+
+_ORIGIN = "https://apply.workable.com"
+_BOARD = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62})", re.ASCII)
+_CODE = re.compile(r"[A-Z0-9]{8,24}", re.ASCII)
+_WORKPLACE = {
+    "remote": RemoteStatus.REMOTE,
+    "hybrid": RemoteStatus.HYBRID,
+    "on-site": RemoteStatus.ONSITE,
+    "onsite": RemoteStatus.ONSITE,
+}
+_UA = "JobSift source verification (public read only)"
+_EMPLOYMENT = {
+    "full-time": EmploymentType.FULL_TIME,
+    "part-time": EmploymentType.PART_TIME,
+    "contract": EmploymentType.CONTRACT,
+    "temporary": EmploymentType.TEMPORARY,
+    "internship": EmploymentType.INTERNSHIP,
+}
+
+
+def _utc_day(value: object) -> date | None:
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        return None
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def _original_day(row: dict) -> date | None:
+    published = _utc_day(row.get("published_on"))
+    # A later publishing date may represent a repost. If the record was
+    # created then published on the same day, it cannot predate that day.
+    return (
+        published
+        if published is not None and published == _utc_day(row.get("created_at"))
+        else None
+    )
+
+
+class WorkableCollector:
+    """Bounded collector for explicitly approved public Workable boards."""
+
+    source = "workable"
+
+    def __init__(
+        self,
+        client: httpx.Client | None = None,
+        *,
+        detail_budget: int = 24,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        if not 0 <= detail_budget <= 50:
+            raise ValueError("Workable detail budget out of range")
+        self.client = client or httpx.Client(
+            timeout=10, headers={"User-Agent": _UA}, follow_redirects=False
+        )
+        self._owns_client = client is None
+        self.detail_budget = detail_budget
+        self.detail_budget_exhausted = False
+        self.clock = clock or (lambda: datetime.now(UTC))
+
+    def close(self) -> None:
+        if self._owns_client:
+            self.client.close()
+
+    def _result(self, target, status, *, error=None, jobs=None, raw=None) -> CollectionResult:
+        return CollectionResult(
+            source=self.source,
+            target=target,
+            status=status,
+            jobs=jobs or [],
+            errors=[error] if error else [],
+            raw_postings_received=raw,
+        )
+
+    def collect(self, target: SourceTarget) -> CollectionResult:
+        self.detail_budget_exhausted = False
+        board = target.board_id.strip().casefold()
+        if _BOARD.fullmatch(board) is None or board.endswith("-"):
+            return self._result(
+                target, CollectionStatus.INVALID_TARGET, error="invalid Workable board"
+            )
+        try:
+            response = self.client.get(
+                f"{_ORIGIN}/api/v1/widget/accounts/{board}", follow_redirects=False
+            )
+            statuses = {
+                404: CollectionStatus.INVALID_TARGET,
+                401: CollectionStatus.AUTHENTICATION_FAILURE,
+                403: CollectionStatus.FORBIDDEN,
+                429: CollectionStatus.RATE_LIMITED,
+            }
+            if not response.is_success:
+                status = statuses.get(response.status_code, CollectionStatus.PROVIDER_ERROR)
+                if response.status_code == 403 and "retry-after" in response.headers:
+                    status = CollectionStatus.RATE_LIMITED
+                return self._result(
+                    target, status, error=f"Workable board HTTP {response.status_code}"
+                )
+            data = response.json()
+        except httpx.RequestError:
+            return self._result(
+                target, CollectionStatus.NETWORK_FAILURE, error="Workable board request failed"
+            )
+        except ValueError:
+            return self._result(
+                target, CollectionStatus.PARSE_FAILURE, error="invalid Workable board JSON"
+            )
+        if not isinstance(data, dict) or not isinstance(data.get("jobs"), list):
+            return self._result(
+                target, CollectionStatus.PARSE_FAILURE, error="missing Workable jobs list"
+            )
+        rows = data["jobs"]
+        grouped: dict[str, list[dict]] = {}
+        jobs: list[Job] = []
+        failures = 0
+        calls = 0
+        now = self.clock()
+        throttled = False
+        for row in rows:
+            if not isinstance(row, dict):
+                failures += 1
+                continue
+            code, title = row.get("shortcode"), row.get("title")
+            if (
+                not isinstance(code, str)
+                or _CODE.fullmatch(code) is None
+                or not isinstance(title, str)
+                or not title.strip()
+            ):
+                failures += 1
+                continue
+            grouped.setdefault(code, []).append(row)
+        for code, group in grouped.items():
+            row = group[0].copy()
+            title = row["title"].strip()
+            # The widget repeats one shortcode for each advertised location.
+            # Do not re-fetch or inflate that posting. Conflicting identities or
+            # publication metadata are partial, not evidence of a newer vacancy.
+            keys = ("title", "created_at", "published_on", "employment_type")
+            if any(any(other.get(k) != row.get(k) for k in keys) for other in group[1:]):
+                failures += 1
+                continue
+            row["locations"] = [
+                location
+                for candidate in group
+                if isinstance(candidate.get("locations"), list)
+                for location in candidate["locations"]
+            ]
+            original = _original_day(row)
+            detail = None
+            if (
+                original is not None
+                and now - timedelta(hours=72) <= datetime.combine(original, time.min, UTC) <= now
+            ):
+                if throttled:
+                    failures += 1
+                elif calls >= self.detail_budget:
+                    self.detail_budget_exhausted = True
+                    failures += 1
+                else:
+                    calls += 1
+                    try:
+                        result = self.client.get(
+                            f"{_ORIGIN}/api/v2/accounts/{board}/jobs/{code}", follow_redirects=False
+                        )
+                        if result.status_code in {403, 429}:
+                            throttled = True
+                        result.raise_for_status()
+                        payload = result.json()
+                        if not isinstance(payload, dict) or payload.get("shortcode") != code:
+                            raise ValueError("uncorrelated Workable detail")
+                        if (
+                            not isinstance(payload.get("title"), str)
+                            or payload["title"].strip() != title
+                        ):
+                            raise ValueError("Workable detail title changed")
+                        if (
+                            payload.get("state") != "published"
+                            or payload.get("isInternal") is not False
+                        ):
+                            raise ValueError("listing detail not explicitly public")
+                        detail = payload
+                    except (httpx.HTTPError, ValueError):
+                        failures += 1
+            jobs.append(self._normalize(target, board, code, title, row, detail, original, now))
+        return self._result(
+            target,
+            CollectionStatus.PARTIAL if failures else CollectionStatus.SUCCESS,
+            error=(
+                f"{failures} listing rows incomplete; no absence-based closure"
+                + ("; detail budget exhausted" if self.detail_budget_exhausted else "")
+            )
+            if failures
+            else None,
+            jobs=jobs,
+            raw=len(rows),
+        )
+
+    def _normalize(self, target, board, code, title, row, detail, original, now) -> Job:
+        detail = detail or {}
+        content = "\n".join(
+            v
+            for k in ("description", "requirements", "benefits")
+            if isinstance(v := detail.get(k), str)
+        )
+        workplace = detail.get("workplace")
+        remote = (
+            _WORKPLACE.get(workplace.casefold(), RemoteStatus.UNKNOWN)
+            if isinstance(workplace, str)
+            else RemoteStatus.UNKNOWN
+        )
+        if remote is RemoteStatus.REMOTE and detail.get("remote") is not True:
+            remote = RemoteStatus.UNKNOWN
+
+        def public_locations(items: object) -> tuple[list[str], set[str]]:
+            texts: list[str] = []
+            countries: set[str] = set()
+            if not isinstance(items, list):
+                return texts, countries
+            for item in items:
+                if not isinstance(item, dict) or item.get("hidden") is not False:
+                    continue
+                text = ", ".join(
+                    value.strip()
+                    for key in ("city", "region", "country")
+                    if isinstance(value := item.get(key), str) and value.strip()
+                )
+                if text:
+                    texts.append(text)
+                code = item.get("countryCode")
+                label = item.get("country")
+                from_code = country_name(code) if isinstance(code, str) else None
+                from_label = country_name(label) if isinstance(label, str) else None
+                # Use explicit ISO identifiers, never free-text regional guesses.
+                if from_code and from_label and from_code != from_label:
+                    continue
+                if country := from_code or from_label:
+                    countries.add(country)
+            return texts, countries
+
+        texts, countries = public_locations(row.get("locations"))
+        detail_locations = detail.get("locations")
+        if isinstance(detail_locations, list):
+            detail_texts, detail_countries = public_locations(detail_locations)
+            texts = detail_texts
+            countries = countries & detail_countries if countries else detail_countries
+        location = "; ".join(dict.fromkeys(texts)) or None
+        date_evidence = detail.get("published")
+        posted = None
+        if isinstance(date_evidence, str) and original is not None:
+            try:
+                t = datetime.fromisoformat(date_evidence)
+                # Earliest UTC boundary of a corroborated publication day.
+                if t.tzinfo is not None and t.astimezone(UTC).date() == original:
+                    start = datetime.combine(original, time.min, UTC)
+                    if start <= now:
+                        posted = start
+            except ValueError:
+                pass
+        url = f"{_ORIGIN}/{board}/j/{code}"
+        facts = {
+            "board": board,
+            "code": code,
+            "title": title,
+            "location": location,
+            "workplace": remote.value,
+            "created_at": row.get("created_at"),
+            "published_on": row.get("published_on"),
+            "date_evidence": "corroborated_created_and_publication_day"
+            if posted
+            else "unknown_or_republished",
+            "date_precision": "utc_day" if posted else None,
+            "detail_verified": bool(detail),
+        }
+        description = html_to_text(content)
+        employment = row.get("employment_type")
+        employment = _EMPLOYMENT.get(employment.casefold()) if isinstance(employment, str) else None
+        base_fingerprint = content_fingerprint(
+            title=title, description=description, location=location, employment_type=employment
+        )
+        fingerprint = hashlib.sha256(
+            f"{base_fingerprint}|{remote.value}|{posted}".encode()
+        ).hexdigest()
+        return Job(
+            id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"workable:{board}:{code}")),
+            source=self.source,
+            source_board_id=board,
+            source_job_id=code,
+            title=title,
+            company=target.company,
+            employer_id=target.employer_id,
+            description_html=content or None,
+            description_text=description,
+            job_url=url,
+            apply_url=url + "/apply" if detail else None,
+            canonical_url=url,
+            location_text=location,
+            eligible_countries=countries,
+            remote_status=remote,
+            posted_at=posted,
+            employment_type=employment,
+            content_fingerprint=fingerprint,
+            raw_metadata=facts,
+        )

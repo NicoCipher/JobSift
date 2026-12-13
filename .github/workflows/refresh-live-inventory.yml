@@ -61,7 +61,7 @@ on:
     # starts (from four) while retaining spare capacity to catch up after a
     # dropped event or failed cohort. The persistent scheduler selects the
     # oldest due hour and prevents duplicate completion.
-    - cron: "17,47 * * * *"
+    - cron: "19,49 * * * *"
 
 permissions:
   contents: read
@@ -348,6 +348,20 @@ jobs:
             --fan-in-report refresh-result/report.json \
             --output refresh-result/schedule-complete.json
 
+      # The optional board never affects authoritative core fan-in or writes
+      # to Sheets. Only a newly completed, healthy native cohort can run it.
+      - name: Collect one approved Workable board
+        if: ${{ needs.plan.outputs.mode == 'scheduled' && github.event_name == 'schedule' && github.run_attempt == 1 && vars.JOBSIFT_WORKABLE_CANARY_ENABLED == 'true' }}
+        continue-on-error: true
+        env:
+          LOGICAL_COHORT: ${{ needs.plan.outputs.cohort }}
+        run: |
+          timeout 50s python -m job_scout.workable_canary_runner \
+            --cohort "$LOGICAL_COHORT" \
+            --board-policy-blob-sha "$(git rev-parse HEAD:job_scout/workable_canary_runner.py)" \
+            --primary-completion refresh-result/schedule-complete.json \
+            --database "$JOBSIFT_DATABASE"
+
       - name: Configure Google credentials
         run: |
           test -n "$GOOGLE_SERVICE_ACCOUNT_JSON" || { echo "Missing GOOGLE_SERVICE_ACCOUNT_JSON secret"; exit 1; }
@@ -358,6 +372,10 @@ jobs:
       - name: Deliver to active client profiles
         env:
           JOBSIFT_FAN_IN_REPORT: refresh-result/report.json
+          JOBSIFT_WORKABLE_CANARY_ENABLED: ${{ vars.JOBSIFT_WORKABLE_CANARY_ENABLED }}
+          JOBSIFT_WORKABLE_PUBLISH_ENABLED: ${{ needs.plan.outputs.mode == 'scheduled' && github.event_name == 'schedule' && vars.JOBSIFT_WORKABLE_PUBLISH_ENABLED == 'true' }}
+          JOBSIFT_WORKABLE_PUBLISH_CLIENT_ID: ${{ vars.JOBSIFT_WORKABLE_PUBLISH_CLIENT_ID }}
+          JOBSIFT_WORKABLE_PUBLISH_DESTINATION_ID: ${{ vars.JOBSIFT_WORKABLE_PUBLISH_DESTINATION_ID }}
         run: |
           started=$SECONDS
           python -m job_scout.profile_delivery_runner

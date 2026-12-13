@@ -793,7 +793,7 @@ def test_live_refresh_workflow_enforces_logical_scheduler_contract():
     scheduler_block = workflow[resolver:build]
     completion_block = workflow[complete:workflow.index("Configure Google credentials")]
 
-    assert '- cron: "17,47 * * * *"' in workflow
+    assert '- cron: "19,49 * * * *"' in workflow
     assert "2,17,32,47" not in workflow
     assert workflow.count("group: jobsift-live-inventory-refresh") == 1
     assert "python -m job_scout.inventory_refresh schedule-prepare" in scheduler_block
