@@ -1177,3 +1177,110 @@ def test_manual_csv_crossing_freshness_cutoff_after_journal_is_safely_retried(
     assert discarded.status == "failed"
     assert store.recover_unresolved(CLIENT, str(path.resolve())) is None
     assert not path.exists()
+
+
+def test_historical_replay_separates_template_peer_from_exact_sighting(repo, tmp_path):
+    from validation.historical_suppression_v1.replay import explain_historical_blocks
+
+    template = {
+        "description_text": "Maintain production Linux systems and resolve support requests. " * 12,
+        "country": "United States",
+        "remote_status": "remote",
+    }
+    old = posting(1, **template, posted_at=NOW - timedelta(days=45))
+    new = posting(2, **template, posted_at=NOW)
+    observed = posting(3, posted_at=NOW)
+    path = tmp_path / "out.csv"
+    seed(repo, [old, new, observed])
+    history(repo, old)
+    repo.observe_destination_links(
+        client_id=CLIENT, destination=str(path), links=[str(observed.canonical_url)]
+    )
+    assert repo.delivery_group_id(old.id) == repo.delivery_group_id(new.id)
+    result = prepare(repo, request(repo, path, [old, new, observed]))
+    assert result.selected_count == 0
+    with repo.connect() as connection:
+        counts = explain_historical_blocks(
+            connection, batch_id=result.batch_id, client_id=CLIENT, destination=str(path)
+        )
+        with pytest.raises(ValueError, match="does not belong"):
+            explain_historical_blocks(
+                connection, batch_id=result.batch_id, client_id="other", destination=str(path)
+            )
+    assert counts == {
+        "blocked_postings": 3,
+        "direct_import": 1,
+        "direct_observed": 1,
+        "group_only": 1,
+        "unresolved": 0,
+        "later_evidence": 0,
+        "group_changed": 0,
+        "undated": 0,
+        "same_scope_delivery": 0,
+        "delivery_after_assembly": 0,
+    }
+
+
+def test_historical_replay_does_not_attribute_post_batch_evidence(repo, tmp_path):
+    from validation.historical_suppression_v1.replay import explain_historical_blocks
+
+    job = posting(1)
+    seed(repo, [job])
+    path = tmp_path / "out.csv"
+    history(repo, job)
+    original = prepare(repo, request(repo, path, [job]))
+    # Model a current snapshot where the only visible evidence arrived later.
+    future = datetime(2099, 1, 1, tzinfo=UTC).isoformat()
+    repo.observe_destination_links(
+        client_id=CLIENT, destination=str(path), links=[str(job.canonical_url)]
+    )
+    with repo.connect() as connection:
+        connection.execute("UPDATE historical_job_links SET imported_at=?", (future,))
+        connection.execute("UPDATE destination_observed_links SET first_observed_at=?", (future,))
+    with repo.connect() as connection:
+        result = explain_historical_blocks(
+            connection, batch_id=original.batch_id, client_id=CLIENT, destination=str(path)
+        )
+    assert result["blocked_postings"] == 1
+    assert result["direct_import"] == result["direct_observed"] == result["group_only"] == 0
+    assert result["later_evidence"] == result["unresolved"] == 1
+
+def test_historical_replay_separates_journal_time_and_destination(repo, tmp_path):
+    from validation.historical_suppression_v1.replay import explain_historical_blocks
+
+    job = posting(1)
+    seed(repo, [job])
+    path = tmp_path / "out.csv"
+    destination = str(path)
+    history(repo, job)
+    batch = prepare(repo, request(repo, path, [job]))
+    group = repo.delivery_group_id(job.id)
+    assert group is not None
+    before = datetime(2020, 1, 1, tzinfo=UTC).isoformat()
+    after = datetime(2099, 1, 1, tzinfo=UTC).isoformat()
+    with repo.connect() as connection:
+        connection.execute(
+            "INSERT INTO group_deliveries VALUES (?,?,?,?,?)",
+            (group, CLIENT, str(tmp_path / "other.csv"), job.id, before),
+        )
+        initial = explain_historical_blocks(
+            connection, batch_id=batch.batch_id, client_id=CLIENT, destination=destination
+        )
+        assert initial["same_scope_delivery"] == initial["delivery_after_assembly"] == 0
+        connection.execute(
+            "INSERT INTO group_deliveries VALUES (?,?,?,?,?)",
+            (group, CLIENT, destination, job.id, after),
+        )
+        late = explain_historical_blocks(
+            connection, batch_id=batch.batch_id, client_id=CLIENT, destination=destination
+        )
+        assert late["same_scope_delivery"] == 0 and late["delivery_after_assembly"] == 1
+        connection.execute(
+            "UPDATE group_deliveries SET exported_at=? WHERE group_id=? AND client_id=? AND destination=?",
+            (before, group, CLIENT, destination),
+        )
+        previous = explain_historical_blocks(
+            connection, batch_id=batch.batch_id, client_id=CLIENT, destination=destination
+        )
+        assert previous["same_scope_delivery"] == 1 and previous["delivery_after_assembly"] == 0
+        assert previous["direct_import"] == late["direct_import"] == 1

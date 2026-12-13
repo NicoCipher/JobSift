@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from test_daily_batch import CLIENT, finalize, history, posting, prepare, request, seed
 
 from job_scout.delivery_destinations import ClientSheetDestinationStore
 from job_scout.delivery_profiles import ClientDeliveryProfileStore
@@ -19,6 +20,10 @@ from job_scout.storage.postgres import PostgresRepository
 from job_scout.storage.refresh_schedule import InventoryRefreshScheduleStore
 from job_scout.storage.source_discovery import SourceDiscoveryStore
 from job_scout.storage.sqlite import SQLiteRepository
+from validation.historical_suppression_v1.greenhouse_evidence import (
+    classify_greenhouse_history_peers,
+)
+from validation.historical_suppression_v1.replay import explain_historical_blocks
 
 POSTGRES_URL = os.getenv("JOBSIFT_TEST_POSTGRES_URL", "").strip()
 
@@ -1069,3 +1074,113 @@ def test_registered_sheet_interleaving(mode, migration_database):
         else:
             assert gateway.counted_reads == 1
     assert gateway.append_calls == 1
+
+
+_replay_snapshot = datetime.now(UTC)
+_replay_root = "https://job-boards.greenhouse.io/acme/jobs/"
+_replay_template = (
+    "Support production services, debug application behavior, and review operating alarms. " * 12
+)
+shared_application = "https://boards.greenhouse.io/acme/jobs/999"
+
+
+def _replay_post(public, description, *, shared=False, date=_replay_snapshot):
+    return posting(
+        public,
+        description_text=description,
+        country="United States",
+        remote_status="remote",
+        posted_at=date,
+        job_url=_replay_root + str(public),
+        canonical_url=_replay_root + str(public),
+        **({"apply_url": shared_application} if shared else {}),
+    )
+
+
+def _replay_official(public, inner, requisition):
+    return {
+        "id": public,
+        "internal_job_id": inner,
+        "requisition_id": requisition,
+        "absolute_url": _replay_root + str(public),
+    }
+
+
+def test_historical_transitive_peers_are_not_released(migration_database, tmp_path):
+    repo = PostgresRepository(migration_database)
+    new = _replay_post(101, _replay_template)
+    bridge = _replay_post(102, _replay_template, shared=True, date=_replay_snapshot - timedelta(days=2))
+    old = _replay_post(
+        103,
+        "Different contents and cadence. " * 20,
+        shared=True,
+        date=_replay_snapshot - timedelta(days=45),
+    )
+    path = tmp_path / "no-export.csv"
+    seed(repo, [new, bridge, old])
+    groups = [repo.delivery_group_id(job.id) for job in (new, bridge, old)]
+    assert len(set(groups)) == 1
+    history(repo, old)
+    # A second scoped exact observance identifies the intermediate blocker.
+    repo.observe_destination_links(
+        client_id=CLIENT, destination=str(path), links=[str(bridge.canonical_url)]
+    )
+    selected = prepare(repo, request(repo, path, [new], idempotency_key="transitive"))
+    assert selected.selected_count == 0
+    with repo.connect() as conn:
+        counts = explain_historical_blocks(
+            conn, batch_id=selected.batch_id, client_id=CLIENT, destination=str(path)
+        )
+    assert counts["group_only"] == 1 and counts["direct_import"] == counts["direct_observed"] == 0
+    args = {
+        "board": "acme",
+        "candidate_id": 101,
+        "peer_ids": (102, 103),
+        "assembled_at": _replay_snapshot,
+        "original_publications": {int(j.source_job_id): j.posted_at for j in (new, bridge, old)},
+        "direct_history": False,
+        "delivered_group": False,
+        "history_complete": True,
+    }
+    exact = {
+        101: _replay_official(101, 901, "R-1"),
+        102: _replay_official(102, 902, "R-2"),
+        103: _replay_official(103, 903, "R-3"),
+    }
+    assert (
+        classify_greenhouse_history_peers(**args, official_details=exact)
+        == "possible_template_collision"
+    )
+    assert (
+        classify_greenhouse_history_peers(
+            **args, official_details={key: exact[key] for key in [101, 102]}
+        )
+        == "unresolved"
+    )
+    assert (
+        classify_greenhouse_history_peers(
+            **args, official_details={**exact, 103: _replay_official(103, 901, "R-1")}
+        )
+        == "protected"
+    )
+    assert (
+        not path.exists()
+        and [repo.delivery_group_id(job.id) for job in (new, bridge, old)] == groups
+    )
+
+
+def test_late_peer_history_aborts_before_append(migration_database, tmp_path):
+    repo = PostgresRepository(migration_database)
+    new = _replay_post(101, _replay_template)
+    old = _replay_post(102, _replay_template, date=_replay_snapshot - timedelta(days=45))
+    path = tmp_path / "never-write.csv"
+    seed(repo, [new, old])
+    first = prepare(repo, request(repo, path, [new], quota=1, idempotency_key="before-import"))
+    assert first.selected_count == 1
+    history(repo, old)
+    result = finalize(repo, first)
+    assert result.status == "failed" and "evidence or delivery state changed" in result.error
+    assert not path.exists()
+    with repo.connect() as conn:
+        assert conn.execute("SELECT count(*) FROM exports").fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM group_deliveries").fetchone()[0] == 0
