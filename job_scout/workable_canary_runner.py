@@ -11,6 +11,7 @@ from pathlib import Path
 import httpx
 
 from job_scout.ats_canary import persist_workable_canary
+from job_scout.canary_slot import CanarySlot
 from job_scout.collectors.workable import WorkableCollector
 from job_scout.domain.models import CollectionStatus
 from job_scout.production_registry import (
@@ -37,6 +38,7 @@ def collect_workable_canary(
     board_policy_blob_sha: str,
     collector,
     open_repository: Callable,
+    reserved_slot: CanarySlot | None = None,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> dict:
     """Use actual current provider evidence, not the frozen base registry.
@@ -53,8 +55,19 @@ def collect_workable_canary(
         raise ValueError("A pinned board-policy Git blob is required")
     if set(_COMPANIES) != WORKABLE_ALLOWED_BOARDS:
         raise RuntimeError("Workable canary scope differs from reviewed board allowlist")
-    ordered = sorted(_COMPANIES)
-    board = ordered[logical_cohort % len(ordered)]
+    if reserved_slot is not None:
+        if (
+            not isinstance(reserved_slot, CanarySlot)
+            or reserved_slot.provider != "workable"
+            or reserved_slot.board not in _COMPANIES
+        ):
+            raise ValueError("Invalid reserved Workable board")
+        board = reserved_slot.board
+    else:
+        # Native single-provider behavior stays unchanged until the shared
+        # durable coordinator is independently verified and enabled.
+        ordered = sorted(_COMPANIES)
+        board = ordered[logical_cohort % len(ordered)]
     source = "workable"
     observed_started = clock()
     target = ProductionTarget(
