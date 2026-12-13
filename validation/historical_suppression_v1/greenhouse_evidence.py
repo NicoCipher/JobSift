@@ -5,6 +5,7 @@ the same verified employer board and bind it to the requested public post ID.
 """
 
 from collections.abc import Mapping
+from datetime import datetime
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -46,3 +47,52 @@ def compare_greenhouse_requisitions(
     if same_job != same_requisition:
         return "unresolved"
     return "same" if same_job else "distinct"
+
+
+def classify_greenhouse_history_peers(
+    *,
+    board: str,
+    candidate_id: int,
+    peer_ids: tuple[int, ...],
+    official_details: Mapping[int, Mapping],
+    original_publications: Mapping[int, datetime],
+    assembled_at: datetime,
+    direct_history: bool,
+    delivered_group: bool,
+    history_complete: bool,
+) -> Literal["protected", "possible_template_collision", "unresolved"]:
+    """Classify a bounded, already-scoped historical block without releasing it.
+
+    Original publications must be independently verified for the exact public
+    IDs. Candidate and peers must come from the same saved group and scope;
+    history_complete is false on group drift, unknown identity, or missing
+    historical evidence. This helper is not a selection or publishing gate.
+    """
+    if direct_history or delivered_group:
+        return "protected"
+    if not history_complete or not 1 <= len(peer_ids) <= 100:
+        return "unresolved"
+    ids = (candidate_id, *peer_ids)
+    if any(type(post) is not int or post < 1 for post in ids) or len(set(ids)) != len(ids):
+        return "unresolved"
+    if not isinstance(assembled_at, datetime) or assembled_at.utcoffset() is None:
+        return "unresolved"
+
+    unresolved = False
+    candidate = official_details.get(candidate_id, {})
+    for peer in peer_ids:
+        status = compare_greenhouse_requisitions(
+            board, (candidate_id, peer), (candidate, official_details.get(peer, {}))
+        )
+        if status == "same":
+            return "protected"
+        if status != "distinct":
+            unresolved = True
+
+    for post in ids:
+        published = original_publications.get(post)
+        if not isinstance(published, datetime) or published.utcoffset() is None or published > assembled_at:
+            unresolved = True
+    if unresolved:
+        return "unresolved"
+    return "possible_template_collision"
