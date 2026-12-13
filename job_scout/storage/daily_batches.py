@@ -983,8 +983,17 @@ class DailyBatchStore:
                             (str(error), batch_id, generation_id),
                         )
                         return self._load(c, batch_id)
-                if not reconcile_only and not provider_paused and (
-                    current != after or result.request.observation_expires_at is None
+                mapped_sheet_already_confirmed = (
+                    current == after and result.request.destination.startswith("client-sheet://")
+                )
+                # The exact registered Sheet image proves the prior append. Do
+                # not enter another read-and-append path, which could observe a
+                # stale pre-image and write a second time. CSV fsync is unchanged.
+                if (
+                    not mapped_sheet_already_confirmed
+                    and not reconcile_only
+                    and not provider_paused
+                    and (current != after or result.request.observation_expires_at is None)
                 ):
                     publish(rows, before, after)
                 now = datetime.now(UTC).isoformat()
