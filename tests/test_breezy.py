@@ -353,3 +353,58 @@ def test_reserved_breezy_partial_never_opens_database():
             clock=lambda: NOW,
         )
     assert result["persisted"] is False and result["inventory_run_id"] is None
+
+def test_shared_reservation_breezy_observation_has_independent_storage_proof(tmp_path):
+    from job_scout.breezy_canary_runner import collect_reserved_breezy
+    from job_scout.storage.disposable_canary_attempts import DisposableCanaryAttempts
+    from validation.breezy_provider_v1.guarded_shadow import run_optional_shadow
+
+    repo = SQLiteRepository(tmp_path / "breezy-shared-slot.sqlite")
+    ledger = DisposableCanaryAttempts(repo)
+    calls = []
+
+    def route(request):
+        calls.append((request.url.host, request.url.path))
+        assert request.url.host == "bitdeer.breezy.hr"
+        return (
+            httpx.Response(200, json=[ROW])
+            if request.url.path == "/json"
+            else httpx.Response(200, text=page())
+        )
+
+    def collect(cohort, slot):
+        with httpx.Client(transport=httpx.MockTransport(route)) as client:
+            return collect_reserved_breezy(
+                cohort=cohort,
+                slot=slot,
+                board_policy_blob_sha="b" * 40,
+                collector=BreezyCollector(client, budget=8, clock=lambda: NOW),
+                open_repository=lambda: repo,
+                clock=lambda: NOW,
+            )
+
+    def verified(cohort, slot, run_id):
+        with repo.connect() as connection:
+            rows = connection.execute(
+                "SELECT r.status,r.plan_id,o.source,o.target_identity,o.status "
+                "FROM inventory_runs r JOIN inventory_target_observations o ON o.run_id=r.run_id "
+                "WHERE r.run_id=? AND r.completed_at IS NOT NULL",
+                (run_id,),
+            ).fetchall()
+        return (
+            len(rows) == 1
+            and rows[0][0] == "success"
+            and rows[0][1].startswith(f"breezy-canary-{cohort}-")
+            and tuple(rows[0][2:]) == (slot.provider, f"{slot.provider}:{slot.board}", "success")
+        )
+
+    core = {"cohort": 509, "marked_completed": True, "fan_in_status": "success", "hpe_deferred": False}
+    context = {
+        "cohort": 509, "core_receipt": core, "collectors": {"breezy": collect}, "verified_inventory": verified,
+    }
+    result = run_optional_shadow(ledger, **context)
+    assert result["persisted"] is True and result["completed"] is True and result["known_publication"] == 1
+    assert len(calls) == 2
+    # Reopening the ledger simulates the next process after a restart.
+    assert run_optional_shadow(DisposableCanaryAttempts(repo), **context)["status"] == "skipped"
+    assert len(calls) == 2
