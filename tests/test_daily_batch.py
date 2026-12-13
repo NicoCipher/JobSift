@@ -1213,4 +1213,31 @@ def test_historical_replay_separates_template_peer_from_exact_sighting(repo, tmp
         "direct_observed": 1,
         "group_only": 1,
         "unresolved": 0,
+        "later_evidence": 0,
+        "group_changed": 0,
+        "undated": 0,
     }
+
+
+def test_historical_replay_does_not_attribute_post_batch_evidence(repo, tmp_path):
+    from validation.historical_suppression_v1.replay import explain_historical_blocks
+
+    job = posting(1)
+    seed(repo, [job])
+    path = tmp_path / "out.csv"
+    history(repo, job)
+    original = prepare(repo, request(repo, path, [job]))
+    # Model a current snapshot where the only visible evidence arrived later.
+    future = datetime(2099, 1, 1, tzinfo=UTC).isoformat()
+    repo.observe_destination_links(
+        client_id=CLIENT, destination=str(path), links=[str(job.canonical_url)]
+    )
+    with repo.connect() as connection:
+        connection.execute("UPDATE historical_job_links SET imported_at=?", (future,))
+        connection.execute("UPDATE destination_observed_links SET first_observed_at=?", (future,))
+    with repo.connect() as connection:
+        kwargs = dict(batch_id=original.batch_id, client_id=CLIENT, destination=str(path))
+        result = explain_historical_blocks(connection, **kwargs)
+    assert result["blocked_postings"] == 1
+    assert result["direct_import"] == result["direct_observed"] == result["group_only"] == 0
+    assert result["later_evidence"] == result["unresolved"] == 1
