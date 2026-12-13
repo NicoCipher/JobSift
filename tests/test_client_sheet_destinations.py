@@ -694,3 +694,31 @@ def test_workable_rollback_never_replays_ambiguous_unconfirmed_append(tmp_path, 
     with pytest.raises(RetryableDestinationConflict, match="journaled append is not confirmed"):
         finalize_daily_batch(**args)
     assert gateway.append_calls == 1 and len(gateway.values) == 1
+
+
+def test_exact_mapped_sheet_after_digest_does_not_reenter_append(tmp_path):
+    class VisibilityShift(FakeClientSheet):
+        flip = False
+        reads_since_arm = 0
+
+        def read_table_rows(self, spreadsheet_id, tab):
+            if self.flip:
+                self.reads_since_arm += 1
+                if self.reads_since_arm == 2:
+                    # A second post-recovery read can look like the old image,
+                    # even though the committed row is still in the fake store.
+                    return [self.values[0].copy()]
+            return super().read_table_rows(spreadsheet_id, tab)
+
+    repo = SQLiteRepository(tmp_path / "jobs.db")
+    gateway = VisibilityShift()
+    batch = prepared(repo, register(repo, gateway))
+    args = {"repository": repo, "batch_id": batch.batch_id, "sheets_gateway": gateway}
+    gateway.uncertain = True
+    assert finalize_daily_batch(**args).status == "failed"
+    assert gateway.append_calls == 1 and len(gateway.values) == 2
+
+    gateway.flip = True
+    assert finalize_daily_batch(**args).status == "delivered"
+    assert gateway.append_calls == 1 and len(gateway.values) == 2
+    assert gateway.reads_since_arm == 1
