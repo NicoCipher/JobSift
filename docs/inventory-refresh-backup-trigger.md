@@ -13,8 +13,14 @@ identity. Normal manual and scheduled runs do not require backup variables.
 Do not configure variables or deploy a timer as part of this PR. Before a
 separate rollout, verify the timer's attributable identity using a disposable
 target, ensure it declines when a matching native run is already in flight, and
-use one durable dispatch intent per workflow and slot. A lost/ambiguous dispatch
-response is reconciled read-only, not blindly retried. Record native runs,
+use one durable dispatch intent per workflow and slot. The timer supplies a
+new opaque 32-character lowercase hex reservation ID in `timer_request_id`.
+The slot and this non-secret ID appear together in the backup run title. A
+lost/ambiguous dispatch response is reconciled read-only by matching that exact
+title plus repository, workflow, trusted numeric actor, default branch, head,
+event, attempt, and creation window. An absent or ambiguous match is never a
+retry signal. A matching run is a dispatch receipt, not proof of a completed
+cohort or a Sheet delivery. Do not put credentials or custom data in the ID. Record native runs,
 timer runs, and ambiguous outcomes separately.
 
 Acceptance after approval: prove one automatic delivery to the existing
