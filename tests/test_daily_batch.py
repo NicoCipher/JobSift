@@ -1236,8 +1236,9 @@ def test_historical_replay_does_not_attribute_post_batch_evidence(repo, tmp_path
         connection.execute("UPDATE historical_job_links SET imported_at=?", (future,))
         connection.execute("UPDATE destination_observed_links SET first_observed_at=?", (future,))
     with repo.connect() as connection:
-        kwargs = dict(batch_id=original.batch_id, client_id=CLIENT, destination=str(path))
-        result = explain_historical_blocks(connection, **kwargs)
+        result = explain_historical_blocks(
+            connection, batch_id=original.batch_id, client_id=CLIENT, destination=str(path)
+        )
     assert result["blocked_postings"] == 1
     assert result["direct_import"] == result["direct_observed"] == result["group_only"] == 0
     assert result["later_evidence"] == result["unresolved"] == 1
