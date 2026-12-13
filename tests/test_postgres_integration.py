@@ -997,6 +997,85 @@ def test_postgres_deferred_hpe_preserves_retained_identity_and_commits_healthy_j
         ).fetchone()[0] != "closed"
 
 
+@pytest.mark.parametrize(
+    "mode", ("append", "status", "same_url_other_writer", "visibility_shift")
+)
+def test_registered_sheet_interleaving(mode, migration_database):
+    from test_client_sheet_destinations import CLIENT, FakeClientSheet, prepared, register
+
+    from job_scout.domain.daily_batch import RetryableDestinationConflict
+    from job_scout.orchestration.daily_batch import finalize_daily_batch
+
+    class Sheet(FakeClientSheet):
+        second_read_stale = False
+        counted_reads = 0
+
+        def read_table_rows(self, *args):
+            if self.second_read_stale:
+                self.counted_reads += 1
+                if self.counted_reads == 2:
+                    return [self.values[0].copy()]
+            return super().read_table_rows(*args)
+
+    repo = PostgresRepository(migration_database)
+    gateway = Sheet()
+    batch = prepared(repo, register(repo, gateway))
+    args = {
+        "repository": repo, "batch_id": batch.batch_id, "sheets_gateway": gateway,
+    }
+
+    def journal():
+        with repo.connect() as conn:
+            return tuple(conn.execute(
+                "SELECT export_before_sha256,export_after_sha256,delivered_at "
+                "FROM daily_batches WHERE batch_id=?", (batch.batch_id,),
+            ).fetchone())
+
+    def ledger():
+        with repo.connect() as conn:
+            return tuple(conn.execute(
+                "SELECT (SELECT count(*) FROM group_deliveries WHERE client_id=?) AS groups,"
+                " (SELECT count(*) FROM exports WHERE client_id=?) AS exports",
+                (CLIENT, CLIENT),
+            ).fetchone())
+
+    gateway.uncertain = True
+    assert finalize_daily_batch(**args).status == "failed"
+    assert gateway.append_calls == 1 and len(gateway.values) == 2
+    before = journal()
+    assert before[0] and before[1] and before[0] != before[1] and before[2] is None
+    assert ledger() == (0, 0)
+
+    if mode == "append":
+        gateway.values.append(
+            ["An unrelated job", "Another", "https://another.example/jobs/2", "", "", "", ""]
+        )
+    elif mode == "same_url_other_writer":
+        # A visible exact URL is not proof this writer appended it.
+        gateway.values[1][5] = "not-this-batch"
+    elif mode == "status":
+        # Client-controlled status is intentionally excluded from the digest.
+        gateway.values[1][4] = "Reviewed by client"
+    else:
+        gateway.second_read_stale = True
+
+    if mode in {"append", "same_url_other_writer"}:
+        with pytest.raises(RetryableDestinationConflict, match="journaled append is not confirmed"):
+            finalize_daily_batch(**args, reconcile_only=True)
+        result = finalize_daily_batch(**args)
+        assert result.status == "failed" and "differs from both journal states" in result.error
+        assert journal() == before and ledger() == (0, 0)
+    else:
+        result = finalize_daily_batch(**args)
+        assert result.status == "delivered" and ledger() == (1, 1)
+        assert journal()[:2] == before[:2] and journal()[2] is not None
+        if mode == "status":
+            assert gateway.values[1][4] == "Reviewed by client"
+        else:
+            assert gateway.counted_reads == 1
+    assert gateway.append_calls == 1
+
+
 _replay_snapshot = datetime.now(UTC)
 _replay_root = "https://job-boards.greenhouse.io/acme/jobs/"
 _replay_template = (
