@@ -143,7 +143,16 @@ def classify_remote(
         r"|\bremote[- ]only\s+(?:role|position|job|opportunity)\b",
         body,
     )
-    if affirmative_remote and not negated_remote:
+    # A dedicated job-location line can explicitly offer a regional remote
+    # option beside an office. Do not infer market eligibility here; that
+    # still comes from the separate market evidence and brief.
+    remote_location_option = re.search(
+        r"(?m)^[ \t]*location:[ \t]*[a-z][a-z .,'’\-]{1,70}"
+        r"[ \t]+or[ \t]+remote[ \t]*"
+        r"\((?:north america|united states|u\.?s\.?(?:a\.?)?)\)[ \t]*$",
+        body,
+    )
+    if (affirmative_remote or remote_location_option) and not negated_remote:
         return RemoteStatus.REMOTE
     return RemoteStatus.UNKNOWN
 
