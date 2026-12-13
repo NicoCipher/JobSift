@@ -1216,6 +1216,8 @@ def test_historical_replay_separates_template_peer_from_exact_sighting(repo, tmp
         "later_evidence": 0,
         "group_changed": 0,
         "undated": 0,
+        "same_scope_delivery": 0,
+        "delivery_after_assembly": 0,
     }
 
 
@@ -1242,3 +1244,43 @@ def test_historical_replay_does_not_attribute_post_batch_evidence(repo, tmp_path
     assert result["blocked_postings"] == 1
     assert result["direct_import"] == result["direct_observed"] == result["group_only"] == 0
     assert result["later_evidence"] == result["unresolved"] == 1
+
+def test_historical_replay_separates_journal_time_and_destination(repo, tmp_path):
+    from validation.historical_suppression_v1.replay import explain_historical_blocks
+
+    job = posting(1)
+    seed(repo, [job])
+    path = tmp_path / "out.csv"
+    destination = str(path)
+    history(repo, job)
+    batch = prepare(repo, request(repo, path, [job]))
+    group = repo.delivery_group_id(job.id)
+    assert group is not None
+    before = datetime(2020, 1, 1, tzinfo=UTC).isoformat()
+    after = datetime(2099, 1, 1, tzinfo=UTC).isoformat()
+    with repo.connect() as connection:
+        connection.execute(
+            "INSERT INTO group_deliveries VALUES (?,?,?,?,?)",
+            (group, CLIENT, str(tmp_path / "other.csv"), job.id, before),
+        )
+        initial = explain_historical_blocks(
+            connection, batch_id=batch.batch_id, client_id=CLIENT, destination=destination
+        )
+        assert initial["same_scope_delivery"] == initial["delivery_after_assembly"] == 0
+        connection.execute(
+            "INSERT INTO group_deliveries VALUES (?,?,?,?,?)",
+            (group, CLIENT, destination, job.id, after),
+        )
+        late = explain_historical_blocks(
+            connection, batch_id=batch.batch_id, client_id=CLIENT, destination=destination
+        )
+        assert late["same_scope_delivery"] == 0 and late["delivery_after_assembly"] == 1
+        connection.execute(
+            "UPDATE group_deliveries SET exported_at=? WHERE group_id=? AND client_id=? AND destination=?",
+            (before, group, CLIENT, destination),
+        )
+        previous = explain_historical_blocks(
+            connection, batch_id=batch.batch_id, client_id=CLIENT, destination=destination
+        )
+        assert previous["same_scope_delivery"] == 1 and previous["delivery_after_assembly"] == 0
+        assert previous["direct_import"] == late["direct_import"] == 1
