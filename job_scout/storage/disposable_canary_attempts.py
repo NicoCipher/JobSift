@@ -60,7 +60,7 @@ class DisposableCanaryAttempts:
             return (
                 connection.execute(
                     "UPDATE test_optional_ats_attempts SET completed=1 "
-                    "WHERE cohort=? AND provider=? AND board=?",
+                    "WHERE cohort=? AND provider=? AND board=? AND completed=0",
                     (cohort, slot.provider, slot.board),
                 ).rowcount
                 == 1
