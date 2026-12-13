@@ -23,7 +23,7 @@ class BackupIntent:
 
 @dataclass(frozen=True)
 class DispatchReceipt:
-    state: Literal["matched", "incomplete", "invalid", "missing", "ambiguous"]
+    state: Literal["matched", "incomplete", "invalid", "missing", "ambiguous", "head_changed"]
     run_id: int | None = None
 
 
@@ -54,6 +54,7 @@ def reconcile_backup_dispatch(
     runs: Sequence[Mapping[str, object]],
     *,
     complete_scan: bool,
+    returned_run_id: int | None = None,
 ) -> DispatchReceipt:
     """Match exact accepted dispatch, never completion or Sheet delivery.
 
@@ -66,6 +67,7 @@ def reconcile_backup_dispatch(
         not re.fullmatch(r"[0-9a-f]{32}", intent.request_id)
         or not re.fullmatch(r"[0-9a-f]{40}", intent.head_sha)
         or _id(intent.actor_id) is None
+        or (returned_run_id is not None and _id(returned_run_id) is None)
         or intent.reserved_at.utcoffset() is None
         or not re.fullmatch(r"timer-[0-9]{8}T[0-9]{2}(?:25|55)Z", intent.slot)
     ):
@@ -92,7 +94,7 @@ def reconcile_backup_dispatch(
         or _name(row.get("repository")) != REPOSITORY
         or _name(row.get("head_repository")) != REPOSITORY
         or row.get("head_branch") != "main"
-        or row.get("head_sha") != intent.head_sha
+        or (returned_run_id is not None and run_id != returned_run_id)
         or _actor(row.get("actor")) != intent.actor_id
         or _actor(row.get("triggering_actor")) != intent.actor_id
         or row.get("event") != "workflow_dispatch"
@@ -102,4 +104,11 @@ def reconcile_backup_dispatch(
         or not intent.reserved_at.replace(microsecond=0) <= created < limit
     ):
         return DispatchReceipt("invalid")
+    actual_sha = row.get("head_sha")
+    if not isinstance(actual_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", actual_sha):
+        return DispatchReceipt("invalid")
+    if actual_sha != intent.head_sha:
+        # The exact token was observed, but this workflow is not the
+        # reserved build. Hold the slot for review; never retry it.
+        return DispatchReceipt("head_changed", run_id)
     return DispatchReceipt("matched", run_id)

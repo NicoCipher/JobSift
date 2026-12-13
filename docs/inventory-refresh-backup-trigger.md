@@ -27,3 +27,15 @@ Acceptance after approval: prove one automatic delivery to the existing
 JobSift client Sheet and a later automatic healthy run without duplicates.
 Stopping the external timer and clearing the enable variable prevents new
 backup starts; it does not stop a run that already passed the guard.
+
+
+### If main moves during dispatch
+
+Pass the SHA recorded in the durable reservation as `timer_expected_head_sha`.
+The admission guard checks it against the event SHA before setup or scheduling.
+If the exact actor, slot and token are seen on a newer commit, readback reports
+`head_changed` and keeps the reservation unresolved. Do not re-dispatch the slot.
+If the API returns a run ID, require it to match the authenticated run readback;
+a returned ID is not evidence that an inventory run or a delivery completed.
+The native schedule and normal operator dispatch paths do not rely on this
+backup-only marker. Keep the backup disabled pending separate approval.

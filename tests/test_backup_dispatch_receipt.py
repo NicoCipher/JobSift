@@ -50,7 +50,7 @@ def test_receipt_is_scoped_to_dispatch_not_success():
         ("repository", {"full_name": "different/JobSift"}),
         ("head_repository", {"full_name": "different/JobSift"}),
         ("head_branch", "develop"),
-        ("head_sha", "c" * 40),
+        ("head_sha", "not-a-commit"),
         ("actor", {"id": "42"}),
         ("triggering_actor", {"id": 7}),
         ("event", "schedule"),
@@ -79,3 +79,23 @@ def test_similar_rows_must_not_clear_a_pending_intent(field, wrong):
 )
 def test_invalid_intents_are_not_reconciled(field, wrong):
     assert match(ROW, intent=replace(INTENT, **{field: wrong})) == DispatchReceipt("invalid")
+
+
+@pytest.mark.parametrize("returned_id", [None, 123456])
+def test_main_move_holds_exact_reservation_even_if_dispatch_returned_a_run_id(returned_id):
+    moved = {**ROW, "head_sha": "c" * 40}
+    assert reconcile_backup_dispatch(
+        INTENT, [moved], complete_scan=True, returned_run_id=returned_id
+    ) == DispatchReceipt("head_changed", 123456)
+    assert reconcile_backup_dispatch(
+        INTENT, [ROW], complete_scan=True, returned_run_id=returned_id
+    ) == DispatchReceipt("matched", 123456)
+
+
+def test_returned_run_id_and_head_change_do_not_bypass_identity_or_ambiguity():
+    moved = {**ROW, "head_sha": "c" * 40}
+    assert reconcile_backup_dispatch(
+        INTENT, [moved], complete_scan=True, returned_run_id=123457
+    ) == DispatchReceipt("invalid")
+    assert match({**moved, "actor": {"id": 43}}) == DispatchReceipt("invalid")
+    assert match(ROW, moved) == DispatchReceipt("ambiguous")

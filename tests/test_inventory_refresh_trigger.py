@@ -14,6 +14,8 @@ BASE = {
     "BACKUP_REQUESTED": "true",
     "BACKUP_SLOT": "timer-20261211T0125Z",
     "BACKUP_REQUEST_ID": "a" * 32,
+    "BACKUP_EXPECTED_HEAD_SHA": "b" * 40,
+    "EVENT_HEAD_SHA": "b" * 40,
     "BACKUP_ENABLED": "true",
     "BACKUP_ACTOR_ID": "123",
     "ACTOR_ID": "123",
@@ -38,6 +40,10 @@ SLOT_EPOCH = int(datetime(2026, 12, 11, 1, 25, tzinfo=UTC).timestamp())
         ({"ACTOR_ID": "124"}, 0, None),
         ({"RUN_ATTEMPT": "2"}, 0, None),
         ({"BACKUP_REQUEST_ID": ""}, 0, None),
+        ({"BACKUP_EXPECTED_HEAD_SHA": ""}, 0, None),
+        ({"EVENT_HEAD_SHA": ""}, 0, None),
+        ({"EVENT_HEAD_SHA": "c" * 40}, 0, None),
+        ({"BACKUP_EXPECTED_HEAD_SHA": "b" * 40 + "\nmode=manual"}, 0, None),
         ({"BACKUP_REQUEST_ID": "f" * 31}, 0, None),
         ({"BACKUP_REQUEST_ID": "f" * 33}, 0, None),
         ({"BACKUP_REQUEST_ID": "A" * 32}, 0, None),
@@ -56,6 +62,7 @@ SLOT_EPOCH = int(datetime(2026, 12, 11, 1, 25, tzinfo=UTC).timestamp())
                 "BACKUP_ENABLED": "",
                 "BACKUP_SLOT": "",
                 "BACKUP_REQUEST_ID": "",
+                "BACKUP_EXPECTED_HEAD_SHA": "",
                 "BACKUP_REQUESTED": "false",
             },
             0,
@@ -66,6 +73,7 @@ SLOT_EPOCH = int(datetime(2026, 12, 11, 1, 25, tzinfo=UTC).timestamp())
                 "BACKUP_REQUESTED": "false",
                 "BACKUP_SLOT": "",
                 "BACKUP_REQUEST_ID": "",
+                "BACKUP_EXPECTED_HEAD_SHA": "",
                 "BACKUP_ENABLED": "",
                 "ACTOR_ID": "987",
                 "REF": "refs/heads/dev",
@@ -106,6 +114,9 @@ def test_workflow_keeps_mode_in_data_not_executable_inputs():
     assert workflow.count("inputs.timer_request_id") == 2  # title and environment only
     assert "format('JobSift backup timer {0} [{1}]', inputs.timer_slot, inputs.timer_request_id)" in workflow
     assert "BACKUP_REQUEST_ID: ${{ inputs.timer_request_id }}" in workflow
+    assert workflow.count("inputs.timer_expected_head_sha") == 1
+    assert "BACKUP_EXPECTED_HEAD_SHA: ${{ inputs.timer_expected_head_sha }}" in workflow
+    assert "EVENT_HEAD_SHA: ${{ github.sha }}" in workflow
     assert 'run: bash scripts/resolve-inventory-refresh-trigger.sh >> "$GITHUB_OUTPUT"' in workflow
     assert workflow.index("id: trigger") < workflow.index("actions/setup-python@v5")
     assert workflow.count("group: jobsift-live-inventory-refresh") == 1

@@ -17,6 +17,10 @@ on:
         description: "Opaque 32-character lowercase hex identifier for a backup reservation (not a secret)"
         required: false
         type: string
+      timer_expected_head_sha:
+        description: "Exact lowercase 40-character commit SHA observed at backup reservation"
+        required: false
+        type: string
       workday_targets:
         description: "Guarded Workday targets per hourly refresh (1, 5, 10, 20, or 25)"
         required: false
@@ -99,6 +103,8 @@ jobs:
           DEFAULT_BRANCH: main
           BACKUP_SLOT: ${{ inputs.timer_slot }}
           BACKUP_REQUEST_ID: ${{ inputs.timer_request_id }}
+          BACKUP_EXPECTED_HEAD_SHA: ${{ inputs.timer_expected_head_sha }}
+          EVENT_HEAD_SHA: ${{ github.sha }}
           BACKUP_REQUESTED: ${{ inputs.timer_backup || false }}
           BACKUP_ENABLED: ${{ vars.JOBSIFT_BACKUP_TIMER_ENABLED }}
           BACKUP_ACTOR_ID: ${{ vars.JOBSIFT_BACKUP_TIMER_ACTOR_ID }}
