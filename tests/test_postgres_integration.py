@@ -996,9 +996,10 @@ def test_postgres_deferred_hpe_preserves_retained_identity_and_commits_healthy_j
     "mode", ("append", "status", "same_url_other_writer", "visibility_shift")
 )
 def test_registered_sheet_interleaving(mode, migration_database):
+    from test_client_sheet_destinations import CLIENT, FakeClientSheet, prepared, register
+
     from job_scout.domain.daily_batch import RetryableDestinationConflict
     from job_scout.orchestration.daily_batch import finalize_daily_batch
-    from test_client_sheet_destinations import CLIENT, FakeClientSheet, prepared, register
 
     class Sheet(FakeClientSheet):
         second_read_stale = False
