@@ -3,7 +3,11 @@ from datetime import UTC, datetime
 
 import pytest
 
-from job_scout.backup_dispatch_receipt import BackupIntent, DispatchReceipt, reconcile_backup_dispatch
+from job_scout.backup_dispatch_receipt import (
+    BackupIntent,
+    DispatchReceipt,
+    reconcile_backup_dispatch,
+)
 
 INTENT = BackupIntent(
     "timer-20261213T1255Z", "a" * 32, "b" * 40, 42,
