@@ -48,7 +48,7 @@ def explain_historical_blocks(
           WHERE c.batch_id=? AND c.disposition='historical'
         )
         SELECT candidate_id, saved_group, current_group,
-            evidence_job_id, first_seen_at, 'state', NULL FROM members
+            evidence_job_id, first_seen_at, 'state' AS evidence_source, NULL AS observed_at FROM members
         UNION ALL
         SELECT m.candidate_id, m.saved_group, m.current_group,
             m.evidence_job_id, m.first_seen_at, 'import', h.imported_at
@@ -61,16 +61,9 @@ def explain_historical_blocks(
         FROM members m JOIN destination_observed_links d ON d.client_id=? AND d.destination=? AND
             ((d.source=m.source AND d.source_board_id=m.source_board_id
               AND d.source_job_id=m.source_job_id) OR d.normalized_url=m.canonical_url)
-        UNION ALL
-        SELECT c.job_id, c.delivery_group_id, current_group.group_id,
-            d.job_id, NULL, 'delivery', d.exported_at
-        FROM daily_batch_candidates c
-        JOIN group_deliveries d ON d.group_id=c.delivery_group_id AND d.client_id=? AND d.destination=?
-        LEFT JOIN posting_delivery_groups current_group ON current_group.job_id=c.job_id
-        WHERE c.batch_id=? AND c.disposition='historical'
         LIMIT 10001
         """,
-        (batch_id, client_id, client_id, destination, client_id, destination, batch_id),
+        (batch_id, client_id, client_id, destination),
     ).fetchall()
     if len(rows) > 10000:
         raise ValueError("History replay exceeds the bounded diagnostic size")
@@ -79,16 +72,6 @@ def explain_historical_blocks(
         state = flags.setdefault(job_id, set())
         if not current or current != saved:
             state.add("group_changed")
-        # A journal record speaks for the saved group, even if live group
-        # edges have since moved. Timestamp evidence is not interchangeable
-        # with an exact historical import or destination observation.
-        if source == "delivery":
-            exported = _parse_time(seen_at)
-            if exported is None:
-                state.add("undated")
-            else:
-                state.add("same_scope_delivery" if exported <= assembled else "delivery_after_assembly")
-            continue
         if source == "state" or "group_changed" in state:
             continue
         observed_time, member_time = _parse_time(seen_at), _parse_time(first_seen)
@@ -100,14 +83,11 @@ def explain_historical_blocks(
             state.add(f"{'direct' if evidence_id == job_id else 'peer'}_{source}")
     counts = dict.fromkeys(
         ("blocked_postings", "direct_import", "direct_observed", "group_only", "unresolved",
-         "later_evidence", "group_changed", "undated", "same_scope_delivery", "delivery_after_assembly"), 0
+         "later_evidence", "group_changed", "undated"), 0
     )
     for state in flags.values():
         counts["blocked_postings"] += 1
-        for reason in (
-            "direct_import", "direct_observed", "later_evidence", "group_changed", "undated",
-            "same_scope_delivery", "delivery_after_assembly",
-        ):
+        for reason in ("direct_import", "direct_observed", "later_evidence", "group_changed", "undated"):
             counts[reason] += int(reason in state)
         direct = state & {"direct_import", "direct_observed"}
         peer = state & {"peer_import", "peer_observed"}
