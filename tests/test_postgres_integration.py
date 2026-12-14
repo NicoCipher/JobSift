@@ -1184,3 +1184,66 @@ def test_late_peer_history_aborts_before_append(migration_database, tmp_path):
     with repo.connect() as conn:
         assert conn.execute("SELECT count(*) FROM exports").fetchone()[0] == 0
         assert conn.execute("SELECT count(*) FROM group_deliveries").fetchone()[0] == 0
+
+
+def test_postgres_repeat_invalid_is_a_bounded_read_only_planner_hint(migration_database):
+    from job_scout import inventory_refresh
+
+    repo = PostgresRepository(migration_database)
+    SourceDiscoveryStore(repo)
+    store = InventoryRunStore(repo)
+    registry = inventory_refresh.load_production_registry(
+        Path("config/source_registries/production_active_v1.json")
+    )
+    targets = [target for target in registry.targets if target.source == "greenhouse"][:2]
+    invalid, healthy = (target.target_identity for target in targets)
+    scoped = registry.model_copy(update={
+        "registry_id": "invalid-postgres-fixture",
+        "targets": targets,
+        "target_counts_by_source": {"greenhouse": 2},
+    })
+    now = datetime(2026, 12, 14, 5, tzinfo=UTC)
+    attempts = [
+        (timedelta(days=2), "invalid_target", invalid),
+        (timedelta(days=1), "invalid_target", invalid),
+        (timedelta(hours=4), "success", healthy),
+        (timedelta(hours=1), "invalid_target", invalid),
+    ]
+    for index, (age, status, identity) in enumerate(attempts):
+        completed = now - age
+        started = completed - timedelta(seconds=1)
+        run = f"invalid-postgres-{index}"
+        store.create(run_id=run, plan_id="fixture", started_at=started)
+        store.persist_jobs_and_finish(
+            run_id=run,
+            jobs=[],
+            memberships=[],
+            target_observations=[
+                (identity, "greenhouse", status, started, completed, 100, 0, 0, 0, 0)
+            ],
+            status="success" if status == "success" else "partial",
+            completed_at=completed,
+        )
+
+    def select(at, *, opt_in=False):
+        state = inventory_refresh.load_target_selection_state(
+            repo, scoped, defer_repeated_invalid_targets=opt_in, now=at
+        )
+        assert state[invalid]["last_observed_at"] is None
+        selected = inventory_refresh.history_aware_registry(
+            scoped, cohort=1, limits={"greenhouse": 1}, selection_state=state
+        )
+        assert selected.target_counts_by_source == {"greenhouse": 1}
+        return selected.targets[0].target_identity
+
+    def evidence():
+        with repo.connect() as connection:
+            return tuple(tuple(row) for row in connection.execute(
+                "SELECT * FROM inventory_target_observations ORDER BY run_id,target_identity"
+            ).fetchall())
+
+    before = evidence()
+    assert select(now) == invalid
+    assert select(now, opt_in=True) == healthy
+    assert select(now + timedelta(hours=5), opt_in=True) == invalid
+    assert evidence() == before
