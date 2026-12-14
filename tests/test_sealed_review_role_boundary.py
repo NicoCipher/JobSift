@@ -27,7 +27,7 @@ def isolated_roles(request):
     from psycopg.conninfo import make_conninfo
 
     values = request.getfixturevalue("prepared_inputs")
-    repo, _, batch, inputs, _, profile = values
+    repo, _, _, inputs, _, profile = values
     roles = {key: f"fixture_{key}_{uuid4().hex}" for key in ("issuer", "blind", "worker", "reader", "foreign")}
     credentials = {key: secrets.token_urlsafe(32) for key in roles}
     with psycopg.connect(POSTGRES_URL, autocommit=True) as admin:
@@ -112,7 +112,11 @@ def _blind_fixture(values, credential, handle):
     if not admitted:
         raise ValueError("fixture caller not endorsed")
     # Bound the fixture eagerly before expensive native artifact checking.
-    if not 1 <= len(inputs["artifacts"]) <= 4 or len(batch.candidate_job_ids) > 8:
+    if (
+        not 1 <= len(inputs["artifacts"]) <= 4 or len(batch.candidate_job_ids) > 8
+        or len(inputs["request"].approved_targets) > 16
+        or inputs["report"].metrics.inventory_memberships > 64
+    ):
         raise ValueError("fixture evidence exceeds verification limits")
     if sum(len(a.model_dump_json().encode()) for a in inputs["artifacts"]) > 65536:
         raise ValueError("fixture artifact bytes exceed verification limits")

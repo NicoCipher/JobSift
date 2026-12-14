@@ -190,6 +190,15 @@ def _seal(
         spent = Consumed(*(frozenset(x[field] for x in used) for field in (
             "request_id", "reference_id", "run_id", "artifact_sha",
         )))
+        if prechecked is not None:
+            for query, cap in (
+                ("SELECT 1 FROM inventory_run_jobs WHERE run_id=? LIMIT 1 OFFSET ?",
+                 len(prechecked.committed.memberships)),
+                ("SELECT 1 FROM inventory_target_observations WHERE run_id=? LIMIT 1 OFFSET ?",
+                 len(prechecked.committed.observations)),
+            ):
+                if c.execute(query, (report.run_id, cap)).fetchone() is not None:
+                    raise ValueError("preverified evidence exceeded its locked bound")
         committed = fanin._snapshot(borrowed, report.run_id, cutover.approved_targets)
         if prechecked is None:
             prechecked = _native_check(
