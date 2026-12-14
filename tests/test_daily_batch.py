@@ -1218,6 +1218,11 @@ def test_historical_replay_separates_template_peer_from_exact_sighting(repo, tmp
         "undated": 0,
         "same_scope_delivery": 0,
         "delivery_after_assembly": 0,
+        "blocked_groups": 2,
+        "groups_all_direct": 1,
+        "groups_mixed_direct_and_peer": 1,
+        "groups_peer_only": 0,
+        "groups_insufficient_evidence": 0,
     }
 
 
@@ -1244,6 +1249,7 @@ def test_historical_replay_does_not_attribute_post_batch_evidence(repo, tmp_path
     assert result["blocked_postings"] == 1
     assert result["direct_import"] == result["direct_observed"] == result["group_only"] == 0
     assert result["later_evidence"] == result["unresolved"] == 1
+    assert result["blocked_groups"] == result["groups_insufficient_evidence"] == 1
 
 def test_historical_replay_separates_journal_time_and_destination(repo, tmp_path):
     from validation.historical_suppression_v1.replay import explain_historical_blocks
