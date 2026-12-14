@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
+from enum import StrEnum
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -17,6 +18,7 @@ from job_scout.collectors.smartrecruiters import SmartRecruitersCollector
 from job_scout.collectors.workable import WorkableCollector
 from job_scout.collectors.workday import WorkdayCollector
 from job_scout.domain.models import CollectionStatus, Job
+from job_scout.greenhouse_request import GreenhouseAttemptDenied, LocalHoldPhase
 from job_scout.production_registry import (
     CollectionShardManifest,
     ProductionProvider,
@@ -80,12 +82,16 @@ def _fresh_24h(job: Job, evaluated_at: datetime) -> bool:
     return -300 <= age_seconds <= 24 * 3600
 
 
+class ShardLocalStatus(StrEnum):
+    AUTHORIZATION_HOLD = "local_authorization_hold"
+
+
 class ShardTargetResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     target_identity: str
     source: ProductionProvider
-    status: CollectionStatus
+    status: CollectionStatus | ShardLocalStatus
     started_at: datetime
     completed_at: datetime
     runtime_ms: int = Field(ge=0)
@@ -102,7 +108,22 @@ class ShardTargetResult(BaseModel):
             raise ValueError("non-success target collection requires an error")
         if self.raw_postings_received < len(self.jobs):
             raise ValueError("raw posting count cannot be lower than normalized jobs")
+        phase = self.telemetry.get("local_authorization_hold")
+        if self.authorization_held:
+            if (
+                self.source != "greenhouse" or self.jobs or self.raw_postings_received
+                or self.errors != ["local authorization hold"]
+                or self.telemetry.keys() != {"local_authorization_hold"}
+                or phase not in {value.value for value in LocalHoldPhase}
+            ):
+                raise ValueError("a local authorization hold cannot include provider evidence")
+        elif "local_authorization_hold" in self.telemetry:
+            raise ValueError("provider results cannot carry a local authorization hold")
         return self
+
+    @property
+    def authorization_held(self) -> bool:
+        return self.status is ShardLocalStatus.AUTHORIZATION_HOLD
 
 
 def _target_json(target: ShardTargetResult) -> dict[str, object]:
@@ -155,11 +176,12 @@ class ShardCollectionArtifact(BaseModel):
 
         succeeded = sum(target.status is CollectionStatus.SUCCESS for target in self.targets)
         partial = sum(target.status is CollectionStatus.PARTIAL for target in self.targets)
-        failed = len(self.targets) - succeeded - partial
-        jobs = [job for target in self.targets for job in target.jobs]
-        runtimes = [target.runtime_ms for target in self.targets]
+        attempted = [target for target in self.targets if not target.authorization_held]
+        failed = len(attempted) - succeeded - partial
+        jobs = [job for target in attempted for job in target.jobs]
+        runtimes = [target.runtime_ms for target in attempted]
         expected = ShardCollectionMetrics(
-            targets_attempted=len(self.targets),
+            targets_attempted=len(attempted),
             targets_succeeded=succeeded,
             targets_partial=partial,
             targets_failed=failed,
@@ -192,11 +214,12 @@ def _build_artifact(
 ) -> ShardCollectionArtifact:
     succeeded = sum(target.status is CollectionStatus.SUCCESS for target in targets)
     partial = sum(target.status is CollectionStatus.PARTIAL for target in targets)
-    failed = len(targets) - succeeded - partial
-    jobs = [job for target in targets for job in target.jobs]
-    runtimes = [target.runtime_ms for target in targets]
+    attempted = [target for target in targets if not target.authorization_held]
+    failed = len(attempted) - succeeded - partial
+    jobs = [job for target in attempted for job in target.jobs]
+    runtimes = [target.runtime_ms for target in attempted]
     metrics = ShardCollectionMetrics(
-        targets_attempted=len(targets),
+        targets_attempted=len(attempted),
         targets_succeeded=succeeded,
         targets_partial=partial,
         targets_failed=failed,
@@ -255,7 +278,21 @@ def collect_shard(
         timer_start = monotonic()
         collector = collector_factory(shard.source)
         try:
-            result = collector.collect(target.source_target())
+            try:
+                result = collector.collect(target.source_target())
+            except GreenhouseAttemptDenied as hold:
+                results.append(ShardTargetResult(
+                    target_identity=identity,
+                    source=target.source,
+                    status=ShardLocalStatus.AUTHORIZATION_HOLD,
+                    started_at=started_at,
+                    completed_at=now(),
+                    runtime_ms=max(0, round((monotonic() - timer_start) * 1000)),
+                    raw_postings_received=0,
+                    errors=["local authorization hold"],
+                    telemetry={"local_authorization_hold": hold.phase.value},
+                ))
+                continue
             completed_at = now()
             runtime_ms = max(0, round((monotonic() - timer_start) * 1000))
             raw_postings_received = result.raw_postings_received

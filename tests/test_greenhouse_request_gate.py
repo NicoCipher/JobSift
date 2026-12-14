@@ -251,3 +251,22 @@ def test_fresh_process_scope_must_still_get_a_durable_claim_and_unconfigure_clea
         assert calls == [] and harness.events == ["claim", "mock-egress", "claim"]
         assert SourceAdmissionProbe(client, delay_seconds=0).probe(target())["classification"] == "valid_empty"
         assert len(calls) == 1
+
+
+def test_committed_transport_error_becomes_burned_local_hold_without_retry(monkeypatch):
+    calls = []
+    harness = Rehearsal()
+
+    def lost_response(request):
+        assert harness.events == ["claim"]
+        harness.events.append("mock-egress")
+        raise httpx.ConnectError("simulated failure", request=request)
+
+    monkeypatch.setattr(harness, "physical", lost_response)
+    with (
+        ordinary_client(calls) as client, harness.install(), greenhouse_attempt_permit(permit()),
+        pytest.raises(GreenhouseAttemptDenied) as held,
+    ):
+        SourceAdmissionProbe(client, delay_seconds=0).probe(target())
+    assert held.value.phase.value == "claim_burned_or_unknown"
+    assert harness.events == ["claim", "mock-egress"] and calls == []

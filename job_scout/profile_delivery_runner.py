@@ -278,6 +278,9 @@ def main() -> None:
     if report_path:
         raw = json.loads(Path(report_path).read_text(encoding="utf-8"))
         report = FanInReport.model_validate(raw["fan_in"])
+        if report.local_authorization_holds:
+            print(json.dumps({"action": "inventory_local_authorization_hold", "profiles": []}))
+            raise SystemExit(1)
     results = run_active_profiles(
         database_path=database_path,
         plan_dir=plan_dir,

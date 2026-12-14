@@ -47,14 +47,34 @@ or revocation mechanism for in-flight requests; arbitrary caller-owned
 clients and cross-host redirects outside the mapped paths are not governed
 by this gate.
 
-A denied configured attempt raises a local `PermissionError` before HTTP;
-it returns no synthetic provider status, health, or invalidation. The
-native board loop does not catch it per board, so a configured denial can
-abort the pass before the last buffered health batch or report. Alternate
-health and inventory also do not handle this authorization stop as a local
-hold. Before activation, add a tested per-board hold path that preserves
-unrelated work and evidence without recording provider failure. Keep the
-reviewed cohort outside the selectable shared queue until owner authority,
-current membership/aliases and all relevant egress are proven. Nothing here
+## Local holds are not provider results
+
+A configured guard denies before normal HTTP on missing/wrong proof. If the
+claim was burned, returned an uncertain receipt, or the single protected send
+may have happened, report a separate burned/unknown hold; this does not
+declare whether a provider received a request. Never retry or fall back
+from either hold. A protected throttle or server error does not grant a
+second send.
+
+Native discovery continues other boards and flushes their genuine health
+results. Its optional hold counters never count as provider-health checks
+or observations. Alternate validation continues and checkpoints only completed
+provider results; held targets remain pending. The shard artifact uses a
+separate authenticated local-hold status, never provider success, empty,
+partial, or failure data for that board. No held job, raw count, attempt,
+observation, coverage, ranking input or invalidation is persisted. Completed
+unrelated targets still go through ordinary fan-in, and any hold makes core
+fan-in partial or failed. A held report blocks scheduled completion, stops
+the native fan-in CLI after persisting genuine results, and blocks profile
+delivery if that report is supplied directly. Existing HPE deferral and
+no-hold reports keep their established rules; nonauthoritative partial
+HPE alongside a local hold is not granted release or exception treatment.
+
+The new hold marker only exists on configured paths. Older artifact readers
+reject an unfamiliar hold status; plan producer/reader compatibility before
+any activation. No database schema change is required for the hold because
+it is not stored as a provider observation. The reviewed cohort stays
+outside the selectable shared queue until owner authority, current
+membership/aliases and all relevant egress are proven. Nothing here
 authorizes a probe, increases a slot, certifies an adapter or establishes
 live spare capacity.
