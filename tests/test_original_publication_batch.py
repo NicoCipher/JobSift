@@ -2,8 +2,9 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from pydantic import ValidationError
-from test_daily_batch import FakeSheets, posting, prepare, request, seed
+from test_daily_batch import CLIENT, FakeSheets, posting, prepare, request, seed
 
+from job_scout.delivery_destinations import ClientSheetDestinationStore
 from job_scout.export.batch_sheets import sheet_destination
 from job_scout.orchestration import daily_batch as batches
 from job_scout.posting_freshness import OriginalPublicationProof
@@ -127,3 +128,86 @@ def test_preappend_rechecks_original_age_but_reconciles_exact_prior_append(repo,
     assert held.status == "failed"
     assert "stale_posting" in (held.error or "")
     assert gateway.append_calls == 1
+
+
+@pytest.mark.parametrize("mapped", [False, True])
+@pytest.mark.parametrize("over_limit", [False, True])
+def test_final_sheet_read_checks_exact_72h_boundary(repo, monkeypatch, mapped, over_limit):
+    now = datetime(2026, 12, 14, 19, tzinfo=UTC)
+    clock = [now]
+    job = posting(1, posted_at=now)
+    seed(repo, [job])
+
+    class ControlledClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0].astimezone(tz)
+
+    class MovingRead(FakeSheets):
+        reads = 0
+
+        def sheet_metadata(self, spreadsheet_id):
+            assert spreadsheet_id == "example123"
+            return [{"sheet_id": 1, "title": "Sheet1"}]
+
+        def read_rows(self, spreadsheet_id, tab):
+            values = super().read_rows(spreadsheet_id, tab)
+            self.reads += 1
+            if self.reads == 3:  # plan, storage inspect, then publisher's final inspect
+                clock[0] = now + timedelta(seconds=1, microseconds=int(over_limit))
+            return values
+
+        def read_table_rows(self, spreadsheet_id, tab):
+            return self.read_rows(spreadsheet_id, tab)
+
+        def append_table_rows(self, spreadsheet_id, tab, rows):
+            return self.append_rows(spreadsheet_id, tab, rows)
+
+    gateway = MovingRead()
+    opts = {}
+    destination = sheet_destination("example123", "Sheet1")
+    if mapped:
+        gateway.values = [["Role", "Company", "URL"]]
+        registered = ClientSheetDestinationStore(repo).register_google_sheet(
+            client_id=CLIENT, destination_id="jobs", display_name="Jobs",
+            spreadsheet="example123", tab_name="Sheet1", gateway=gateway,
+            column_mapping={"Job Title": "Role", "Company Name": "Company", "Job Link": "URL"},
+        )
+        destination = registered.logical_uri
+        opts = {
+            "destination_id": registered.destination_id,
+            "destination_config_sha256": registered.config_sha256,
+        }
+    gateway.reads = 0
+    # Positive case reaches the gateway at exactly 72h and loses the reply.
+    gateway.uncertain = not over_limit
+    monkeypatch.setattr(batch_store, "datetime", ControlledClock)
+    original = now + timedelta(seconds=1) - timedelta(hours=72)
+    batch = prepare(repo, request(
+        repo, destination, [job], freshness_evaluated_at=now,
+        original_publication_proofs=(proof(job, original, now),), **opts,
+    ))
+    assert batch.selected_count == 1
+
+    initial = batches.finalize_daily_batch(
+        repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway,
+    )
+    assert gateway.reads == 3
+    assert initial.status == "failed"
+    if over_limit:
+        assert "stale_posting" in (initial.error or "")
+        assert len(gateway.values) == 1
+        assert gateway.append_calls == 0
+        assert batch_store.DailyBatchStore(repo).export_journal(
+            batch.batch_id, expected_generation_id=batch.generation_id,
+        ) == (None, None)
+    else:
+        assert gateway.append_calls == 1
+        clock[0] = now + timedelta(seconds=2)
+        recovered = batches.finalize_daily_batch(
+            repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway,
+        )
+        assert recovered.status == "delivered"
+        assert gateway.reads == 4  # receipt only, no new publish path
+        assert len(gateway.values) == 2
+        assert gateway.append_calls == 1

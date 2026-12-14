@@ -441,6 +441,9 @@ def run_once(
     config.csv_path.parent.mkdir(parents=True, exist_ok=True)
     config.reports_dir.mkdir(parents=True, exist_ok=True)
 
+    from job_scout.strict_release_guard import active_binding, binding_files, guard_before_mutation
+
+    binding = active_binding()
     plan: SourcingPlan | None = None
     brief_path: Path | None = None
     if brief_override is not None:
@@ -454,12 +457,68 @@ def run_once(
         brief_sha = brief_sha256_override
     else:
         plan, brief_path = _runtime_plan(config)
-        brief = load_search_brief(brief_path)
+        brief_sha = None
+        if (
+            binding is not None and binding.authority == "file"
+            and not config.validation_only and not config.manual_export
+            and plan.plan_id == binding.plan_id
+            and config.destination_id in {None, binding.destination_id}
+        ):
+            try:
+                snapshot = binding_files(binding, config.plan_path)
+                if snapshot is None:
+                    return {"action": "strict_pending_scope_hold"}
+                snap_plan = SourcingPlan.model_validate_json(snapshot.plan_json)
+                if snap_plan.plan_id != binding.plan_id:
+                    return {"action": "strict_pending_scope_hold"}
+                plan = snap_plan.model_copy(update={
+                    "database": str(config.database_path.resolve()),
+                    "csv": str(config.csv_path.resolve()),
+                })
+                brief_path = _resolved(snap_plan.search_brief, config.plan_path.resolve().parent)
+                brief = SearchBrief.model_validate_json(snapshot.brief_json)
+                brief_sha = sha256(snapshot.brief_json).hexdigest()
+            except (OSError, TypeError, ValueError):
+                return {"action": "strict_pending_scope_hold"}
+        else:
+            brief = load_search_brief(brief_path)
         plan_id = plan.plan_id
         brief_revision_id = brief_path.stem
-        brief_sha = None
+    strict_bound = (
+        binding is not None and not config.validation_only and not config.manual_export
+        and (brief.client_id == binding.client_id or plan_id == binding.plan_id)
+        and config.destination_id in {None, binding.destination_id}
+    )
+    if strict_bound:
+        preflight = guard_before_mutation(
+            config.database_path,
+            binding,
+            plan_path=config.plan_path if brief_override is None else None,
+            reconciliation_allowed=not config.discard_prepared,
+        )
+        if preflight is not None:
+            return preflight
+        effective_digest = brief_sha
+        if brief_override is not None:
+            from job_scout.operator_clients import brief_sha256
+
+            effective_digest = brief_sha256(brief)
+        if (
+            ("managed" if brief_override is not None else "file") != binding.authority
+            or brief.client_id != binding.client_id
+            or plan_id != binding.plan_id
+            or brief_revision_id != binding.revision
+            or brief_sha != binding.digest
+            or effective_digest != binding.digest
+            or not brief.work_mode.reject_recurring_in_person_attendance
+            or config.discard_prepared
+        ):
+            return {"action": "strict_pending_scope_hold"}
     if repository is None:
-        repository = create_repository(config.database_path)
+        repository = (
+            create_repository(config.database_path, initialized_only=True)
+            if strict_bound else create_repository(config.database_path)
+        )
     if config.validation_only and repository.remote_url:
         raise ValueError("validation mode must use a local-only repository")
     store = DailyBatchStore(repository)

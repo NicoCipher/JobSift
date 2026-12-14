@@ -7,6 +7,7 @@ import hashlib
 import io
 import os
 import tempfile
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -49,7 +50,10 @@ def _sync(path: Path) -> None:
         os.close(directory)
 
 
-def publish_csv(path: Path, rows: list[dict[str, str]], before: str, after: str) -> None:
+def publish_csv(
+    path: Path, rows: list[dict[str, str]], before: str, after: str, *,
+    before_append: Callable[[], None] | None = None,
+) -> None:
     current = file_digest(path)
     if current == after:
         _sync(path)
@@ -71,6 +75,8 @@ def publish_csv(path: Path, rows: list[dict[str, str]], before: str, after: str)
             os.fsync(f.fileno())
         if file_digest(path) != before:
             raise BatchConflict("destination changed before replacement; no rows written")
+        if before_append is not None:
+            before_append()
         os.replace(name, path)
         name = None
         _sync(path)

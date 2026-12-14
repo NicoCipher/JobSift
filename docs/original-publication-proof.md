@@ -20,6 +20,11 @@ satisfies this contract by itself.
 
 Selection and the new-append gate apply the same predicate: hold absent,
 wrong-job, wrong-version, or later-obtained proof; enforce no more than
-72 hours, including at actual append. A shorter existing bound is respected.
-This does not alter exact already-appended receipt reconciliation or apply
-retroactively to pre-existing legacy batches.
+72 hours. A shorter existing bound is respected. Both Sheet publishers check
+again after their final destination read and just before sending any new
+append; CSV checks immediately before replacement. The cutoff applies to
+submission, not to when a remote server acknowledges it. If the final check
+blocks before writing, release the unsent journal. If the write may already
+have happened, an exact after-image can still reconcile once without a
+second append; an unchanged read does not prove a write never happened.
+This does not retroactively change pre-existing legacy batches.
