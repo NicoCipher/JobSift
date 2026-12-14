@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -170,8 +170,9 @@ CREATE INDEX IF NOT EXISTS ix_historical_blacklist_client ON historical_blacklis
 
 
 class SQLiteRepository:
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path, *, initialized_only: bool = False) -> None:
         self.path = str(path)
+        self.initialized_only = initialized_only
         self.remote_url = os.getenv("TURSO_DATABASE_URL", "").strip()
         self.auth_token = os.getenv("TURSO_AUTH_TOKEN", "").strip()
         if bool(self.remote_url) != bool(self.auth_token):
@@ -180,6 +181,10 @@ class SQLiteRepository:
             )
         self._turso_sync = None
         self._turso_error = ()
+        if initialized_only:
+            if self.remote_url or not Path(self.path).is_file():
+                raise ValueError("strict delivery requires an initialized local SQLite database")
+            return
         if self.remote_url:
             try:
                 import turso
@@ -225,6 +230,8 @@ class SQLiteRepository:
                     remote_url=self.remote_url,
                     auth_token=self.auth_token,
                 )
+            elif self.initialized_only:
+                connection = sqlite3.connect(Path(self.path).resolve().as_uri() + "?mode=rw", uri=True)
             else:
                 connection = sqlite3.connect(self.path)
             connection.row_factory = compatible_row_factory
@@ -878,6 +885,7 @@ class SQLiteRepository:
         client_id: str,
         destination: str,
         links: Iterable[str],
+        before_import: Callable[[object], None] | None = None,
     ) -> tuple[int, int]:
         """Persist links already visible in a client destination as prior surfacing."""
         from job_scout.history import source_identity
@@ -899,6 +907,8 @@ class SQLiteRepository:
         inserted = 0
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            if before_import is not None:
+                before_import(connection)
             for normalized, identity in sorted(unique.items()):
                 source, board, job_id = identity
                 inserted += connection.execute(

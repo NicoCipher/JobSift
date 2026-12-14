@@ -1,8 +1,17 @@
+import json
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+from pathlib import Path
 from threading import Barrier, Lock
 
 import pytest
+from test_shard_fanin import PERSISTED, _artifact, _registry
 
+from job_scout import inventory_refresh
+from job_scout.production_registry import build_shard_manifest
+from job_scout.shard_fanin import persist_shard_artifacts
+from job_scout.storage.refresh_schedule import InventoryRefreshScheduleStore
+from job_scout.storage.sqlite import SQLiteRepository
 from validation.optional_ats_v1.coordinator import ReservedBoard, run_optional_attempt
 
 WORKABLE = ReservedBoard("workable", "fixture-workable")
@@ -14,15 +23,16 @@ CORE = {"cohort": 20, "marked_completed": True, "fan_in_status": "success", "hpe
 class FixtureLedger:
     """In-process coordinator double, not a production reservation implementation."""
 
-    def __init__(self, slot=BREEZY):
+    def __init__(self, slot=BREEZY, *, expected_receipt=CORE):
         self.slot = slot
+        self.expected_receipt = expected_receipt
         self.claimed = set()
         self.verified_runs = set()
         self.proofs = []
         self.lock = Lock()
 
     def reserve(self, cohort, receipt, *, enabled):
-        assert receipt is CORE and enabled == {"workable", "breezy"}
+        assert receipt is self.expected_receipt and enabled == {"workable", "breezy"}
         with self.lock:
             if cohort in self.claimed:
                 return None
@@ -139,3 +149,94 @@ def test_unreviewed_slot_does_not_request_or_complete():
     with pytest.raises(ValueError, match="not approved"):
         shared(ledger)
     assert not ledger.proofs
+
+
+@pytest.mark.parametrize("lose_reply", ["collector", "durable_completion"])
+def test_lost_reply_keeps_shared_slot_consumed_without_another_provider(lose_reply):
+    class LostReplyLedger(FixtureLedger):
+        def complete(self, cohort, slot, inventory_run_id):
+            assert super().complete(cohort, slot, inventory_run_id)
+            raise OSError("simulated lost completion reply")
+
+    ledger = FixtureLedger() if lose_reply == "collector" else LostReplyLedger()
+    ledger.verified_runs.add((20, BREEZY, "fixture-run"))
+    calls = []
+
+    def collect(cohort, slot):
+        calls.append((cohort, slot))
+        if lose_reply == "collector":
+            raise OSError("simulated lost collector reply")
+        return result(cohort, slot)
+
+    with pytest.raises(OSError, match="simulated lost"):
+        shared(ledger, collector=collect)
+    assert shared(ledger)["status"] == "skipped_no_shared_slot"
+    assert calls == [(20, BREEZY)]
+    assert bool(ledger.proofs) is (lose_reply == "durable_completion")
+
+
+@pytest.mark.parametrize("requested", [WORKABLE, BREEZY], ids=["workable", "breezy-fixture"])
+@pytest.mark.parametrize("partial", [False, True], ids=["authoritative", "partial"])
+def test_native_disposable_fan_in_gates_the_dormant_pure_contract(tmp_path, requested, partial):
+    registry = _registry()
+    manifest = build_shard_manifest(registry, shard_counts_by_source={"greenhouse": 2})
+    artifacts = [
+        _artifact(registry, manifest, "greenhouse-000", partial_board="a" if partial else None),
+        _artifact(registry, manifest, "greenhouse-001", partial_board="a" if partial else None),
+    ]
+    repository = SQLiteRepository(tmp_path / "synthetic-core.sqlite3")
+    schedule = InventoryRefreshScheduleStore(repository)
+    cohort = schedule.next_due(now=PERSISTED).cohort
+    report = persist_shard_artifacts(
+        repository=repository, registry=registry, manifest=manifest,
+        artifacts=artifacts, now=lambda: PERSISTED,
+    )
+    assert report.status == ("partial" if partial else "success")
+    fan_in = tmp_path / "synthetic-report.json"
+    fan_in.write_text(json.dumps({"fan_in": report.model_dump(mode="json")}), encoding="utf-8")
+    receipt = inventory_refresh.complete_scheduled_cohort(
+        repository=repository, cohort=cohort, fan_in_report=fan_in,
+    )
+    ledger = FixtureLedger(requested, expected_receipt=receipt)
+    ledger.verified_runs.add((cohort, requested, "fixture-run"))
+    calls = []
+
+    def selected(cohort, slot):
+        calls.append((cohort, slot))
+        return result(cohort, slot)
+
+    callbacks = {"workable": never, "breezy": never} | {requested.provider: selected}
+    outcome = run_optional_attempt(
+        cohort=cohort, core_receipt=receipt, standalone_workable=never,
+        shared=True, ledger=ledger, approved=APPROVED, collectors=callbacks,
+    )
+    if partial:
+        assert outcome == {"status": "skipped_primary_not_completed"}
+        assert ledger.claimed == set() and not calls
+        assert schedule.next_due(now=PERSISTED + timedelta(hours=1)).cohort == cohort
+    else:
+        assert outcome["completed"] is True
+        assert calls == [(cohort, requested)]
+        repeated = inventory_refresh.complete_scheduled_cohort(
+            repository=repository, cohort=cohort, fan_in_report=fan_in,
+        )
+        assert repeated["marked_completed"] is False
+        assert run_optional_attempt(
+            cohort=cohort, core_receipt=repeated, standalone_workable=never,
+            shared=True, ledger=ledger, approved=APPROVED, collectors=callbacks,
+        ) == {"status": "skipped_primary_not_completed"}
+        assert calls == [(cohort, requested)]
+
+
+def test_native_workflow_keeps_only_the_standalone_workable_invocation():
+    workflow = (
+        Path(__file__).resolve().parents[1] / ".github/workflows/refresh-live-inventory.yml"
+    ).read_text(encoding="utf-8")
+    assert workflow.count("python -m job_scout.workable_canary_runner") == 1
+    assert "validation.optional_ats_v1" not in workflow
+    assert "breezy" not in workflow.casefold()
+    assert workflow.index("- name: Persist shared inventory") < workflow.index(
+        "- name: Mark scheduled cohort complete"
+    ) < workflow.index("- name: Collect one approved Workable board") < workflow.index(
+        "- name: Deliver to active client profiles"
+    )

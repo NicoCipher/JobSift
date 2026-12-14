@@ -6,12 +6,15 @@ from pathlib import Path
 
 import pytest
 from test_daily_batch import CLIENT, finalize, history, posting, prepare, request, seed
+from test_discovery_renewal_budget_runtime import exercise_renewal_selector
 
 from job_scout.delivery_destinations import ClientSheetDestinationStore
 from job_scout.delivery_profiles import ClientDeliveryProfileStore
 from job_scout.domain.daily_batch import BatchConflict, DailyBatchCounts, DailyBatchRequest
 from job_scout.domain.models import Job, JobLifecycle
 from job_scout.orchestration.daily_batch import prepare_daily_batch
+from job_scout.reviewed_greenhouse_seeds import REVIEWED_GREENHOUSE_CHECKED_AT
+from job_scout.source_discovery import _queue_reviewed_greenhouse, candidate_from_url
 from job_scout.storage.daily_batches import DailyBatchStore
 from job_scout.storage.inventory_runs import InventoryRunStore
 from job_scout.storage.migrate_to_postgres import migrate
@@ -452,6 +455,37 @@ def migration_database():
     finally:
         with psycopg.connect(POSTGRES_URL, autocommit=True) as connection:
             connection.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+
+
+def test_postgres_reviewed_greenhouse_first_probe_holds_alias_and_expired_proof(
+    migration_database,
+):
+    store = SourceDiscoveryStore(PostgresRepository(migration_database))
+    reviewed = REVIEWED_GREENHOUSE_CHECKED_AT
+    result = _queue_reviewed_greenhouse(store, base_target_identities=set(), current=reviewed)
+    assert result["queued_candidates"] == 5
+
+    alias_url = "https://job-boards.greenhouse.io/KeEbO/jobs/123456"
+    candidate = candidate_from_url(alias_url)
+    assert candidate is not None
+    store.observe_candidate(
+        **candidate,
+        discovery_source="fixture-ordinary",
+        crawl_id="fixture-ordinary",
+        query_id="fixture-ordinary",
+        captured_at="20261214170000",
+        discovered_url=alias_url,
+        observed_at=reviewed,
+    )
+    picked = store.health_candidates(
+        now=reviewed, limit=10, reviewed_baseline_matches={"greenhouse:turnkeycareers"},
+    )
+    assert {row["target_identity"] for row in picked} == {
+        "greenhouse:KeEbO", "greenhouse:caylent", "greenhouse:coalition", "greenhouse:datagrail",
+    }
+    expired = store.health_candidates(now=reviewed + timedelta(hours=48), limit=10)
+    assert [row["target_identity"] for row in expired] == ["greenhouse:KeEbO"]
+    assert store.admitted_targets(now=reviewed) == []
 
 
 def test_postgres_review_batch_and_auto_transition_share_storage_guard(migration_database):
@@ -1255,3 +1289,11 @@ def test_postgres_repeat_invalid_is_a_bounded_read_only_planner_hint(migration_d
             ("not-a-timestamp", "invalid-postgres-3", invalid),
         )
     assert select(now, opt_in=True) == invalid
+
+
+@pytest.mark.skipif(
+    POSTGRES_URL != "postgresql://postgres:postgres@127.0.0.1:5432/postgres",
+    reason="requires the standard disposable PostgreSQL CI service",
+)
+def test_postgres_discovery_renewal_budget_is_identical_to_sqlite(migration_database):
+    exercise_renewal_selector(SourceDiscoveryStore(PostgresRepository(migration_database)))

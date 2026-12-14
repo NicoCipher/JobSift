@@ -23,3 +23,28 @@ runner still independently made a request while Breezy held the reserved slot.
 Any approved rollout must replace that invocation as a single mutually
 exclusive switch, not add a second optional step. Verify the exact allowlist,
 host credentials, production storage/retention and delivery policy separately.
+
+
+## Refresh on current main
+
+Rehearsed against main `b10a115337b8d983392aedf4573399b3bcb88e73`. No workflow,
+runtime caller, database SQL/schema, collection, or publication behavior is
+changed: the PR contains only this document, the pure offline coordinator,
+and its tests.
+
+The new disposable test uses the existing fake-provider shard fixtures with
+the real native fan-in persistence and scheduling-completion code. A partial
+core leaves its cohort due and starts no callback; a newly committed,
+healthy core can run only its reserved synthetic Workable or Breezy
+callback, and a repeated completion receipt cannot start a second one.
+Separate tests simulate lost collector and completion replies, neither
+of which returns the slot or calls a different provider. A static
+workflow check verifies the single standalone Workable invocation stays
+after native fan-in and cohort marking and before profile delivery.
+
+The optional ledger is a synthetic in-process double in these refreshed
+tests. This is not proof that production reserves one shared slot, that
+the old #142 storage is installed or current, or that Breezy is live.
+No ATS endpoint, Sheet, production database, or workflow dispatch was
+called. The earlier disposable PostgreSQL result above is historical;
+the current-main port does not include or execute #142's SQL.

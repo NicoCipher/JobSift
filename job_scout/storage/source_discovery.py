@@ -8,6 +8,15 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from job_scout.production_registry import ProductionTarget
+from job_scout.reviewed_greenhouse_seeds import (
+    REVIEWED_GREENHOUSE_DISCOVERY_SOURCE,
+    REVIEWED_GREENHOUSE_MAX_AGE,
+)
+from job_scout.storage.discovery_renewal_budget import (
+    RenewalBudgetEvidence,
+    validated_evidence,
+    verified_first_probe_lane,
+)
 from job_scout.storage.sqlite import SQLiteRepository
 
 SOURCE_DISCOVERY_SCHEMA = """
@@ -269,7 +278,9 @@ class SourceDiscoveryStore:
             )
 
     @staticmethod
-    def _observe_one(connection, value: dict[str, Any]) -> tuple[bool, bool]:
+    def _observe_one(
+        connection, value: dict[str, Any], *, new_targets_only: bool = False
+    ) -> tuple[bool, bool]:
         observed = _aware(value["observed_at"]).isoformat()
         coordinates = value["coordinates"]
         coordinates_json = _canonical(coordinates)
@@ -297,6 +308,8 @@ class SourceDiscoveryStore:
             or existing["coordinates_json"] != coordinates_json
         ):
             raise ValueError("discovered target identity changed source coordinates")
+        if existing is not None and new_targets_only:
+            return False, False
 
         inserted_target = (
             connection.execute(
@@ -320,6 +333,8 @@ class SourceDiscoveryStore:
             == 1
         )
         if not inserted_target:
+            if new_targets_only:
+                return False, False
             connection.execute(
                 "UPDATE source_discovery_targets SET "
                 "last_discovered_at=?,last_discovery_source=?,"
@@ -370,6 +385,34 @@ class SourceDiscoveryStore:
                 inserted_evidence += int(evidence_added)
         return inserted_targets, inserted_evidence
 
+    def observe_reviewed_greenhouse_candidates(
+        self, values: list[dict[str, Any]]
+    ) -> tuple[int, int]:
+        """Atomically insert only new reviewed routes and count case-alias holds."""
+        if not values:
+            return 0, 0
+        added = held = 0
+        with self.repository.connect() as connection:
+            _begin_write(connection)
+            for value in values:
+                if (
+                    value["source"] != "greenhouse"
+                    or value["discovery_source"] != REVIEWED_GREENHOUSE_DISCOVERY_SOURCE
+                ):
+                    raise ValueError("reviewed Greenhouse queue requires reviewed source evidence")
+                identity = value["target_identity"]
+                alias = connection.execute(
+                    "SELECT 1 FROM source_discovery_targets WHERE "
+                    "LOWER(target_identity)=? AND target_identity<>? LIMIT 1",
+                    (identity.lower(), identity),
+                ).fetchone()
+                if alias is not None:
+                    held += 1
+                    continue
+                target_added, _ = self._observe_one(connection, value, new_targets_only=True)
+                added += int(target_added)
+        return added, held
+
     def observe_candidate(
         self,
         *,
@@ -411,6 +454,9 @@ class SourceDiscoveryStore:
         limit: int,
         admission_max_age_hours: int = 48,
         expiry_guard_hours: int = 6,
+        reviewed_authority_as_of: datetime | None = None,
+        reviewed_baseline_matches: set[str] | None = None,
+        renewal_budget: RenewalBudgetEvidence | None = None,
     ) -> list[dict[str, Any]]:
         """Select due health work without starving either admission or rechecks.
 
@@ -440,13 +486,44 @@ class SourceDiscoveryStore:
         select_columns = (
             "SELECT target_identity,source,coordinates_json,company_hint,"
             "latest_health_classification,latest_health_checked_at,"
-            "admitted,admitted_at,first_discovered_at,next_health_check_at "
+            "admitted,admitted_at,first_discovered_at,next_health_check_at,last_discovery_source "
             "FROM source_discovery_targets "
         )
         due_clause = (
             "WHERE (next_health_check_at IS NULL OR next_health_check_at<=?) "
         )
+        # A reviewed-only row has never gained independent discovery authority:
+        # reviewed intake is insert-only, while normal discovery replaces the
+        # last source. Hold only its first probe; checked rows keep normal policy.
+        reviewed_cutoff = (
+            _aware(reviewed_authority_as_of or current_dt) - REVIEWED_GREENHOUSE_MAX_AGE
+        ).isoformat()
+        baseline_matches = sorted(reviewed_baseline_matches or ())
+        baseline_hold = (
+            "AND target_identity NOT IN (" + ",".join("?" for _ in baseline_matches) + ") "
+            if baseline_matches else ""
+        )
+        reviewed_eligibility = (
+            "AND (last_discovery_source IS NULL OR last_discovery_source<>? OR (first_discovered_at>? "
+            "AND NOT EXISTS (SELECT 1 FROM source_discovery_targets AS case_alias "
+            "WHERE LOWER(case_alias.target_identity)=LOWER(source_discovery_targets.target_identity) "
+            "AND case_alias.target_identity<>source_discovery_targets.target_identity) "
+            + baseline_hold + ")) "
+        )
+        budget = validated_evidence(
+            renewal_budget,
+            current=current_dt,
+            limit=limit,
+            admission_max_age_hours=admission_max_age_hours,
+            expiry_guard_hours=expiry_guard_hours,
+        )
         with self.repository.connect() as connection:
+            if budget is not None:
+                # All candidate queues and active proof must be one DB view.
+                if getattr(connection, "is_postgres", False):
+                    connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                else:
+                    connection.execute("BEGIN")
             urgent = connection.execute(
                 select_columns
                 + due_clause
@@ -461,8 +538,10 @@ class SourceDiscoveryStore:
                 select_columns
                 + due_clause
                 + "AND latest_health_checked_at IS NULL "
-                "ORDER BY first_discovered_at,target_identity LIMIT ?",
-                (current, limit),
+                + reviewed_eligibility
+                + "ORDER BY first_discovered_at,target_identity LIMIT ?",
+                (current, REVIEWED_GREENHOUSE_DISCOVERY_SOURCE, reviewed_cutoff,
+                 *baseline_matches, limit),
             ).fetchall()
             routine = connection.execute(
                 select_columns
@@ -478,6 +557,13 @@ class SourceDiscoveryStore:
                 "COALESCE(next_health_check_at,''),target_identity LIMIT ?",
                 (current, urgent_cutoff, limit),
             ).fetchall()
+            if budget is not None:
+                previously_active = connection.execute(
+                    "SELECT target_identity,latest_health_checked_at,"
+                    "latest_health_evidence_sha256 FROM source_discovery_targets WHERE "
+                    "(admitted=1 OR admitted_at IS NOT NULL) "
+                    "AND latest_health_classification='active'"
+                ).fetchall()
 
         selected: list[tuple[Any, str]] = [
             (row, "expiry_guard") for row in urgent[:limit]
@@ -496,6 +582,16 @@ class SourceDiscoveryStore:
                 for row in unchecked[reserve : reserve + remaining]
             )
 
+        if budget is not None:
+            selected = verified_first_probe_lane(
+                selected,
+                unchecked,
+                previously_active,
+                proof=budget,
+                limit=limit,
+                now=current_dt,
+            )
+
         return [
             {
                 "target_identity": row["target_identity"],
@@ -506,6 +602,12 @@ class SourceDiscoveryStore:
                 "latest_health_checked_at": row["latest_health_checked_at"],
                 "ever_admitted": row["admitted_at"] is not None,
                 "health_selection_reason": reason,
+                **(
+                    {"reviewed_first_discovered_at": row["first_discovered_at"]}
+                    if row["last_discovery_source"] == REVIEWED_GREENHOUSE_DISCOVERY_SOURCE
+                    and row["latest_health_checked_at"] is None
+                    else {}
+                ),
             }
             for row, reason in selected
         ]

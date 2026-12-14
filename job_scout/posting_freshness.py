@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Literal
 
-from job_scout.domain.models import UnknownEligibilityPolicy
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+
+from job_scout.domain.models import Job, UnknownEligibilityPolicy
 
 
 def posting_freshness_disposition(
@@ -30,3 +33,76 @@ def posting_freshness_disposition(
     if age_seconds > max_age_hours * 3600:
         return "stale_posting"
     return None
+
+
+class OriginalPublicationProof(BaseModel):
+    """Caller-verified first-publication evidence for one exact posting version."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    job_id: str = Field(min_length=1)
+    source: str = Field(min_length=1)
+    board: str = Field(min_length=1)
+    provider_posting_id: str = Field(min_length=1)
+    canonical_url: str = Field(min_length=1)
+    content_fingerprint: str = Field(min_length=1)
+    authority: Literal["greenhouse_direct_first_published", "employer_verified_first_publication"]
+    evidence_ref: str = Field(min_length=1, max_length=1024)
+    original_at: AwareDatetime
+    verified_at: AwareDatetime
+
+    @model_validator(mode="after")
+    def valid_authority_and_order(self) -> OriginalPublicationProof:
+        if self.original_at > self.verified_at:
+            raise ValueError("verification cannot predate original publication")
+        if self.authority == "greenhouse_direct_first_published" and self.source != "greenhouse":
+            raise ValueError("Greenhouse direct field cannot prove another provider's posting")
+        return self
+
+    def matches(self, job: Job) -> bool:
+        return (
+            self.job_id,
+            self.source,
+            self.board,
+            self.provider_posting_id,
+            self.canonical_url,
+            self.content_fingerprint,
+        ) == (
+            job.id,
+            job.source,
+            job.source_board_id,
+            job.source_job_id,
+            str(job.canonical_url),
+            job.content_fingerprint,
+        )
+
+
+def delivery_posting_freshness_disposition(
+    *,
+    job: Job,
+    proof: OriginalPublicationProof | None,
+    require_original_proof: bool,
+    max_age_hours: int | None,
+    unknown_policy: UnknownEligibilityPolicy,
+    evaluated_at: datetime | None,
+) -> str | None:
+    """Preserve the legacy path; the opted-in path trusts only bound original proof."""
+    if not require_original_proof:
+        return posting_freshness_disposition(
+            posted_at=job.posted_at,
+            max_age_hours=max_age_hours,
+            unknown_policy=unknown_policy,
+            evaluated_at=evaluated_at,
+        )
+    if evaluated_at is None or evaluated_at.utcoffset() is None:
+        return "posting_time_invalid"
+    if proof is None or not proof.matches(job):
+        return "posting_age_unknown"
+    if proof.verified_at > evaluated_at or proof.original_at > evaluated_at:
+        return "posting_time_invalid"
+    return posting_freshness_disposition(
+        posted_at=proof.original_at,
+        max_age_hours=min(max_age_hours if max_age_hours is not None else 72, 72),
+        unknown_policy=UnknownEligibilityPolicy.REJECT,
+        evaluated_at=evaluated_at,
+    )

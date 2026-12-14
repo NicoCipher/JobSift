@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import re
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
@@ -24,7 +25,7 @@ from job_scout.domain.daily_batch import (
 )
 from job_scout.domain.models import Job, JobMatch, MatchDecision
 from job_scout.normalization.company import employer_key
-from job_scout.posting_freshness import posting_freshness_disposition
+from job_scout.posting_freshness import delivery_posting_freshness_disposition
 from job_scout.provider_delivery_policy import source_publish_allowed
 from job_scout.storage.factory import postgres_database_url
 from job_scout.storage.inventory_runs import latest_hpe_observation
@@ -61,8 +62,16 @@ CREATE TABLE IF NOT EXISTS daily_batch_candidates (
 """
 
 
+class _StrictPreSendHold(RetryableDestinationConflict):
+    """Owned-journal scope refusal that precedes the network append call."""
+
+
 class _ScopedObservationExpired(BatchConflict):
     """A degraded inventory window closed before release."""
+
+
+class _OriginalPublicationHeld(BatchConflict):
+    """The original-publication evidence prohibits a new write."""
 
 
 def canonical(value) -> str:
@@ -108,8 +117,10 @@ def posting_evidence(job: Job, match: JobMatch) -> str:
 
 
 class DailyBatchStore:
-    def __init__(self, repository: SQLiteRepository):
+    def __init__(self, repository: SQLiteRepository, *, initialize: bool = True):
         self.repository = repository
+        if not initialize or getattr(repository, "initialized_only", False) is True:
+            return
         with repository.connect() as connection:
             connection.executescript(BATCH_SCHEMA)
             # Serialize the legacy-column check, ALTER, and backfill. A second
@@ -381,6 +392,9 @@ class DailyBatchStore:
             result = self._load(c, batch_id)
             if result.generation_id != expected_generation_id:
                 raise BatchConflict("batch revision changed")
+            from job_scout.strict_release_guard import check_locked_scope
+
+            check_locked_scope(c, result.request, batch_id, generation_id=expected_generation_id)
             journal = c.execute(
                 "SELECT status,delivered_at,export_before_sha256,export_after_sha256 "
                 "FROM daily_batches WHERE batch_id=?",
@@ -651,6 +665,8 @@ class DailyBatchStore:
             return result, DailyBatchStore._frozen_rows(connection, result)
 
     def prepare(self, request, assemble):
+        from job_scout.strict_release_guard import check_locked_preparation
+
         with self.repository.connect() as c:
             c.execute("BEGIN IMMEDIATE")
             old = c.execute(
@@ -741,6 +757,7 @@ class DailyBatchStore:
                     ),
                 )
             )
+            check_locked_preparation(c, request)
             c.execute(
                 "INSERT INTO daily_batches (batch_id,generation_id,client_id,destination,idempotency_key,"
                 "requested_quota,selected_count,shortfall,status,assembled_at,request_json,"
@@ -799,6 +816,18 @@ class DailyBatchStore:
                 "prepared posting is no longer fresh at delivery: source observation expired"
             )
 
+    @staticmethod
+    def _verify_posting_freshness(request, job, evaluated_at):
+        strict = request.original_publication_proofs is not None
+        value = delivery_posting_freshness_disposition(
+            job=job, proof=request.original_publication_proof_for(job.id),
+            require_original_proof=strict, max_age_hours=request.max_posting_age_hours,
+            unknown_policy=request.unknown_posting_age_policy, evaluated_at=evaluated_at,
+        )
+        if value is not None:
+            error_type = _OriginalPublicationHeld if strict else BatchConflict
+            raise error_type(f"prepared posting is no longer fresh at delivery: {value}")
+
     def _verify_selected(self, c, result):
         self._verify_observation_window(result)
         candidates = self._candidates(
@@ -827,16 +856,7 @@ class DailyBatchStore:
                     "prepared posting is no longer fresh at delivery: HPE refresh incomplete"
                 )
         for v in candidates:
-            freshness = posting_freshness_disposition(
-                posted_at=v.job.posted_at,
-                max_age_hours=result.request.max_posting_age_hours,
-                unknown_policy=result.request.unknown_posting_age_policy,
-                evaluated_at=datetime.now(UTC),
-            )
-            if freshness is not None:
-                raise BatchConflict(
-                    f"prepared posting is no longer fresh at delivery: {freshness}"
-                )
+            self._verify_posting_freshness(result.request, v.job, datetime.now(UTC))
             if (
                 v.evidence_sha256 != expected[v.job.id]
                 or v.historical
@@ -852,6 +872,7 @@ class DailyBatchStore:
                 or v.group_id in delivered_groups
             ):
                 raise BatchConflict("prepared evidence or delivery state changed")
+        return tuple(v.job for v in candidates)
 
     @staticmethod
     def _require_generation(
@@ -886,6 +907,41 @@ class DailyBatchStore:
     def _providers_allowed(result, rows):
         return all(source_publish_allowed(row.get("Job Platform", ""), result.request) for row in rows)
 
+    @staticmethod
+    def _clear_unattempted_journal(
+        c, batch_id, generation_id, before, after, *, error_to_restore
+    ) -> bool:
+        """Under the writer lock, undo this invocation's proved unsent journal."""
+        return c.execute(
+            "UPDATE daily_batches SET export_before_sha256=NULL,export_after_sha256=NULL,error=? "
+            "WHERE batch_id=? AND generation_id=? AND status!='delivered' AND error IS NULL "
+            "AND export_before_sha256=? AND export_after_sha256=?",
+            (error_to_restore, batch_id, generation_id, before, after),
+        ).rowcount == 1
+
+    def _fail_before_publish(self, c, batch_id, generation_id, owned_journal, before, after, error):
+        from job_scout.strict_release_guard import _scope_errors
+
+        message = f"unsent journal could not be safely cleared: {error}"
+        try:
+            if (
+                owned_journal is None or owned_journal[:2] != (before, after)
+                or not self._clear_unattempted_journal(
+                    c, batch_id, generation_id, before, after, error_to_restore=owned_journal[2],
+                )
+            ):
+                raise RetryableDestinationConflict(message)
+            c.execute(
+                "UPDATE daily_batches SET status='failed', error=? "
+                "WHERE batch_id=? AND generation_id=?",
+                (str(error), batch_id, generation_id),
+            )
+            return self._load(c, batch_id)
+        except _scope_errors(c):
+            # No failure-state write outside this transaction when ownership or
+            # cleanup cannot be proved. Keep the journal for reconciliation.
+            raise RetryableDestinationConflict(message) from None
+
     def finalize(
         self,
         batch_id,
@@ -895,10 +951,36 @@ class DailyBatchStore:
         *,
         expected_generation_id: str | None = None,
         reconcile_only: bool = False,
+        confirmed_existing_only: bool = False,
+        publish_checked=None,
     ):
         """Journal and deliver only the exact generation that was guarded."""
+        if confirmed_existing_only and (not reconcile_only or expected_generation_id is None):
+            raise ValueError("confirmed-only recovery requires an exact generation and reconcile-only mode")
+        from job_scout.strict_release_guard import _scope_errors, check_locked_scope
+
         generation_id = expected_generation_id
         journal_created = False
+        owned_journal = None
+        pinned_binding = None
+        original_pre_send_refusal = None
+
+        def restore_before_send(c, refusal):
+            try:
+                if (
+                    pinned_binding is not None
+                    and owned_journal is not None
+                    and self._clear_unattempted_journal(
+                        c, batch_id, generation_id, owned_journal[0], owned_journal[1],
+                        error_to_restore=owned_journal[2],
+                    )
+                ):
+                    # Commit only restoration of our exact, newly created journal.
+                    c.commit()
+            except _scope_errors(c):
+                # A failed cleanup must not become a separate failure-state write.
+                raise refusal from None
+
         try:
             with self.repository.connect() as c:
                 c.execute("BEGIN IMMEDIATE")
@@ -906,6 +988,10 @@ class DailyBatchStore:
                 generation_id = self._require_generation(result, generation_id)
                 if result.status == "delivered":
                     return result
+                if not confirmed_existing_only:
+                    pinned_binding = check_locked_scope(
+                        c, result.request, batch_id, generation_id=generation_id,
+                    )
                 pending = c.execute(
                     "SELECT batch_id FROM daily_batches WHERE destination=? AND status!='delivered' "
                     "AND export_after_sha256 IS NOT NULL AND batch_id!=?",
@@ -929,25 +1015,62 @@ class DailyBatchStore:
                         )
                     before, after = plan(rows)
                     self._verify_observation_window(result)
+                    if pinned_binding is not None:
+                        check_locked_scope(
+                            c, result.request, batch_id, generation_id=generation_id,
+                            pinned_binding=pinned_binding,
+                        )
                     c.execute(
                         "UPDATE daily_batches SET export_before_sha256=?, "
                         "export_after_sha256=?, error=NULL WHERE batch_id=?",
                         (before, after, batch_id),
                     )
                     journal_created = True
+                    owned_journal = (before, after, result.error)
             with self.repository.connect() as c:
                 c.execute("BEGIN IMMEDIATE")
                 result = self._load(c, batch_id)
                 self._require_generation(result, generation_id)
                 if result.status == "delivered":
                     return result
+                strict_binding = None
+                if not confirmed_existing_only:
+                    try:
+                        strict_binding = check_locked_scope(
+                            c, result.request, batch_id, generation_id=generation_id,
+                            pinned_binding=pinned_binding,
+                        )
+                    except RetryableDestinationConflict as refusal:
+                        # The first lock committed our journal, but this lock
+                        # has not inspected or sent anything to the Sheet yet.
+                        restore_before_send(c, refusal)
+                        raise
                 row = c.execute(
                     "SELECT * FROM daily_batches WHERE batch_id=?", (batch_id,)
                 ).fetchone()
                 before, after = row["export_before_sha256"], row["export_after_sha256"]
+                if confirmed_existing_only:
+                    registration = c.execute(
+                        "SELECT config_sha256,status FROM client_sheet_destinations "
+                        "WHERE client_id=? AND destination_id=?",
+                        (result.request.client_id, result.request.destination_id),
+                    ).fetchone()
+                    if (
+                        result.selected_count < 1
+                        or registration is None or registration["status"] != "ready"
+                        or registration["config_sha256"] != result.request.destination_config_sha256
+                        or not all(
+                            isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
+                            for value in (before, after)
+                        )
+                        or before == after
+                    ):
+                        raise RetryableDestinationConflict("exact existing append is not proved")
                 current = inspect()
                 rows = self._frozen_rows(c, result)
                 provider_paused = not self._providers_allowed(result, rows)
+                require_original_proof = result.request.original_publication_proofs is not None
+                selected_jobs = ()
                 if current != after:
                     if provider_paused:
                         raise RetryableDestinationConflict(
@@ -959,32 +1082,33 @@ class DailyBatchStore:
                         raise BatchConflict(
                             "destination differs from both journal states; reconcile"
                         )
-                    if result.request.observation_expires_at is not None and not journal_created:
+                    if (
+                        result.request.observation_expires_at is not None
+                        or strict_binding is not None
+                        or require_original_proof
+                    ) and not journal_created:
                         # An unchanged read cannot rule out a delayed Sheets append.
                         # A later invocation can reconcile the after state, but may
                         # never send this scoped batch a second time.
-                        raise RetryableDestinationConflict(
+                        message = (
+                            "strict Sheet append is uncertain; wait for reconciliation"
+                            if strict_binding is not None or require_original_proof else
                             "degraded refresh append is uncertain; reconcile before retry"
                         )
+                        raise RetryableDestinationConflict(message)
                     try:
-                        self._verify_selected(c, result)
+                        selected_jobs = self._verify_selected(c, result)
                         self._verify_observation_window(result)
-                    except _ScopedObservationExpired as error:
-                        # Only this invocation created the scoped journal and no
-                        # invocation can send an existing scoped journal. We hold
-                        # the write lock and have not called publish, so clear it
-                        # and record the stale failure in the same transaction.
-                        if not journal_created:
-                            raise
-                        c.execute(
-                            "UPDATE daily_batches SET status='failed', error=?, "
-                            "export_before_sha256=NULL, export_after_sha256=NULL "
-                            "WHERE batch_id=? AND generation_id=?",
-                            (str(error), batch_id, generation_id),
+                    except (_ScopedObservationExpired, _OriginalPublicationHeld) as error:
+                        # The scoped journal is new and publish was never called.
+                        if isinstance(error, _OriginalPublicationHeld):
+                            original_pre_send_refusal = error
+                        return self._fail_before_publish(
+                            c, batch_id, generation_id, owned_journal, before, after, error,
                         )
-                        return self._load(c, batch_id)
-                mapped_sheet_already_confirmed = (
-                    current == after and result.request.destination.startswith("client-sheet://")
+                mapped_sheet_already_confirmed = current == after and (
+                    result.request.destination.startswith("client-sheet://")
+                    or (require_original_proof and result.request.destination.startswith("gsheet://"))
                 )
                 # The exact registered Sheet image proves the prior append. Do
                 # not enter another read-and-append path, which could observe a
@@ -995,7 +1119,46 @@ class DailyBatchStore:
                     and not provider_paused
                     and (current != after or result.request.observation_expires_at is None)
                 ):
-                    publish(rows, before, after)
+                    if strict_binding is None and not require_original_proof:
+                        publish(rows, before, after)
+                    else:
+                        if publish_checked is None:
+                            raise RetryableDestinationConflict(
+                                "strict delivery requires an append-time evidence check"
+                            )
+
+                        def verify_before_append():
+                            if strict_binding is not None:
+                                try:
+                                    check_locked_scope(
+                                        c, result.request, batch_id, generation_id=generation_id,
+                                        pinned_binding=strict_binding,
+                                    )
+                                except RetryableDestinationConflict as error:
+                                    # The publisher invokes this before its write.
+                                    raise _StrictPreSendHold(str(error)) from None
+                            if require_original_proof:
+                                if current == after:
+                                    raise RetryableDestinationConflict(
+                                        "confirmed export changed; reconcile before retry"
+                                    )
+                                now = datetime.now(UTC)
+                                for job in selected_jobs:
+                                    self._verify_posting_freshness(result.request, job, now)
+
+                        try:
+                            publish_checked(rows, before, after, before_append=verify_before_append)
+                        except _StrictPreSendHold as refusal:
+                            if owned_journal is not None and owned_journal[:2] == (before, after):
+                                restore_before_send(c, refusal)
+                            raise
+                        except _OriginalPublicationHeld as error:
+                            # This callback refused before any write. Only clear
+                            # the unsent exact journal owned by this invocation.
+                            original_pre_send_refusal = error
+                            return self._fail_before_publish(
+                                c, batch_id, generation_id, owned_journal, before, after, error,
+                            )
                 now = datetime.now(UTC).isoformat()
                 selected_ids = [
                     item.representative_job_id for item in result.items
@@ -1039,8 +1202,18 @@ class DailyBatchStore:
                     (now, batch_id),
                 )
                 return self._load(c, batch_id)
-        except (OSError, sqlite3.Error, ValueError, csv.Error) as error:
-            if isinstance(error, RetryableDestinationConflict):
+        except Exception as error:
+            if original_pre_send_refusal is not None:
+                if isinstance(error, RetryableDestinationConflict):
+                    raise
+                # Connection exit may have failed before or after committing.
+                # Never follow it with an independent guessed status write.
+                raise RetryableDestinationConflict(
+                    f"original-publication transaction exit is uncertain: {original_pre_send_refusal}"
+                ) from None
+            if not isinstance(error, (OSError, sqlite3.Error, ValueError, csv.Error)):
+                raise
+            if confirmed_existing_only or isinstance(error, RetryableDestinationConflict):
                 raise
             if isinstance(error, BatchConflict) and str(error) in {
                 "batch not found",

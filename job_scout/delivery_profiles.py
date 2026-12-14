@@ -87,8 +87,9 @@ class PendingReviewBatchConflict(BatchConflict):
 class ClientDeliveryProfileStore:
     def __init__(self, repository):
         self.repository = repository
-        with repository.connect() as connection:
-            connection.executescript(PROFILE_SCHEMA)
+        if getattr(repository, "initialized_only", False) is not True:
+            with repository.connect() as connection:
+                connection.executescript(PROFILE_SCHEMA)
 
     @staticmethod
     def _from_row(row) -> ClientDeliveryProfile:
@@ -416,13 +417,32 @@ class ClientDeliveryProfileStore:
         *,
         gateway,
         require_ready: bool = True,
+        expected_batch: tuple[str, str | None] | None = None,
+        defer_if_pending: bool = False,
     ) -> dict[str, int]:
-        """Observe every existing Job Link before preparing another delivery."""
+        """Observe links; bound profiles must prove scope at read and write."""
+        from job_scout.domain.daily_batch import RetryableDestinationConflict
+        from job_scout.strict_release_guard import active_binding, link_observation_guard, matches
+
+        binding = active_binding()
+        before_import = None
+        registration_digest = None
+        if binding is not None and matches(binding, profile.client_id, profile.destination_id):
+            batch_id, generation_id = expected_batch or (None, None)
+            verification = link_observation_guard(
+                self.repository, binding, expected_batch_id=batch_id,
+                expected_generation_id=generation_id, defer_if_pending=defer_if_pending,
+            )
+            if verification is None:
+                return {"observed_links": 0, "newly_recorded_links": 0}
+            before_import, registration_digest = verification
         destination = ClientSheetDestinationStore(self.repository).get(
             profile.client_id,
             profile.destination_id,
             require_ready=require_ready,
         )
+        if registration_digest is not None and destination.config_sha256 != registration_digest:
+            raise RetryableDestinationConflict("strict_pending_scope_hold")
         metadata = gateway.sheet_metadata(destination.spreadsheet_id)
         matches = [
             item
@@ -461,6 +481,7 @@ class ClientDeliveryProfileStore:
             client_id=profile.client_id,
             destination=destination.logical_uri,
             links=links,
+            **({"before_import": before_import} if before_import is not None else {}),
         )
         return {
             "observed_links": observed,
@@ -490,7 +511,15 @@ class ClientDeliveryProfileStore:
         ):
             raise BatchConflict("batch does not belong to the selected delivery profile")
 
-        reconciliation = self.reconcile_destination_sheet(profile, gateway=gateway)
+        from job_scout.strict_release_guard import active_binding, matches
+
+        binding = active_binding()
+        reconciliation = self.reconcile_destination_sheet(
+            profile, gateway=gateway,
+            **({"expected_batch": (batch.batch_id, batch.generation_id)}
+               if binding is not None and matches(binding, profile.client_id, profile.destination_id)
+               else {}),
+        )
         remaining = self.remaining_today(profile)
         if batch.status == "delivered":
             return batch, reconciliation, remaining

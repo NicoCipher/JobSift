@@ -2,6 +2,12 @@ name: Discover and Admit Live Sources
 
 on:
   workflow_dispatch:
+    inputs:
+      reviewed_greenhouse_v1:
+        description: "Explicitly approved one-time five-board reviewed pilot"
+        required: false
+        type: boolean
+        default: false
   schedule:
     # Three 300-target passes daily to refresh admitted-source health within the 48h freshness window.
     - cron: "43 0,8,16 * * *"
@@ -38,14 +44,34 @@ jobs:
           test -n "$NEON_DATABASE_URL" || { echo "Missing NEON_DATABASE_URL secret"; exit 1; }
 
       - name: Discover and health-gate ATS targets
+        env:
+          REVIEWED_GREENHOUSE_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.reviewed_greenhouse_v1 == true }}
+          REVIEWED_GREENHOUSE_AUTHORIZED: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.run_attempt == '1' }}
         run: |
+          reviewed_args=()
+          if [[ "$REVIEWED_GREENHOUSE_REQUESTED" == true ]]; then
+            if [[ "$REVIEWED_GREENHOUSE_AUTHORIZED" != true ]]; then
+              echo "Reviewed pilot requires a first manual workflow dispatch on main." >&2
+              exit 2
+            fi
+            python - <<'PY'
+          from datetime import UTC, datetime
+
+          from job_scout.reviewed_greenhouse_seeds import review_is_current
+
+          if not review_is_current(datetime.now(UTC)):
+              raise SystemExit("Reviewed pilot ownership evidence is no longer current.")
+          PY
+            reviewed_args+=(--include-reviewed-greenhouse-v1 --skip-discovery)
+          fi
+
           mkdir -p source-discovery-result
           python -m job_scout.source_discovery run \
             --database "$JOBSIFT_DATABASE" \
             --base-registry config/source_registries/production_active_v1.json \
             --max-health-checks 300 \
             --admission-max-age-hours 48 \
-            --output source-discovery-result/report.json
+            --output source-discovery-result/report.json "${reviewed_args[@]}"
 
       - name: Summarize source coverage
         if: always()
