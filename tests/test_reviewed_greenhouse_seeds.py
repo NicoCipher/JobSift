@@ -281,3 +281,53 @@ def test_manual_opt_in_uses_normal_urgent_order_cap_and_health_gate(tmp_path, mo
         for name in ("jobs", "daily_batches", "group_deliveries", "destination_observed_links"):
             if name in tables:
                 assert db.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0] == 0
+
+
+def test_reviewed_first_probe_rechecks_local_clock_after_earlier_urgent_probe(
+    tmp_path, monkeypatch
+):
+    database = tmp_path / "reviewed.sqlite"
+    repo = SQLiteRepository(database)
+    store = SourceDiscoveryStore(repo)
+    registry = tmp_path / "baseline.json"
+    registry.write_text(_registry().model_dump_json())
+    deadline = NOW + timedelta(hours=48)
+    clock = [deadline - timedelta(seconds=1)]
+    source_discovery._queue_reviewed_greenhouse(
+        store, base_target_identities=set(), current=NOW
+    )
+    _known(store, "fixture-urgent", clock[0] - timedelta(hours=44))
+    store.record_health(
+        target_identity="greenhouse:fixture-urgent",
+        checked_at=clock[0] - timedelta(hours=43),
+        result={
+            "classification": "active", "request_count": 1,
+            "current_postings": 1, "inventory_exact": True,
+        },
+    )
+    calls = []
+    original_client = httpx.Client
+
+    def respond(request):
+        slug = request.url.path.split("/")[-2]
+        calls.append(slug)
+        assert slug == "fixture-urgent"
+        clock[0] = deadline
+        return httpx.Response(200, json={"jobs": [{"id": 123456}]})
+
+    monkeypatch.setattr(source_discovery, "create_repository", lambda _path: repo)
+    monkeypatch.setattr(source_discovery, "utc_now", lambda: clock[0])
+    monkeypatch.setattr(source_discovery.httpx, "Client", lambda **kwargs: original_client(
+        transport=httpx.MockTransport(respond), **kwargs
+    ))
+
+    result = source_discovery.run_once(
+        database=database, base_registry_path=registry, output=tmp_path / "report.json",
+        max_health_checks=2, health_delay_seconds=0, skip_discovery=True,
+    )
+    assert calls == ["fixture-urgent"]
+    assert result["health"]["checked"] == 1
+    assert result["health"]["selection_reasons"] == {"expiry_guard": 1}
+    assert result["health"]["expired_reviewed_before_probe"] == 1
+    assert result["health"]["newly_admitted"] == 0
+    assert _row(repo, "greenhouse:caylent")["latest_health_checked_at"] is None

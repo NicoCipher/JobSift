@@ -53,7 +53,9 @@ do not run the option against production.
   or the 48-hour admission-health window. A queued source may remain
   unprobed; a 404, restriction, rate limit, malformed response, or empty
   feed does not establish active health. A never-probed reviewed-only entry
-  cannot be selected at or beyond 48 hours after its fixed ownership review.
+  cannot be selected or begin its first logical probe at or beyond 48 hours
+  after its fixed ownership review. If the deadline passes after selection,
+  the run skips the late probe without a provider request or a replacement.
   This insert-only batch cannot refresh a held row. An independent regular
   discovery observation, or a first probe already completed while eligible,
   leaves later selection under normal health rules.

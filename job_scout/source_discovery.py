@@ -672,6 +672,19 @@ def _queue_reviewed_greenhouse(
     }
 
 
+def _reviewed_first_probe_is_current(raw_checked_at: object, now: datetime) -> bool:
+    if not isinstance(raw_checked_at, str):
+        return False
+    try:
+        checked_at = datetime.fromisoformat(raw_checked_at)
+        if checked_at.utcoffset() is None:
+            return False
+        checked_at = checked_at.astimezone(UTC)
+        return checked_at <= now < checked_at + REVIEWED_GREENHOUSE_MAX_AGE
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 def run_once(
     *,
     database: Path,
@@ -743,10 +756,10 @@ def run_once(
             if seed.identity.casefold() in base_folded
         },
     )
-    selection_reasons = Counter(
-        candidate["health_selection_reason"] for candidate in candidates
-    )
+    selection_reasons = Counter()
     classifications = Counter()
+    checked = 0
+    expired_reviewed_before_probe = 0
     newly_admitted = 0
     reactivated = 0
     health_results: list[tuple[str, datetime, dict[str, Any]]] = []
@@ -767,6 +780,15 @@ def run_once(
             delay_seconds=health_delay_seconds,
         )
         for candidate in candidates:
+            if "reviewed_first_discovered_at" in candidate:
+                attempt_time = current if now is not None else utc_now()
+                if not _reviewed_first_probe_is_current(
+                    candidate["reviewed_first_discovered_at"], attempt_time
+                ):
+                    expired_reviewed_before_probe += 1
+                    continue
+            checked += 1
+            selection_reasons[candidate["health_selection_reason"]] += 1
             before = candidate.get("latest_health_classification")
             result = probe.probe(candidate)
             health_results.append((candidate["target_identity"], current, result))
@@ -799,7 +821,7 @@ def run_once(
             **evidence_cleanup,
         },
         "health": {
-            "checked": len(candidates),
+            "checked": checked,
             "selection_reasons": dict(sorted(selection_reasons.items())),
             "classifications": dict(sorted(classifications.items())),
             "newly_admitted": newly_admitted,
@@ -814,6 +836,8 @@ def run_once(
     }
     if reviewed_seed is not None:
         payload["reviewed_seed"] = reviewed_seed
+    if expired_reviewed_before_probe:
+        payload["health"]["expired_reviewed_before_probe"] = expired_reviewed_before_probe
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(
         json.dumps(payload, indent=2, sort_keys=True) + "\n",

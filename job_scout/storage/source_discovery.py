@@ -480,7 +480,7 @@ class SourceDiscoveryStore:
         select_columns = (
             "SELECT target_identity,source,coordinates_json,company_hint,"
             "latest_health_classification,latest_health_checked_at,"
-            "admitted,admitted_at,first_discovered_at,next_health_check_at "
+            "admitted,admitted_at,first_discovered_at,next_health_check_at,last_discovery_source "
             "FROM source_discovery_targets "
         )
         due_clause = (
@@ -498,7 +498,7 @@ class SourceDiscoveryStore:
             if baseline_matches else ""
         )
         reviewed_eligibility = (
-            "AND (last_discovery_source<>? OR (first_discovered_at>? "
+            "AND (last_discovery_source IS NULL OR last_discovery_source<>? OR (first_discovered_at>? "
             "AND NOT EXISTS (SELECT 1 FROM source_discovery_targets AS case_alias "
             "WHERE LOWER(case_alias.target_identity)=LOWER(source_discovery_targets.target_identity) "
             "AND case_alias.target_identity<>source_discovery_targets.target_identity) "
@@ -566,6 +566,12 @@ class SourceDiscoveryStore:
                 "latest_health_checked_at": row["latest_health_checked_at"],
                 "ever_admitted": row["admitted_at"] is not None,
                 "health_selection_reason": reason,
+                **(
+                    {"reviewed_first_discovered_at": row["first_discovered_at"]}
+                    if row["last_discovery_source"] == REVIEWED_GREENHOUSE_DISCOVERY_SOURCE
+                    and row["latest_health_checked_at"] is None
+                    else {}
+                ),
             }
             for row, reason in selected
         ]
