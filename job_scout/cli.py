@@ -423,9 +423,38 @@ def main() -> None:
             )
 
         try:
-            repository = create_repository(args.database)
-            store = ClientDeliveryProfileStore(repository)
+            from job_scout.strict_release_guard import (
+                active_binding,
+                control_id,
+                guard_before_mutation,
+            )
+
             command = args.delivery_profile_command
+            binding = active_binding()
+            strict_release = (
+                binding is not None and command in {"release-batch", "release-selection"}
+                and args.profile_id.casefold() == control_id(binding).casefold()
+            )
+            if strict_release:
+                if args.confirm_batch_id != args.batch_id:
+                    parser.error("confirmation must match the reviewed batch ID")
+                reviewed = args.expected_generation_id.casefold() if command == "release-selection" else None
+                terminal = guard_before_mutation(
+                    Path(args.database), binding, requested_batch_id=args.batch_id,
+                    reviewed_generation=reviewed,
+                )
+                if terminal is not None:
+                    if terminal.get("batch_status") == "delivered":
+                        terminal["status"] = "delivered"
+                    print(json.dumps(terminal, sort_keys=True))
+                    if terminal["action"] == "strict_pending_scope_hold":
+                        parser.exit(1)
+                    return
+            repository = (
+                create_repository(args.database, initialized_only=True)
+                if strict_release else create_repository(args.database)
+            )
+            store = ClientDeliveryProfileStore(repository)
             mutating_profile_command = (
                 command not in {"list", "status"}
                 or (command == "status" and args.reconcile)
@@ -646,6 +675,12 @@ def main() -> None:
         if args.batch_command == "release" and args.confirm_batch_id != args.batch_id:
             parser.error("confirmation must match the reviewed batch ID")
         try:
+            if args.batch_command == "release":
+                from job_scout.strict_release_guard import active_binding, requested_bound
+
+                binding = active_binding()
+                if binding is not None and requested_bound(Path(args.database), binding, args.batch_id):
+                    raise BatchConflict("bound strict Sheet batches must use the registered profile release")
             if args.batch_command == "review":
                 result, rows = DailyBatchStore.review_readonly(args.database, args.batch_id)
             else:

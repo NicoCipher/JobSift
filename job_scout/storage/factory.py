@@ -35,12 +35,18 @@ def postgres_database_url() -> str | None:
     return database_url
 
 
-def create_repository(path: str | Path):
+def create_repository(path: str | Path, *, initialized_only: bool = False):
     """Create the configured repository without changing local/test defaults."""
     database_url = postgres_database_url()
     if database_url is None:
-        return SQLiteRepository(path)
+        return (
+            SQLiteRepository(path, initialized_only=True)
+            if initialized_only else SQLiteRepository(path)
+        )
 
     from job_scout.storage.postgres import PostgresRepository
 
-    return PostgresRepository(database_url)
+    return (
+        PostgresRepository(database_url, initialized_only=True)
+        if initialized_only else PostgresRepository(database_url)
+    )

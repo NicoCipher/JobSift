@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import sys
+from dataclasses import asdict
 from datetime import UTC, datetime
 
 import pytest
@@ -12,11 +14,14 @@ from job_scout.delivery_profiles import (
     delivery_profile_control_id,
 )
 from job_scout.domain.daily_batch import BatchConflict, DailyBatchRequest
-from job_scout.domain.models import Job, JobMatch
+from job_scout.domain.models import Job, JobMatch, SearchBrief
 from job_scout.normalization.core import content_fingerprint
+from job_scout.operator_clients import OperatorClientStore
 from job_scout.orchestration.daily_batch import finalize_daily_batch, prepare_daily_batch
 from job_scout.storage.daily_batches import DailyBatchStore
 from job_scout.storage.sqlite import SQLiteRepository
+from job_scout.strict_generation_scope import Binding
+from job_scout.strict_release_guard import guard_before_mutation
 
 
 class FakeSheet:
@@ -477,3 +482,197 @@ def test_profile_cli_discard_binds_loaded_generation(tmp_path, monkeypatch):
 
     assert called == [(batch.batch_id, batch.generation_id)]
 
+
+
+def test_strict_commit_only_recovers_one_proved_append_without_repeating_it(tmp_path):
+    class LostReply(FakeSheet):
+        calls = 0
+
+        def append_table_rows(self, spreadsheet_id, tab, rows):
+            self.calls += 1
+            super().append_table_rows(spreadsheet_id, tab, rows)
+            raise OSError("simulated lost append reply")
+
+    repo = SQLiteRepository(tmp_path / "strict.db")
+    gateway, destination, profiles, profile = setup_profile(repo, quota=1, gateway=LostReply())
+    batch = prepare(repo, destination, [make_job("strict-prior", "Acme")])
+    kwargs = {
+        "repository": repo, "batch_id": batch.batch_id, "expected_generation_id": batch.generation_id,
+        "sheets_gateway": gateway,
+    }
+    assert finalize_daily_batch(**kwargs).status == "failed"
+    assert gateway.calls == 1
+    for _ in range(2):
+        result = finalize_daily_batch(**kwargs, reconcile_only=True, confirmed_existing_only=True)
+        assert result.status == "delivered"
+    assert gateway.calls == 1
+    assert len(gateway.values) == 2
+    assert profiles.delivered_today(profile) == 1
+    with repo.connect() as c:
+        assert c.execute("SELECT COUNT(*) FROM exports").fetchone()[0] == 1
+        assert c.execute("SELECT COUNT(*) FROM group_deliveries").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("journal", [None, ("a" * 64, "a" * 64), ("a" * 64, "b" * 64)])
+def test_strict_commit_only_holds_unconfirmed_generation_without_failure_write(tmp_path, journal):
+    repo = SQLiteRepository(tmp_path / "strict.db")
+    gateway, destination, _profiles, _profile = setup_profile(repo)
+    batch = prepare(repo, destination, [make_job("strict-unconfirmed", "Acme")])
+    if journal is not None:
+        with repo.connect() as c:
+            c.execute(
+                "UPDATE daily_batches SET export_before_sha256=?, export_after_sha256=? "
+                "WHERE batch_id=?", (*journal, batch.batch_id),
+            )
+    store = DailyBatchStore(repo, initialize=False)
+    before = store.get(batch.batch_id)
+    digests = store.export_journal(batch.batch_id, expected_generation_id=batch.generation_id)
+    with pytest.raises(BatchConflict):
+        finalize_daily_batch(
+            repository=repo, batch_id=batch.batch_id, expected_generation_id=batch.generation_id,
+            sheets_gateway=gateway, reconcile_only=True, confirmed_existing_only=True,
+        )
+    assert store.get(batch.batch_id) == before
+    assert store.export_journal(batch.batch_id, expected_generation_id=batch.generation_id) == digests
+    assert len(gateway.values) == 1
+    with repo.connect() as c:
+        assert c.execute("SELECT COUNT(*) FROM exports").fetchone()[0] == 0
+
+
+def bind_strict_profile(repo, monkeypatch):
+    brief = SearchBrief.model_validate({
+        "brief_version": "operator-style-sourcing-brief-v1",
+        "client_id": "client-a",
+        "target_roles": ["Backend Engineer"],
+        "target_market": {
+            "countries": ["United States"], "intent": "must", "unknown_policy": "reject",
+        },
+        "work_mode": {
+            "modes": ["remote"], "intent": "must", "unknown_policy": "reject",
+            "reject_recurring_in_person_attendance": True,
+        },
+    })
+    saved = OperatorClientStore(repo).upsert(
+        client_id="client-a", display_name="Client", destination_id="jobs",
+        destination_name="Jobs", sourcing_plan_id="software-us-v1", brief=brief,
+    )
+    binding = Binding(
+        "client-a", "jobs", "software-us-v1", "managed",
+        f"operator-r{saved.brief_revision}", saved.brief_sha256,
+    )
+    monkeypatch.setenv("JOBSIFT_STRICT_DELIVERY_BINDING", json.dumps(asdict(binding)))
+    return binding
+
+
+@pytest.mark.parametrize("command", ["release-batch", "release-selection"])
+def test_bound_manual_stale_scope_holds_before_factory_or_ordinal_edit(
+    tmp_path, monkeypatch, capsys, command,
+):
+    database = tmp_path / "jobs.db"
+    repo = SQLiteRepository(database)
+    _gateway, destination, _profiles, _profile = setup_profile(repo)
+    batch = prepare(repo, destination, [make_job("job-1", "Acme"), make_job("job-2", "Beta")])
+    bind_strict_profile(repo, monkeypatch)
+    snapshot = database.read_bytes()
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("bound hold invoked repository startup or ordinal mutation")
+
+    monkeypatch.setattr("job_scout.cli.create_repository", forbidden)
+    monkeypatch.setattr("job_scout.strict_release_guard.create_repository", forbidden)
+    monkeypatch.setattr(DailyBatchStore, "remove_prepared_items", forbidden)
+    argv = [
+        "job-scout", "delivery-profile", command, "--database", str(database),
+        "--profile-id", delivery_profile_control_id("client-a", "jobs"),
+        "--batch-id", batch.batch_id, "--confirm-batch-id", batch.batch_id,
+    ]
+    if command == "release-selection":
+        argv.extend(("--expected-generation-id", batch.generation_id, "--removed-ordinals", "1"))
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as exited:
+        main()
+    assert exited.value.code == 1
+    assert json.loads(capsys.readouterr().out) == {"action": "strict_pending_scope_hold"}
+    assert database.read_bytes() == snapshot
+
+
+def test_bound_profile_dispatch_holds_before_global_store_or_link_observation(tmp_path, monkeypatch):
+    from job_scout.profile_delivery_runner import run_active_profiles
+
+    database = tmp_path / "jobs.db"
+    repo = SQLiteRepository(database)
+    _gateway, destination, _profiles, _profile = setup_profile(repo)
+    prepare(repo, destination, [make_job("job-1", "Acme")])
+    bind_strict_profile(repo, monkeypatch)
+    snapshot = database.read_bytes()
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("bound hold bootstrapped a repo or inspected a Sheet")
+
+    monkeypatch.setattr("job_scout.profile_delivery_runner.create_repository", forbidden)
+    monkeypatch.setattr("job_scout.strict_release_guard.create_repository", forbidden)
+    monkeypatch.setattr("job_scout.profile_delivery_runner.GoogleSheetsGateway", forbidden)
+    assert run_active_profiles(database_path=database, plan_dir=tmp_path, reports_dir=tmp_path) == [
+        {"action": "strict_pending_scope_hold", "profile_id": delivery_profile_control_id("client-a", "jobs")},
+    ]
+    assert database.read_bytes() == snapshot
+
+
+def test_bound_scope_cold_start_and_exact_pending_are_not_blocked(tmp_path, monkeypatch):
+    database = tmp_path / "jobs.db"
+    repo = SQLiteRepository(database)
+    _gateway, destination, _profiles, _profile = setup_profile(repo)
+    binding = bind_strict_profile(repo, monkeypatch)
+    assert guard_before_mutation(database, binding) is None
+    batch = prepare(repo, destination, [make_job("job-1", "Acme")])
+    request = batch.request.model_dump(mode="json")
+    request.update(
+        brief_revision_id=binding.revision, brief_sha256=binding.digest, match_scope_id=binding.digest,
+    )
+    with repo.connect() as c:
+        c.execute("UPDATE daily_batches SET request_json=? WHERE batch_id=?", (json.dumps(request), batch.batch_id))
+    assert guard_before_mutation(database, binding, requested_batch_id=batch.batch_id) is None
+
+
+def test_bound_stale_afterimage_reconciles_via_gate_once_without_startup_repairs(tmp_path, monkeypatch):
+    class LostReply(FakeSheet):
+        calls = 0
+
+        def append_table_rows(self, spreadsheet_id, tab, rows):
+            self.calls += 1
+            super().append_table_rows(spreadsheet_id, tab, rows)
+            raise OSError("simulated lost append reply")
+
+    database = tmp_path / "jobs.db"
+    repo = SQLiteRepository(database)
+    gateway, destination, _profiles, _profile = setup_profile(repo, gateway=LostReply())
+    batch = prepare(repo, destination, [make_job("job-1", "Acme")])
+    assert finalize_daily_batch(repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway).status == "failed"
+    bind = bind_strict_profile(repo, monkeypatch)
+    monkeypatch.setattr("job_scout.orchestration.daily_batch.GoogleSheetsGateway", lambda: gateway)
+    assert guard_before_mutation(database, bind) == {
+        "action": "strict_prior_append_reconciled", "batch_status": "delivered",
+    }
+    assert guard_before_mutation(database, bind, requested_batch_id=batch.batch_id) == {
+        "action": "strict_already_delivered", "batch_status": "delivered",
+    }
+    assert gateway.calls == 1
+    with repo.connect() as c:
+        assert c.execute("SELECT COUNT(*) FROM exports").fetchone()[0] == 1
+        assert c.execute("SELECT COUNT(*) FROM group_deliveries").fetchone()[0] == 1
+
+
+def test_direct_finalizer_cannot_append_old_scope_even_if_entrypoint_is_bypassed(tmp_path, monkeypatch):
+    database = tmp_path / "jobs.db"
+    repo = SQLiteRepository(database)
+    gateway, destination, _profiles, _profile = setup_profile(repo)
+    batch = prepare(repo, destination, [make_job("job-1", "Acme")])
+    bind_strict_profile(repo, monkeypatch)
+    before = DailyBatchStore(repo, initialize=False).get(batch.batch_id)
+    with pytest.raises(BatchConflict, match="strict_pending_scope_hold"):
+        finalize_daily_batch(
+            repository=repo, batch_id=batch.batch_id, expected_generation_id=batch.generation_id,
+            sheets_gateway=gateway,
+        )
+    assert DailyBatchStore(repo, initialize=False).get(batch.batch_id) == before
+    assert len(gateway.values) == 1

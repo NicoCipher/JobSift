@@ -458,8 +458,39 @@ def run_once(
         plan_id = plan.plan_id
         brief_revision_id = brief_path.stem
         brief_sha = None
+    from job_scout.strict_release_guard import active_binding, guard_before_mutation
+
+    binding = active_binding()
+    strict_bound = (
+        binding is not None and not config.validation_only and not config.manual_export
+        and brief.client_id == binding.client_id
+        and config.destination_id in {None, binding.destination_id}
+    )
+    if strict_bound:
+        preflight = guard_before_mutation(
+            config.database_path,
+            binding,
+            plan_path=config.plan_path if brief_override is None else None,
+            reconciliation_allowed=not config.discard_prepared,
+        )
+        if preflight is not None:
+            return preflight
+        effective_digest = brief_sha
+        if brief_path is not None:
+            effective_digest = sha256(brief_path.read_bytes()).hexdigest()
+        if (
+            plan_id != binding.plan_id
+            or brief_revision_id != binding.revision
+            or effective_digest != binding.digest
+            or not brief.work_mode.reject_recurring_in_person_attendance
+            or config.discard_prepared
+        ):
+            return {"action": "strict_pending_scope_hold"}
     if repository is None:
-        repository = create_repository(config.database_path)
+        repository = (
+            create_repository(config.database_path, initialized_only=True)
+            if strict_bound else create_repository(config.database_path)
+        )
     if config.validation_only and repository.remote_url:
         raise ValueError("validation mode must use a local-only repository")
     store = DailyBatchStore(repository)

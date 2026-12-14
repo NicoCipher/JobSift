@@ -170,8 +170,9 @@ CREATE INDEX IF NOT EXISTS ix_historical_blacklist_client ON historical_blacklis
 
 
 class SQLiteRepository:
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path, *, initialized_only: bool = False) -> None:
         self.path = str(path)
+        self.initialized_only = initialized_only
         self.remote_url = os.getenv("TURSO_DATABASE_URL", "").strip()
         self.auth_token = os.getenv("TURSO_AUTH_TOKEN", "").strip()
         if bool(self.remote_url) != bool(self.auth_token):
@@ -180,6 +181,10 @@ class SQLiteRepository:
             )
         self._turso_sync = None
         self._turso_error = ()
+        if initialized_only:
+            if self.remote_url or not Path(self.path).is_file():
+                raise ValueError("strict delivery requires an initialized local SQLite database")
+            return
         if self.remote_url:
             try:
                 import turso
@@ -225,6 +230,8 @@ class SQLiteRepository:
                     remote_url=self.remote_url,
                     auth_token=self.auth_token,
                 )
+            elif self.initialized_only:
+                connection = sqlite3.connect(Path(self.path).resolve().as_uri() + "?mode=rw", uri=True)
             else:
                 connection = sqlite3.connect(self.path)
             connection.row_factory = compatible_row_factory

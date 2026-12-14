@@ -270,7 +270,8 @@ class PostgresConnection:
 class PostgresRepository(SQLiteRepository):
     """Postgres implementation reusing JobSift's repository domain semantics."""
 
-    def __init__(self, database_url: str) -> None:
+    def __init__(self, database_url: str, *, initialized_only: bool = False) -> None:
+        self.initialized_only = initialized_only
         value = database_url.strip()
         if not value:
             raise ValueError("Postgres database URL must not be blank")
@@ -314,7 +315,8 @@ class PostgresRepository(SQLiteRepository):
                     "Neon operator-state immutability triggers are not installed"
                 )
 
-            self._repair_legacy_delivery_groups_if_needed(connection)
+            if not initialized_only:
+                self._repair_legacy_delivery_groups_if_needed(connection)
 
     def _repair_legacy_delivery_groups_if_needed(
         self,

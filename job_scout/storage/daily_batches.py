@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import re
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
@@ -108,8 +109,10 @@ def posting_evidence(job: Job, match: JobMatch) -> str:
 
 
 class DailyBatchStore:
-    def __init__(self, repository: SQLiteRepository):
+    def __init__(self, repository: SQLiteRepository, *, initialize: bool = True):
         self.repository = repository
+        if not initialize or getattr(repository, "initialized_only", False) is True:
+            return
         with repository.connect() as connection:
             connection.executescript(BATCH_SCHEMA)
             # Serialize the legacy-column check, ALTER, and backfill. A second
@@ -381,6 +384,9 @@ class DailyBatchStore:
             result = self._load(c, batch_id)
             if result.generation_id != expected_generation_id:
                 raise BatchConflict("batch revision changed")
+            from job_scout.strict_release_guard import check_locked_scope
+
+            check_locked_scope(c, result.request, batch_id)
             journal = c.execute(
                 "SELECT status,delivered_at,export_before_sha256,export_after_sha256 "
                 "FROM daily_batches WHERE batch_id=?",
@@ -895,8 +901,13 @@ class DailyBatchStore:
         *,
         expected_generation_id: str | None = None,
         reconcile_only: bool = False,
+        confirmed_existing_only: bool = False,
     ):
         """Journal and deliver only the exact generation that was guarded."""
+        if confirmed_existing_only and (not reconcile_only or expected_generation_id is None):
+            raise ValueError("confirmed-only recovery requires an exact generation and reconcile-only mode")
+        from job_scout.strict_release_guard import check_locked_scope
+
         generation_id = expected_generation_id
         journal_created = False
         try:
@@ -906,6 +917,8 @@ class DailyBatchStore:
                 generation_id = self._require_generation(result, generation_id)
                 if result.status == "delivered":
                     return result
+                if not confirmed_existing_only:
+                    check_locked_scope(c, result.request, batch_id)
                 pending = c.execute(
                     "SELECT batch_id FROM daily_batches WHERE destination=? AND status!='delivered' "
                     "AND export_after_sha256 IS NOT NULL AND batch_id!=?",
@@ -941,10 +954,29 @@ class DailyBatchStore:
                 self._require_generation(result, generation_id)
                 if result.status == "delivered":
                     return result
+                if not confirmed_existing_only:
+                    check_locked_scope(c, result.request, batch_id)
                 row = c.execute(
                     "SELECT * FROM daily_batches WHERE batch_id=?", (batch_id,)
                 ).fetchone()
                 before, after = row["export_before_sha256"], row["export_after_sha256"]
+                if confirmed_existing_only:
+                    registration = c.execute(
+                        "SELECT config_sha256,status FROM client_sheet_destinations "
+                        "WHERE client_id=? AND destination_id=?",
+                        (result.request.client_id, result.request.destination_id),
+                    ).fetchone()
+                    if (
+                        result.selected_count < 1
+                        or registration is None or registration["status"] != "ready"
+                        or registration["config_sha256"] != result.request.destination_config_sha256
+                        or not all(
+                            isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
+                            for value in (before, after)
+                        )
+                        or before == after
+                    ):
+                        raise RetryableDestinationConflict("exact existing append is not proved")
                 current = inspect()
                 rows = self._frozen_rows(c, result)
                 provider_paused = not self._providers_allowed(result, rows)
@@ -1040,7 +1072,7 @@ class DailyBatchStore:
                 )
                 return self._load(c, batch_id)
         except (OSError, sqlite3.Error, ValueError, csv.Error) as error:
-            if isinstance(error, RetryableDestinationConflict):
+            if confirmed_existing_only or isinstance(error, RetryableDestinationConflict):
                 raise
             if isinstance(error, BatchConflict) and str(error) in {
                 "batch not found",

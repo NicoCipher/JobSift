@@ -255,8 +255,14 @@ def finalize_daily_batch(
     sheets_gateway: SheetsGateway | None = None,
     expected_generation_id: str | None = None,
     reconcile_only: bool = False,
+    confirmed_existing_only: bool = False,
 ) -> DailyBatchResult:
-    store = DailyBatchStore(repository)
+    if confirmed_existing_only and (not reconcile_only or expected_generation_id is None):
+        raise ValueError("confirmed-only recovery requires an exact generation and reconcile-only mode")
+    store = (
+        DailyBatchStore(repository, initialize=False)
+        if confirmed_existing_only else DailyBatchStore(repository)
+    )
     result = store.get(batch_id)
     generation_id = DailyBatchStore._require_generation(
         result, expected_generation_id
@@ -292,9 +298,11 @@ def finalize_daily_batch(
     if result.request.destination.startswith("client-sheet:"):
         try:
             destination_id = parse_logical_destination(result.request.destination)
-            destination = ClientSheetDestinationStore(repository).get(
-                result.request.client_id, destination_id
+            destination_store = (
+                ClientSheetDestinationStore(repository, initialize=False)
+                if confirmed_existing_only else ClientSheetDestinationStore(repository)
             )
+            destination = destination_store.get(result.request.client_id, destination_id)
             publisher = ClientSheetPublisher(
                 result,
                 sheets_gateway or GoogleSheetsGateway(),
@@ -307,10 +315,13 @@ def finalize_daily_batch(
                 publisher.publish,
                 expected_generation_id=generation_id,
                 reconcile_only=reconcile_only,
+                **({"confirmed_existing_only": True} if confirmed_existing_only else {}),
             )
         except RetryableDestinationConflict:
             raise
         except (BatchConflict, OSError, ValueError) as error:
+            if confirmed_existing_only:
+                raise
             return store.fail(
                 batch_id, error, expected_generation_id=generation_id
             )

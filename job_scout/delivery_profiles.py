@@ -87,8 +87,9 @@ class PendingReviewBatchConflict(BatchConflict):
 class ClientDeliveryProfileStore:
     def __init__(self, repository):
         self.repository = repository
-        with repository.connect() as connection:
-            connection.executescript(PROFILE_SCHEMA)
+        if getattr(repository, "initialized_only", False) is not True:
+            with repository.connect() as connection:
+                connection.executescript(PROFILE_SCHEMA)
 
     @staticmethod
     def _from_row(row) -> ClientDeliveryProfile:
