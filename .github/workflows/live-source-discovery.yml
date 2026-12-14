@@ -62,7 +62,7 @@ jobs:
           if not review_is_current(datetime.now(UTC)):
               raise SystemExit("Reviewed pilot ownership evidence is no longer current.")
           PY
-            reviewed_args+=(--include-reviewed-greenhouse-v1)
+            reviewed_args+=(--include-reviewed-greenhouse-v1 --skip-discovery)
           fi
 
           mkdir -p source-discovery-result

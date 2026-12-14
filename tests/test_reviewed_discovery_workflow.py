@@ -42,6 +42,9 @@ def test_workflow_pilot_default_auth_and_existing_concurrency_are_explicit():
         "&& github.ref == 'refs/heads/main' && github.run_attempt == '1' }}"
     ) in step
     assert "review_is_current(datetime.now(UTC))" in step
+    assert "gh workflow run" not in workflow
+    assert "gh run rerun" not in workflow
+    assert "/dispatches" not in workflow
 
 
 @pytest.mark.parametrize(
@@ -51,7 +54,7 @@ def test_workflow_pilot_default_auth_and_existing_concurrency_are_explicit():
         ("false", "true", "0", 0, NORMAL_ARGV),
         ("true", "false", "0", 2, None),
         ("true", "true", "1", 1, None),
-        ("true", "true", "0", 0, [*NORMAL_ARGV, "--include-reviewed-greenhouse-v1"]),
+        ("true", "true", "0", 0, [*NORMAL_ARGV, "--include-reviewed-greenhouse-v1", "--skip-discovery"]),
     ],
 )
 def test_actual_discovery_step_argv_and_guard(

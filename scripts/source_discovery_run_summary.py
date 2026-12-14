@@ -10,6 +10,7 @@ def discovery_summary(report: object) -> str:
     if not isinstance(report, dict) or report.get("discovery_version") != "live-source-discovery-v1":
         return "Source discovery report unavailable. New admissions are unknown."
     discovery, health = report.get("discovery"), report.get("health")
+    reviewed = report.get("reviewed_seed")
     if not isinstance(discovery, dict) or not isinstance(health, dict):
         return "Source discovery report unavailable. New admissions are unknown."
     status = discovery.get("status")
@@ -22,6 +23,8 @@ def discovery_summary(report: object) -> str:
 
     if status in {"partial", "failed"}:
         first = "New-source search was incomplete. A successful health check does not prove new source coverage."
+    elif status == "skipped" and isinstance(reviewed, dict):
+        first = "Common Crawl was skipped. One standard health pass can recheck existing boards."
     elif status == "skipped":
         first = "New-source search was skipped. Only existing source health was considered."
     else:
@@ -36,7 +39,6 @@ def discovery_summary(report: object) -> str:
         f"- Newly admitted boards: {counter(health, 'newly_admitted')}",
         "- Inventory refresh and sheet delivery are separate outcomes.",
     ]
-    reviewed = report.get("reviewed_seed")
     if isinstance(reviewed, dict):
         def size(key: str, expected_type: type) -> str:
             value = reviewed.get(key)

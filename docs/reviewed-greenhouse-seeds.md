@@ -34,23 +34,31 @@ The existing source-discovery `run` command accepts
 nothing new. The only supported workflow entry for this pilot is a
 first-attempt manual dispatch of `.github/workflows/live-source-discovery.yml`
 in `NicoCipher/JobSift`, ref `main`, input `reviewed_greenhouse_v1=true`.
-It defaults false. The scheduled and native inventory paths do not get
-the flag. The workflow refuses the pilot off main, on rerun, or once
-review evidence has expired (Dec 16, 2026, 17:00 UTC).
+It defaults false. Only the explicit pilot also passes the existing
+`--skip-discovery` option: no unrelated Common Crawl queries are started.
+The scheduled and native inventory paths get neither pilot option. The
+workflow refuses the pilot off main, on rerun, or once review evidence has expired (Dec 16, 2026, 17:00 UTC).
 
 Obtain explicit approval to run that exact workflow and current reviewed
 main commit once; approval to merge is not approval to dispatch. Verify
 the `jobsift-live-source-discovery` group is idle first. It still has the
 existing non-overlap protection and ordinary GitHub pending behavior:
 a new queued run can replace the one pending run, so do not dispatch
-against pending work or automatically retry a canceled/failed run.
+against pending work. An API dispatch timeout or unknown reply is not
+proof of no run. Record the original attempt, inspect GitHub run history
+and the corresponding report artifact/step summary by run ID, and do not
+dispatch again or rerun it if the result is pending, canceled, failed,
+timed out, or cannot be attributed reliably. A runner rerun with the pilot
+input is explicitly blocked. There is no self-dispatch or automatic retry;
+a distinct dispatch would require new user approval.
 
 Read the same run's `jobsift-source-discovery-<run ID>` artifact,
 `report.json` → `reviewed_seed`. Compare the five expected exact identities,
 newly queued count, static/already-known/alias holds, actual checked board
 classifications, never-checked-in-this-pass identities, newly admitted
 identities, and the final active overlay. These are distinct outcomes.
-Urgent existing renewals may consume the entire cap; a report can show
+The pilot still performs one standard health pass and can recheck existing
+boards. Urgent renewals may consume the entire cap; a report can show
 only queued boards and no first probes. Neither board admission nor an
 active post proves original job freshness, client eligibility, or delivery.
 The tests do not run the option against production.
