@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from pydantic import ValidationError
 
+from job_scout import provider_delivery_policy
 from job_scout.cli import main
 from job_scout.domain.daily_batch import BatchConflict, DailyBatchRequest
 from job_scout.domain.models import Job, JobMatch
@@ -14,6 +15,7 @@ from job_scout.export.batch_csv import file_digest, plan_csv, publish_csv
 from job_scout.export.batch_sheets import SHEET_COLUMNS, sheet_destination
 from job_scout.history import HistoricalBlacklistEvidence, HistoricalRecord
 from job_scout.orchestration import daily_batch as batches
+from job_scout.storage import daily_batches as batch_storage
 from job_scout.storage.daily_batches import DailyBatchStore
 from job_scout.storage.sqlite import SQLiteRepository
 
@@ -1284,3 +1286,50 @@ def test_historical_replay_separates_journal_time_and_destination(repo, tmp_path
         )
         assert previous["same_scope_delivery"] == 1 and previous["delivery_after_assembly"] == 0
         assert previous["direct_import"] == late["direct_import"] == 1
+
+
+def test_exact_ashby_board_date_review_hold_does_not_pause_other_boards(repo, tmp_path):
+    jobs = [
+        posting(1, source="ashby", source_board_id="apollo"),
+        posting(2, source="ashby", source_board_id="Hightouch-Inc"),
+        posting(3, source="ashby", source_board_id="apollo-graphql"),
+        posting(4, source="greenhouse", source_board_id="apolloio"),
+    ]
+    seed(repo, jobs)
+    result = prepare(repo, request(repo, tmp_path / "out.csv", jobs))
+    assert {row.representative_job_id for row in result.items} == {"job-3", "job-4"}
+    assert not provider_delivery_policy.board_publish_allowed("ashby", "apollo")
+
+
+@pytest.mark.parametrize("already_appended", [None, False, True])
+def test_prepared_ashby_board_review_hold_blocks_new_append_but_recovers_exact_commit(
+    repo, monkeypatch, already_appended
+):
+    job = posting(1, source="ashby", source_board_id="apollo")
+    seed(repo, [job])
+    destination = sheet_destination("example123", "Sheet1")
+    gateway = FakeSheets()
+    with monkeypatch.context() as temporary:
+        temporary.setattr(batches, "board_publish_allowed", lambda *_: True)
+        temporary.setattr(batch_storage, "board_publish_allowed", lambda *_: True)
+        batch = prepare(repo, request(repo, destination, [job]))
+        assert batch.selected_count == 1
+        if already_appended is not None:
+            gateway.fail_before = not already_appended
+            gateway.uncertain = already_appended
+            failed = batches.finalize_daily_batch(
+                repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway
+            )
+            assert failed.status == "failed"
+            assert gateway.append_calls == 1
+    confirmed = batches.finalize_daily_batch(
+        repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway
+    )
+    assert gateway.append_calls == (0 if already_appended is None else 1)
+    assert len(gateway.values) == (2 if already_appended else 1)
+    if already_appended:
+        assert confirmed.status == "delivered"
+        assert gateway.values[1][6] == batch.batch_id
+    else:
+        assert confirmed.status == "failed"
+        assert "board publication paused" in confirmed.error

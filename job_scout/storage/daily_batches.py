@@ -25,7 +25,7 @@ from job_scout.domain.daily_batch import (
 from job_scout.domain.models import Job, JobMatch, MatchDecision
 from job_scout.normalization.company import employer_key
 from job_scout.posting_freshness import posting_freshness_disposition
-from job_scout.provider_delivery_policy import source_publish_allowed
+from job_scout.provider_delivery_policy import board_publish_allowed, source_publish_allowed
 from job_scout.storage.factory import postgres_database_url
 from job_scout.storage.inventory_runs import latest_hpe_observation
 
@@ -827,6 +827,10 @@ class DailyBatchStore:
                     "prepared posting is no longer fresh at delivery: HPE refresh incomplete"
                 )
         for v in candidates:
+            if not board_publish_allowed(v.job.source, v.job.source_board_id):
+                raise BatchConflict(
+                    "prepared posting is no longer fresh at delivery: board publication paused"
+                )
             freshness = posting_freshness_disposition(
                 posted_at=v.job.posted_at,
                 max_age_hours=result.request.max_posting_age_hours,

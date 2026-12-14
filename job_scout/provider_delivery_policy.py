@@ -2,6 +2,19 @@
 
 import os
 
+# Two investigated replacement routes only. The public Ashby feed supplies
+# last-published time, not proof of original publication for either route.
+# This does not admit, retire, or change the collector for any board.
+_ORIGINAL_DATE_REVIEW_BOARDS = frozenset({
+    ("ashby", "apollo"),
+    ("ashby", "hightouch-inc"),
+})
+
+
+def board_publish_allowed(source: str, board_id: str | None) -> bool:
+    key = (source.strip().casefold(), (board_id or "").strip().casefold())
+    return key not in _ORIGINAL_DATE_REVIEW_BOARDS
+
 
 def source_publish_allowed(source: str, request) -> bool:
     if source.strip().casefold() != "workable":
