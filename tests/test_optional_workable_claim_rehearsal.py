@@ -16,9 +16,9 @@ import test_postgres_profile_quarantine_rehearsal as local_pg
 from test_sealed_first_review_rehearsal import BorrowedTransaction
 from test_workable import ROW
 
+from job_scout import workable_canary_runner
 from job_scout.collectors.workable import WorkableCollector
 from job_scout.storage.inventory_runs import InventoryRunStore
-from validation.optional_workable_claim_v1 import shadow
 from validation.optional_workable_claim_v1.shadow import Claim, attempt_plan, run_workable_shadow
 from validation.post_cutover_inventory_v1.proof import Consumed, candidate_receipt
 
@@ -238,13 +238,13 @@ def test_uncertain_reply_never_releases_the_slot_or_sends_again(ledger, authoriz
         return httpx.Response(200, json={"jobs": []})
 
     if loss == "persist":
-        persist_native = shadow.persist_workable_canary
+        persist_native = workable_canary_runner.persist_workable_canary
 
         def lose_persist_reply(**kwargs):
             assert persist_native(**kwargs).status == "success"
             raise OSError("fixture native persistence reply lost after commit")
 
-        monkeypatch.setattr(shadow, "persist_workable_canary", lose_persist_reply)
+        monkeypatch.setattr(workable_canary_runner, "persist_workable_canary", lose_persist_reply)
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as http:
         with pytest.raises(OSError, match="reply lost"):
