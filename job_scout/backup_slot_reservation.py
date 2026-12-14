@@ -3,6 +3,7 @@
 import re
 import sqlite3
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from job_scout.backup_dispatch_receipt import BackupIntent, reconcile_backup_dispatch
@@ -20,6 +21,49 @@ CREATE TABLE IF NOT EXISTS inventory_backup_intents (
 CREATE UNIQUE INDEX IF NOT EXISTS one_unresolved_inventory_intent
 ON inventory_backup_intents ((1)) WHERE state IN ('reserved', 'accepted');
 """
+
+
+@dataclass(frozen=True)
+class TerminalInventoryEvidence:
+    """An authenticated result artifact read back from the dispatch's GitHub run.
+
+    A future host must obtain artifact identity and its schedule-complete.json
+    from the same authenticated GitHub artifact response/download. This type
+    checks their binding and completion semantics; it is not an API client.
+    """
+
+    artifact_run_id: int
+    artifact_head_sha: str
+    artifact_name: str
+    schedule_completion: Mapping[str, object]
+
+
+def _proves_cohort_completion(
+    evidence: TerminalInventoryEvidence | None, *, run_id: int, head_sha: str,
+) -> bool:
+    if (
+        not isinstance(evidence, TerminalInventoryEvidence)
+        or type(evidence.artifact_run_id) is not int
+        or evidence.artifact_run_id != run_id
+        or evidence.artifact_head_sha != head_sha
+        or evidence.artifact_name != f"jobsift-refresh-result-{run_id}"
+        or not isinstance(evidence.schedule_completion, Mapping)
+    ):
+        return False
+    completion = evidence.schedule_completion
+    cohort = completion.get("cohort")
+    last = completion.get("last_completed_cohort")
+    status = completion.get("fan_in_status")
+    hpe_deferred = completion.get("hpe_deferred")
+    return (
+        type(cohort) is int
+        and cohort >= 0
+        and type(last) is int
+        and last == cohort
+        and completion.get("marked_completed") is True
+        and (status == "success" and hpe_deferred is False
+             or status == "partial" and hpe_deferred is True)
+    )
 
 
 def initialize_storage(connection: sqlite3.Connection) -> None:
@@ -68,7 +112,7 @@ def reconcile_slot(
     runs: Sequence[Mapping[str, object]],
     *,
     complete_scan: bool,
-    verified_terminal_inventory: bool = False,
+    terminal_inventory: TerminalInventoryEvidence | None = None,
 ) -> str:
     """Bind exact run evidence; never release on absence, age or GitHub green alone."""
     row = connection.execute(
@@ -86,13 +130,15 @@ def reconcile_slot(
         complete_scan=complete_scan,
         returned_run_id=run_id,
     )
-    if receipt.state != "matched":
+    if receipt.state != "matched" or receipt.run_id is None:
         return receipt.state
     matched = next(item for item in runs if item.get("id") == receipt.run_id)
     terminal = (
-        verified_terminal_inventory is True
-        and matched.get("status") == "completed"
+        matched.get("status") == "completed"
         and matched.get("conclusion") == "success"
+        and _proves_cohort_completion(
+            terminal_inventory, run_id=receipt.run_id, head_sha=sha,
+        )
     )
     new_state = "terminal" if terminal else "accepted"
     with connection:

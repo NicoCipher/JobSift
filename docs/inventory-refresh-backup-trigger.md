@@ -51,7 +51,12 @@ this proof activates a backup or changes the native schedule.
 
 The staged local SQLite reservation admits one caller per slot and one pending
 slot per durable file, including across process restarts. A matched but queued
-run or GitHub success alone does not release the hold: the host must verify
-terminal inventory evidence. Do not mount separate copies, or use this as
-cross-host coordination; real credentials/storage, race replay and production
-activation are separate approvals.
+run or GitHub success alone does not release the hold. Duplicate run IDs in
+the readback leave the reservation unresolved, even if only one title matches.
+Closure also requires the schedule-complete.json from the authenticated
+jobsift-refresh-result artifact for that exact GitHub run and head SHA. It
+must prove the cohort was newly marked complete after healthy fan-in or the
+explicitly approved, committed HPE deferral. This does not prove delivery.
+The staged code does not fetch or authenticate that artifact itself. Do not
+mount separate copies, or use this as cross-host coordination; actual
+credentials/storage, race replay and production activation are separate approvals.

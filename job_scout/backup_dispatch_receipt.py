@@ -82,6 +82,13 @@ def reconcile_backup_dispatch(
     title = f"JobSift backup timer {intent.slot} [{intent.request_id}]"
     if any(not isinstance(row, Mapping) for row in runs):
         return DispatchReceipt("invalid")
+    # A fully paginated snapshot can repeat a run ID across inconsistent
+    # rows. Reject the whole snapshot before binding or closing any slot.
+    ids = [_id(row.get("id")) for row in runs]
+    if None in ids:
+        return DispatchReceipt("invalid")
+    if len(ids) != len(set(ids)):
+        return DispatchReceipt("ambiguous")
     candidates = [row for row in runs if row.get("display_title") == title]
     if len(candidates) != 1:
         return DispatchReceipt("missing" if not candidates else "ambiguous")

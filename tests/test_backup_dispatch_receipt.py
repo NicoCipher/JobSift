@@ -99,3 +99,10 @@ def test_returned_run_id_and_head_change_do_not_bypass_identity_or_ambiguity():
     ) == DispatchReceipt("invalid")
     assert match({**moved, "actor": {"id": 43}}) == DispatchReceipt("invalid")
     assert match(ROW, moved) == DispatchReceipt("ambiguous")
+
+
+def test_dual_metadata_for_one_run_is_ambiguous_even_if_only_one_title_matches():
+    conflicting = {**ROW, "display_title": "Different title", "status": "completed"}
+    matching = {**ROW, "status": "queued"}
+    assert match(conflicting, matching) == DispatchReceipt("ambiguous")
+    assert match(matching, conflicting) == DispatchReceipt("ambiguous")
