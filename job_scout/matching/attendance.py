@@ -24,7 +24,7 @@ _OBLIGATION = re.compile(
     r"requires?\s+(?:you|staff|employees|team members)\s+to)\s+"
     r"(?:attend|join|travel|meet|gather|report|participate|(?:get|come) together|"
     r"work\s+(?:at|in)|be\s+(?:at|in))\b"
-    r"|\b(?:mandatory|compulsory|required)\s+"
+    r"|\b(?:mandatory|compulsory|required|expected)\s+"
     r"(?:[\w-]+\s+){0,4}(?:attendance|meetings?|sessions?|off[- ]?sites?|retreats?|"
     r"gatherings?|(?:office|on[- ]?site)\s+(?:days?|visits?))\b"
     r"|\b(?:attendance|meetings?|sessions?|off[- ]?sites?|retreats?|gatherings?|"
@@ -34,7 +34,10 @@ _OBLIGATION = re.compile(
 _NOT_OBLIGATORY = re.compile(
     r"\b(?:optional|voluntar(?:y|ily)|not\s+(?:mandatory|compulsory|required|expected)|"
     r"(?:isn't|aren't|is not|are not)\s+(?:mandatory|compulsory|required|expected)|"
-    r"no\s+(?:mandatory\s+|required\s+)?(?:travel|attendance|obligation|"
+    r"\bno\s+(?:mandatory|compulsory|required|expected)\s+"
+    r"(?:[\w-]+\s+){0,4}(?:attendance|meetings?|sessions?|retreats?|"
+    r"off[- ]?sites?|gatherings?|(?:office|on[- ]?site)\s+(?:days?|visits?))\b|"
+    r"no\s+(?:(?:mandatory|required|expected)\s+)?(?:travel|attendance|obligation|"
     r"in[- ]person\s+(?:attendance|meetings?|sessions?)|(?:office|on[- ]?site)\s+visits?)|"
     r"(?:do not|don't|does not|doesn't|need not|not obliged to)\s+"
     r"(?:have to|need to|expect|require|attend|travel|join))\b"
@@ -54,7 +57,13 @@ def has_recurring_physical_attendance(description: str) -> bool:
     )
     # Splitting contrasting clauses prevents a voluntary activity from
     # softening a distinct, expressly obligatory attendance clause.
-    for clause in _CLAUSES.split(re.sub(r"\s+but\s+", "; ", normal)):
+    divided = re.sub(
+        r"\s+(?:but|whereas)\s+|,\s+(?:while|and)\s+"
+        r"(?=(?:you|staff|employees|team members|attendance|participation)\b)",
+        "; ",
+        normal,
+    )
+    for clause in _CLAUSES.split(divided):
         clean = re.sub(
             r"\b(?:is not|are not|isn't|aren't)\s+optional\b", "are required", clause
         )
