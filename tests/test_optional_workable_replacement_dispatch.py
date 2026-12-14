@@ -10,7 +10,11 @@ import test_optional_workable_claim_rehearsal as fixtures
 
 from job_scout.collectors.workable import WorkableCollector
 from job_scout.workable_canary_runner import CommittedWorkableClaim, collect_workable_canary
-from validation.optional_workable_dispatch_v1.dispatch import CoreScope, ReservedRoute, dispatch_once
+from validation.optional_workable_dispatch_v1.dispatch import (
+    CoreScope,
+    ReservedRoute,
+    dispatch_once,
+)
 
 ledger = fixtures.ledger
 authorized = fixtures.authorized
@@ -62,14 +66,14 @@ def test_reserved_does_not_fall_back_for_missing_invalid_or_unreadable_authority
         scope, "methods", "b" * 40, now - timedelta(minutes=1),
         now if case == "expired" else now + timedelta(minutes=1),
     )
-    opts = dict(
-        standalone=forbidden, mode="reserved",
-        expected=CoreScope(5, "other-core", "a" * 64) if case == "wrong_core" else scope,
-        route=None if case == "missing" else route,
-        signature=b"wrong" if case == "bad_signature" else sign(route.signed_bytes()),
-        authenticate=authentic, open_claimant=forbidden, collector_factory=forbidden,
-        open_repository=forbidden, now=lambda: now,
-    )
+    opts = {
+        "standalone": forbidden, "mode": "reserved",
+        "expected": CoreScope(5, "other-core", "a" * 64) if case == "wrong_core" else scope,
+        "route": None if case == "missing" else route,
+        "signature": b"wrong" if case == "bad_signature" else sign(route.signed_bytes()),
+        "authenticate": authentic, "open_claimant": forbidden, "collector_factory": forbidden,
+        "open_repository": forbidden, "now": lambda: now,
+    }
     if case in {"unknown", "mixed"}:
         opts["mode"] = "standalone" if case == "mixed" else "not-a-mode"
     if case == "auth_error":
@@ -131,13 +135,13 @@ def test_attested_route_is_exclusive_with_real_durable_claim(ledger, authorized,
         return httpx.Response(200, json={"jobs": []})
 
     with httpx.Client(transport=httpx.MockTransport(respond)) as http:
-        opts = dict(
-            standalone=forbidden, mode="reserved", expected=scope, route=route,
-            signature=sign(route.signed_bytes()), authenticate=authentic, open_claimant=adapter,
-            collector_factory=lambda: WorkableCollector(http, detail_budget=8),
-            open_repository=lambda: ledger.repo,
-            now=now if case == "expires_during_claim" else lambda: datetime.now(UTC),
-        )
+        opts = {
+            "standalone": forbidden, "mode": "reserved", "expected": scope, "route": route,
+            "signature": sign(route.signed_bytes()), "authenticate": authentic, "open_claimant": adapter,
+            "collector_factory": lambda: WorkableCollector(http, detail_budget=8),
+            "open_repository": lambda: ledger.repo,
+            "now": now if case == "expires_during_claim" else lambda: datetime.now(UTC),
+        }
         if case in {"adapter_error", "read_error"}:
             with pytest.raises(OSError, match="fixture"):
                 dispatch_once(**opts)
