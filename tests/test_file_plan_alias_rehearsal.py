@@ -129,7 +129,7 @@ def _fixture(tmp_path, monkeypatch, *, gateway=None, strict=False):
 
 def test_alias_changes_scope_key_but_preserves_delivery_identity(tmp_path, monkeypatch):
     repo, destination, gateway, supply, run, switch, _ = _fixture(tmp_path, monkeypatch)
-    sent = supply("fixture-old", "First Fixture")
+    sent = supply("fixture-old", "FirstFixture")
     store = DailyBatchStore(repo)
     result = run()
     assert result["action"] == "prepared"
@@ -143,7 +143,7 @@ def test_alias_changes_scope_key_but_preserves_delivery_identity(tmp_path, monke
 
     # The test holds the evaluation identity fixed. The original plan still
     # short-circuits, even when the synthetic fixture adds an eligible candidate.
-    new = supply("fixture-new", "Second Fixture")
+    new = supply("fixture-new", "SecondFixture")
     assert run()["action"] == "already_ran_inventory_scope"
     switch()
     result = run()
@@ -185,7 +185,7 @@ def test_alias_does_not_reset_existing_generation(tmp_path, monkeypatch, mode):
     repo, _, _, supply, run, switch, bind = _fixture(
         tmp_path, monkeypatch, gateway=gateway, strict=mode == "same_policy",
     )
-    supply("fixture-before-cutover", "Fixture Employer")
+    supply("fixture-before-cutover", "FixtureEmployer")
     result = run()
     assert result["action"] == "prepared"
     batch = DailyBatchStore(repo).get(result["batch_id"])
