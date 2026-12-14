@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import sys
+from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -831,7 +832,9 @@ def test_bound_review_pending_skips_proactive_link_observation(tmp_path, monkeyp
     }
 
 
-@pytest.mark.parametrize(("change_at_read", "cleanup_fails"), [(1, False), (3, False), (3, True)])
+@pytest.mark.parametrize(
+    ("change_at_read", "cleanup_fails"), [(0, False), (1, False), (3, False), (3, True)],
+)
 def test_file_authority_change_during_last_network_read_cannot_append(
     tmp_path, monkeypatch, change_at_read, cleanup_fails,
 ):
@@ -872,6 +875,29 @@ def test_file_authority_change_during_last_network_read_cannot_append(
             return super().append_table_rows(spreadsheet_id, tab, rows)
 
     gateway = ChangedFile()
+    if change_at_read == 0:
+        original_connection = repo.connect
+        changed_between_transactions = False
+
+        @contextmanager
+        def racing_connection():
+            nonlocal changed_between_transactions
+            with original_connection() as connection:
+                yield connection
+            if changed_between_transactions:
+                return
+            with original_connection() as connection:
+                journal = connection.execute(
+                    "SELECT export_after_sha256 FROM daily_batches WHERE batch_id=?",
+                    (batch.batch_id,),
+                ).fetchone()[0]
+            if journal is not None:
+                # Once txn-1 has committed its journal, but before the txn-2
+                # authority check and before another Sheet read.
+                brief_path.write_bytes(data + b" ")
+                changed_between_transactions = True
+
+        monkeypatch.setattr(repo, "connect", racing_connection)
     if cleanup_fails:
         def broken_cleanup(*_args, **_kwargs):
             raise sqlite3.OperationalError("cleanup transaction failed")
@@ -882,7 +908,7 @@ def test_file_authority_change_during_last_network_read_cannot_append(
             repository=repo, batch_id=batch.batch_id, expected_generation_id=batch.generation_id,
             sheets_gateway=gateway,
         )
-    assert gateway.reads == change_at_read
+    assert gateway.reads == (change_at_read or 1)
     assert gateway.calls == 0
     store = DailyBatchStore(repo, initialize=False)
     assert store.get(batch.batch_id).status == "prepared"

@@ -963,6 +963,23 @@ class DailyBatchStore:
         journal_created = False
         owned_journal = None
         pinned_binding = None
+
+        def restore_before_send(c, refusal):
+            try:
+                if (
+                    pinned_binding is not None
+                    and owned_journal is not None
+                    and self._clear_unattempted_journal(
+                        c, batch_id, generation_id, owned_journal[0], owned_journal[1],
+                        error_to_restore=owned_journal[2],
+                    )
+                ):
+                    # Commit only restoration of our exact, newly created journal.
+                    c.commit()
+            except _scope_errors(c):
+                # A failed cleanup must not become a separate failure-state write.
+                raise refusal from None
+
         try:
             with self.repository.connect() as c:
                 c.execute("BEGIN IMMEDIATE")
@@ -1017,10 +1034,16 @@ class DailyBatchStore:
                     return result
                 strict_binding = None
                 if not confirmed_existing_only:
-                    strict_binding = check_locked_scope(
-                        c, result.request, batch_id, generation_id=generation_id,
-                        pinned_binding=pinned_binding,
-                    )
+                    try:
+                        strict_binding = check_locked_scope(
+                            c, result.request, batch_id, generation_id=generation_id,
+                            pinned_binding=pinned_binding,
+                        )
+                    except RetryableDestinationConflict as refusal:
+                        # The first lock committed our journal, but this lock
+                        # has not inspected or sent anything to the Sheet yet.
+                        restore_before_send(c, refusal)
+                        raise
                 row = c.execute(
                     "SELECT * FROM daily_batches WHERE batch_id=?", (batch_id,)
                 ).fetchone()
@@ -1123,22 +1146,8 @@ class DailyBatchStore:
                         try:
                             publish_checked(rows, before, after, before_append=verify_before_append)
                         except _StrictPreSendHold as refusal:
-                            try:
-                                if (
-                                    owned_journal is not None
-                                    and owned_journal[:2] == (before, after)
-                                    and self._clear_unattempted_journal(
-                                        c, batch_id, generation_id, before, after,
-                                        error_to_restore=owned_journal[2],
-                                    )
-                                ):
-                                    # Commit only restoration of our fresh journal.
-                                    # Attempted or preexisting appends never enter here.
-                                    c.commit()
-                            except _scope_errors(c):
-                                # A failed cleanup (including an aborted transaction)
-                                # must not become a separate failure-state write.
-                                raise refusal from None
+                            if owned_journal is not None and owned_journal[:2] == (before, after):
+                                restore_before_send(c, refusal)
                             raise
                         except _OriginalPublicationHeld as error:
                             # This callback refused before any write. Only clear
