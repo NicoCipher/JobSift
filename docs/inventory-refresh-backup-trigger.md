@@ -39,3 +39,12 @@ If the API returns a run ID, require it to match the authenticated run readback;
 a returned ID is not evidence that an inventory run or a delivery completed.
 The native schedule and normal operator dispatch paths do not rely on this
 backup-only marker. Keep the backup disabled pending separate approval.
+
+Before even reserving an optional fallback, the read-only preflight requires a
+fresh complete authenticated view of all active inventory runs and recent
+terminal runs. It holds for any queued/running inventory event regardless of
+ref, an unresolved earlier dispatch, recent non-success, or head drift. A
+recent successful native or ordinary manual run covers the hour. A readback
+cannot make the dispatch race-free: keep the existing shared queue with
+cancellation off and require an atomic durable slot reservation. Nothing in
+this proof activates a backup or changes the native schedule.
