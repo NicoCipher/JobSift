@@ -1,0 +1,70 @@
+"""High-precision attendance evidence for opted-in, remote-only briefs."""
+
+import re
+
+_CLAUSES = re.compile(r"[\n;!?]+|(?<!\w\.\w)\.(?=\s|$)")
+_PHYSICAL = re.compile(r"\b(?:in[- ]person|on[- ]?site|(?:in|at) (?:the |an? )?office)\b")
+_RECURRENCE = re.compile(
+    r"\b(?:daily|weekly|monthly|quarterly|annually|yearly|"
+    r"(?:each|every|once (?:a|per)|twice (?:a|per))\s+(?:week|month|quarter|year)|"
+    r"(?:[1-9][0-9]*|one|two|three|four|five)\s+(?:days?|times?)\s+"
+    r"(?:a|per|each|every)\s+(?:week|month|quarter|year)|"
+    r"every\s+(?:other|[1-9][0-9]*|two|three|four|six|twelve)\s+"
+    r"(?:weeks?|months?|quarters?|years?))\b"
+)
+_ATTENDANCE = re.compile(
+    r"\b(?:attend(?:s|ing|ance)?|join(?:s|ing)?|travel(?:s|ing)?|meet(?:s|ings?|ups?)?|"
+    r"sessions?|off[- ]?sites?|retreats?|gatherings?|gather|"
+    r"work(?:ing)?\s+(?:from|at|in)|(?:be|report)\s+(?:at|in)|"
+    r"(?:office|on[- ]?site)\s+(?:days?|visits?))\b"
+)
+_OBLIGATION = re.compile(
+    r"\b(?:must|(?:required|expected)\s+to|expect(?:s)?"
+    r"(?:\s+(?:you|staff|employees|team members))?\s+to|"
+    r"requires?\s+(?:you|staff|employees|team members)\s+to)\s+"
+    r"(?:attend|join|travel|meet|gather|report|participate|work\s+(?:at|in)|be\s+(?:at|in))\b"
+    r"|\b(?:mandatory|compulsory|required)\s+"
+    r"(?:[\w-]+\s+){0,4}(?:attendance|meetings?|sessions?|off[- ]?sites?|retreats?|"
+    r"gatherings?|(?:office|on[- ]?site)\s+(?:days?|visits?))\b"
+    r"|\b(?:attendance|meetings?|sessions?|off[- ]?sites?|retreats?|gatherings?|"
+    r"(?:office|on[- ]?site)\s+(?:days?|visits?))\b"
+    r"[^.:]{0,48}\b(?:is|are|will be)\s+(?:mandatory|compulsory|required|expected)\b"
+)
+_NOT_OBLIGATORY = re.compile(
+    r"\b(?:optional|voluntar(?:y|ily)|not\s+(?:mandatory|compulsory|required|expected)|"
+    r"(?:isn't|aren't|is not|are not)\s+(?:mandatory|compulsory|required|expected)|"
+    r"no\s+(?:mandatory\s+|required\s+)?(?:travel|attendance|obligation|"
+    r"in[- ]person\s+(?:attendance|meetings?|sessions?)|(?:office|on[- ]?site)\s+visits?)|"
+    r"(?:do not|don't|does not|doesn't|need not|not obliged to)\s+"
+    r"(?:have to|need to|expect|require|attend|travel|join))\b"
+)
+_INTERVIEW = re.compile(r"\b(?:interviews?|interviewing|interview loops?|hiring process)\b")
+_NON_VISIT = re.compile(r"\bmust not\s+(?:attend|travel|join|meet|work|be)\b")
+
+
+def has_recurring_physical_attendance(description: str) -> bool:
+    """Require explicit physical, recurring and obligatory evidence in one clause.
+
+    This deliberately does not infer attendance from job location, company
+    policy labels, isolated interview logistics, or collaborative work.
+    """
+    normal = description.casefold().translate(
+        str.maketrans({"‐": "-", "‑": "-", "–": "-", "’": "'"})
+    )
+    # Splitting contrasting clauses prevents a voluntary activity from
+    # softening a distinct, expressly obligatory attendance clause.
+    for clause in _CLAUSES.split(re.sub(r"\s+but\s+", "; ", normal)):
+        clean = re.sub(
+            r"\b(?:is not|are not|isn't|aren't)\s+optional\b", "are required", clause
+        )
+        if (
+            _PHYSICAL.search(clean)
+            and _RECURRENCE.search(clean)
+            and _ATTENDANCE.search(clean)
+            and _OBLIGATION.search(clean)
+            and not _NOT_OBLIGATORY.search(clean)
+            and not _INTERVIEW.search(clean)
+            and not _NON_VISIT.search(clean)
+        ):
+            return True
+    return False

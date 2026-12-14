@@ -1,3 +1,5 @@
+import pytest
+
 from job_scout.domain.models import (
     CandidateProfile,
     EmploymentType,
@@ -10,6 +12,7 @@ from job_scout.domain.models import (
     UnknownEligibilityPolicy,
 )
 from job_scout.matching.matcher import match_job
+from job_scout.search_brief import load_search_brief
 from job_scout.normalization.core import content_fingerprint
 
 
@@ -136,3 +139,89 @@ def test_unknown_employment_type_follows_explicit_policy() -> None:
     assert match_job(make_job(employment_type=None), p).decision is MatchDecision.NEEDS_REVIEW
     p.unknown_employment_type_policy = UnknownEligibilityPolicy.REJECT
     assert match_job(make_job(employment_type=None), p).decision is MatchDecision.REJECT
+
+
+ATTENDANCE_REJECTION = "recurring in-person attendance is required or expected"
+STRICT_US_PATH = "config/search_briefs/taiwo_software_remote_us_v2.json"
+
+
+@pytest.mark.parametrize(
+    "description",
+    [
+        "This US remote role expects staff to join quarterly in-person planning sessions.",
+        "On-site office visits are required once per month.",
+        "You must attend sessions in the office every three months.",
+        "Attend a monthly in-person retreat. Participation in the weekly on-site meeting is mandatory.",
+        "Quarterly in-person gatherings aren't optional.",
+        "Quarterly in-person offsites are optional, but you must meet at the office each week.",
+        "Expect to meet in person every quarter.",
+        "On-site attendance is mandatory twice a year.",
+    ],
+)
+def test_recurring_in_person_requirement_only_blocks_opted_in_strict_us_brief(description):
+    job = make_job(eligible_countries=["United States"], description_text=description)
+
+    legacy = load_search_brief(STRICT_US_PATH)
+    unchanged = match_job(job, legacy)
+    assert unchanged.decision in {MatchDecision.STRONG_MATCH, MatchDecision.POSSIBLE_MATCH}
+
+    strict = load_search_brief(STRICT_US_PATH)
+    strict.work_mode.reject_recurring_in_person_attendance = True
+    rejected = match_job(job, strict)
+    assert rejected.decision is MatchDecision.REJECT
+    assert rejected.rejection_reasons == [ATTENDANCE_REJECTION]
+
+
+@pytest.mark.parametrize(
+    "description",
+    [
+        "Quarterly in-person retreats are optional.",
+        "Employees can voluntarily attend quarterly on-site gatherings.",
+        "We offer optional quarterly offsites in person. Design and write production services.",
+        "Applicants must attend an in-person final interview.",
+        "Quarterly in-person interviews with our customers are optional.",
+        "You are not expected to attend quarterly in-person gatherings.",
+        "Quarterly in-person meetings aren't required.",
+        "We don't require in-person attendance at quarterly meetings.",
+        "No required travel: code with stakeholders at quarterly virtual sessions.",
+        "You must not attend weekly in-person client meetings.",
+        "Collaborate with customer engineering teams on quarterly reviews.",
+        "You must write tooling for quarterly in-person meetings.",
+        "You must join quarterly video conferences from home.",
+        "Own quarterly releases. Offices are available for remote staff.",
+        "Work in person with an interviewer once if selected.",
+    ],
+)
+def test_unrelated_or_optional_physical_attendance_keeps_strict_remote_match(description):
+    job = make_job(eligible_countries=["United States"], description_text=description)
+    strict = load_search_brief(STRICT_US_PATH)
+    strict.work_mode.reject_recurring_in_person_attendance = True
+
+    result = match_job(job, strict)
+    assert result.decision in {MatchDecision.STRONG_MATCH, MatchDecision.POSSIBLE_MATCH}
+    assert ATTENDANCE_REJECTION not in result.rejection_reasons
+
+
+def test_remote_attendance_opt_in_does_not_change_country_or_other_modes():
+    job = make_job(eligible_countries=["Canada"], description_text="Fully remote in Canada.")
+    strict = load_search_brief(STRICT_US_PATH)
+    strict.work_mode.reject_recurring_in_person_attendance = True
+    assert match_job(job, strict).rejection_reasons == [
+        "target market countries [Canada] do not match the brief"
+    ]
+
+    mode = type(strict.work_mode)
+    with pytest.raises(ValueError, match="remote-only"):
+        mode(modes={RemoteStatus.REMOTE, RemoteStatus.HYBRID}, intent="must",
+             reject_recurring_in_person_attendance=True)
+
+
+def test_attendance_flag_preserves_disabled_brief_shape_and_round_trips_when_active():
+    brief = load_search_brief(STRICT_US_PATH)
+    assert brief.model_dump(mode="json")["work_mode"] == {
+        "intent": "must", "modes": ["remote"], "unknown_policy": "reject",
+    }
+
+    brief.work_mode.reject_recurring_in_person_attendance = True
+    restored = type(brief).model_validate_json(brief.model_dump_json())
+    assert restored.work_mode.reject_recurring_in_person_attendance is True
