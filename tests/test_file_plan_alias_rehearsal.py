@@ -38,8 +38,8 @@ def test_alias_changes_only_plan_id_and_uses_the_same_brief():
     alias = load_sourcing_plan(ALIAS)
     assert original.plan_id != alias.plan_id
     assert alias.model_copy(update={"plan_id": original.plan_id}) == original
-    assert profile_delivery_runner.resolve_plan(ROOT, original.plan_id) == ORIGINAL
-    assert profile_delivery_runner.resolve_plan(ROOT, alias.plan_id) == ALIAS
+    assert profile_delivery_runner.resolve_plan(ROOT, original.plan_id) == ORIGINAL.resolve()
+    assert profile_delivery_runner.resolve_plan(ROOT, alias.plan_id) == ALIAS.resolve()
     assert (ALIAS.parent / alias.search_brief).resolve() == (
         ORIGINAL.parent / original.search_brief
     ).resolve()
