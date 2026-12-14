@@ -8,10 +8,10 @@ from uuid import uuid4
 
 import pytest
 
+from job_scout import strict_generation_scope as probe
 from job_scout.delivery_destinations import logical_destination
 from job_scout.domain.models import SearchBrief
 from job_scout.operator_clients import brief_sha256
-from validation.strict_generation_scope_v1 import probe
 
 CLIENT, DEST, PLAN = "sample-client", "sample-destination", "sample-plan"
 CONFIG_DIGEST = "c" * 64
