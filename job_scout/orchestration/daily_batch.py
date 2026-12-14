@@ -28,7 +28,7 @@ from job_scout.export.batch_sheets import (
 )
 from job_scout.export.csv_exporter import export_row
 from job_scout.posting_freshness import posting_freshness_disposition
-from job_scout.provider_delivery_policy import source_publish_allowed
+from job_scout.provider_delivery_policy import board_publish_allowed, source_publish_allowed
 from job_scout.storage.daily_batches import DailyBatchStore
 from job_scout.storage.sqlite import SQLiteRepository
 
@@ -56,6 +56,8 @@ def _delivery_priority_key(candidate):
 
 
 def _freshness_disposition(request, candidate) -> str | None:
+    if not board_publish_allowed(candidate.job.source, candidate.job.source_board_id):
+        return "provider_publication_paused"
     if not source_publish_allowed(candidate.job.source, request):
         return "provider_publication_paused"
     return posting_freshness_disposition(
