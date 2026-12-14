@@ -96,6 +96,8 @@ def _seal(repo, binding, request, inputs, *, attempt, fixture_clock, fail_before
             and approved["cutover_id"] == cutover.cutover_id
             and row["validation_writer_quarantine"] and row["delivery_mode"] == "review"
             and request.include_needs_review and request.evidence_scope_id == scope
+            and request.completeness == "complete" and not request.source_failures
+            and request.requested_quota <= row["daily_quota"]
             and request.evaluation_id == scope
             and request.idempotency_key == f"sealed-review:{cutover.cutover_id}"
             and request.candidate_job_ids and request.brief_sha256 == binding.digest
@@ -241,7 +243,11 @@ def prepared_inputs(request, monkeypatch):
         client_id=profile.client_id, destination=destination.logical_uri,
         destination_id=profile.destination_id, destination_config_sha256=destination.config_sha256,
         idempotency_key=f"sealed-review:{cutover.cutover_id}", requested_quota=2,
-        include_needs_review=True, candidate_job_ids=ids,
+        include_needs_review=True, candidate_job_ids=ids, completeness="complete",
+        max_jobs_per_employer_per_batch=brief.delivery_policy.max_jobs_per_employer_per_batch,
+        employer_cooldown_days=brief.delivery_policy.employer_cooldown_days,
+        max_posting_age_hours=brief.posting_freshness.max_age_hours,
+        unknown_posting_age_policy=brief.posting_freshness.unknown_policy,
         evidence_sha256=store.evidence_digest(profile.client_id, ids, match_scope_id=binding.digest),
         evidence_scope_id=scope, evaluation_id=scope, brief_revision_id=binding.revision,
         brief_sha256=binding.digest, match_scope_id=binding.digest,

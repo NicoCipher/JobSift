@@ -29,7 +29,8 @@ Real wiring still needs an authorized migrator and separate least-privileged
 runtime/authorization roles, a trusted immutable attempt-to-reference issuer
 and independently pinned post-cutover cutoff, safe installation/rollback for
 all old writer versions, durable provenance retention, and a reviewed private
-caller controlling the entire shared writer transaction. This test-only
+caller controlling the entire shared writer transaction and constructing the
+review request from the current validated policy and remaining quota. This test-only
 authorization is seeded by a trusted fixture; it is not a service that
 authenticates a GitHub actor or grants permission to send. Even a confirmed
 first review is not a production release approval.
