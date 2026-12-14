@@ -101,7 +101,8 @@ _COUNTED_CADENCE = re.compile(
 _EXTERNAL_OR_CAVEAT = re.compile(
     r"\b(?:clients?|customers?|vendors?|partners?|prospects?|sales calls?|"
     r"not (?:a condition|an obligation)|never required|free to (?:choose|decide)|"
-    r"(?:can|may) (?:decline|skip)|one[- ]off)\b"
+    r"(?:can|may) (?:decline|skip)|one[- ]off|"
+    r"(?:or|alternatively)\s+(?:remotely|online|virtually|(?:by|via) video))\b"
 )
 
 

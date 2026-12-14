@@ -295,6 +295,7 @@ def test_recurring_employer_travel_requires_strict_opt_in(description, monkeypat
     "We invite all colleagues to optional in-person company gatherings twice yearly.",
     "We require all colleagues to attend 2–4 virtual company events/year.",
     "We require all colleagues to meet in person and file quarterly administrative reports.",
+    "We require all colleagues to meet in person twice a year or via video.",
 ])
 def test_travel_or_event_wording_without_scoped_recurring_obligation_is_not_blocked(description):
     job = make_job(eligible_countries=["United States"], description_text=description)
