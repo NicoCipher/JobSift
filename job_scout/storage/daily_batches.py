@@ -963,6 +963,7 @@ class DailyBatchStore:
         journal_created = False
         owned_journal = None
         pinned_binding = None
+        original_pre_send_refusal = None
 
         def restore_before_send(c, refusal):
             try:
@@ -1100,6 +1101,8 @@ class DailyBatchStore:
                         self._verify_observation_window(result)
                     except (_ScopedObservationExpired, _OriginalPublicationHeld) as error:
                         # The scoped journal is new and publish was never called.
+                        if isinstance(error, _OriginalPublicationHeld):
+                            original_pre_send_refusal = error
                         return self._fail_before_publish(
                             c, batch_id, generation_id, owned_journal, before, after, error,
                         )
@@ -1152,6 +1155,7 @@ class DailyBatchStore:
                         except _OriginalPublicationHeld as error:
                             # This callback refused before any write. Only clear
                             # the unsent exact journal owned by this invocation.
+                            original_pre_send_refusal = error
                             return self._fail_before_publish(
                                 c, batch_id, generation_id, owned_journal, before, after, error,
                             )
@@ -1198,7 +1202,17 @@ class DailyBatchStore:
                     (now, batch_id),
                 )
                 return self._load(c, batch_id)
-        except (OSError, sqlite3.Error, ValueError, csv.Error) as error:
+        except Exception as error:
+            if original_pre_send_refusal is not None:
+                if isinstance(error, RetryableDestinationConflict):
+                    raise
+                # Connection exit may have failed before or after committing.
+                # Never follow it with an independent guessed status write.
+                raise RetryableDestinationConflict(
+                    f"original-publication transaction exit is uncertain: {original_pre_send_refusal}"
+                ) from None
+            if not isinstance(error, (OSError, sqlite3.Error, ValueError, csv.Error)):
+                raise
             if confirmed_existing_only or isinstance(error, RetryableDestinationConflict):
                 raise
             if isinstance(error, BatchConflict) and str(error) in {

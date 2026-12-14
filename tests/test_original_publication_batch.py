@@ -1,4 +1,5 @@
 import sqlite3
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -134,10 +135,11 @@ def test_preappend_rechecks_original_age_but_reconciles_exact_prior_append(repo,
 
 
 @pytest.mark.parametrize("mapped", [False, True])
-@pytest.mark.parametrize(("over_limit", "cleanup_fails"), [(False, False), (True, False), (True, True)])
-def test_final_sheet_read_checks_exact_72h_boundary(
-    repo, monkeypatch, mapped, over_limit, cleanup_fails,
-):
+@pytest.mark.parametrize(
+    ("over_limit", "fault"),
+    [(False, None), (True, None), (True, "sql"), (True, "before_commit"), (True, "after_commit")],
+)
+def test_final_sheet_read_checks_exact_72h_boundary(repo, monkeypatch, mapped, over_limit, fault):
     now = datetime(2026, 12, 14, 19, tzinfo=UTC)
     clock = [now]
     job = posting(1, posted_at=now)
@@ -194,20 +196,55 @@ def test_final_sheet_read_checks_exact_72h_boundary(
     ))
     assert batch.selected_count == 1
 
-    if cleanup_fails:
-        def broken_cleanup(*_args, **_kwargs):
-            raise sqlite3.OperationalError("cleanup transaction failed")
+    if fault is not None:
+        if fault == "sql":
+            def broken_cleanup(*_args, **_kwargs):
+                raise sqlite3.OperationalError("cleanup transaction failed")
 
-        monkeypatch.setattr(batch_store.DailyBatchStore, "_clear_unattempted_journal", broken_cleanup)
-        with pytest.raises(RetryableDestinationConflict, match="unsent journal"):
+            monkeypatch.setattr(
+                batch_store.DailyBatchStore, "_clear_unattempted_journal", broken_cleanup,
+            )
+        else:
+            real_connect = repo.connect
+            commit_fault_seen = False
+
+            @contextmanager
+            def fault_at_transaction_exit():
+                nonlocal commit_fault_seen
+                with real_connect() as connection:
+                    yield connection
+                    if not commit_fault_seen and gateway.reads == 3:
+                        new_state = connection.execute(
+                            "SELECT status,export_after_sha256 FROM daily_batches WHERE batch_id=?",
+                            (batch.batch_id,),
+                        ).fetchone()
+                        if new_state["status"] == "failed" and new_state["export_after_sha256"] is None:
+                            commit_fault_seen = True
+                            if fault == "after_commit":
+                                connection.commit()
+                            raise sqlite3.OperationalError("cleanup transaction commit reply failed")
+
+            monkeypatch.setattr(repo, "connect", fault_at_transaction_exit)
+        message = "unsent journal" if fault == "sql" else "transaction exit"
+        with pytest.raises(RetryableDestinationConflict, match=message):
             batches.finalize_daily_batch(
                 repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway,
             )
         store = batch_store.DailyBatchStore(repo)
-        assert store.get(batch.batch_id).status == "prepared"
+        state = store.get(batch.batch_id)
         before, after = store.export_journal(batch.batch_id, expected_generation_id=batch.generation_id)
-        assert before and after and before != after
         assert gateway.reads == 3
+        if fault == "after_commit":
+            assert state.status == "failed" and before is None and after is None
+            assert "stale_posting" in (state.error or "")
+            assert "reply failed" not in (state.error or "")
+        else:
+            assert state.status == "prepared" and before and after and before != after
+            assert state.error is None
+            with pytest.raises(RetryableDestinationConflict, match="append is uncertain"):
+                batches.finalize_daily_batch(
+                    repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway,
+                )
         assert gateway.append_calls == 0
         return
 

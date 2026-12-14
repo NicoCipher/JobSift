@@ -27,4 +27,6 @@ submission, not to when a remote server acknowledges it. If the final check
 blocks before writing, release the unsent journal. If the write may already
 have happened, an exact after-image can still reconcile once without a
 second append; an unchanged read does not prove a write never happened.
+If cleanup's commit is uncertain, keep the outcome unresolved rather than
+writing a new failure state or attempting another append.
 This does not retroactively change pre-existing legacy batches.
