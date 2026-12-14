@@ -13,6 +13,8 @@ from job_scout.domain.models import Job, MatchDecision, RemoteStatus
 from job_scout.matching.matcher import match_job
 from job_scout.operator_clients import brief_sha256
 from job_scout.search_brief import load_search_brief
+from job_scout.sourcing_plan import RecentInventorySnapshot
+from job_scout.storage.sqlite import SQLiteRepository
 
 PLAN_ID = "taiwo-software-remote-us-v2"
 PLAN_PATH = Path("config/sourcing_plans") / "taiwo_software_remote_us_v2.json"
@@ -74,7 +76,9 @@ def test_bound_strict_profile_prepares_against_the_effective_brief(
         get=lambda *_: profile, active=lambda: (profile,),
         delivered_today=lambda *_: 0, reconcile_destination_sheet=lambda *_, **__: {},
     )
-    repository = object()
+    monkeypatch.delenv("TURSO_DATABASE_URL", raising=False)
+    monkeypatch.delenv("TURSO_AUTH_TOKEN", raising=False)
+    repository = SQLiteRepository(tmp_path / "fixture.sqlite")
     monkeypatch.setattr(profile_delivery_runner, "create_repository", lambda _: repository)
     monkeypatch.setattr(profile_delivery_runner, "ClientDeliveryProfileStore", lambda _: store)
     monkeypatch.setattr(profile_delivery_runner, "OperatorClientStore", lambda _: SimpleNamespace(
@@ -110,16 +114,19 @@ def test_bound_strict_profile_prepares_against_the_effective_brief(
         _role(9, "We hold quarterly in-person planning sessions. Attendance at these sessions is optional."),
     )
     now = datetime(2026, 12, 14, tzinfo=UTC)
-    snapshot = SimpleNamespace(jobs=jobs, evaluated_at=now)
+    repository.upsert_jobs(jobs)
+    snapshot = RecentInventorySnapshot(evaluated_at=now, retention_hours=72, jobs=jobs)
     monkeypatch.setattr(profile_delivery_runner, "load_recent_inventory_snapshot", lambda **_: snapshot)
     evaluated = {}
     prepared = []
+
+    real_evaluate = live_runner.evaluate_recent_inventory
 
     def evaluate_recent_inventory(*, brief, match_scope_id, **kwargs):
         assert kwargs["snapshot"] is snapshot
         results = {j.id: match_job(j, brief) for j in jobs}
         evaluated.update(scope=match_scope_id, brief=brief, matches=results)
-        return SimpleNamespace(run_id="fixture-inventory", evaluated_at=now), tuple(results)
+        return real_evaluate(brief=brief, match_scope_id=match_scope_id, **kwargs)
 
     def prepare_daily_batch(*, request, **_):
         prepared.append(request)
@@ -145,6 +152,10 @@ def test_bound_strict_profile_prepares_against_the_effective_brief(
     assert prepared[0].brief_revision_id == (
         f"operator-r{2 if enabled else 1}" if authority == "managed" else "strict-fixture"
     )
+    excluded = {1, 2, 3, 7} if enabled else set()
+    assert set(prepared[0].candidate_job_ids) == {
+        f"job-{number}" for number in range(1, 10) if number not in excluded
+    }
     matches = evaluated["matches"]
     for number in (1, 2, 3, 7):
         match = matches[f"job-{number}"]

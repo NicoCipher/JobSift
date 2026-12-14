@@ -96,9 +96,13 @@ def has_recurring_physical_attendance(description: str) -> bool:
             or _NON_VISIT.search(clean)
         )
         if not excluded:
-            if _PHYSICAL.search(clean) and _RECURRENCE.search(clean) and _ATTENDANCE.search(clean):
-                if _OBLIGATION.search(clean):
-                    return True
+            if (
+                _PHYSICAL.search(clean)
+                and _RECURRENCE.search(clean)
+                and _ATTENDANCE.search(clean)
+                and _OBLIGATION.search(clean)
+            ):
+                return True
             reference = _REFERENCED_EVENT.search(clean)
             if (
                 reference
