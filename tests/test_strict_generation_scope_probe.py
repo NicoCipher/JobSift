@@ -17,15 +17,15 @@ CLIENT, DEST, PLAN = "sample-client", "sample-destination", "sample-plan"
 CONFIG_DIGEST = "c" * 64
 DEST_URI = logical_destination(DEST)
 SCHEMA = (
-    "CREATE TABLE client_delivery_profiles (client_id TEXT, destination_id TEXT, "
-    "sourcing_plan_id TEXT, status TEXT)",
-    "CREATE TABLE client_sheet_destinations (client_id TEXT, destination_id TEXT, "
-    "status TEXT, config_sha256 TEXT)",
-    "CREATE TABLE operator_clients (client_id TEXT, destination_id TEXT, sourcing_plan_id TEXT, "
-    "brief_revision INTEGER, brief_sha256 TEXT, search_brief_json TEXT)",
-    "CREATE TABLE daily_batches (batch_id TEXT, generation_id TEXT, client_id TEXT, "
+    ("CREATE TABLE client_delivery_profiles (client_id TEXT, destination_id TEXT, "
+    "sourcing_plan_id TEXT, status TEXT)"),
+    ("CREATE TABLE client_sheet_destinations (client_id TEXT, destination_id TEXT, "
+    "status TEXT, config_sha256 TEXT)"),
+    ("CREATE TABLE operator_clients (client_id TEXT, destination_id TEXT, sourcing_plan_id TEXT, "
+    "brief_revision INTEGER, brief_sha256 TEXT, search_brief_json TEXT)"),
+    ("CREATE TABLE daily_batches (batch_id TEXT, generation_id TEXT, client_id TEXT, "
     "destination TEXT, status TEXT, delivered_at TEXT, export_before_sha256 TEXT, "
-    "export_after_sha256 TEXT, error TEXT, assembled_at TEXT, request_json TEXT)",
+    "export_after_sha256 TEXT, error TEXT, assembled_at TEXT, request_json TEXT)"),
 )
 
 
