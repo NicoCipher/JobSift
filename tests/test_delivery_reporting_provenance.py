@@ -1,7 +1,6 @@
 from datetime import UTC, datetime, timedelta
 
 import pytest
-
 import test_delivery_profile_release_guards as helpers
 from job_scout import delivery_profiles
 from job_scout.orchestration.daily_batch import finalize_daily_batch
