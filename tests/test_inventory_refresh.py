@@ -252,6 +252,117 @@ def test_failed_target_does_not_advance_oldest_due_fairness(tmp_path):
     )
 
 
+
+@pytest.mark.parametrize("source", ["ashby", "greenhouse", "lever"])
+def test_repeat_invalid_backoff_only_ranks_route_lower_for_six_hours(tmp_path, source):
+    registry = inventory_refresh.load_production_registry(REGISTRY)
+    targets = (target for target in registry.targets if target.source == source)
+    invalid, healthy = next(targets), next(targets)
+    scoped = registry.model_copy(update={
+        "registry_id": "invalid-target-backoff",
+        "targets": [invalid, healthy],
+        "target_counts_by_source": {source: 2},
+    })
+    repo = SQLiteRepository(tmp_path / "repeat-invalid.sqlite3")
+    inventory_refresh.SourceDiscoveryStore(repo)
+    store = InventoryRunStore(repo)
+    now = datetime(2026, 12, 14, 5, 0, tzinfo=UTC)
+
+    def record(run_id, status, completed_at, target=invalid):
+        started = completed_at - timedelta(seconds=1)
+        store.create(run_id=run_id, plan_id="plan", started_at=started)
+        store.persist_jobs_and_finish(
+            run_id=run_id, jobs=[], memberships=[],
+            target_observations=[
+                (target.target_identity, source, status, started, completed_at, 100,
+                 0, 0, 0, 0)
+            ],
+            status="success" if status == "success" else "partial",
+            completed_at=completed_at,
+        )
+
+    record("good", "success", now - timedelta(hours=3), healthy)
+    record("invalid1", "invalid_target", now - timedelta(days=2))
+    record("invalid2", "invalid_target", now - timedelta(days=1))
+
+    def selected(time, *, opt_in=True, limit=1):
+        state = inventory_refresh.load_target_selection_state(
+            repo, scoped, defer_repeated_invalid_targets=opt_in, now=time
+        )
+        assert state[invalid.target_identity]["last_observed_at"] is None
+        result = inventory_refresh.history_aware_registry(
+            scoped, cohort=1, limits={source: limit}, selection_state=state
+        )
+        return {target.target_identity for target in result.targets}
+
+    assert selected(now) == {invalid.target_identity}
+    last_failure = now - timedelta(hours=1)
+    record("invalid3", "invalid_target", last_failure)
+    assert selected(now, opt_in=False) == {invalid.target_identity}
+    assert selected(now) == {healthy.target_identity}
+    assert selected(now, limit=2) == {invalid.target_identity, healthy.target_identity}
+    assert selected(last_failure + timedelta(hours=6)) == {invalid.target_identity}
+    record("rate_limit", "rate_limited", now - timedelta(minutes=1))
+    assert selected(now) == {invalid.target_identity}
+
+
+@pytest.mark.parametrize("newest_status", ["success", "partial", "invalid_target"])
+def test_repeat_invalid_backoff_rejects_interrupted_or_replayed_evidence(tmp_path, newest_status):
+    repo = SQLiteRepository(tmp_path / "invalid-evidence.sqlite3")
+    store = InventoryRunStore(repo)
+    now = datetime(2026, 12, 14, 5, 0, tzinfo=UTC)
+    times = [now - timedelta(hours=2), now - timedelta(hours=1)]
+    # If the newest observation was invalid_target, replay the previous attempt
+    # rather than recording a third distinct one.
+    times.append(now if newest_status != "invalid_target" else times[-1])
+    for index, (status, observed) in enumerate(zip(
+        ["invalid_target", "invalid_target", newest_status], times
+    )):
+        store.create(run_id=str(index), plan_id="plan", started_at=observed)
+        store.persist_jobs_and_finish(
+            run_id=str(index), jobs=[], memberships=[],
+            target_observations=[
+                ("greenhouse:test", "greenhouse", status, observed, observed, 0, 0, 0, 0, 0)
+            ],
+            status="success" if status == "success" else "partial",
+            completed_at=observed,
+        )
+    with repo.connect() as connection:
+        assert inventory_refresh.recently_persistent_invalid_targets(connection, now=now) == {}
+
+
+
+@pytest.mark.parametrize("timestamp_column", ["started_at", "completed_at"])
+def test_repeat_invalid_backoff_ignores_one_route_with_a_malformed_timestamp(
+    tmp_path, timestamp_column
+):
+    repo = SQLiteRepository(tmp_path / "invalid-timestamp.sqlite3")
+    store = InventoryRunStore(repo)
+    now = datetime(2026, 12, 14, 5, tzinfo=UTC)
+    corrupt, good = "greenhouse:malformed", "greenhouse:well-formed"
+    for index in range(1, 4):
+        at = now - timedelta(hours=index)
+        store.create(run_id=str(index), plan_id="plan", started_at=at)
+        store.persist_jobs_and_finish(
+            run_id=str(index), jobs=[], memberships=[],
+            target_observations=[
+                (identity, "greenhouse", "invalid_target", at, at, 0, 0, 0, 0, 0)
+                for identity in (corrupt, good)
+            ],
+            status="partial",
+            completed_at=at,
+        )
+    with repo.connect() as connection:
+        connection.execute(
+            f"UPDATE inventory_target_observations SET {timestamp_column}=? "
+            "WHERE run_id=? AND target_identity=?",
+            ("not-a-timestamp", "1", corrupt),
+        )
+        assert inventory_refresh.recently_persistent_invalid_targets(
+            connection, now=now
+        ) == {good: "greenhouse"}
+
+
 def test_oldest_due_selection_does_not_reset_when_registry_grows():
     from job_scout.production_registry import ProductionTarget
 
