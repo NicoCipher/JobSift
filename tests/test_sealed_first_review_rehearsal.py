@@ -3,7 +3,7 @@
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from pathlib import Path
 
@@ -24,6 +24,7 @@ from job_scout.export.batch_sheets import sheet_destination
 from job_scout.matching.matcher import match_job
 from job_scout.operator_clients import OperatorClientStore
 from job_scout.orchestration.daily_batch import prepare_daily_batch
+from job_scout.production_registry import sha256_json
 from job_scout.storage.daily_batches import DailyBatchStore, canonical
 from job_scout.strict_generation_scope import Binding, _prove
 from validation.post_cutover_inventory_v1.proof import Consumed, candidate_receipt, report_digest
@@ -51,7 +52,54 @@ def _body(request):
     return canonical(request.model_dump(mode="json"))
 
 
-def _seal(repo, binding, request, inputs, *, attempt, fixture_clock, fail_before_commit=False):
+@dataclass(frozen=True)
+class PrecheckedNative:
+    key: str
+    committed: object
+    payloads: tuple[tuple[str, str], ...]
+
+
+def _proof_key(request, inputs):
+    return sha256_json({
+        "request": _body(request), "cutover": inputs["request"].digest(),
+        "reference": inputs["reference"].digest(), "report": report_digest(inputs["report"]),
+    })
+
+
+def _payload_digest(job):
+    return sha256_json(job.model_dump(mode="json", exclude={"last_seen_at", "discovered_at"}))
+
+
+def _native_check(request, inputs, approved_reference, committed, spent, fixture_clock):
+    artifact_jobs = {
+        (observation.target_identity, job.id): job
+        for artifact in inputs["artifacts"]
+        for observation in artifact.targets
+        for job in observation.jobs
+    }
+    payloads = []
+    for job_id in request.candidate_job_ids:
+        routes = [target for target, member in committed.memberships if job_id == member]
+        if len(routes) != 1:
+            raise ValueError("uncertain candidate membership")
+        candidate_receipt(
+            **(inputs | {
+                "committed": committed, "consumed": spent, "now": fixture_clock,
+                "target": routes[0], "job_id": job_id,
+                "approved_reference_sha256": approved_reference,
+            })
+        )
+        source = artifact_jobs.get((routes[0], job_id))
+        if source is None:
+            raise ValueError("candidate payload is missing")
+        payloads.append((job_id, _payload_digest(source)))
+    return PrecheckedNative(_proof_key(request, inputs), committed, tuple(payloads))
+
+
+def _seal(
+    repo, binding, request, inputs, *, attempt, fixture_clock,
+    fail_before_commit=False, prechecked=None,
+):
     """No runtime caller. The authority and clock are trusted fixture inputs."""
     cutover = inputs["request"]
     report = inputs["report"]
@@ -142,33 +190,30 @@ def _seal(repo, binding, request, inputs, *, attempt, fixture_clock, fail_before
         spent = Consumed(*(frozenset(x[field] for x in used) for field in (
             "request_id", "reference_id", "run_id", "artifact_sha",
         )))
-        committed = fanin._snapshot(borrowed, report.run_id, cutover.approved_targets)
-        artifact_jobs = {
-            (observation.target_identity, job.id): job
-            for artifact in inputs["artifacts"]
-            for observation in artifact.targets
-            for job in observation.jobs
-        }
-        for job_id in request.candidate_job_ids:
-            routes = [target for target, member in committed.memberships if job_id == member]
-            if len(routes) != 1:
-                raise ValueError("uncertain candidate membership")
-            candidate_receipt(
-                **(inputs | {
-                    "committed": committed, "consumed": spent, "now": fixture_clock,
-                    "target": routes[0], "job_id": job_id,
-                    "approved_reference_sha256": approved["reference_sha"],
-                })
-            )
-            current = c.execute("SELECT payload_json FROM jobs WHERE id=?", (job_id,)).fetchone()
-            source_job = artifact_jobs.get((routes[0], job_id))
-            clocks = {"last_seen_at", "discovered_at"}
-            if (
-                current is None or source_job is None
-                or Job.model_validate_json(current["payload_json"]).model_dump(
-                    mode="json", exclude=clocks,
-                ) != source_job.model_dump(mode="json", exclude=clocks)
+        if prechecked is not None:
+            for query, cap in (
+                ("SELECT 1 FROM inventory_run_jobs WHERE run_id=? LIMIT 1 OFFSET ?",
+                 len(prechecked.committed.memberships)),
+                ("SELECT 1 FROM inventory_target_observations WHERE run_id=? LIMIT 1 OFFSET ?",
+                 len(prechecked.committed.observations)),
             ):
+                if c.execute(query, (report.run_id, cap)).fetchone() is not None:
+                    raise ValueError("preverified evidence exceeded its locked bound")
+        committed = fanin._snapshot(borrowed, report.run_id, cutover.approved_targets)
+        if prechecked is None:
+            prechecked = _native_check(
+                request, inputs, approved["reference_sha"], committed, spent, fixture_clock,
+            )
+        if (
+            prechecked.key != _proof_key(request, inputs)
+            or prechecked.committed != committed
+            or cutover.request_id in spent.request_ids or ref.reference_id in spent.reference_ids
+            or report.run_id in spent.run_ids or report.artifact_set_sha256 in spent.artifact_sets
+        ):
+            raise ValueError("preverified evidence or consumption changed under lock")
+        for job_id, expected_payload in prechecked.payloads:
+            current = c.execute("SELECT payload_json FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if current is None or _payload_digest(Job.model_validate_json(current["payload_json"])) != expected_payload:
                 raise ValueError("candidate payload changed")
 
         c.execute(
