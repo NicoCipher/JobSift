@@ -44,3 +44,20 @@ storage. Test a Workable-only default-off switch before a separate rollout.
 Never add a second optional step, a fallback, or Breezy beside the existing
 runner. No data changes, production access, provider calls, keys, scheduler
 or publisher are included.
+
+
+## Dormant exact-board entrypoint
+
+The fixture now calls `collect_reserved_workable_canary` in the Workable
+runner module instead of owning a second collector/fan-in implementation.
+Only the injected claimant returns the exact committed cohort, board, token,
+policy digest and reservation time. The entrypoint accepts no board, cohort,
+environment switch or standalone fallback. It will not open a client or
+repository when the claim is absent or invalid. The existing one-board,
+eight-detail limit is unchanged, and confirmation checks a new native
+successful receipt through the injected claimant. Neither a typed claim nor
+a successful observation proves job eligibility or publication permission.
+
+The CLI and workflow still call only the standalone entrypoint exactly as
+before. The only reserved-mode caller in this change is the disposable
+fixture. There is no runtime issuer or configured production claimant.
