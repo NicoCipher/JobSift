@@ -1,6 +1,6 @@
 # JobSift
 
-JobSift is a standalone, deterministic job-sourcing engine for an operator who sources tailored vacancies for clients. SQLite is the system of record; CSV is the first delivery surface. It has no BIA dependency and uses no LLM.
+JobSift is a standalone, deterministic job-sourcing engine for an operator who sources tailored vacancies for clients. The local workflow uses SQLite and exports to CSV. Scheduled inventory and Google Sheets delivery are separate; see [client delivery controls](docs/client-delivery-controls.md). It has no BIA dependency and uses no LLM.
 
 ## Current scope
 
