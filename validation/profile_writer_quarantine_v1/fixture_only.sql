@@ -19,7 +19,7 @@ RETURNS text LANGUAGE sql STRICT IMMUTABLE SET search_path = pg_catalog AS $$
     ) AS octets
 $$;
 
-CREATE FUNCTION public.validation_profile_fence_held(owner text, uri text)
+CREATE FUNCTION public.validation_profile_fence_held(owner_id text, uri text)
 RETURNS boolean LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog AS $$
 DECLARE held boolean;
 BEGIN
@@ -30,7 +30,7 @@ BEGIN
         SELECT p.validation_writer_quarantine
         FROM public.client_delivery_profiles AS p
         JOIN public.client_sheet_destinations AS d USING (client_id, destination_id)
-        WHERE p.client_id = owner
+        WHERE p.client_id = owner_id
           AND (uri = 'client-sheet://' || p.destination_id
             OR uri = 'gsheet://' || d.spreadsheet_id || '/'
                 || public.validation_profile_fence_uri_component(d.tab_name))

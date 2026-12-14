@@ -131,11 +131,9 @@ def test_real_old_prepare_and_finalize_are_quarantined_without_env(isolated_repo
 
     # Logical and physical old request shapes both get the same exact lock.
     for uri in (destination.logical_uri, sheet_destination(destination.spreadsheet_id, "Jobs")):
-        with (
-            psycopg.connect(repo.database_url) as c,
-            pytest.raises(psycopg.Error, match=ERROR),
-        ):
-            _insert(c, "legacy-target", profile.client_id, uri)
+        with psycopg.connect(repo.database_url) as c:
+            with pytest.raises(psycopg.Error, match=ERROR):
+                _insert(c, "legacy-target", profile.client_id, uri)
             c.rollback()
     with psycopg.connect(repo.database_url) as c:
         _insert(c, "other-client", "fixture-other-client", destination.logical_uri)
@@ -156,9 +154,8 @@ def test_pre_marker_database_snapshot_cannot_prepare_after_arming(isolated_repo,
 
     repo = isolated_repo
     _, destination, _, profile = setup_profile(repo)
-    with psycopg.connect(
-        repo.database_url, isolation_level=IsolationLevel[isolation.replace(" ", "_")]
-    ) as old:
+    with psycopg.connect(repo.database_url) as old:
+        old.isolation_level = IsolationLevel[isolation.replace(" ", "_")]
         row = old.execute(
             "SELECT validation_writer_quarantine FROM client_delivery_profiles "
             "WHERE client_id=%s AND destination_id=%s",
