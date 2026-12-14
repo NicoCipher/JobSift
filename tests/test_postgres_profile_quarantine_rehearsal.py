@@ -168,18 +168,30 @@ def test_pre_marker_database_snapshot_cannot_prepare_after_arming(isolated_repo,
 
     repo = isolated_repo
     _, destination, _, profile = setup_profile(repo)
-    with psycopg.connect(repo.database_url) as old:
-        old.isolation_level = IsolationLevel[isolation.replace(" ", "_")]
-        row = old.execute(
-            "SELECT validation_writer_quarantine FROM client_delivery_profiles "
-            "WHERE client_id=%s AND destination_id=%s",
-            (profile.client_id, profile.destination_id),
-        ).fetchone()
-        assert row == (False,)
+    with (
+        psycopg.connect(repo.database_url) as old,
+        psycopg.connect(repo.database_url) as old_registration,
+    ):
+        for c in (old, old_registration):
+            c.isolation_level = IsolationLevel[isolation.replace(" ", "_")]
+            row = c.execute(
+                "SELECT validation_writer_quarantine FROM client_delivery_profiles "
+                "WHERE client_id=%s AND destination_id=%s",
+                (profile.client_id, profile.destination_id),
+            ).fetchone()
+            assert row == (False,)
         assert _arm_in_fixture(repo, profile, destination) == "armed"
         with pytest.raises(psycopg.Error) as refused:
             _insert(old, "late-with-old-snapshot", profile.client_id, destination.logical_uri)
         assert refused.value.sqlstate == error_code
         old.rollback()
+        with pytest.raises(psycopg.Error) as refused_move:
+            old_registration.execute(
+                "UPDATE client_sheet_destinations SET tab_name='fixture-old-client' "
+                "WHERE client_id=%s AND destination_id=%s",
+                (profile.client_id, profile.destination_id),
+            )
+        assert refused_move.value.sqlstate == error_code
+        old_registration.rollback()
     with repo.connect() as c:
         assert c.execute("SELECT COUNT(*) FROM daily_batches").fetchone()[0] == 0

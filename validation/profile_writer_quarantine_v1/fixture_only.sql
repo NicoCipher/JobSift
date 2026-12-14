@@ -73,8 +73,10 @@ FOR EACH ROW EXECUTE FUNCTION public.validation_profile_fence_before_write();
 
 -- The legacy URI continues to map to the same protected route while armed.
 CREATE FUNCTION public.validation_profile_fence_hold_registration()
-RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog AS $$
-DECLARE changed boolean;
+RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog AS $
+DECLARE
+    changed boolean;
+    held boolean;
 BEGIN
     IF TG_OP = 'DELETE' THEN
         changed := true;
@@ -86,11 +88,12 @@ BEGIN
                        OLD.sheet_id, OLD.tab_name, OLD.config_sha256, OLD.status);
     END IF;
     IF changed THEN
-        PERFORM 1 FROM public.client_delivery_profiles AS p
+        -- Lock the anchor even if this snapshot's marker was false.
+        SELECT p.validation_writer_quarantine INTO held
+          FROM public.client_delivery_profiles AS p
           WHERE p.client_id = OLD.client_id AND p.destination_id = OLD.destination_id
-            AND p.validation_writer_quarantine
           FOR SHARE;
-        IF FOUND THEN
+        IF held IS TRUE THEN
             RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'fixture profile writer quarantine';
         END IF;
     END IF;
