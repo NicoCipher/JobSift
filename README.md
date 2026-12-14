@@ -1,20 +1,12 @@
 # JobSift
 
-JobSift is a standalone, deterministic job-sourcing engine for an operator who sources tailored vacancies for clients. SQLite is the system of record; CSV is the first delivery surface. It has no BIA dependency and uses no LLM.
+JobSift finds engineering vacancies on employer job boards and checks them against a sourcing brief. It checks remote location and work-country eligibility separately, and uses delivery history to avoid adding a link twice. It doesn’t submit applications.
 
-## Current scope
+- **Run locally:** The commands below use SQLite and CSV. They don’t write to a live client sheet.
+- **Hosted delivery:** Scheduled runs collect from approved sources into PostgreSQL. Matches are prepared for review or sent to registered Google Sheets, depending on the destination settings. A successful run doesn’t necessarily add rows. See [Client delivery controls](docs/client-delivery-controls.md).
+- **Source approval:** A test adapter or newly discovered board doesn’t authorize publishing. [Validation-only sources](https://github.com/NicoCipher/JobSift/pull/143) stay out of delivery. A last-published timestamp doesn’t establish the original posting date.
 
-Posting preservation, duplicate confidence, migration and client-specific delivery
-suppression are documented in [Delivery groups](docs/delivery_groups.md).
-
-- Strict canonical job and sourcing-brief contracts
-- Greenhouse, Ashby, and Workday public job-board adapters
-- deterministic normalization, eligibility and ranking reasons
-- SQLite identity, change tracking and export idempotency
-- exact five-column CSV export
-- fixture-based end-to-end tests
-
-Greenhouse access was verified on 2026-09-03 against its [official Job Board API documentation](https://docs.greenhouse.io/job-board.html). The documentation states that GET job-board data is public and needs no authentication. No numeric GET rate limit or general attribution rule is documented there, so those are recorded as unknown rather than assumed.
+See [Delivery groups](docs/delivery_groups.md) for how the local CLI groups jobs and prevents repeat exports.
 
 ## Setup
 
