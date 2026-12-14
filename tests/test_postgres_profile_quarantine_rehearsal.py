@@ -1,8 +1,10 @@
 """Real PostgreSQL rehearsal; no runtime imports, CLI or deployed migration."""
 
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Event
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -48,16 +50,23 @@ def isolated_repo(monkeypatch):
             c.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
 
 
-def _arm_in_fixture(repo, expected, registration):
+def _arm_in_fixture(repo, expected, registration, *, before_profile_lock=None):
     """Never call from the runtime; take the exact existing prep/finalize writer lock."""
     with repo.connect() as c:
+        c.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         c.execute("BEGIN IMMEDIATE")
-        current = ClientDeliveryProfileStore._select(c, expected.client_id, expected.destination_id)
+        if before_profile_lock is not None:
+            before_profile_lock()
+        current = c.execute(
+            "SELECT * FROM client_delivery_profiles "
+            "WHERE client_id=? AND destination_id=? FOR UPDATE",
+            (expected.client_id, expected.destination_id),
+        ).fetchone()
         if current is None or ClientDeliveryProfileStore._from_row(current) != expected:
             return "profile_changed"
         registered = c.execute(
             "SELECT status,config_sha256 FROM client_sheet_destinations "
-            "WHERE client_id=? AND destination_id=?",
+            "WHERE client_id=? AND destination_id=? FOR UPDATE",
             (expected.client_id, expected.destination_id),
         ).fetchone()
         if registered is None or (registered["status"], registered["config_sha256"]) != (
@@ -160,6 +169,35 @@ def test_real_old_prepare_and_finalize_are_quarantined_without_env(isolated_repo
         assert c.execute(
             "SELECT public.validation_profile_fence_uri_component(%s)", (tab,),
         ).fetchone()[0] == quote(tab, safe="")
+
+
+
+def test_arm_waits_for_a_direct_old_writer_then_sees_its_pending_row(isolated_repo):
+    import psycopg
+
+    repo = isolated_repo
+    _, destination, _, profile = setup_profile(repo)
+    started = Event()
+    with psycopg.connect(repo.database_url) as old, ThreadPoolExecutor(max_workers=1) as pool:
+        # No JobSift advisory lock or env. The enforced trigger has already
+        # acquired the shared profile/registration row locks in this transaction.
+        _insert(old, "fixture-before-arm", profile.client_id, destination.logical_uri)
+        result = pool.submit(
+            _arm_in_fixture, repo, profile, destination, before_profile_lock=started.set,
+        )
+        try:
+            assert started.wait(5)
+            assert not result.done()
+        finally:
+            old.commit()
+        assert result.result(timeout=7) == "unresolved"
+    with repo.connect() as c:
+        condition = c.execute(
+            "SELECT validation_writer_quarantine FROM client_delivery_profiles "
+            "WHERE client_id=? AND destination_id=?",
+            (profile.client_id, profile.destination_id),
+        ).fetchone()
+        assert condition[0] is False
 
 
 @pytest.mark.parametrize(

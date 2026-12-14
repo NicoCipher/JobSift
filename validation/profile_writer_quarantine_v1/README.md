@@ -6,7 +6,8 @@ schema, permissions, workflow, profile binding, Sheet, or provider is used.
 
 The test marker is false by default on the already-existing profile row. To
 model arming, the fixture takes the current prepare/finalize writer lock,
-compares exact profile and registration, confirms zero unresolved prepared or
+takes exclusive profile and registration row locks in READ COMMITTED, compares
+exact profile and registration, then confirms zero unresolved prepared or
 journaled generations for both registered destination identities, and updates
 only the marker. It never rewrites a registration, plan, journal, or batch.
 
@@ -14,7 +15,9 @@ A guarded writer checks the narrow registered logical/legacy physical route
 under a profile+registration row lock. Reuse the existing profile row as the
 marker anchor: a transaction that read the false flag in an older PostgreSQL
 snapshot must either see the updated flag or abort with a serialization
-failure, not use an old marker. The test covers committed and repeatable/
+failure, not use an old marker. An old direct writer already holding the row lock
+must finish before the marker reads pending; if its row lands, arming refuses.
+The test covers committed and repeatable/
 serializable old snapshots. Exact after-images are reconciled before arming
 using existing recovery; an old failed, unjournaled retry must not start a
 journal after the freeze. Related history and other client/destination pairs
