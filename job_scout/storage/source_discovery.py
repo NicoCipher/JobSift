@@ -269,7 +269,9 @@ class SourceDiscoveryStore:
             )
 
     @staticmethod
-    def _observe_one(connection, value: dict[str, Any]) -> tuple[bool, bool]:
+    def _observe_one(
+        connection, value: dict[str, Any], *, new_targets_only: bool = False
+    ) -> tuple[bool, bool]:
         observed = _aware(value["observed_at"]).isoformat()
         coordinates = value["coordinates"]
         coordinates_json = _canonical(coordinates)
@@ -297,6 +299,8 @@ class SourceDiscoveryStore:
             or existing["coordinates_json"] != coordinates_json
         ):
             raise ValueError("discovered target identity changed source coordinates")
+        if existing is not None and new_targets_only:
+            return False, False
 
         inserted_target = (
             connection.execute(
@@ -320,6 +324,8 @@ class SourceDiscoveryStore:
             == 1
         )
         if not inserted_target:
+            if new_targets_only:
+                return False, False
             connection.execute(
                 "UPDATE source_discovery_targets SET "
                 "last_discovered_at=?,last_discovery_source=?,"
@@ -356,8 +362,10 @@ class SourceDiscoveryStore:
         )
         return inserted_target, inserted_evidence
 
-    def observe_candidates(self, values: list[dict[str, Any]]) -> tuple[int, int]:
-        """Persist a discovery page in one transaction and one remote sync."""
+    def observe_candidates(
+        self, values: list[dict[str, Any]], *, new_targets_only: bool = False
+    ) -> tuple[int, int]:
+        """Persist one discovery page; optionally leave known targets and evidence untouched."""
         if not values:
             return 0, 0
         inserted_targets = 0
@@ -365,7 +373,9 @@ class SourceDiscoveryStore:
         with self.repository.connect() as connection:
             _begin_write(connection)
             for value in values:
-                target_added, evidence_added = self._observe_one(connection, value)
+                target_added, evidence_added = self._observe_one(
+                    connection, value, new_targets_only=new_targets_only
+                )
                 inserted_targets += int(target_added)
                 inserted_evidence += int(evidence_added)
         return inserted_targets, inserted_evidence

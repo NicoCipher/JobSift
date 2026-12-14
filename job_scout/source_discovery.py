@@ -22,6 +22,12 @@ from job_scout.production_registry import (
     load_production_registry,
     sha256_json,
 )
+from job_scout.reviewed_greenhouse_seeds import (
+    REVIEWED_GREENHOUSE_BATCH,
+    REVIEWED_GREENHOUSE_CHECKED_AT,
+    REVIEWED_GREENHOUSE_MAX_AGE,
+    REVIEWED_GREENHOUSE_SEEDS,
+)
 from job_scout.storage.factory import create_repository
 from job_scout.storage.source_discovery import SourceDiscoveryStore
 from job_scout.target_universe import HistoricalLink, derive_link
@@ -614,6 +620,51 @@ class SourceAdmissionProbe:
         return result
 
 
+def _queue_reviewed_greenhouse(
+    store: SourceDiscoveryStore,
+    *,
+    base_target_identities: set[str],
+    current: datetime,
+) -> dict[str, Any]:
+    """Queue reviewed coordinates without refreshing any known source evidence."""
+    checked = REVIEWED_GREENHOUSE_CHECKED_AT
+    summary: dict[str, Any] = {
+        "batch_id": REVIEWED_GREENHOUSE_BATCH,
+        "reviewed_at": checked.isoformat(),
+        "reviewed_coordinates": len(REVIEWED_GREENHOUSE_SEEDS),
+        "already_static": 0,
+        "already_known": 0,
+        "queued_candidates": 0,
+    }
+    if current < checked or current >= checked + REVIEWED_GREENHOUSE_MAX_AGE:
+        return {**summary, "status": "review_not_current"}
+
+    values = []
+    for seed in REVIEWED_GREENHOUSE_SEEDS:
+        if seed.identity in base_target_identities:
+            summary["already_static"] += 1
+            continue
+        candidate = candidate_from_url(seed.posting_url)
+        if candidate is None or candidate["target_identity"] != seed.identity:
+            raise ValueError("reviewed Greenhouse evidence does not match canonical coordinates")
+        values.append({
+            **candidate,
+            "discovery_source": "reviewed-greenhouse-v1",
+            "crawl_id": REVIEWED_GREENHOUSE_BATCH,
+            "query_id": seed.employer_careers_url,
+            "captured_at": checked.strftime("%Y%m%d%H%M%S"),
+            "discovered_url": seed.posting_url,
+            "observed_at": checked,
+        })
+    queued, _ = store.observe_candidates(values, new_targets_only=True)
+    return {
+        **summary,
+        "status": "processed",
+        "already_known": len(values) - queued,
+        "queued_candidates": queued,
+    }
+
+
 def run_once(
     *,
     database: Path,
@@ -624,8 +675,13 @@ def run_once(
     health_delay_seconds: float = 0.1,
     admission_max_age_hours: int = 48,
     skip_discovery: bool = False,
+    include_reviewed_greenhouse_v1: bool = False,
     now: datetime | None = None,
 ) -> dict[str, Any]:
+    if include_reviewed_greenhouse_v1 is True and (
+        not 1 <= max_health_checks <= 300 or not 1 <= admission_max_age_hours <= 48
+    ):
+        raise ValueError("reviewed Greenhouse intake cannot increase health budget or evidence age")
     current = (now or utc_now()).astimezone(UTC)
     database.parent.mkdir(parents=True, exist_ok=True)
     repository = create_repository(database)
@@ -658,6 +714,14 @@ def run_once(
                 # Common Crawl is discovery-only. Its outage must not discard the
                 # already persisted admission queue or current health evidence.
                 discovery = {"status": "failed", "error": str(exc)}
+
+    reviewed_seed = None
+    if include_reviewed_greenhouse_v1 is True:
+        reviewed_seed = _queue_reviewed_greenhouse(
+            store,
+            base_target_identities={target.target_identity for target in base.targets},
+            current=current,
+        )
 
     candidates = store.health_candidates(
         now=current,
@@ -733,6 +797,8 @@ def run_once(
         "runtime_overlay": overlay,
         "runtime_registry_sha256": sha256_json(runtime.model_dump(mode="json")),
     }
+    if reviewed_seed is not None:
+        payload["reviewed_seed"] = reviewed_seed
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(
         json.dumps(payload, indent=2, sort_keys=True) + "\n",
@@ -754,6 +820,11 @@ def main() -> None:
     run.add_argument("--health-delay-seconds", type=float, default=0.1)
     run.add_argument("--admission-max-age-hours", type=int, default=48)
     run.add_argument("--skip-discovery", action="store_true")
+    run.add_argument(
+        "--include-reviewed-greenhouse-v1",
+        action="store_true",
+        help="Queue the approved-coordinate review batch; normal health admission still applies",
+    )
 
     status = commands.add_parser("status")
     status.add_argument("--database", type=Path, required=True)
@@ -773,6 +844,7 @@ def main() -> None:
             health_delay_seconds=args.health_delay_seconds,
             admission_max_age_hours=args.admission_max_age_hours,
             skip_discovery=args.skip_discovery,
+            include_reviewed_greenhouse_v1=args.include_reviewed_greenhouse_v1,
         )
         print(json.dumps(payload, sort_keys=True))
         return

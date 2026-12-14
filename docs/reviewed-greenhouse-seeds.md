@@ -1,0 +1,62 @@
+# Reviewed Greenhouse intake v1 (default off)
+
+This adds an explicit discovery option, not a production rollout. No checked-in
+registry, production workflow or schedule turns it on. It neither creates
+a second check lane nor writes a job, batch, delivery journal or Sheet row.
+The existing host and health budget remain unchanged.
+
+## Exact public provenance
+
+The fixed manifest in `job_scout/reviewed_greenhouse_seeds.py` ties exactly
+five reviewed employer career pages to their canonical Greenhouse board and
+posting coordinates:
+
+| Company | Board | ATS posting witness |
+| --- | --- | --- |
+| [Turnkey](https://www.turnkey.com/careers) | `turnkeycareers` | [4465190009](https://job-boards.greenhouse.io/turnkeycareers/jobs/4465190009) |
+| [Keebo](https://keebo.ai/careers/) | `keebo` | [5470466008](https://job-boards.greenhouse.io/keebo/jobs/5470466008) |
+| [Caylent](https://caylent.com/careers) | `caylent` | [5973732004](https://job-boards.greenhouse.io/caylent/jobs/5973732004) |
+| [Coalition](https://www.coalitioninc.com/careers) | `coalition` | [4762239005](https://job-boards.greenhouse.io/coalition/jobs/4762239005) |
+| [DataGrail](https://www.datagrail.io/careers/) | `datagrail` | [8220120003](https://job-boards.greenhouse.io/datagrail/jobs/8220120003) |
+
+The CC0 open-jobs blob `52119d874df1b92fb11a71aadeba27fba19c00ef` provided
+leads, not authority. Each employer/ATS pair and current public list was
+checked independently on Dec 14, 2026. Turnkey's unendorsed Ashby lead is
+excluded. No private Sheet or unpublished employer data is used. The
+Coalition hosted posting redirects to the employer's custom URL; the supported
+canonical intake input is the verified Greenhouse posting path. This does
+not replace or add support for the separate bare-board intake path.
+
+## Opt-in and invariants
+
+The existing source-discovery `run` command accepts
+`--include-reviewed-greenhouse-v1`. Without that explicit flag it does
+nothing new. Any real use needs separate rollout approval; these tests
+do not run the option against production.
+
+- A current review is required before inserting queue entries. V1 is fixed to
+  the review at 17:00 UTC on Dec 14, 2026, and refuses seeding at or beyond
+  48 hours after that evidence. A future rollout after expiry requires a new
+  public review, not a timestamp bump or a new HTTP result standing in for
+  employer ownership. Intake stores the fixed review timestamp rather than
+  today's time. The employer URL and exact ATS posting are persisted as
+  discovery provenance in the existing schema.
+- Frozen registry matches are skipped. Already-known targets are skipped
+  atomically without rewriting discovery provenance or health evidence;
+  replay adds no duplicate targets/evidence. A new queue entry has no health
+  result, admission, reserved slot, or freshness permission.
+- The normal expiry guard, ordering and total check cap remain responsible
+  for deciding which boards to probe. The opt-in cannot raise 300 checks
+  or the 48-hour admission-health window. A queued source may remain
+  unprobed; a 404, restriction, rate limit, malformed response, or empty
+  feed does not establish active health. Checks on previously queued leads
+  still follow the ordinary logic even when an attempted reseed is expired.
+- Board health and a job's original 72-hour posting check are different.
+  The public witness job may be old. A later check or update timestamp
+  does not make it new, nor does an active feed prove any deliverable links.
+
+Run `pytest -q tests/test_reviewed_greenhouse_seeds.py` for isolated tests.
+They use temporary SQLite and mock HTTP, including the real run selector
+with a cap of two, a guarded earlier existing renewal, a 404, an empty
+board, and separately positive health that later expires. No live registry,
+Google Sheet or delivery operation is called.
