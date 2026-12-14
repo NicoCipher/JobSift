@@ -28,6 +28,65 @@ def latest_hpe_observation(connection):
     ).fetchone()
 
 
+def recently_persistent_invalid_targets(connection, *, now: datetime) -> dict[str, str]:
+    """Return exact provider/target pairs eligible for a short scheduling deferral.
+
+    This is not invalidation evidence. Require three distinct, consecutive
+    committed 404 observations of the same route. A recent non-404, reused
+    attempt, or elapsed cool-off cancels the hint.
+    """
+    cooldown = timedelta(hours=6)
+    lookback = timedelta(days=7)
+    rows = connection.execute(
+        "WITH candidates AS ("
+        " SELECT DISTINCT o.source,o.target_identity"
+        " FROM inventory_target_observations o"
+        " JOIN inventory_runs r ON r.run_id=o.run_id"
+        " WHERE o.source IN ('ashby','greenhouse','lever')"
+        " AND o.completed_at>=? AND o.status='invalid_target'"
+        " AND r.status!='running'"
+        "), ranked AS ("
+        " SELECT o.source,o.target_identity,o.started_at,o.completed_at,o.status,"
+        " o.raw_postings_received,o.normalized_jobs,"
+        " ROW_NUMBER() OVER (PARTITION BY o.source,o.target_identity"
+        " ORDER BY o.completed_at DESC,o.run_id DESC) AS position"
+        " FROM inventory_target_observations o"
+        " JOIN candidates c ON c.target_identity=o.target_identity AND c.source=o.source"
+        " JOIN inventory_runs r ON r.run_id=o.run_id"
+        " WHERE o.completed_at>=? AND r.status!='running'"
+        ") SELECT * FROM ranked WHERE position<=3",
+        ((now - cooldown).isoformat(), (now - lookback).isoformat()),
+    ).fetchall()
+
+    by_target = {}
+    for row in rows:
+        by_target.setdefault((row["source"], row["target_identity"]), []).append(row)
+    defer = {}
+    for (source, identity), observations in by_target.items():
+        if len(observations) != 3 or any(
+            row["status"] != "invalid_target"
+            or row["raw_postings_received"] or row["normalized_jobs"]
+            for row in observations
+        ):
+            continue
+        periods = [
+            (datetime.fromisoformat(row["started_at"]), datetime.fromisoformat(row["completed_at"]))
+            for row in observations
+        ]
+        if any(
+            started.tzinfo is None or completed.tzinfo is None
+            or not now - lookback <= started <= completed <= now
+            for started, completed in periods
+        ):
+            continue
+        periods.sort()
+        if any(previous[1] >= following[0] for previous, following in zip(periods, periods[1:])):
+            continue
+        if now - periods[-1][1] < cooldown:
+            defer[identity] = source
+    return defer
+
+
 INVENTORY_RUN_SCHEMA = """
 CREATE TABLE IF NOT EXISTS inventory_runs (
   run_id TEXT PRIMARY KEY,

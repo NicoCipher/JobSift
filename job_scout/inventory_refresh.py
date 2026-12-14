@@ -43,6 +43,7 @@ from job_scout.storage.inventory_runs import (
     HPE_TARGET_ID,
     InventoryRunStore,
     latest_hpe_observation,
+    recently_persistent_invalid_targets,
 )
 from job_scout.storage.refresh_schedule import (
     InventoryRefreshScheduleStore,
@@ -610,6 +611,7 @@ def load_target_selection_state(
     registry: ProductionSourceRegistry,
     *,
     defer_recent_hpe_failure: bool = False,
+    defer_repeated_invalid_targets: bool = False,
     now: datetime | None = None,
 ) -> dict[str, dict[str, str | None]]:
     """Load durable fairness timestamps for the current approved registry.
@@ -620,7 +622,7 @@ def load_target_selection_state(
     """
 
     InventoryRunStore(repository)
-    approved = {target.target_identity for target in registry.targets}
+    approved = {target.target_identity: target.source for target in registry.targets}
     state = {
         target_identity: {
             "last_observed_at": None,
@@ -637,6 +639,14 @@ def load_target_selection_state(
             "SELECT target_identity,first_discovered_at "
             "FROM source_discovery_targets"
         ).fetchall()
+
+        if defer_repeated_invalid_targets:
+            observed_at = now or datetime.now(UTC)
+            for identity, source in recently_persistent_invalid_targets(
+                connection, now=observed_at
+            ).items():
+                if approved.get(identity) == source:
+                    state[identity]["repeat_invalid_deferred"] = "yes"
 
         if defer_recent_hpe_failure and HPE_TARGET_ID in approved:
             observation = latest_hpe_observation(connection)
@@ -671,7 +681,7 @@ def _selection_due_key(
     else:
         due = datetime.min.replace(tzinfo=UTC)
     return (
-        value.get("retry_deferred") == "yes",
+        value.get("retry_deferred") == "yes" or value.get("repeat_invalid_deferred") == "yes",
         due,
         hashlib.sha256(target.target_identity.encode()).hexdigest(),
         target.target_identity,
@@ -760,7 +770,10 @@ def yield_aware_registry(
     bonus_budget = min(extra_budget, spare_capacity)
     extras = yield_priority_targets(
         registry,
-        already_selected=selected_ids,
+        already_selected=selected_ids | {
+            identity for identity, state in selection_state.items()
+            if state.get("repeat_invalid_deferred") == "yes"
+        },
         yield_state=yield_state,
         budget=bonus_budget,
     )
@@ -1317,6 +1330,11 @@ def main() -> None:
     )
 
     plan.add_argument("--defer-recent-hpe-failure", action="store_true")
+    plan.add_argument(
+        "--defer-repeated-invalid-targets",
+        action="store_true",
+        help="Trial: briefly rank repeatedly invalid Ashby, Greenhouse and Lever routes last",
+    )
 
     collect = commands.add_parser("collect")
     collect.add_argument("--registry", type=Path, required=True)
@@ -1478,6 +1496,7 @@ def main() -> None:
                 planning_repository,
                 registry,
                 defer_recent_hpe_failure=args.defer_recent_hpe_failure,
+                defer_repeated_invalid_targets=args.defer_repeated_invalid_targets,
             )
             yield_state = load_target_yield_state(
                 planning_repository,
