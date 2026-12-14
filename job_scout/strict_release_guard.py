@@ -210,7 +210,7 @@ def requested_bound(database: Path, binding: Binding, batch_id: str) -> bool:
         return row is not None and _target_matches(c, binding, row["client_id"], row["destination"])
 
 
-def check_locked_scope(c, request, batch_id: str) -> None:
+def check_locked_scope(c, request, batch_id: str) -> bool:
     """Revalidate inside the existing writer lock, before journal or publish."""
     errors = (OSError, RuntimeError, TypeError, ValueError, sqlite3.Error)
     if getattr(c, "is_postgres", False):
@@ -220,12 +220,12 @@ def check_locked_scope(c, request, batch_id: str) -> None:
     try:
         binding = active_binding()
         if binding is None:
-            return
+            return False
         if not (
             matches(binding, request.client_id, request.destination_id)
             or _target_matches(c, binding, request.client_id, request.destination)
         ):
-            return
+            return False
         proof = _prove(
             c, binding, binding_files(binding), postgres=getattr(c, "is_postgres", False),
             expected_batch_id=batch_id,
@@ -235,3 +235,4 @@ def check_locked_scope(c, request, batch_id: str) -> None:
         raise RetryableDestinationConflict(_HOLD) from None
     if proof.outcome != "exact_comparable":
         raise RetryableDestinationConflict(_HOLD)
+    return True

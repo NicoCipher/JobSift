@@ -954,8 +954,9 @@ class DailyBatchStore:
                 self._require_generation(result, generation_id)
                 if result.status == "delivered":
                     return result
-                if not confirmed_existing_only:
-                    check_locked_scope(c, result.request, batch_id)
+                strict_bound = (
+                    not confirmed_existing_only and check_locked_scope(c, result.request, batch_id)
+                )
                 row = c.execute(
                     "SELECT * FROM daily_batches WHERE batch_id=?", (batch_id,)
                 ).fetchone()
@@ -991,13 +992,18 @@ class DailyBatchStore:
                         raise BatchConflict(
                             "destination differs from both journal states; reconcile"
                         )
-                    if result.request.observation_expires_at is not None and not journal_created:
+                    if (
+                        result.request.observation_expires_at is not None or strict_bound
+                    ) and not journal_created:
                         # An unchanged read cannot rule out a delayed Sheets append.
                         # A later invocation can reconcile the after state, but may
                         # never send this scoped batch a second time.
-                        raise RetryableDestinationConflict(
+                        message = (
+                            "strict Sheet append is uncertain; wait for reconciliation"
+                            if strict_bound else
                             "degraded refresh append is uncertain; reconcile before retry"
                         )
+                        raise RetryableDestinationConflict(message)
                     try:
                         self._verify_selected(c, result)
                         self._verify_observation_window(result)

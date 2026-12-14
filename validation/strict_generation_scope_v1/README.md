@@ -17,6 +17,11 @@ non-empty selection, and distinct owned-column journal before/after digests.
 Only an exact owned-column after-image (including headers/row shape,
 excluding client-controlled Status/unmapped values) can reconcile, and it
 never allows another append. Failure never updates the batch's status.
+For an otherwise current bound generation, an existing journal with only a
+pre-image is uncertain, not evidence the request was unsent. Never append
+again from that state; wait for the owned-column after-image. A genuinely
+new generation with no journal can take its normal first attempt after
+scope and freshness verification.
 
 Normal release safety, Sheets dedupe, route caps, and unrelated profiles
 are unchanged while the optional binding is absent. No workflow, deployed

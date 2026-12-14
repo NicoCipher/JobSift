@@ -103,18 +103,20 @@ def setup_profile(
     return gateway, destination, store, profile
 
 
-def prepare(repo: SQLiteRepository, destination, jobs: list[Job]):
+def prepare(repo: SQLiteRepository, destination, jobs: list[Job], *, binding=None):
     for posting in jobs:
         repo.upsert_job(posting)
-        repo.save_match(
-            JobMatch(
-                job_id=posting.id,
-                client_id="client-a",
-                decision="strong_match",
-                evaluated_at=datetime.now(UTC),
-                matcher_version="test",
-            )
+        match = JobMatch(
+            job_id=posting.id,
+            client_id="client-a",
+            decision="strong_match",
+            evaluated_at=datetime.now(UTC),
+            matcher_version="test",
         )
+        if binding is None:
+            repo.save_match(match)
+        else:
+            repo.save_scoped_match(match, binding.digest)
     ids = tuple(posting.id for posting in jobs)
     store = DailyBatchStore(repo)
     request = DailyBatchRequest(
@@ -131,7 +133,12 @@ def prepare(repo: SQLiteRepository, destination, jobs: list[Job]):
         evidence_scope_id="scope-1",
         evaluation_id="eval-1",
         candidate_job_ids=ids,
-        evidence_sha256=store.evidence_digest("client-a", ids),
+        match_scope_id=binding.digest if binding is not None else None,
+        brief_sha256=binding.digest if binding is not None else None,
+        brief_revision_id=binding.revision if binding is not None else None,
+        evidence_sha256=store.evidence_digest(
+            "client-a", ids, match_scope_id=binding.digest if binding is not None else None,
+        ),
     )
     return prepare_daily_batch(repository=repo, request=request)
 
@@ -717,3 +724,41 @@ def test_bound_profile_global_hold_still_processes_an_unrelated_active_profile(t
     assert [value["action"] for value in results] == ["strict_pending_scope_hold", "prepared"]
     assert processed == ["other-reconciled", "other-ran"]
     assert database.read_bytes() == before
+
+
+def test_bound_same_policy_uncertain_append_is_never_retried_on_unchanged_read(tmp_path, monkeypatch):
+    class DelayedAppend(FakeSheet):
+        calls = 0
+        delayed = None
+
+        def append_table_rows(self, spreadsheet_id, tab, rows):
+            self.calls += 1
+            self.delayed = (spreadsheet_id, tab, rows)
+            raise OSError("accepted but delayed, response timed out")
+
+        def reveal(self):
+            super().append_table_rows(*self.delayed)
+
+    repo = SQLiteRepository(tmp_path / "strict.db")
+    gateway, destination, _profiles, _profile = setup_profile(repo, gateway=DelayedAppend())
+    binding = bind_strict_profile(repo, monkeypatch)
+    batch = prepare(repo, destination, [make_job("job-delayed", "Acme")], binding=binding)
+    arguments = {
+        "repository": repo, "batch_id": batch.batch_id,
+        "expected_generation_id": batch.generation_id, "sheets_gateway": gateway,
+    }
+    assert finalize_daily_batch(**arguments).status == "failed"
+    assert len(gateway.values) == 1 and gateway.calls == 1
+    before = DailyBatchStore(repo, initialize=False).get(batch.batch_id)
+    with pytest.raises(BatchConflict, match="strict Sheet append is uncertain"):
+        finalize_daily_batch(**arguments)
+    assert DailyBatchStore(repo, initialize=False).get(batch.batch_id) == before
+    assert len(gateway.values) == 1 and gateway.calls == 1
+
+    gateway.reveal()
+    assert finalize_daily_batch(**arguments).status == "delivered"
+    assert finalize_daily_batch(**arguments).status == "delivered"
+    assert len(gateway.values) == 2 and gateway.calls == 1
+    with repo.connect() as c:
+        assert c.execute("SELECT COUNT(*) FROM exports").fetchone()[0] == 1
+        assert c.execute("SELECT COUNT(*) FROM group_deliveries").fetchone()[0] == 1
