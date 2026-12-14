@@ -837,6 +837,7 @@ def test_file_authority_change_during_last_network_read_cannot_append(
 ):
     repo = SQLiteRepository(tmp_path / "jobs.db")
     _gateway, destination, _profiles, _profile = setup_profile(repo)
+    OperatorClientStore(repo)  # An empty initialized table proves no managed override.
     plan_dir = tmp_path / "plans"
     plan_dir.mkdir()
     brief_path = plan_dir / "fixture-v2.brief"
