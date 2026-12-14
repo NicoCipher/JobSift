@@ -1,0 +1,72 @@
+-- Disposable PostgreSQL CI only. Do not execute on a deployed database.
+ALTER TABLE public.client_delivery_profiles
+    ADD COLUMN validation_writer_quarantine boolean NOT NULL DEFAULT false;
+
+-- Match the legacy Python quote(tab, safe='') representation exactly.
+CREATE FUNCTION public.validation_profile_fence_uri_component(value text)
+RETURNS text LANGUAGE sql STRICT IMMUTABLE SET search_path = pg_catalog AS $$
+    SELECT coalesce(string_agg(
+        CASE WHEN byte_value BETWEEN 65 AND 90 OR byte_value BETWEEN 97 AND 122
+               OR byte_value BETWEEN 48 AND 57 OR byte_value IN (45, 46, 95, 126)
+             THEN chr(byte_value)
+             ELSE '%' || upper(lpad(to_hex(byte_value), 2, '0'))
+        END, '' ORDER BY ix
+    ), '')
+    FROM (
+        SELECT ix, get_byte(bytes, ix) AS byte_value
+        FROM (SELECT convert_to(value, 'UTF8') AS bytes) AS input
+        CROSS JOIN LATERAL generate_series(0, octet_length(bytes) - 1) AS series(ix)
+    ) AS octets
+$$;
+
+CREATE FUNCTION public.validation_profile_fence_held(owner text, uri text)
+RETURNS boolean LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog AS $$
+DECLARE held boolean;
+BEGIN
+    -- Lock the already-existing profile row, not just a newly inserted marker.
+    -- A writer on an earlier REPEATABLE READ snapshot then either sees the new
+    -- marker or gets a serialization failure; it cannot use the old false bit.
+    FOR held IN
+        SELECT p.validation_writer_quarantine
+        FROM public.client_delivery_profiles AS p
+        JOIN public.client_sheet_destinations AS d USING (client_id, destination_id)
+        WHERE p.client_id = owner
+          AND (uri = 'client-sheet://' || p.destination_id
+            OR uri = 'gsheet://' || d.spreadsheet_id || '/'
+                || public.validation_profile_fence_uri_component(d.tab_name))
+        ORDER BY p.destination_id
+        FOR SHARE OF p, d
+    LOOP
+        IF held THEN
+            RETURN true;
+        END IF;
+    END LOOP;
+    RETURN false;
+END
+$$;
+
+CREATE FUNCTION public.validation_profile_fence_before_write()
+RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        IF public.validation_profile_fence_held(NEW.client_id, NEW.destination) THEN
+            RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'fixture profile writer quarantine';
+        END IF;
+    ELSIF ROW(NEW.client_id, NEW.destination, NEW.export_before_sha256, NEW.export_after_sha256)
+        IS DISTINCT FROM
+        ROW(OLD.client_id, OLD.destination, OLD.export_before_sha256, OLD.export_after_sha256)
+    THEN
+        IF public.validation_profile_fence_held(OLD.client_id, OLD.destination)
+           OR public.validation_profile_fence_held(NEW.client_id, NEW.destination)
+        THEN
+            RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'fixture profile writer quarantine';
+        END IF;
+    END IF;
+    RETURN NEW;
+END
+$$;
+
+CREATE TRIGGER validation_profile_writer_quarantine
+BEFORE INSERT OR UPDATE OF client_id, destination, export_before_sha256, export_after_sha256
+ON public.daily_batches
+FOR EACH ROW EXECUTE FUNCTION public.validation_profile_fence_before_write();
