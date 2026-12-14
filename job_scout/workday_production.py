@@ -45,6 +45,7 @@ from job_scout.workday_index import (
 
 HPE_POST_SCAN_DETAIL_COOLDOWN_SECONDS = 20.0
 MGB_BOARD_ID = "massgeneralbrigham.wd1.myworkdayjobs.com:massgeneralbrigham:mgbexternal"
+MGB_PILOT_MAX_DETAILS = 4
 
 
 class WorkdayBriefBinding(BaseModel):
@@ -263,7 +264,7 @@ def load_bound_workday_briefs(
 
 
 class IndexFirstWorkdayCollector:
-    """Collect one Workday target with complete index coverage before hydration."""
+    """Collect a Workday target using complete index coverage by default."""
 
     source = "workday"
 
@@ -275,9 +276,11 @@ class IndexFirstWorkdayCollector:
         detail_concurrency: int,
         scanner_factory: Callable[[], WorkdayIndexScanner] = WorkdayIndexScanner,
         hydration_factory: Callable[[int], WorkdayCollector] | None = None,
+        enable_mgb_capped_pilot: bool = False,
     ) -> None:
         self.briefs = list(briefs)
         self.detail_concurrency = detail_concurrency
+        self.enable_mgb_capped_pilot = enable_mgb_capped_pilot
         self.scanner_factory = scanner_factory
         self.hydration_factory = hydration_factory or (
             lambda concurrency: WorkdayCollector(detail_concurrency=concurrency)
@@ -302,8 +305,8 @@ class IndexFirstWorkdayCollector:
         if client is not None:
             client.close()
 
-    def _hydrator(self) -> WorkdayCollector:
-        return self.hydration_factory(self.detail_concurrency)
+    def _hydrator(self, *, serial: bool = False) -> WorkdayCollector:
+        return self.hydration_factory(1 if serial else self.detail_concurrency)
 
     def collect(self, target: SourceTarget) -> CollectionResult:
         production_target = self.targets_by_board.get(target.board_id)
@@ -371,7 +374,8 @@ class IndexFirstWorkdayCollector:
         # fallback immediately hit 429. Use observed paths as positive evidence
         # only when partition metadata, not an interrupted list fetch, is the gap.
         capped_mgb_slice = (
-            target.board_id == MGB_BOARD_ID
+            self.enable_mgb_capped_pilot
+            and target.board_id == MGB_BOARD_ID
             and index.status is CollectionStatus.PARTIAL
             and index.coverage_mode == "capped_partial"
             and index.broad_total == index.provider_rows_seen == len(index.postings) == CAP_TOTAL
@@ -450,7 +454,12 @@ class IndexFirstWorkdayCollector:
             index_counts["hpe_post_scan_cooldown_seconds"] = (
                 HPE_POST_SCAN_DETAIL_COOLDOWN_SECONDS
             )
-        hydrator = self._hydrator()
+        if capped_mgb_slice:
+            index_counts["partial_index_detail_deferred"] = max(
+                0, len(candidate_paths) - MGB_PILOT_MAX_DETAILS
+            )
+            candidate_paths = candidate_paths[:MGB_PILOT_MAX_DETAILS]
+        hydrator = self._hydrator(serial=capped_mgb_slice)
         try:
             result = hydrator.hydrate_paths(target, candidate_paths)
             details = getattr(hydrator, "last_counts", {})
