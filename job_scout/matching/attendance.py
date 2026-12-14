@@ -63,6 +63,8 @@ _REFERENCED_EVENT = re.compile(
 _OPTIONAL_ANCILLARY = re.compile(
     r"\s+and\s+(?=(?:evening|social|after-hours)\s+(?:activities|events|dinners)\s+"
     r"(?:are|will be)\s+(?:optional|voluntary)\b)"
+    r"|(?:,\s*|\s+)(?:with|including)\s+(?=optional\s+"
+    r"(?:evening|social|after-hours)\s+(?:activities|events|dinners)\b)"
 )
 
 
