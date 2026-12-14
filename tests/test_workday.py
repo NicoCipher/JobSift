@@ -735,7 +735,7 @@ def test_over_budget_non_hpe_throttle_leaves_partial_result_and_stops_requests(
     monkeypatch.setattr(workday.time, "sleep", waits.append)
 
     def handler(request):
-        path = request.url.path.split(f"/{site}", 1)[1]
+        path = "/job/" + request.url.path.partition("/job/")[2]
         calls.append(path)
         if path == paths[0]:
             payload = detail(path)
