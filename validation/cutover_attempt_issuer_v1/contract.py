@@ -82,6 +82,8 @@ class HumanEndorsement(Fixed):
     owner_subject: Label
     approval_id: Opaque
     auth_event_sha256: Hex
+    authentication: Literal["independent_owner_step_up"]
+    authenticated_at: datetime
     signed_at: datetime
     expires_at: datetime
     decision: Literal["prepare_first_review_only"]
@@ -183,11 +185,11 @@ def validate(
     _utc(
         now, request.cutoff, request.expires_at, checkpoint.cutoff, envelope.started_at, envelope.finished_at,
         envelope.persisted_at, envelope.oidc_issued_at, envelope.oidc_not_before, envelope.oidc_expires_at,
-        envelope.certified_at, envelope.expires_at, approval.signed_at, approval.expires_at,
+        envelope.certified_at, envelope.expires_at, approval.authenticated_at, approval.signed_at, approval.expires_at,
     )
     if not (
         checkpoint.cutoff < envelope.started_at <= envelope.finished_at <= envelope.persisted_at
-        <= envelope.certified_at <= approval.signed_at <= now
+        <= envelope.certified_at <= approval.authenticated_at <= approval.signed_at <= now
         < min(envelope.expires_at, approval.expires_at, request.expires_at)
         and envelope.oidc_issued_at <= envelope.certified_at < envelope.oidc_expires_at
         and envelope.oidc_not_before <= envelope.certified_at
@@ -217,6 +219,7 @@ def validate(
         ("native-run", envelope.native_run_id),
         ("artifact", envelope.artifact_set_sha256),
         ("approval", approval.approval_id),
+        ("owner-auth-event", approval.auth_event_sha256),
     )
     return receipt, consumed
 

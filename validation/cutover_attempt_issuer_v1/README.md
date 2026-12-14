@@ -17,7 +17,8 @@ JWT with an established OIDC library and pinned trust policy, enforce
 immutable GitHub repo/run/attempt/ref/workflow identity and protected dispatch
 authority, verify native artifacts and committed evidence using #174, then
 attest the exact hashed artifact/reference receipt. A distinct owner verifier
-must authenticate a stable authorized person and record a deliberate
+must authenticate a stable authorized person in a distinct, fresh step-up
+for this envelope and record the deliberate
 **prepare one review** decision for the exact signed workload envelope,
 client/destination, control epoch, registration and brief. Do not produce
 both attestations from an owner cookie, GitHub job, or the same signing

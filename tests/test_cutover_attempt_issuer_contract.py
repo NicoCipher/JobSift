@@ -67,6 +67,7 @@ def signed_inputs():
     approval = HumanEndorsement(
         approval_key_id=pins.approver_key_id, owner_issuer=pins.owner_issuer, owner_subject=pins.owner_subject,
         approval_id="fixture-explicit-review-approval", auth_event_sha256="3" * 64,
+        authentication="independent_owner_step_up", authenticated_at=_at(40),
         signed_at=_at(45), expires_at=_at(250), decision="prepare_first_review_only",
         certified_envelope_sha256=certified_sha(envelope, workload_sig), checkpoint=checkpoint,
     )
@@ -186,3 +187,44 @@ def test_native_failures_expired_and_same_approval_repacked_hold(signed_inputs):
     assert ledger.take(**signed).intent == "prepare_first_review_only"
     with pytest.raises(ValueError, match="already consumed"):
         ledger.take(**_resign(signed, workflow_key, owner_key, human={"approval_id": "fresh-label-same-run"}))
+
+
+def test_artifact_cannot_be_rekeyed_into_a_different_approved_epoch(signed_inputs):
+    signed, workflow_key, owner_key = signed_inputs
+    ledger = FixtureClaims()
+    ledger.take(**signed)
+    request = replace(signed["request"], request_id="fixture-second-request", cutover_id="fixture-second-cutover")
+    previous = signed["pins"].checkpoint
+    checkpoint = previous.model_copy(update={
+        "epoch": "4" * 64, "cutover_id": request.cutover_id, "request_sha256": request.digest(),
+    })
+    reference = ApprovedReference("fixture-second-reference", request.digest(), "5" * 64)
+    workflow = signed["envelope"].workload.model_copy(update={"run_id": "800101"})
+    envelope = signed["envelope"].model_copy(update={
+        "checkpoint": checkpoint, "workload": workflow, "jti": "fixture-second-jti",
+        "native_run_id": "fixture-second-native-id", "reference_sha256": reference.digest(),
+        "report_sha256": reference.report_sha256,
+    })
+    rebound = _resign(
+        signed | {
+            "pins": replace(signed["pins"], checkpoint=checkpoint, workload=workflow),
+            "request": request, "reference": reference,
+            "read_locked": lambda: LockedCheckpoint(checkpoint, True, False),
+        },
+        workflow_key, owner_key, envelope=envelope,
+        human={"approval_id": "fixture-second-approval", "auth_event_sha256": "6" * 64, "checkpoint": checkpoint},
+    )
+    assert FixtureClaims().take(**rebound).intent == "prepare_first_review_only"
+    with pytest.raises(ValueError, match="already consumed"):
+        ledger.take(**rebound)
+
+
+def test_both_authorities_must_have_been_valid_at_certification(signed_inputs):
+    signed, workflow_key, owner_key = signed_inputs
+    with pytest.raises(ValueError, match="expired"):
+        FixtureClaims().take(**_resign(
+            signed, workflow_key, owner_key, human={"authenticated_at": _at(34)},
+        ))
+    expired_job = signed["envelope"].model_copy(update={"oidc_expires_at": _at(35)})
+    with pytest.raises(ValueError, match="expired"):
+        FixtureClaims().take(**_resign(signed, workflow_key, owner_key, envelope=expired_job))
