@@ -15,7 +15,8 @@ workload-validator and independent owner-approval signing keys are ephemeral
 synthetic test keys only. A real protected broker would validate the GitHub
 JWT with an established OIDC library and pinned trust policy, enforce
 immutable GitHub repo/run/attempt/ref/workflow identity and protected dispatch
-authority, verify native artifacts and committed evidence using #174, then
+authority (reject unpinned reusable workflows, or verify both caller and
+executed-workflow ref/SHA), verify native artifacts and committed evidence using #174, then
 attest the exact hashed artifact/reference receipt. A distinct owner verifier
 must authenticate a stable authorized person in a distinct, fresh step-up
 for this envelope and record the deliberate

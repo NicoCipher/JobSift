@@ -217,6 +217,7 @@ def validate(
         ("attempt", ":".join(attempt)),
         ("oidc-jti", envelope.jti),
         ("native-run", envelope.native_run_id),
+        ("native-report", envelope.report_sha256),
         ("artifact", envelope.artifact_set_sha256),
         ("approval", approval.approval_id),
         ("owner-auth-event", approval.auth_event_sha256),

@@ -71,12 +71,12 @@ def signed_inputs():
         signed_at=_at(45), expires_at=_at(250), decision="prepare_first_review_only",
         certified_envelope_sha256=certified_sha(envelope, workload_sig), checkpoint=checkpoint,
     )
-    signed = dict(
-        pins=pins, request=request, reference=reference, envelope=envelope,
-        envelope_signature=workload_sig, approval=approval,
-        approval_signature=owner_key.sign(signing_bytes("human", approval)),
-        clock=lambda: _at(50), read_locked=lambda: LockedCheckpoint(checkpoint, True, False),
-    )
+    signed = {
+        "pins": pins, "request": request, "reference": reference, "envelope": envelope,
+        "envelope_signature": workload_sig, "approval": approval,
+        "approval_signature": owner_key.sign(signing_bytes("human", approval)),
+        "clock": lambda: _at(50), "read_locked": lambda: LockedCheckpoint(checkpoint, True, False),
+    }
     return signed, workload_key, owner_key
 
 
