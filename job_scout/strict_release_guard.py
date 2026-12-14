@@ -315,3 +315,33 @@ def link_observation_guard(
         )
 
     return verify, registration_digest
+
+
+def check_locked_preparation(c, request) -> None:
+    """A bound generation may be inserted only with exact authority and no pending batch."""
+    try:
+        binding = active_binding()
+        if binding is None:
+            return
+        if not (
+            matches(binding, request.client_id, request.destination_id)
+            or _target_matches(c, binding, request.client_id, request.destination)
+        ):
+            return
+        if (
+            not matches(binding, request.client_id, request.destination_id)
+            or request.destination != logical_destination(binding.destination_id)
+            or request.brief_revision_id != binding.revision
+            or request.brief_sha256 != binding.digest
+            or request.match_scope_id != binding.digest
+            or not _HEX.fullmatch(request.destination_config_sha256 or "")
+        ):
+            raise RetryableDestinationConflict(_HOLD)
+        proof = _prove(
+            c, binding, binding_files(binding), postgres=getattr(c, "is_postgres", False),
+            expect_no_pending=True, expected_registration_digest=request.destination_config_sha256,
+        )
+    except _scope_errors(c):
+        raise RetryableDestinationConflict(_HOLD) from None
+    if proof.outcome != "none":
+        raise RetryableDestinationConflict(_HOLD)

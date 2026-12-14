@@ -62,6 +62,10 @@ CREATE TABLE IF NOT EXISTS daily_batch_candidates (
 """
 
 
+class _StrictPreSendHold(RetryableDestinationConflict):
+    """Owned-journal scope refusal that precedes the network append call."""
+
+
 class _ScopedObservationExpired(BatchConflict):
     """A degraded inventory window closed before release."""
 
@@ -657,6 +661,8 @@ class DailyBatchStore:
             return result, DailyBatchStore._frozen_rows(connection, result)
 
     def prepare(self, request, assemble):
+        from job_scout.strict_release_guard import check_locked_preparation
+
         with self.repository.connect() as c:
             c.execute("BEGIN IMMEDIATE")
             old = c.execute(
@@ -747,6 +753,7 @@ class DailyBatchStore:
                     ),
                 )
             )
+            check_locked_preparation(c, request)
             c.execute(
                 "INSERT INTO daily_batches (batch_id,generation_id,client_id,destination,idempotency_key,"
                 "requested_quota,selected_count,shortfall,status,assembled_at,request_json,"
@@ -892,6 +899,18 @@ class DailyBatchStore:
     def _providers_allowed(result, rows):
         return all(source_publish_allowed(row.get("Job Platform", ""), result.request) for row in rows)
 
+    @staticmethod
+    def _clear_unattempted_journal(
+        c, batch_id, generation_id, before, after, *, error_to_restore
+    ) -> bool:
+        """Under the writer lock, undo this invocation's proved unsent journal."""
+        return c.execute(
+            "UPDATE daily_batches SET export_before_sha256=NULL,export_after_sha256=NULL,error=? "
+            "WHERE batch_id=? AND generation_id=? AND status!='delivered' "
+            "AND export_before_sha256=? AND export_after_sha256=?",
+            (error_to_restore, batch_id, generation_id, before, after),
+        ).rowcount == 1
+
     def finalize(
         self,
         batch_id,
@@ -911,6 +930,7 @@ class DailyBatchStore:
 
         generation_id = expected_generation_id
         journal_created = False
+        owned_journal = None
         pinned_binding = None
         try:
             with self.repository.connect() as c:
@@ -957,6 +977,7 @@ class DailyBatchStore:
                         (before, after, batch_id),
                     )
                     journal_created = True
+                    owned_journal = (before, after, result.error)
             with self.repository.connect() as c:
                 c.execute("BEGIN IMMEDIATE")
                 result = self._load(c, batch_id)
@@ -1054,12 +1075,31 @@ class DailyBatchStore:
                             )
 
                         def verify_before_append():
-                            check_locked_scope(
-                                c, result.request, batch_id, generation_id=generation_id,
-                                pinned_binding=strict_binding,
-                            )
+                            try:
+                                check_locked_scope(
+                                    c, result.request, batch_id, generation_id=generation_id,
+                                    pinned_binding=strict_binding,
+                                )
+                            except RetryableDestinationConflict as error:
+                                # The mapped publisher runs this after its final
+                                # read and before it calls the append gateway.
+                                raise _StrictPreSendHold(str(error)) from None
 
-                        publish_checked(rows, before, after, verify_before_append)
+                        try:
+                            publish_checked(rows, before, after, verify_before_append)
+                        except _StrictPreSendHold:
+                            if (
+                                owned_journal is not None
+                                and owned_journal[:2] == (before, after)
+                                and self._clear_unattempted_journal(
+                                    c, batch_id, generation_id, before, after,
+                                    error_to_restore=owned_journal[2],
+                                )
+                            ):
+                                # Commit only restoration of our fresh journal.
+                                # An attempted or preexisting append never enters this branch.
+                                c.commit()
+                            raise
                 now = datetime.now(UTC).isoformat()
                 selected_ids = [
                     item.representative_job_id for item in result.items
