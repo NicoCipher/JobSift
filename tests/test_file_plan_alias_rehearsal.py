@@ -2,7 +2,7 @@
 
 import json
 from dataclasses import asdict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 
@@ -87,6 +87,7 @@ def _fixture(tmp_path, monkeypatch, *, gateway=None, strict=False):
         role = make_job(job_id, company).model_copy(update={
             "title": "Backend Engineer", "location_text": "Remote - US",
             "remote_status": RemoteStatus.REMOTE, "eligible_countries": ["United States"],
+            "posted_at": evaluated_at - timedelta(hours=1),
         })
         loaded.append(role)
         repo.upsert_job(role)
