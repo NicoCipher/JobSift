@@ -77,6 +77,7 @@ def test_postgres_transport_scope_includes_admitted_but_not_unapproved_observati
     base = _registry()
     admitted = ProductionTarget(
         target_identity=dynamic, source="greenhouse", coordinates={"board": "fixture-admitted"},
+        company_hint="Synthetic admitted board",
     )
     runtime, metadata = overlay_admitted_targets(base, [admitted])
     assert metadata["dynamic_admitted_targets"] == 1
