@@ -5,6 +5,13 @@ from datetime import datetime, timedelta
 
 import pytest
 from test_shard_fanin import NOW, _job, _registry
+
+from job_scout.domain.models import CollectionResult, CollectionStatus
+from job_scout.inventory_refresh import build_refresh_plan
+from job_scout.shard_collection import collect_shard
+from job_scout.shard_fanin import persist_shard_artifacts
+from job_scout.storage.inventory_runs import InventoryRunStore
+from job_scout.storage.sqlite import SQLiteRepository
 from validation.post_cutover_inventory_v1.proof import (
     ApprovedReference,
     CommittedSnapshot,
@@ -14,13 +21,6 @@ from validation.post_cutover_inventory_v1.proof import (
     candidate_receipt,
     report_digest,
 )
-
-from job_scout.domain.models import CollectionResult, CollectionStatus
-from job_scout.inventory_refresh import build_refresh_plan
-from job_scout.shard_collection import collect_shard
-from job_scout.shard_fanin import persist_shard_artifacts
-from job_scout.storage.inventory_runs import InventoryRunStore
-from job_scout.storage.sqlite import SQLiteRepository
 
 COHORT = 25
 TARGET = "greenhouse:a"
