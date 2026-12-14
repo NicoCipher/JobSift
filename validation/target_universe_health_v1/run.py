@@ -17,6 +17,8 @@ from urllib.parse import quote
 
 import httpx
 
+from job_scout.greenhouse_request import greenhouse_request
+
 ROOT = Path(__file__).parent
 UNIVERSE = ROOT.parent / "target_universe_v1" / "historical_v1.json"
 PILOT_MANIFEST = ROOT / "pilot_manifest.json"
@@ -252,7 +254,9 @@ class HealthProbe:
     ) -> tuple[httpx.Response | None, int, str | None]:
         for attempt in range(1, RETRIES + 2):
             try:
-                response = self.client.request(method, url, **kwargs)
+                response = greenhouse_request(
+                    method, url, kwargs, lambda: self.client.request(method, url, **kwargs),
+                )
             except httpx.RequestError as exc:
                 error = f"{type(exc).__name__}: {exc}"
                 if attempt <= RETRIES:
