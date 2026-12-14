@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 
 from job_scout.collectors.workday import HPE_BOARD_ID
 from job_scout.domain.models import Job
@@ -80,7 +81,7 @@ def recently_persistent_invalid_targets(connection, *, now: datetime) -> dict[st
         ):
             continue
         periods.sort()
-        if any(previous[1] >= following[0] for previous, following in zip(periods, periods[1:])):
+        if any(previous[1] >= following[0] for previous, following in pairwise(periods)):
             continue
         if now - periods[-1][1] < cooldown:
             defer[identity] = source
