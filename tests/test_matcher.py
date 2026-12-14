@@ -12,8 +12,8 @@ from job_scout.domain.models import (
     UnknownEligibilityPolicy,
 )
 from job_scout.matching.matcher import match_job
-from job_scout.search_brief import load_search_brief
 from job_scout.normalization.core import content_fingerprint
+from job_scout.search_brief import load_search_brief
 
 
 def make_job(**changes):
