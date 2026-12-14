@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 
 from job_scout.domain.models import UnknownEligibilityPolicy
+from job_scout.posting_freshness import OriginalPublicationProof
 
 
 class BatchConflict(ValueError):
@@ -46,6 +48,29 @@ class DailyBatchRequest(BatchModel):
     brief_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     completeness: Literal["complete", "partial", "unknown"] = "unknown"
     source_failures: tuple[str, ...] = ()
+    # None is legacy/off. An explicit empty tuple holds all unproved candidates.
+    original_publication_proofs: tuple[OriginalPublicationProof, ...] | None = None
+
+    @model_serializer(mode="wrap")
+    def preserve_legacy_serialization(self, handler):
+        serialized = handler(self)
+        if self.original_publication_proofs is None:
+            serialized.pop("original_publication_proofs", None)
+        return serialized
+
+    @field_validator("original_publication_proofs")
+    @classmethod
+    def canonical_proofs(cls, values):
+        if values is None:
+            return None
+        if len({proof.job_id for proof in values}) != len(values):
+            raise ValueError("original publication requires one proof per job")
+        return tuple(sorted(values, key=lambda proof: proof.job_id))
+
+    def original_publication_proof_for(self, job_id: str) -> OriginalPublicationProof | None:
+        proofs = self.original_publication_proofs or ()
+        index = bisect_left(proofs, job_id, key=lambda proof: proof.job_id)
+        return proofs[index] if index < len(proofs) and proofs[index].job_id == job_id else None
 
     @field_validator(
         "client_id", "destination", "idempotency_key", "evidence_scope_id", "evaluation_id"
@@ -81,6 +106,13 @@ class DailyBatchRequest(BatchModel):
             raise ValueError("revision ID must not be blank")
         if self.max_posting_age_hours is not None and self.freshness_evaluated_at is None:
             raise ValueError("posting freshness requires an explicit evaluation timestamp")
+        if self.original_publication_proofs is not None and (
+            self.freshness_evaluated_at is None
+            or self.freshness_evaluated_at.utcoffset() is None
+            or not {proof.job_id for proof in self.original_publication_proofs}
+            <= set(self.candidate_job_ids)
+        ):
+            raise ValueError("original publication proof requires evaluated candidate scope")
         if self.observation_expires_at is not None and (
             self.observation_expires_at.utcoffset() is None
             or self.completeness != "partial"

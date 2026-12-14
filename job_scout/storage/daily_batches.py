@@ -24,7 +24,7 @@ from job_scout.domain.daily_batch import (
 )
 from job_scout.domain.models import Job, JobMatch, MatchDecision
 from job_scout.normalization.company import employer_key
-from job_scout.posting_freshness import posting_freshness_disposition
+from job_scout.posting_freshness import delivery_posting_freshness_disposition
 from job_scout.provider_delivery_policy import source_publish_allowed
 from job_scout.storage.factory import postgres_database_url
 from job_scout.storage.inventory_runs import latest_hpe_observation
@@ -827,8 +827,10 @@ class DailyBatchStore:
                     "prepared posting is no longer fresh at delivery: HPE refresh incomplete"
                 )
         for v in candidates:
-            freshness = posting_freshness_disposition(
-                posted_at=v.job.posted_at,
+            freshness = delivery_posting_freshness_disposition(
+                job=v.job,
+                proof=result.request.original_publication_proof_for(v.job.id),
+                require_original_proof=result.request.original_publication_proofs is not None,
                 max_age_hours=result.request.max_posting_age_hours,
                 unknown_policy=result.request.unknown_posting_age_policy,
                 evaluated_at=datetime.now(UTC),
