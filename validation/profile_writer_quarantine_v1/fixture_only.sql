@@ -55,7 +55,7 @@ RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 BEGIN
     IF TG_OP = 'INSERT' THEN
         IF public.validation_profile_fence_held(NEW.client_id, NEW.destination) THEN
-            IF NOT public.validation_profile_fence_review_insert(NEW) THEN
+            IF public.validation_profile_fence_review_insert(NEW) IS DISTINCT FROM TRUE THEN
                 RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'fixture profile writer quarantine';
             END IF;
         END IF;

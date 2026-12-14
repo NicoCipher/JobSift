@@ -1,6 +1,7 @@
 """Closed test-only composition of the real store, quarantine and fan-in proof."""
 
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import timedelta
@@ -297,6 +298,19 @@ def test_first_review_is_atomic_replayable_and_cannot_make_a_journal(prepared_in
     with pytest.raises(sqlite3.DatabaseError, match="quarantine"):
         prepare_daily_batch(repository=repo, request=batch_request.model_copy(update={"idempotency_key": "other"}))
     assert _counts(repo) == (1, 1, 0, 0)
+
+
+
+def test_concurrent_acknowledgements_converge_on_one_review(prepared_inputs):
+    repo, _, _, _, gateway, _ = prepared_inputs
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        one = pool.submit(_call, prepared_inputs)
+        two = pool.submit(_call, prepared_inputs)
+        result = one.result(timeout=12)
+        assert two.result(timeout=12) == result
+    assert result.status == "prepared" and result.request.include_needs_review
+    assert _counts(repo) == (1, 1, 0, 0)
+    assert len(gateway.values) == 1
 
 
 @pytest.mark.parametrize("case", [
