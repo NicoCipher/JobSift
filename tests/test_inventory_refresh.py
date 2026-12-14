@@ -312,8 +312,8 @@ def test_repeat_invalid_backoff_rejects_interrupted_or_replayed_evidence(tmp_pat
     store = InventoryRunStore(repo)
     now = datetime(2026, 12, 14, 5, 0, tzinfo=UTC)
     times = [now - timedelta(hours=2), now - timedelta(hours=1)]
-    # If the newest observation claims 404, replay the previous request instead
-    # of making a third distinct HTTP attempt.
+    # If the newest observation was invalid_target, replay the previous attempt
+    # rather than recording a third distinct one.
     times.append(now if newest_status != "invalid_target" else times[-1])
     for index, (status, observed) in enumerate(zip(
         ["invalid_target", "invalid_target", newest_status], times
@@ -329,6 +329,38 @@ def test_repeat_invalid_backoff_rejects_interrupted_or_replayed_evidence(tmp_pat
         )
     with repo.connect() as connection:
         assert inventory_refresh.recently_persistent_invalid_targets(connection, now=now) == {}
+
+
+
+@pytest.mark.parametrize("timestamp_column", ["started_at", "completed_at"])
+def test_repeat_invalid_backoff_ignores_one_route_with_a_malformed_timestamp(
+    tmp_path, timestamp_column
+):
+    repo = SQLiteRepository(tmp_path / "invalid-timestamp.sqlite3")
+    store = InventoryRunStore(repo)
+    now = datetime(2026, 12, 14, 5, tzinfo=UTC)
+    corrupt, good = "greenhouse:malformed", "greenhouse:well-formed"
+    for index in range(1, 4):
+        at = now - timedelta(hours=index)
+        store.create(run_id=str(index), plan_id="plan", started_at=at)
+        store.persist_jobs_and_finish(
+            run_id=str(index), jobs=[], memberships=[],
+            target_observations=[
+                (identity, "greenhouse", "invalid_target", at, at, 0, 0, 0, 0, 0)
+                for identity in (corrupt, good)
+            ],
+            status="partial",
+            completed_at=at,
+        )
+    with repo.connect() as connection:
+        connection.execute(
+            f"UPDATE inventory_target_observations SET {timestamp_column}=? "
+            "WHERE run_id=? AND target_identity=?",
+            ("not-a-timestamp", "1", corrupt),
+        )
+        assert inventory_refresh.recently_persistent_invalid_targets(
+            connection, now=now
+        ) == {good: "greenhouse"}
 
 
 def test_oldest_due_selection_does_not_reset_when_registry_grows():

@@ -1247,3 +1247,11 @@ def test_postgres_repeat_invalid_is_a_bounded_read_only_planner_hint(migration_d
     assert select(now, opt_in=True) == healthy
     assert select(now + timedelta(hours=5), opt_in=True) == invalid
     assert evidence() == before
+
+    with repo.connect() as connection:
+        connection.execute(
+            "UPDATE inventory_target_observations SET started_at=? "
+            "WHERE run_id=? AND target_identity=?",
+            ("not-a-timestamp", "invalid-postgres-3", invalid),
+        )
+    assert select(now, opt_in=True) == invalid

@@ -33,8 +33,9 @@ def recently_persistent_invalid_targets(connection, *, now: datetime) -> dict[st
     """Return exact provider/target pairs eligible for a short scheduling deferral.
 
     This is not invalidation evidence. Require three distinct, consecutive
-    committed 404 observations of the same route. A recent non-404, reused
-    attempt, or elapsed cool-off cancels the hint.
+    committed invalid_target observations of the same route, not raw HTTP
+    response evidence. A recent other status, reused attempt, malformed
+    timestamp, or elapsed cool-off cancels the hint.
     """
     cooldown = timedelta(hours=6)
     lookback = timedelta(days=7)
@@ -70,10 +71,18 @@ def recently_persistent_invalid_targets(connection, *, now: datetime) -> dict[st
             for row in observations
         ):
             continue
-        periods = [
-            (datetime.fromisoformat(row["started_at"]), datetime.fromisoformat(row["completed_at"]))
-            for row in observations
-        ]
+        try:
+            periods = [
+                (
+                    datetime.fromisoformat(row["started_at"]),
+                    datetime.fromisoformat(row["completed_at"]),
+                )
+                for row in observations
+            ]
+        except (TypeError, ValueError):
+            # This route lacks trustworthy ordering. Keep it in the normal
+            # fairness path without blocking planning for the other routes.
+            continue
         if any(
             started.tzinfo is None or completed.tzinfo is None
             or not now - lookback <= started <= completed <= now
