@@ -15,7 +15,7 @@ from job_scout.operator_clients import brief_sha256
 from job_scout.search_brief import load_search_brief
 
 PLAN_ID = "taiwo-software-remote-us-v2"
-PLAN_PATH = Path("config/sourcing_plans") / f"{PLAN_ID}.json"
+PLAN_PATH = Path("config/sourcing_plans") / "taiwo_software_remote_us_v2.json"
 BRIEF_PATH = Path("config/search_briefs") / "taiwo_software_remote_us_v2.json"
 REASON = "recurring in-person attendance is required or expected"
 
