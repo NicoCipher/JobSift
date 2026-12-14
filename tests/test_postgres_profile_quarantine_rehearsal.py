@@ -122,6 +122,10 @@ def test_real_old_prepare_and_finalize_are_quarantined_without_env(isolated_repo
             expected_generation_id=halted.generation_id, sheets_gateway=gateway,
         )
     assert store.get(halted.batch_id) == failed
+    with psycopg.connect(repo.database_url) as c:
+        with pytest.raises(psycopg.Error, match=ERROR):
+            c.execute("DELETE FROM daily_batches WHERE batch_id=%s", (halted.batch_id,))
+        c.rollback()
     assert store.export_journal(batch.batch_id) == pending
     assert finalize_daily_batch(**old, reconcile_only=True).status == "delivered"
     assert gateway.calls == 1

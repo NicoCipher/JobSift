@@ -52,9 +52,16 @@ BEGIN
         IF public.validation_profile_fence_held(NEW.client_id, NEW.destination) THEN
             RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'fixture profile writer quarantine';
         END IF;
-    ELSIF ROW(NEW.client_id, NEW.destination, NEW.export_before_sha256, NEW.export_after_sha256)
+    ELSIF TG_OP = 'DELETE' THEN
+        IF public.validation_profile_fence_held(OLD.client_id, OLD.destination) THEN
+            RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'fixture profile writer quarantine';
+        END IF;
+        RETURN OLD;
+    ELSIF ROW(NEW.client_id, NEW.destination, NEW.generation_id, NEW.status, NEW.error,
+              NEW.export_before_sha256, NEW.export_after_sha256)
         IS DISTINCT FROM
-        ROW(OLD.client_id, OLD.destination, OLD.export_before_sha256, OLD.export_after_sha256)
+        ROW(OLD.client_id, OLD.destination, OLD.generation_id, OLD.status, OLD.error,
+            OLD.export_before_sha256, OLD.export_after_sha256)
     THEN
         IF public.validation_profile_fence_held(OLD.client_id, OLD.destination)
            OR public.validation_profile_fence_held(NEW.client_id, NEW.destination)
@@ -67,13 +74,14 @@ END
 $$;
 
 CREATE TRIGGER validation_profile_writer_quarantine
-BEFORE INSERT OR UPDATE OF client_id, destination, export_before_sha256, export_after_sha256
+BEFORE INSERT OR DELETE OR UPDATE OF client_id, destination, generation_id, status, error,
+                                      export_before_sha256, export_after_sha256
 ON public.daily_batches
 FOR EACH ROW EXECUTE FUNCTION public.validation_profile_fence_before_write();
 
 -- The legacy URI continues to map to the same protected route while armed.
 CREATE FUNCTION public.validation_profile_fence_hold_registration()
-RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog AS $
+RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 DECLARE
     changed boolean;
     held boolean;
