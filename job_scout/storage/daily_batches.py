@@ -926,7 +926,7 @@ class DailyBatchStore:
         """Journal and deliver only the exact generation that was guarded."""
         if confirmed_existing_only and (not reconcile_only or expected_generation_id is None):
             raise ValueError("confirmed-only recovery requires an exact generation and reconcile-only mode")
-        from job_scout.strict_release_guard import check_locked_scope
+        from job_scout.strict_release_guard import _scope_errors, check_locked_scope
 
         generation_id = expected_generation_id
         journal_created = False
@@ -1087,18 +1087,23 @@ class DailyBatchStore:
 
                         try:
                             publish_checked(rows, before, after, verify_before_append)
-                        except _StrictPreSendHold:
-                            if (
-                                owned_journal is not None
-                                and owned_journal[:2] == (before, after)
-                                and self._clear_unattempted_journal(
-                                    c, batch_id, generation_id, before, after,
-                                    error_to_restore=owned_journal[2],
-                                )
-                            ):
-                                # Commit only restoration of our fresh journal.
-                                # An attempted or preexisting append never enters this branch.
-                                c.commit()
+                        except _StrictPreSendHold as refusal:
+                            try:
+                                if (
+                                    owned_journal is not None
+                                    and owned_journal[:2] == (before, after)
+                                    and self._clear_unattempted_journal(
+                                        c, batch_id, generation_id, before, after,
+                                        error_to_restore=owned_journal[2],
+                                    )
+                                ):
+                                    # Commit only restoration of our fresh journal.
+                                    # Attempted or preexisting appends never enter here.
+                                    c.commit()
+                            except _scope_errors(c):
+                                # A failed cleanup (including an aborted transaction)
+                                # must not become a separate failure-state write.
+                                raise refusal from None
                             raise
                 now = datetime.now(UTC).isoformat()
                 selected_ids = [
