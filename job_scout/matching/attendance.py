@@ -3,7 +3,10 @@
 import re
 
 _CLAUSES = re.compile(r"[\n;!?]+|(?<!\w\.\w)\.(?=\s|$)")
-_PHYSICAL = re.compile(r"\b(?:in[- ]person|on[- ]?site|(?:in|at) (?:the |an? )?office)\b")
+_PHYSICAL = re.compile(
+    r"\b(?:in[- ]person|on[- ]?site|(?:in|at|to|from) (?:the |an? |our )?"
+    r"(?:[\w-]+ ){0,3}office(?!\s+hours\b))\b"
+)
 _RECURRENCE = re.compile(
     r"\b(?:daily|weekly|monthly|quarterly|annually|yearly|"
     r"(?:each|every|once (?:a|per)|twice (?:a|per))\s+(?:week|month|quarter|year)|"
@@ -15,7 +18,7 @@ _RECURRENCE = re.compile(
 _ATTENDANCE = re.compile(
     r"\b(?:attend(?:s|ing|ance)?|join(?:s|ing)?|travel(?:s|ing)?|meet(?:s|ings?|ups?)?|"
     r"sessions?|off[- ]?sites?|retreats?|gatherings?|gather|(?:get|come) together|"
-    r"work(?:ing)?\s+(?:from|at|in)|(?:be|report)\s+(?:at|in)|"
+    r"work(?:ing)?\s+(?:from|at|in)|(?:be|report)\s+(?:at|in|to)|"
     r"(?:office|on[- ]?site)\s+(?:days?|visits?))\b"
 )
 _OBLIGATION = re.compile(
@@ -23,7 +26,7 @@ _OBLIGATION = re.compile(
     r"(?:\s+(?:you|staff|employees|team members))?\s+to|"
     r"requires?\s+(?:you|staff|employees|team members)\s+to)\s+"
     r"(?:attend|join|travel|meet|gather|report|participate|(?:get|come) together|"
-    r"work\s+(?:at|in)|be\s+(?:at|in))\b"
+    r"work\s+(?:at|in|from)|be\s+(?:at|in))\b"
     r"|\b(?:mandatory|compulsory|required|expected)\s+"
     r"(?:[\w-]+\s+){0,4}(?:attendance|meetings?|sessions?|off[- ]?sites?|retreats?|"
     r"gatherings?|(?:office|on[- ]?site)\s+(?:days?|visits?))\b"
@@ -50,8 +53,20 @@ _ONE_OFF_ONBOARDING = re.compile(
 _NON_VISIT = re.compile(r"\bmust not\s+(?:attend|travel|join|meet|work|be)\b")
 
 
+_REFERENCED_EVENT = re.compile(
+    r"\b(?:attendance at (?:these|those) (?P<noun>sessions|meetings|gatherings|retreats|offsites)"
+    r"\s+(?:is|will be)\s+(?:required|mandatory|expected)"
+    r"|(?:must|(?:are|will be) (?:required|expected) to)\s+attend (?:these|those) "
+    r"(?P<attend>sessions|meetings|gatherings|retreats|offsites))\b"
+)
+_OPTIONAL_ANCILLARY = re.compile(
+    r"\s+and\s+(?=(?:evening|social|after-hours)\s+(?:activities|events|dinners)\s+"
+    r"(?:are|will be)\s+(?:optional|voluntary)\b)"
+)
+
+
 def has_recurring_physical_attendance(description: str) -> bool:
-    """Require explicit physical, recurring and obligatory evidence in one clause.
+    """Require explicit recurring physical attendance and a scoped obligation.
 
     This deliberately does not infer attendance from job location, company
     policy labels, isolated interview logistics, or collaborative work.
@@ -66,19 +81,29 @@ def has_recurring_physical_attendance(description: str) -> bool:
         "; ",
         normal,
     )
-    for clause in _CLAUSES.split(divided):
+    previous = ""
+    for clause in _CLAUSES.split(_OPTIONAL_ANCILLARY.sub("; ", divided)):
         clean = re.sub(
             r"\b(?:is not|are not|isn't|aren't)\s+optional\b", "are required", clause
         )
-        if (
-            _PHYSICAL.search(clean)
-            and _RECURRENCE.search(clean)
-            and _ATTENDANCE.search(clean)
-            and _OBLIGATION.search(clean)
-            and not _NOT_OBLIGATORY.search(clean)
-            and not _INTERVIEW.search(clean)
-            and not _ONE_OFF_ONBOARDING.search(clean)
-            and not _NON_VISIT.search(clean)
-        ):
-            return True
+        excluded = (
+            _NOT_OBLIGATORY.search(clean)
+            or _INTERVIEW.search(clean)
+            or _ONE_OFF_ONBOARDING.search(clean)
+            or _NON_VISIT.search(clean)
+        )
+        if not excluded:
+            if _PHYSICAL.search(clean) and _RECURRENCE.search(clean) and _ATTENDANCE.search(clean):
+                if _OBLIGATION.search(clean):
+                    return True
+            reference = _REFERENCED_EVENT.search(clean)
+            if (
+                reference
+                and previous
+                and _PHYSICAL.search(previous)
+                and _RECURRENCE.search(previous)
+                and re.search(r"\b" + (reference["noun"] or reference["attend"]) + r"\b", previous)
+            ):
+                return True
+        previous = clean if not excluded else ""
     return False
