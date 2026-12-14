@@ -643,7 +643,7 @@ def load_target_selection_state(
         if defer_repeated_invalid_targets:
             observed_at = now or datetime.now(UTC)
             for identity, source in recently_persistent_invalid_targets(
-                connection, now=observed_at
+                connection, now=observed_at, approved=approved,
             ).items():
                 if approved.get(identity) == source:
                     state[identity]["repeat_invalid_deferred"] = "yes"
