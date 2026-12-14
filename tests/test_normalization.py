@@ -154,3 +154,21 @@ def test_fully_remote_evidence_requires_unrestricted_role_or_applicant_permissio
     description: str, expected: RemoteStatus
 ) -> None:
     assert classify_remote(None, description) is expected
+
+
+@pytest.mark.parametrize(
+    ("description", "expected"),
+    [
+        ("Join our team.\nLocation: New York City or Remote (North America)\nApply below.", RemoteStatus.REMOTE),
+        ("Location: Boston or Remote (United States)", RemoteStatus.REMOTE),
+        ("Location: New York City or Remote (North America) by approval", RemoteStatus.UNKNOWN),
+        ("Client location: New York City or Remote (North America)", RemoteStatus.UNKNOWN),
+        ("Location: New York City or Remote (North America)\nRemote work is not available.", RemoteStatus.UNKNOWN),
+        ("Location: New York City or Remote (North America)\nThis is a hybrid job.", RemoteStatus.HYBRID),
+        ("Location: New York City or Remote (North America)\nIn-office attendance is required.", RemoteStatus.ONSITE),
+    ],
+)
+def test_regional_remote_alternative_requires_a_dedicated_location_line(
+    description: str, expected: RemoteStatus,
+) -> None:
+    assert classify_remote("British Columbia; Ontario; United States", description) is expected
