@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Literal
 from uuid import NAMESPACE_URL, uuid5
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 from job_scout.collectors.workday import HPE_BOARD_ID
 from job_scout.domain.models import CollectionStatus, Job
@@ -18,6 +18,7 @@ from job_scout.production_registry import (
 )
 from job_scout.shard_collection import (
     ShardCollectionArtifact,
+    ShardLocalStatus,
     validate_complete_artifact_set,
 )
 from job_scout.storage.inventory_runs import InventoryRunStore
@@ -64,6 +65,10 @@ def _target_observation_rows(
     rows = []
     for artifact in artifacts:
         for target in artifact.targets:
+            # A local hold is authoritative coverage *missing*, not a provider
+            # observation. Do not let it enter rank/health/coverage history.
+            if target.authorization_held:
+                continue
             rows.append(
                 (
                     target.target_identity,
@@ -116,6 +121,20 @@ class FanInReport(BaseModel):
     replayed: bool
     hpe_deferred: bool = False
     metrics: FanInMetrics
+    local_authorization_holds: int = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def validate_local_holds(self) -> FanInReport:
+        if self.local_authorization_holds and (self.status == "success" or self.hpe_deferred):
+            raise ValueError("local authorization holds cannot release inventory")
+        return self
+
+    @model_serializer(mode="wrap")
+    def omit_inactive_hold_field(self, handler):
+        payload = handler(self)
+        if not self.local_authorization_holds:
+            payload.pop("local_authorization_holds", None)
+        return payload
 
 
 def _ordered_artifacts(
@@ -191,7 +210,9 @@ def _metrics(
     unique_normalized_jobs: int,
     inventory_memberships: int,
 ) -> FanInMetrics:
-    targets = [target for artifact in artifacts for target in artifact.targets]
+    targets = [
+        target for artifact in artifacts for target in artifact.targets if not target.authorization_held
+    ]
     succeeded = sum(target.status is CollectionStatus.SUCCESS for target in targets)
     partial = sum(target.status is CollectionStatus.PARTIAL for target in targets)
     failed = len(targets) - succeeded - partial
@@ -217,8 +238,10 @@ def _metrics(
     )
 
 
-def _status(metrics: FanInMetrics) -> Literal["success", "partial", "failure"]:
-    if metrics.targets_failed == 0 and metrics.targets_partial == 0:
+def _status(
+    metrics: FanInMetrics, *, authorization_held: bool = False,
+) -> Literal["success", "partial", "failure"]:
+    if not authorization_held and metrics.targets_failed == 0 and metrics.targets_partial == 0:
         return "success"
     if metrics.targets_succeeded or metrics.targets_partial:
         return "partial"
@@ -236,7 +259,7 @@ def _validate_invalidation_coverage(
         return
 
     targets = {target.target_identity: target for target in registry.targets}
-    statuses_by_board: dict[tuple[str, str], list[CollectionStatus]] = {}
+    statuses_by_board: dict[tuple[str, str], list[CollectionStatus | ShardLocalStatus]] = {}
     for artifact in artifacts:
         for target_result in artifact.targets:
             production_target = targets[target_result.target_identity]
@@ -365,7 +388,8 @@ def persist_shard_artifacts(
         unique_normalized_jobs=observed_job_count,
         inventory_memberships=len(retained_memberships),
     )
-    status = _status(metrics)
+    local_holds = sum(target.authorization_held for a in ordered for target in a.targets)
+    status = _status(metrics, authorization_held=bool(local_holds))
     artifact_set_sha = _artifact_set_sha(ordered)
     retention_identity = (
         "none" if payload_retention_hours is None else str(payload_retention_hours)
@@ -418,6 +442,7 @@ def persist_shard_artifacts(
             replayed=True,
             hpe_deferred=hpe_deferred,
             metrics=replay_metrics,
+            local_authorization_holds=local_holds,
         )
 
     jobs = [
@@ -455,4 +480,5 @@ def persist_shard_artifacts(
         replayed=False,
         hpe_deferred=hpe_deferred,
         metrics=metrics,
+        local_authorization_holds=local_holds,
     )

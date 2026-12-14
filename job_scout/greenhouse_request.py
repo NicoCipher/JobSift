@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from enum import StrEnum
 from hmac import compare_digest
 from threading import Lock
 from urllib.parse import unquote, urlsplit
@@ -27,8 +28,23 @@ _HOSTED_PATH = re.compile(rf"/({_TOKEN})(?:/jobs/[0-9]+)?/?")
 _SHA = re.compile(r"[0-9a-f]{64}")
 
 
+class LocalHoldPhase(StrEnum):
+    BEFORE_EGRESS = "before_egress"
+    CLAIM_BURNED_OR_UNKNOWN = "claim_burned_or_unknown"
+
+
 class GreenhouseAttemptDenied(PermissionError):
     """A local authorization hold, not a provider error or health observation."""
+
+    def __init__(
+        self, message: str, *, phase: LocalHoldPhase = LocalHoldPhase.BEFORE_EGRESS,
+    ):
+        super().__init__(message)
+        self.phase = phase
+
+
+def _burned(message: str) -> GreenhouseAttemptDenied:
+    return GreenhouseAttemptDenied(message, phase=LocalHoldPhase.CLAIM_BURNED_OR_UNKNOWN)
 
 
 @dataclass(frozen=True, repr=False)
@@ -132,8 +148,15 @@ def greenhouse_attempt_permit(permit: Permit) -> Iterator[None]:
         _PERMIT.reset(marker)
 
 
+def _parse_route(url: str):
+    try:
+        return urlsplit(url)
+    except ValueError:
+        raise GreenhouseAttemptDenied("unrecognized Greenhouse request route") from None
+
+
 def _board(url: str) -> str:
-    parsed = urlsplit(url)
+    parsed = _parse_route(url)
     pattern = _API_PATH if parsed.netloc in _API else _HOSTED_PATH if parsed.netloc in _HOSTED else None
     # Inspect percent-encoded spelling so an alias can't reach ordinary egress.
     # Unrecognized/ambiguous input to this Greenhouse-only boundary fails closed.
@@ -145,7 +168,10 @@ def _board(url: str) -> str:
 
 
 def _within_window(scope: Scope, gate: _Gate) -> bool:
-    now = _utc(gate.clock())
+    try:
+        now = _utc(gate.clock())
+    except Exception:  # noqa: BLE001 - an untrusted clock never permits egress.
+        raise GreenhouseAttemptDenied("attempt clock is unavailable") from None
     return _utc(scope.slot_starts) <= now < min(_utc(scope.slot_ends), _utc(scope.original_expiry))
 
 
@@ -165,7 +191,7 @@ def greenhouse_request(
 
     # Generic admission/health request helpers also inspect the URL; callers
     # cannot opt a known Greenhouse URL out by omitting a provider flag.
-    parsed = urlsplit(url)
+    parsed = _parse_route(url)
     host = unquote(parsed.hostname or "").casefold().rstrip(".")
     if not greenhouse_only and host not in _API | _HOSTED:
         return send_ordinary()
@@ -188,8 +214,10 @@ def greenhouse_request(
         raise GreenhouseAttemptDenied("no exact current Greenhouse health permit")
 
     with _STATE_LOCK:
-        if _INSTALLED is not gate or key in gate.attempted:
-            raise GreenhouseAttemptDenied("the Greenhouse permit is no longer usable")
+        if _INSTALLED is not gate:
+            raise GreenhouseAttemptDenied("the Greenhouse scope is no longer installed")
+        if key in gate.attempted:
+            raise _burned("the Greenhouse permit was already used or burned")
         # Burn the attempt even if the adapter's reply is lost. This is defense
         # in depth; the separate durable commit is the cross-process authority.
         gate.attempted.add(key)
@@ -197,22 +225,35 @@ def greenhouse_request(
     try:
         committed = gate.claim(scope, permit)
     except Exception:  # noqa: BLE001 - the attempt is burned; hide adapter internals.
-        raise GreenhouseAttemptDenied("Greenhouse permit consumption is unknown") from None
-    if type(committed) is not CommittedClaim or committed.scope != scope or not committed.receipt:
+        raise _burned("Greenhouse permit consumption is unknown") from None
+    if committed is None:
         raise GreenhouseAttemptDenied("no committed Greenhouse attempt claim")
+    if type(committed) is not CommittedClaim or committed.scope != scope or not committed.receipt:
+        raise _burned("Greenhouse claim receipt could not be verified")
 
-    request = httpx.Request(method, url, **kwargs)
-    with _STATE_LOCK:
-        if _INSTALLED is not gate:
-            raise GreenhouseAttemptDenied("the Greenhouse scope is no longer installed")
-    if not _within_window(scope, gate):
-        raise GreenhouseAttemptDenied("the committed Greenhouse attempt is too late")
-    # Use only the explicitly injected single-hop transport. No inherited
-    # client redirects, auth flow, or fallback to the ordinary request.
-    response = gate.transport.handle_request(request)
-    response.request = request
+    # After claim, even a local deadline failure spends the capability. Do not
+    # report a provider attempt/observation or retry an uncertain transport.
     try:
-        response.read()
-    finally:
-        response.close()
+        request = httpx.Request(method, url, **kwargs)
+        with _STATE_LOCK:
+            installed = _INSTALLED is gate
+        within_window = installed and _within_window(scope, gate)
+    except Exception:  # noqa: BLE001 - a committed attempt remains burned on a failed local check.
+        raise _burned("committed Greenhouse request could not be prepared") from None
+    if not within_window:
+        raise _burned("the committed Greenhouse attempt is too late or no longer scoped")
+
+    try:
+        response = gate.transport.handle_request(request)
+        response.request = request
+        try:
+            response.read()
+        finally:
+            response.close()
+    except Exception:  # noqa: BLE001 - post-claim transport outcome is unsafe to retry or expose.
+        raise _burned("committed Greenhouse transport outcome is unknown") from None
+    if response.status_code == 429 or response.status_code >= 500:
+        # The old retry loop would hit the single-use gate again; stop here
+        # without provider-health observation or a second send.
+        raise _burned("committed Greenhouse attempt cannot be retried")
     return response

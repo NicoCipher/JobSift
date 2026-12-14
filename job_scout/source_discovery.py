@@ -16,7 +16,7 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
-from job_scout.greenhouse_request import greenhouse_request
+from job_scout.greenhouse_request import GreenhouseAttemptDenied, greenhouse_request
 from job_scout.production_registry import (
     ProductionSourceRegistry,
     ProductionTarget,
@@ -783,6 +783,7 @@ def run_once(
     )
     selection_reasons = Counter()
     classifications = Counter()
+    local_holds = Counter()
     checked = 0
     expired_reviewed_before_probe = 0
     newly_admitted = 0
@@ -824,10 +825,14 @@ def run_once(
                 ):
                     expired_reviewed_before_probe += 1
                     continue
+            try:
+                result = probe.probe(candidate)
+            except GreenhouseAttemptDenied as hold:
+                local_holds[hold.phase.value] += 1
+                continue
             checked += 1
             selection_reasons[candidate["health_selection_reason"]] += 1
             before = candidate.get("latest_health_classification")
-            result = probe.probe(candidate)
             health_results.append((candidate["target_identity"], current, result))
             classifications[result["classification"]] += 1
             identity = candidate["target_identity"]
@@ -889,6 +894,8 @@ def run_once(
         }
     if expired_reviewed_before_probe:
         payload["health"]["expired_reviewed_before_probe"] = expired_reviewed_before_probe
+    if local_holds:
+        payload["health"]["local_authorization_holds"] = dict(sorted(local_holds.items()))
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(
         json.dumps(payload, indent=2, sort_keys=True) + "\n",

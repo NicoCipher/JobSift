@@ -17,7 +17,7 @@ from urllib.parse import quote
 
 import httpx
 
-from job_scout.greenhouse_request import greenhouse_request
+from job_scout.greenhouse_request import GreenhouseAttemptDenied, greenhouse_request
 
 ROOT = Path(__file__).parent
 UNIVERSE = ROOT.parent / "target_universe_v1" / "historical_v1.json"
@@ -707,6 +707,7 @@ def report(results: list[dict[str, Any]], manifest: dict[str, Any]) -> str:
 
 def run_pilot(delay: float) -> dict[str, Any]:
     manifest = load_manifest()
+    local_holds = Counter()
     with httpx.Client(
         timeout=httpx.Timeout(TIMEOUT),
         headers={"User-Agent": "JobSift/0.1 (+https://github.com/NicoCipher/JobSift)"},
@@ -714,7 +715,11 @@ def run_pilot(delay: float) -> dict[str, Any]:
         probe = HealthProbe(client, delay)
         values = []
         for target in manifest["targets"]:
-            value = completed(target, manifest) or probe.probe(target)
+            try:
+                value = completed(target, manifest) or probe.probe(target)
+            except GreenhouseAttemptDenied as hold:
+                local_holds[hold.phase.value] += 1
+                continue
             if "manifest_sha256" not in value:
                 value["manifest_sha256"] = manifest["manifest_sha256"]
                 write_json(checkpoint_path(target), value)
@@ -724,6 +729,8 @@ def run_pilot(delay: float) -> dict[str, Any]:
         "completed_at": datetime.now(UTC).isoformat(),
         "results": values,
     }
+    if local_holds:
+        payload["local_authorization_holds"] = dict(sorted(local_holds.items()))
     write_json(PILOT_RESULTS, payload)
     PILOT_REPORT.write_text(report_pilot(values, manifest), encoding="utf-8")
     return payload
@@ -739,13 +746,18 @@ def run_full(delay: float, batch_size: int, universe_path: Path = UNIVERSE) -> d
         ]
         batch = pending[:batch_size]
         source_failure_streak: dict[str, tuple[str, int]] = {}
+        local_holds = Counter()
         with httpx.Client(
             timeout=httpx.Timeout(TIMEOUT),
             headers={"User-Agent": "JobSift/0.1 (+https://github.com/NicoCipher/JobSift)"},
         ) as client:
             probe = HealthProbe(client, delay, exact_lever_count=True)
             for target in batch:
-                value = probe.probe(target)
+                try:
+                    value = probe.probe(target)
+                except GreenhouseAttemptDenied as hold:
+                    local_holds[hold.phase.value] += 1
+                    continue
                 value["manifest_sha256"] = manifest["manifest_sha256"]
                 write_json(checkpoint_path(target, full=True), value)
                 classification = value["classification"]
@@ -770,7 +782,10 @@ def run_full(delay: float, batch_size: int, universe_path: Path = UNIVERSE) -> d
                 else:
                     source_failure_streak.pop(target["source"], None)
         values, remaining = write_full_progress(manifest)
-    return {"completed": len(values), "total": len(manifest["targets"]), "remaining": remaining}
+    payload = {"completed": len(values), "total": len(manifest["targets"]), "remaining": remaining}
+    if local_holds:
+        payload["local_authorization_holds"] = dict(sorted(local_holds.items()))
+    return payload
 
 
 @contextlib.contextmanager

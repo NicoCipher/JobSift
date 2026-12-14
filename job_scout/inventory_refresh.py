@@ -1011,6 +1011,13 @@ def complete_scheduled_cohort(
     fan_in_payload = json.loads(fan_in_report.read_text(encoding="utf-8"))
     fan_in = fan_in_payload.get("fan_in")
     fan_in_status = fan_in.get("status") if isinstance(fan_in, dict) else None
+    if isinstance(fan_in, dict) and fan_in.get("local_authorization_holds", 0):
+        return {
+            "cohort": cohort,
+            "marked_completed": False,
+            "fan_in_status": fan_in_status,
+            "reason": "local authorization hold; inventory remains incomplete",
+        }
     hpe_deferred = (
         fan_in_status == "partial" and isinstance(fan_in, dict)
         and fan_in.get("hpe_deferred") is True
@@ -1768,7 +1775,7 @@ def main() -> None:
         retention = {}
         membership_retention = {}
         retention_seconds = 0.0
-        if not args.skip_retention:
+        if not args.skip_retention and not report.local_authorization_holds:
             retention_started = time.perf_counter()
             retention = repository.prune_stale_inventory(
                 retention_hours=args.retention_hours
@@ -1802,6 +1809,10 @@ def main() -> None:
         }
         _write_json(args.output, payload)
         print(json.dumps(payload, sort_keys=True))
+        if report.local_authorization_holds:
+            # Completed unrelated work is already durable. Stop the workflow
+            # before cohort completion, optional collection or delivery.
+            raise SystemExit("inventory refresh held before release")
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
         parser.error(f"inventory refresh failed: {exc}")
 
