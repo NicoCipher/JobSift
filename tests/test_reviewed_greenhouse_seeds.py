@@ -253,6 +253,11 @@ def test_manual_opt_in_uses_normal_urgent_order_cap_and_health_gate(tmp_path, mo
     first = source_discovery.run_once(**options, now=NOW, include_reviewed_greenhouse_v1=True)
     assert first["reviewed_seed"]["queued_candidates"] == 5
     assert first["reviewed_seed"]["case_alias_held"] == 0
+    assert set(first["reviewed_seed"]["expected_identities"]) == EXPECTED
+    assert first["reviewed_seed"]["probe_classifications"] == {"greenhouse:caylent": "invalid"}
+    assert set(first["reviewed_seed"]["not_probed_identities"]) == EXPECTED - {"greenhouse:caylent"}
+    assert first["reviewed_seed"]["newly_admitted_identities"] == []
+    assert first["reviewed_seed"]["active_in_final_overlay"] == []
     assert first["health"]["checked"] == 2
     assert first["health"]["selection_reasons"] == {"expiry_guard": 1, "new_candidate": 1}
     assert first["health"]["newly_admitted"] == 0
@@ -267,6 +272,11 @@ def test_manual_opt_in_uses_normal_urgent_order_cap_and_health_gate(tmp_path, mo
     )
     assert second["reviewed_seed"]["queued_candidates"] == 0
     assert second["reviewed_seed"]["already_known"] == 5
+    assert second["reviewed_seed"]["probe_classifications"] == {
+        "greenhouse:coalition": "active", "greenhouse:datagrail": "valid_empty",
+    }
+    assert second["reviewed_seed"]["newly_admitted_identities"] == ["greenhouse:coalition"]
+    assert second["reviewed_seed"]["active_in_final_overlay"] == ["greenhouse:coalition"]
     assert second["health"]["checked"] == 2 and second["health"]["newly_admitted"] == 1
     assert calls == ["fixture-urgent", "caylent", "coalition", "datagrail"]
     assert _row(repo, "greenhouse:datagrail")["latest_health_classification"] == "valid_empty"

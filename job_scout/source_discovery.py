@@ -28,6 +28,7 @@ from job_scout.reviewed_greenhouse_seeds import (
     REVIEWED_GREENHOUSE_DISCOVERY_SOURCE,
     REVIEWED_GREENHOUSE_MAX_AGE,
     REVIEWED_GREENHOUSE_SEEDS,
+    review_is_current,
 )
 from job_scout.storage.factory import create_repository
 from job_scout.storage.source_discovery import SourceDiscoveryStore
@@ -638,7 +639,7 @@ def _queue_reviewed_greenhouse(
         "case_alias_held": 0,
         "queued_candidates": 0,
     }
-    if current < checked or current >= checked + REVIEWED_GREENHOUSE_MAX_AGE:
+    if not review_is_current(current):
         return {**summary, "status": "review_not_current"}
 
     values = []
@@ -736,6 +737,9 @@ def run_once(
                 discovery = {"status": "failed", "error": str(exc)}
 
     reviewed_seed = None
+    reviewed_expected = {seed.identity for seed in REVIEWED_GREENHOUSE_SEEDS}
+    reviewed_probe_results: dict[str, str] = {}
+    reviewed_newly_admitted: set[str] = set()
     base_identities = {target.target_identity for target in base.targets}
     reviewed_authority_as_of = current if now is not None else utc_now()
     if include_reviewed_greenhouse_v1 is True:
@@ -793,9 +797,14 @@ def run_once(
             result = probe.probe(candidate)
             health_results.append((candidate["target_identity"], current, result))
             classifications[result["classification"]] += 1
+            identity = candidate["target_identity"]
+            if reviewed_seed is not None and identity in reviewed_expected:
+                reviewed_probe_results[identity] = result["classification"]
             if result["classification"] == "active":
                 if not candidate["ever_admitted"]:
                     newly_admitted += 1
+                    if reviewed_seed is not None and identity in reviewed_expected:
+                        reviewed_newly_admitted.add(identity)
                 elif before != "active":
                     reactivated += 1
             if len(health_results) >= health_batch_size:
@@ -835,7 +844,16 @@ def run_once(
         "runtime_registry_sha256": sha256_json(runtime.model_dump(mode="json")),
     }
     if reviewed_seed is not None:
-        payload["reviewed_seed"] = reviewed_seed
+        payload["reviewed_seed"] = {
+            **reviewed_seed,
+            "expected_identities": sorted(reviewed_expected),
+            "probe_classifications": dict(sorted(reviewed_probe_results.items())),
+            "not_probed_identities": sorted(reviewed_expected - reviewed_probe_results.keys()),
+            "newly_admitted_identities": sorted(reviewed_newly_admitted),
+            "active_in_final_overlay": sorted(
+                reviewed_expected & {target.target_identity for target in admitted}
+            ),
+        }
     if expired_reviewed_before_probe:
         payload["health"]["expired_reviewed_before_probe"] = expired_reviewed_before_probe
     output.parent.mkdir(parents=True, exist_ok=True)
