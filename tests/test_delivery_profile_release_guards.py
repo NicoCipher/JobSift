@@ -975,3 +975,44 @@ def test_bound_preparation_rechecks_authority_and_no_pending_after_evaluation(
         assert [row["idempotency_key"] for row in c.execute(
             "SELECT idempotency_key FROM daily_batches"
         )] == (["winner"] if race == "competing_batch" else [])
+
+
+def test_bound_prepare_checks_file_after_local_assembly_before_inserting(tmp_path, monkeypatch):
+    from job_scout.orchestration import daily_batch
+
+    database = tmp_path / "jobs.db"
+    repo = SQLiteRepository(database)
+    _gateway, destination, _profiles, _profile = setup_profile(repo)
+    DailyBatchStore(repo)
+    OperatorClientStore(repo)
+    plans = tmp_path / "plans"
+    plans.mkdir()
+    brief = plans / "fixture-v2.brief"
+    raw = strict_fixture_brief().model_dump_json().encode()
+    brief.write_bytes(raw)
+    (plans / "plan.json").write_text(json.dumps({
+        "plan_id": "software-us-v1", "search_brief": brief.name,
+        "database": "unused.db", "csv": "unused.csv",
+        "targets": [{"source": "greenhouse", "company": "Sample", "board": "sample"}],
+    }))
+    binding = Binding(
+        "client-a", "jobs", "software-us-v1", "file", brief.stem, sha256(raw).hexdigest(),
+    )
+    monkeypatch.setenv("JOBSIFT_PLAN_DIR", str(plans))
+    monkeypatch.setenv("JOBSIFT_STRICT_DELIVERY_BINDING", json.dumps(asdict(binding)))
+    assert guard_before_mutation(database, binding) is None
+
+    real_assemble = daily_batch._assemble
+
+    def change_file_during_assembly(request, candidates):
+        result = real_assemble(request, candidates)
+        brief.write_bytes(raw + b" ")
+        return result
+
+    monkeypatch.setattr(daily_batch, "_assemble", change_file_during_assembly)
+    with pytest.raises(BatchConflict, match="strict_pending_scope_hold"):
+        prepare(repo, destination, [make_job("candidate", "Acme")], binding=binding)
+    with repo.connect() as c:
+        assert c.execute("SELECT COUNT(*) FROM daily_batches").fetchone()[0] == 0
+        assert c.execute("SELECT COUNT(*) FROM daily_batch_items").fetchone()[0] == 0
+        assert c.execute("SELECT COUNT(*) FROM daily_batch_candidates").fetchone()[0] == 0

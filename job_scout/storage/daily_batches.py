@@ -906,7 +906,7 @@ class DailyBatchStore:
         """Under the writer lock, undo this invocation's proved unsent journal."""
         return c.execute(
             "UPDATE daily_batches SET export_before_sha256=NULL,export_after_sha256=NULL,error=? "
-            "WHERE batch_id=? AND generation_id=? AND status!='delivered' "
+            "WHERE batch_id=? AND generation_id=? AND status!='delivered' AND error IS NULL "
             "AND export_before_sha256=? AND export_after_sha256=?",
             (error_to_restore, batch_id, generation_id, before, after),
         ).rowcount == 1
