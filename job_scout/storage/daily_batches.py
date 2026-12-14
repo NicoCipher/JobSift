@@ -1082,7 +1082,7 @@ class DailyBatchStore:
                                     self._verify_posting_freshness(result.request, job, now)
 
                         try:
-                            publish_checked(rows, before, after, verify_before_append)
+                            publish_checked(rows, before, after, before_append=verify_before_append)
                         except _OriginalPublicationHeld as error:
                             # The synchronous callback withheld a new write. Do
                             # not clear a journal from a possibly attempted write.

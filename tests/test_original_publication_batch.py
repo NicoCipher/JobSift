@@ -5,6 +5,7 @@ from pydantic import ValidationError
 from test_daily_batch import CLIENT, FakeSheets, posting, prepare, request, seed
 
 from job_scout.delivery_destinations import ClientSheetDestinationStore
+from job_scout.export import batch_csv
 from job_scout.export.batch_sheets import sheet_destination
 from job_scout.orchestration import daily_batch as batches
 from job_scout.posting_freshness import OriginalPublicationProof
@@ -211,3 +212,43 @@ def test_final_sheet_read_checks_exact_72h_boundary(repo, monkeypatch, mapped, o
         assert gateway.reads == 4  # receipt only, no new publish path
         assert len(gateway.values) == 2
         assert gateway.append_calls == 1
+
+
+def test_final_csv_read_blocks_aged_posting_before_replace(repo, tmp_path, monkeypatch):
+    now = datetime(2026, 12, 14, 19, tzinfo=UTC)
+    clock = [now]
+    job = posting(1, posted_at=now)
+    seed(repo, [job])
+    path = tmp_path / "strict.csv"
+    original = now + timedelta(seconds=1) - timedelta(hours=72)
+    batch = prepare(repo, request(
+        repo, path, [job], freshness_evaluated_at=now,
+        original_publication_proofs=(proof(job, original, now),),
+    ))
+
+    class ControlledClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0].astimezone(tz)
+
+    digest = batch_csv.file_digest
+    reads = 0
+
+    def delay_last_digest(value):
+        nonlocal reads
+        snapshot = digest(value)
+        reads += 1
+        if reads == 3:
+            clock[0] = now + timedelta(seconds=1, microseconds=1)
+        return snapshot
+
+    monkeypatch.setattr(batch_store, "datetime", ControlledClock)
+    monkeypatch.setattr(batch_csv, "file_digest", delay_last_digest)
+    held = batches.finalize_daily_batch(repository=repo, batch_id=batch.batch_id)
+    assert reads == 3
+    assert held.status == "failed"
+    assert "stale_posting" in (held.error or "")
+    assert not path.exists()
+    assert sorted(file.name for file in tmp_path.glob(".strict.csv.*")) == [
+        ".strict.csv.daily-batch.lock"
+    ]
