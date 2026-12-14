@@ -261,7 +261,8 @@ def finalize_daily_batch(
         raise ValueError("confirmed-only recovery requires an exact generation and reconcile-only mode")
     from job_scout.strict_release_guard import active_binding
 
-    initialized_only = confirmed_existing_only or active_binding() is not None
+    binding = active_binding()
+    initialized_only = confirmed_existing_only or binding is not None
     store = (
         DailyBatchStore(repository, initialize=False)
         if initialized_only else DailyBatchStore(repository)
@@ -311,6 +312,9 @@ def finalize_daily_batch(
                 sheets_gateway or GoogleSheetsGateway(),
                 destination,
             )
+            def publish_checked(rows, before, after, check):
+                return publisher.publish(rows, before, after, before_append=check)
+
             return store.finalize(
                 batch_id,
                 publisher.plan,
@@ -318,6 +322,7 @@ def finalize_daily_batch(
                 publisher.publish,
                 expected_generation_id=generation_id,
                 reconcile_only=reconcile_only,
+                **({"publish_checked": publish_checked} if binding is not None else {}),
                 **({"confirmed_existing_only": True} if confirmed_existing_only else {}),
             )
         except RetryableDestinationConflict:

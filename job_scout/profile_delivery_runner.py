@@ -13,6 +13,7 @@ from job_scout.delivery_profiles import (
     ClientDeliveryProfileStore,
     delivery_profile_control_id,
 )
+from job_scout.domain.daily_batch import RetryableDestinationConflict
 from job_scout.export.batch_sheets import GoogleSheetsGateway
 from job_scout.live_runner import LiveRunnerConfig, run_once
 from job_scout.operator_clients import OperatorClientStore
@@ -95,6 +96,7 @@ def run_active_profiles(
 ) -> list[dict[str, object]]:
     from job_scout.strict_release_guard import (
         active_binding,
+        canonical_control_id,
         guard_before_mutation,
         matches,
         reading,
@@ -103,7 +105,8 @@ def run_active_profiles(
 
     binding = active_binding()
     bound_result = None
-    bound_path = binding is not None and control_id in {None, bound_control_id(binding)}
+    requested_control = canonical_control_id(control_id)
+    bound_path = binding is not None and requested_control in {None, bound_control_id(binding)}
     if bound_path:
         plan_path = None
         if binding.authority == "file":
@@ -192,7 +195,10 @@ def run_active_profiles(
         try:
             assert gateway is not None
             reconciliation = profile_store.reconcile_destination_sheet(
-                profile, gateway=gateway
+                profile, gateway=gateway,
+                **({"defer_if_pending": True} if binding is not None and matches(
+                    binding, profile.client_id, profile.destination_id,
+                ) else {}),
             )
             managed = operator_clients_by_profile.get(
                 (profile.client_id, profile.destination_id)
@@ -247,7 +253,12 @@ def run_active_profiles(
                     "profile_id": delivery_profile_control_id(
                         profile.client_id, profile.destination_id
                     ),
-                    "action": "profile_runner_error",
+                    "action": (
+                        "strict_pending_scope_hold"
+                        if isinstance(error, RetryableDestinationConflict)
+                        and str(error) == "strict_pending_scope_hold"
+                        else "profile_runner_error"
+                    ),
                     "error_type": type(error).__name__,
                 }
             )

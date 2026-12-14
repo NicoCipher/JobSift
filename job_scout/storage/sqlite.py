@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -885,6 +885,7 @@ class SQLiteRepository:
         client_id: str,
         destination: str,
         links: Iterable[str],
+        before_import: Callable[[object], None] | None = None,
     ) -> tuple[int, int]:
         """Persist links already visible in a client destination as prior surfacing."""
         from job_scout.history import source_identity
@@ -906,6 +907,8 @@ class SQLiteRepository:
         inserted = 0
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            if before_import is not None:
+                before_import(connection)
             for normalized, identity in sorted(unique.items()):
                 source, board, job_id = identity
                 inserted += connection.execute(

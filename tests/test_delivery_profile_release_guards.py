@@ -4,6 +4,8 @@ import json
 import sys
 from dataclasses import asdict
 from datetime import UTC, datetime
+from hashlib import sha256
+from uuid import uuid4
 
 import pytest
 
@@ -546,8 +548,8 @@ def test_strict_commit_only_holds_unconfirmed_generation_without_failure_write(t
         assert c.execute("SELECT COUNT(*) FROM exports").fetchone()[0] == 0
 
 
-def bind_strict_profile(repo, monkeypatch):
-    brief = SearchBrief.model_validate({
+def strict_fixture_brief():
+    return SearchBrief.model_validate({
         "brief_version": "operator-style-sourcing-brief-v1",
         "client_id": "client-a",
         "target_roles": ["Backend Engineer"],
@@ -559,6 +561,10 @@ def bind_strict_profile(repo, monkeypatch):
             "reject_recurring_in_person_attendance": True,
         },
     })
+
+
+def bind_strict_profile(repo, monkeypatch):
+    brief = strict_fixture_brief()
     saved = OperatorClientStore(repo).upsert(
         client_id="client-a", display_name="Client", destination_id="jobs",
         destination_name="Jobs", sourcing_plan_id="software-us-v1", brief=brief,
@@ -590,7 +596,7 @@ def test_bound_manual_stale_scope_holds_before_factory_or_ordinal_edit(
     monkeypatch.setattr(DailyBatchStore, "remove_prepared_items", forbidden)
     argv = [
         "job-scout", "delivery-profile", command, "--database", str(database),
-        "--profile-id", delivery_profile_control_id("client-a", "jobs"),
+        "--profile-id", "  " + delivery_profile_control_id("client-a", "jobs").upper() + " ",
         "--batch-id", batch.batch_id, "--confirm-batch-id", batch.batch_id,
     ]
     if command == "release-selection":
@@ -603,7 +609,10 @@ def test_bound_manual_stale_scope_holds_before_factory_or_ordinal_edit(
     assert database.read_bytes() == snapshot
 
 
-def test_bound_profile_dispatch_holds_before_global_store_or_link_observation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("explicit_control", [False, True])
+def test_bound_profile_dispatch_holds_before_global_store_or_link_observation(
+    tmp_path, monkeypatch, explicit_control,
+):
     from job_scout.profile_delivery_runner import run_active_profiles
 
     database = tmp_path / "jobs.db"
@@ -619,9 +628,11 @@ def test_bound_profile_dispatch_holds_before_global_store_or_link_observation(tm
     monkeypatch.setattr("job_scout.profile_delivery_runner.create_repository", forbidden)
     monkeypatch.setattr("job_scout.strict_release_guard.create_repository", forbidden)
     monkeypatch.setattr("job_scout.profile_delivery_runner.GoogleSheetsGateway", forbidden)
-    assert run_active_profiles(database_path=database, plan_dir=tmp_path, reports_dir=tmp_path) == [
-        {"action": "strict_pending_scope_hold", "profile_id": delivery_profile_control_id("client-a", "jobs")},
-    ]
+    actor = delivery_profile_control_id("client-a", "jobs")
+    assert run_active_profiles(
+        database_path=database, plan_dir=tmp_path, reports_dir=tmp_path,
+        control_id=f"  {actor.upper()} " if explicit_control else None,
+    ) == [{"action": "strict_pending_scope_hold", "profile_id": actor}]
     assert database.read_bytes() == snapshot
 
 
@@ -762,3 +773,114 @@ def test_bound_same_policy_uncertain_append_is_never_retried_on_unchanged_read(t
     with repo.connect() as c:
         assert c.execute("SELECT COUNT(*) FROM exports").fetchone()[0] == 1
         assert c.execute("SELECT COUNT(*) FROM group_deliveries").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("race", ["managed_revision", "replacement_generation", "new_pending"])
+def test_bound_link_observation_holds_if_authority_or_generation_changes_during_read(
+    tmp_path, monkeypatch, race,
+):
+    repo = SQLiteRepository(tmp_path / "jobs.db")
+    _gateway, destination, profiles, profile = setup_profile(repo)
+    DailyBatchStore(repo)
+    binding = bind_strict_profile(repo, monkeypatch)
+    batch = (
+        prepare(repo, destination, [make_job("review-me", "Acme")], binding=binding)
+        if race != "new_pending" else None
+    )
+
+    class RaceSheet(FakeSheet):
+        def read_table_rows(self, spreadsheet_id, tab):
+            if race == "new_pending":
+                prepare(repo, destination, [make_job("new-pending", "Acme")])
+            else:
+                with repo.connect() as c:
+                    c.execute("BEGIN IMMEDIATE")
+                    if race == "managed_revision":
+                        c.execute("UPDATE operator_clients SET brief_revision=brief_revision+1")
+                    else:
+                        c.execute(
+                            "UPDATE daily_batches SET generation_id=? WHERE batch_id=?",
+                            (str(uuid4()), batch.batch_id),
+                        )
+            return super().read_table_rows(spreadsheet_id, tab)
+
+    gateway = RaceSheet()
+    gateway.values.append(["Manual role", "Manual employer", "https://example.test/jobs/other"])
+    with pytest.raises(BatchConflict, match="strict_pending_scope_hold"):
+        if batch is None:
+            profiles.reconcile_destination_sheet(profile, gateway=gateway, defer_if_pending=True)
+        else:
+            profiles.guard_batch_release(profile, batch.batch_id, gateway=gateway)
+    with repo.connect() as c:
+        assert c.execute("SELECT COUNT(*) FROM destination_observed_links").fetchone()[0] == 0
+    assert len(gateway.values) == 2
+
+
+def test_bound_review_pending_skips_proactive_link_observation(tmp_path, monkeypatch):
+    repo = SQLiteRepository(tmp_path / "jobs.db")
+    _gateway, destination, profiles, profile = setup_profile(repo)
+    binding = bind_strict_profile(repo, monkeypatch)
+    prepare(repo, destination, [make_job("review-me", "Acme")], binding=binding)
+
+    class NoRead(FakeSheet):
+        def sheet_metadata(self, *_):
+            pytest.fail("pending review batch should not trigger a proactive Sheet read")
+
+    assert profiles.reconcile_destination_sheet(profile, gateway=NoRead(), defer_if_pending=True) == {
+        "observed_links": 0, "newly_recorded_links": 0,
+    }
+
+
+@pytest.mark.parametrize("change_at_read", [1, 3])
+def test_file_authority_change_during_last_network_read_cannot_append(
+    tmp_path, monkeypatch, change_at_read,
+):
+    repo = SQLiteRepository(tmp_path / "jobs.db")
+    _gateway, destination, _profiles, _profile = setup_profile(repo)
+    plan_dir = tmp_path / "plans"
+    plan_dir.mkdir()
+    brief_path = plan_dir / "fixture-v2.brief"
+    data = strict_fixture_brief().model_dump_json().encode()
+    brief_path.write_bytes(data)
+    (plan_dir / "plan.json").write_text(json.dumps({
+        "plan_id": "software-us-v1", "search_brief": brief_path.name,
+        "database": "unused.db", "csv": "unused.csv",
+        "targets": [{"source": "greenhouse", "company": "Sample", "board": "sample"}],
+    }))
+    binding = Binding(
+        "client-a", "jobs", "software-us-v1", "file",
+        brief_path.stem, sha256(data).hexdigest(),
+    )
+    monkeypatch.setenv("JOBSIFT_PLAN_DIR", str(plan_dir))
+    monkeypatch.setenv("JOBSIFT_STRICT_DELIVERY_BINDING", json.dumps(asdict(binding)))
+    batch = prepare(repo, destination, [make_job("file-scope", "Acme")], binding=binding)
+
+    class ChangedFile(FakeSheet):
+        reads = 0
+        calls = 0
+
+        def read_table_rows(self, spreadsheet_id, tab):
+            self.reads += 1
+            values = super().read_table_rows(spreadsheet_id, tab)
+            if self.reads == change_at_read:
+                brief_path.write_bytes(data + b" ")
+            return values
+
+        def append_table_rows(self, spreadsheet_id, tab, rows):
+            self.calls += 1
+            return super().append_table_rows(spreadsheet_id, tab, rows)
+
+    gateway = ChangedFile()
+    with pytest.raises(BatchConflict, match="strict_pending_scope_hold"):
+        finalize_daily_batch(
+            repository=repo, batch_id=batch.batch_id, expected_generation_id=batch.generation_id,
+            sheets_gateway=gateway,
+        )
+    assert gateway.reads == change_at_read
+    assert gateway.calls == 0
+    store = DailyBatchStore(repo, initialize=False)
+    assert store.get(batch.batch_id).status == "prepared"
+    state = store.export_journal(batch.batch_id, expected_generation_id=batch.generation_id)
+    assert (state == (None, None)) is (change_at_read == 1)
+    with repo.connect() as c:
+        assert c.execute("SELECT COUNT(*) FROM exports").fetchone()[0] == 0

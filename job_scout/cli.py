@@ -425,16 +425,28 @@ def main() -> None:
         try:
             from job_scout.strict_release_guard import (
                 active_binding,
+                canonical_control_id,
                 control_id,
                 guard_before_mutation,
             )
 
             command = args.delivery_profile_command
             binding = active_binding()
-            strict_release = (
-                binding is not None and command in {"release-batch", "release-selection"}
-                and args.profile_id.casefold() == control_id(binding).casefold()
+            strict_target = (
+                binding is not None
+                and canonical_control_id(getattr(args, "profile_id", None)) == control_id(binding)
             )
+            strict_release = strict_target and command in {"release-batch", "release-selection"}
+            strict_observation = strict_target and (
+                command == "sheet-check" or (command == "status" and args.reconcile)
+            )
+            if strict_observation:
+                terminal = guard_before_mutation(
+                    Path(args.database), binding, reconciliation_allowed=False,
+                )
+                if terminal is not None:
+                    print(json.dumps(terminal, sort_keys=True))
+                    parser.exit(1)
             if strict_release:
                 if args.confirm_batch_id != args.batch_id:
                     parser.error("confirmation must match the reviewed batch ID")
@@ -452,7 +464,7 @@ def main() -> None:
                     return
             repository = (
                 create_repository(args.database, initialized_only=True)
-                if strict_release else create_repository(args.database)
+                if strict_release or strict_observation else create_repository(args.database)
             )
             store = ClientDeliveryProfileStore(repository)
             mutating_profile_command = (

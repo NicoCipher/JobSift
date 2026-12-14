@@ -83,6 +83,9 @@ def _validate_policy(brief: SearchBrief, client_id: str) -> bool:
 def _prove(
     c, binding: Binding, files: FileSnapshot | None, *, postgres: bool,
     expected_batch_id: str | None = None,
+    expected_generation_id: str | None = None,
+    expect_no_pending: bool = False,
+    expected_registration_digest: str | None = None,
 ) -> Proof:
     if (
         binding.authority not in {"managed", "file"}
@@ -111,6 +114,8 @@ def _prove(
     ):
         return Proof("hold", "profile_or_destination_unproved")
     registration_digest = rows[0]["config_sha256"]
+    if expected_registration_digest is not None and registration_digest != expected_registration_digest:
+        return Proof("hold", "destination_registration_changed")
 
     managed = c.execute(
         "SELECT client_id, destination_id, sourcing_plan_id, brief_revision, "
@@ -162,11 +167,18 @@ def _prove(
         (binding.client_id, destination),
     ).fetchall()
     if not pending:
+        if expected_generation_id is not None:
+            return Proof("hold", "requested_generation_not_pending", binding.authority)
         return Proof("none", "no_pending_generation", binding.authority)
+    if expect_no_pending:
+        return Proof("hold", "new_pending_generation", binding.authority)
     if len(pending) != 1:
         return Proof("hold", "ambiguous_pending_generation", binding.authority)
     row = pending[0]
-    if expected_batch_id is not None and row["batch_id"] != expected_batch_id:
+    if (
+        (expected_batch_id is not None and row["batch_id"] != expected_batch_id)
+        or (expected_generation_id is not None and row["generation_id"] != expected_generation_id)
+    ):
         return Proof("hold", "requested_generation_not_pending", binding.authority)
     if not _canonical_generation(row["generation_id"]):
         return Proof("hold", "generation_unproved", binding.authority)

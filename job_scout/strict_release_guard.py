@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from collections.abc import Callable
 from contextlib import closing, contextmanager
 from pathlib import Path
 
@@ -48,6 +49,11 @@ def active_binding() -> Binding | None:
 
 def matches(binding: Binding, client_id: str, destination_id: str | None) -> bool:
     return (binding.client_id, binding.destination_id) == (client_id, destination_id)
+
+
+def canonical_control_id(value: str | None) -> str | None:
+    # Match ClientDeliveryProfileStore.get_by_control_id before any writes.
+    return value.strip().casefold() if value is not None else None
 
 
 def control_id(binding: Binding) -> str:
@@ -210,29 +216,102 @@ def requested_bound(database: Path, binding: Binding, batch_id: str) -> bool:
         return row is not None and _target_matches(c, binding, row["client_id"], row["destination"])
 
 
-def check_locked_scope(c, request, batch_id: str) -> bool:
-    """Revalidate inside the existing writer lock, before journal or publish."""
+def _scope_errors(c) -> tuple[type[Exception], ...]:
     errors = (OSError, RuntimeError, TypeError, ValueError, sqlite3.Error)
     if getattr(c, "is_postgres", False):
         from psycopg import Error
 
         errors += (Error,)
+    return errors
+
+
+def check_locked_scope(
+    c, request, batch_id: str, *, generation_id: str | None,
+    pinned_binding: Binding | None = None,
+) -> Binding | None:
+    """Revalidate current authority and the exact frozen generation under lock."""
     try:
         binding = active_binding()
+        if pinned_binding is not None and binding != pinned_binding:
+            raise RetryableDestinationConflict(_HOLD)
         if binding is None:
-            return False
+            return None
         if not (
             matches(binding, request.client_id, request.destination_id)
             or _target_matches(c, binding, request.client_id, request.destination)
         ):
-            return False
+            return None
         proof = _prove(
             c, binding, binding_files(binding), postgres=getattr(c, "is_postgres", False),
-            expected_batch_id=batch_id,
+            expected_batch_id=batch_id, expected_generation_id=generation_id,
         )
-    except errors:
+    except _scope_errors(c):
         # Driver failures in the authorization read must not mark the batch failed.
         raise RetryableDestinationConflict(_HOLD) from None
-    if proof.outcome != "exact_comparable":
+    if not generation_id or proof.outcome != "exact_comparable":
         raise RetryableDestinationConflict(_HOLD)
-    return True
+    return binding
+
+
+def link_observation_check(
+    c, binding: Binding, *, expected_batch_id: str | None,
+    expected_generation_id: str | None,
+    registration_digest: str,
+) -> None:
+    """Fail before any imported-link rows if authority or pending scope changed."""
+    try:
+        if active_binding() != binding:
+            raise RetryableDestinationConflict(_HOLD)
+        proof = _prove(
+            c, binding, binding_files(binding), postgres=getattr(c, "is_postgres", False),
+            expected_batch_id=expected_batch_id,
+            expected_generation_id=expected_generation_id,
+            expect_no_pending=expected_batch_id is None,
+            expected_registration_digest=registration_digest,
+        )
+    except _scope_errors(c):
+        raise RetryableDestinationConflict(_HOLD) from None
+    expected = "none" if expected_batch_id is None else "exact_comparable"
+    if proof.outcome != expected:
+        raise RetryableDestinationConflict(_HOLD)
+
+
+def link_observation_guard(
+    repository, binding: Binding, *, expected_batch_id: str | None = None,
+    expected_generation_id: str | None = None, defer_if_pending: bool = False,
+) -> tuple[Callable[[object], None], str] | None:
+    """Pin the observation decision before Sheet I/O; return a write-lock proof."""
+    if (expected_batch_id is None) != (expected_generation_id is None):
+        raise RetryableDestinationConflict(_HOLD)
+    with repository.connect() as c:
+        registration = c.execute(
+            "SELECT config_sha256 FROM client_sheet_destinations "
+            "WHERE client_id=? AND destination_id=?",
+            (binding.client_id, binding.destination_id),
+        ).fetchone()
+        if registration is None or not _HEX.fullmatch(registration["config_sha256"] or ""):
+            raise RetryableDestinationConflict(_HOLD)
+        registration_digest = registration["config_sha256"]
+        if defer_if_pending and expected_batch_id is None:
+            row = c.execute(
+                f"SELECT batch_id FROM daily_batches {_UNRESOLVED}",
+                (binding.client_id, logical_destination(binding.destination_id)),
+            ).fetchone()
+            if row is not None:
+                # Recovery/review has its own generation-aware path; no
+                # proactive Sheet observation of this pending destination.
+                return None
+        link_observation_check(
+            c, binding,
+            expected_batch_id=expected_batch_id, expected_generation_id=expected_generation_id,
+            registration_digest=registration_digest,
+        )
+
+    def verify(c):
+        link_observation_check(
+            c, binding,
+            expected_batch_id=expected_batch_id, expected_generation_id=expected_generation_id,
+            registration_digest=registration_digest,
+        )
+
+    return verify, registration_digest

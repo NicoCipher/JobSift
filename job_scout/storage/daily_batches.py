@@ -386,7 +386,7 @@ class DailyBatchStore:
                 raise BatchConflict("batch revision changed")
             from job_scout.strict_release_guard import check_locked_scope
 
-            check_locked_scope(c, result.request, batch_id)
+            check_locked_scope(c, result.request, batch_id, generation_id=expected_generation_id)
             journal = c.execute(
                 "SELECT status,delivered_at,export_before_sha256,export_after_sha256 "
                 "FROM daily_batches WHERE batch_id=?",
@@ -902,6 +902,7 @@ class DailyBatchStore:
         expected_generation_id: str | None = None,
         reconcile_only: bool = False,
         confirmed_existing_only: bool = False,
+        publish_checked=None,
     ):
         """Journal and deliver only the exact generation that was guarded."""
         if confirmed_existing_only and (not reconcile_only or expected_generation_id is None):
@@ -910,6 +911,7 @@ class DailyBatchStore:
 
         generation_id = expected_generation_id
         journal_created = False
+        pinned_binding = None
         try:
             with self.repository.connect() as c:
                 c.execute("BEGIN IMMEDIATE")
@@ -918,7 +920,9 @@ class DailyBatchStore:
                 if result.status == "delivered":
                     return result
                 if not confirmed_existing_only:
-                    check_locked_scope(c, result.request, batch_id)
+                    pinned_binding = check_locked_scope(
+                        c, result.request, batch_id, generation_id=generation_id,
+                    )
                 pending = c.execute(
                     "SELECT batch_id FROM daily_batches WHERE destination=? AND status!='delivered' "
                     "AND export_after_sha256 IS NOT NULL AND batch_id!=?",
@@ -942,6 +946,11 @@ class DailyBatchStore:
                         )
                     before, after = plan(rows)
                     self._verify_observation_window(result)
+                    if pinned_binding is not None:
+                        check_locked_scope(
+                            c, result.request, batch_id, generation_id=generation_id,
+                            pinned_binding=pinned_binding,
+                        )
                     c.execute(
                         "UPDATE daily_batches SET export_before_sha256=?, "
                         "export_after_sha256=?, error=NULL WHERE batch_id=?",
@@ -954,9 +963,12 @@ class DailyBatchStore:
                 self._require_generation(result, generation_id)
                 if result.status == "delivered":
                     return result
-                strict_bound = (
-                    not confirmed_existing_only and check_locked_scope(c, result.request, batch_id)
-                )
+                strict_binding = None
+                if not confirmed_existing_only:
+                    strict_binding = check_locked_scope(
+                        c, result.request, batch_id, generation_id=generation_id,
+                        pinned_binding=pinned_binding,
+                    )
                 row = c.execute(
                     "SELECT * FROM daily_batches WHERE batch_id=?", (batch_id,)
                 ).fetchone()
@@ -993,14 +1005,14 @@ class DailyBatchStore:
                             "destination differs from both journal states; reconcile"
                         )
                     if (
-                        result.request.observation_expires_at is not None or strict_bound
+                        result.request.observation_expires_at is not None or strict_binding is not None
                     ) and not journal_created:
                         # An unchanged read cannot rule out a delayed Sheets append.
                         # A later invocation can reconcile the after state, but may
                         # never send this scoped batch a second time.
                         message = (
                             "strict Sheet append is uncertain; wait for reconciliation"
-                            if strict_bound else
+                            if strict_binding is not None else
                             "degraded refresh append is uncertain; reconcile before retry"
                         )
                         raise RetryableDestinationConflict(message)
@@ -1033,7 +1045,21 @@ class DailyBatchStore:
                     and not provider_paused
                     and (current != after or result.request.observation_expires_at is None)
                 ):
-                    publish(rows, before, after)
+                    if strict_binding is None:
+                        publish(rows, before, after)
+                    else:
+                        if publish_checked is None:
+                            raise RetryableDestinationConflict(
+                                "strict delivery requires an append-time scope check"
+                            )
+
+                        def verify_before_append():
+                            check_locked_scope(
+                                c, result.request, batch_id, generation_id=generation_id,
+                                pinned_binding=strict_binding,
+                            )
+
+                        publish_checked(rows, before, after, verify_before_append)
                 now = datetime.now(UTC).isoformat()
                 selected_ids = [
                     item.representative_job_id for item in result.items
