@@ -16,6 +16,7 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
+from job_scout.greenhouse_request import greenhouse_request
 from job_scout.production_registry import (
     ProductionSourceRegistry,
     ProductionTarget,
@@ -464,7 +465,9 @@ class SourceAdmissionProbe:
         for attempt in range(1, self.retries + 2):
             attempts = attempt
             try:
-                response = self.client.request(method, url, **kwargs)
+                response = greenhouse_request(
+                    method, url, kwargs, lambda: self.client.request(method, url, **kwargs),
+                )
             except httpx.RequestError as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
                 if attempt <= self.retries:
