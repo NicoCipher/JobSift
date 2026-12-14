@@ -70,3 +70,66 @@ CREATE TRIGGER validation_profile_writer_quarantine
 BEFORE INSERT OR UPDATE OF client_id, destination, export_before_sha256, export_after_sha256
 ON public.daily_batches
 FOR EACH ROW EXECUTE FUNCTION public.validation_profile_fence_before_write();
+
+-- The legacy URI continues to map to the same protected route while armed.
+CREATE FUNCTION public.validation_profile_fence_hold_registration()
+RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+DECLARE changed boolean;
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        changed := true;
+    ELSE
+        changed := ROW(NEW.client_id, NEW.destination_id, NEW.spreadsheet_id,
+                       NEW.sheet_id, NEW.tab_name, NEW.config_sha256, NEW.status)
+                   IS DISTINCT FROM
+                   ROW(OLD.client_id, OLD.destination_id, OLD.spreadsheet_id,
+                       OLD.sheet_id, OLD.tab_name, OLD.config_sha256, OLD.status);
+    END IF;
+    IF changed THEN
+        PERFORM 1 FROM public.client_delivery_profiles AS p
+          WHERE p.client_id = OLD.client_id AND p.destination_id = OLD.destination_id
+            AND p.validation_writer_quarantine
+          FOR SHARE;
+        IF FOUND THEN
+            RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'fixture profile writer quarantine';
+        END IF;
+    END IF;
+    IF TG_OP = 'DELETE' THEN
+        RETURN OLD;
+    END IF;
+    RETURN NEW;
+END
+$$;
+
+CREATE TRIGGER validation_profile_writer_quarantine_registration
+BEFORE DELETE OR UPDATE OF client_id, destination_id, spreadsheet_id, sheet_id,
+                           tab_name, config_sha256, status
+ON public.client_sheet_destinations
+FOR EACH ROW EXECUTE FUNCTION public.validation_profile_fence_hold_registration();
+
+-- No generic cancellation/disarm path in this closed specimen.
+CREATE FUNCTION public.validation_profile_fence_hold_identity()
+RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+DECLARE changed boolean;
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        changed := true;
+    ELSE
+        changed := ROW(NEW.client_id, NEW.destination_id, NEW.validation_writer_quarantine)
+                   IS DISTINCT FROM
+                   ROW(OLD.client_id, OLD.destination_id, OLD.validation_writer_quarantine);
+    END IF;
+    IF changed AND OLD.validation_writer_quarantine THEN
+        RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'fixture profile writer quarantine';
+    END IF;
+    IF TG_OP = 'DELETE' THEN
+        RETURN OLD;
+    END IF;
+    RETURN NEW;
+END
+$$;
+
+CREATE TRIGGER validation_profile_writer_quarantine_identity
+BEFORE DELETE OR UPDATE OF client_id, destination_id, validation_writer_quarantine
+ON public.client_delivery_profiles
+FOR EACH ROW EXECUTE FUNCTION public.validation_profile_fence_hold_identity();

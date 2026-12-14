@@ -18,7 +18,9 @@ failure, not use an old marker. The test covers committed and repeatable/
 serializable old snapshots. Exact after-images are reconciled before arming
 using existing recovery; an old failed, unjournaled retry must not start a
 journal after the freeze. Related history and other client/destination pairs
-are not frozen. An arming refusal does not delete the marker or any generation.
+are not frozen. An arming refusal does not delete the marker or any generation. For the full
+quarantine, the marker and registration cannot be moved, reset or deleted by
+the ordinary control path: otherwise old physical coordinates could evade it.
 
 The specimen is only a quarantine. It freezes all new target prepares and new
 journal changes, not just older runners. It cannot by itself open a new
@@ -26,6 +28,5 @@ review-only path, authorize a first run, distinguish actual fresh fan-in from
 cache reuse, or fence a Sheet client that bypasses JobSift's journaling
 entirely. Do not remove the marker as a shortcut. A real design must preserve
 every existing approved writer/maintenance contract, prove migration and
-database role boundaries, prevent changes to protected registration/control
-while arming, and require exact fresh-inventory evidence separately before
+database role boundaries, prove related registration/control protection throughout the hold, and require exact fresh-inventory evidence separately before
 exposing a reviewed release path. Do not ship or run this SQL.

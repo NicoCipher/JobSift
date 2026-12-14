@@ -135,6 +135,20 @@ def test_real_old_prepare_and_finalize_are_quarantined_without_env(isolated_repo
             with pytest.raises(psycopg.Error, match=ERROR):
                 _insert(c, "legacy-target", profile.client_id, uri)
             c.rollback()
+    for attempted_move in (
+        "UPDATE client_sheet_destinations SET tab_name='fixture-new-tab' ",
+        "DELETE FROM client_sheet_destinations ",
+        "UPDATE client_delivery_profiles SET validation_writer_quarantine=FALSE ",
+        "DELETE FROM client_delivery_profiles ",
+    ):
+        with psycopg.connect(repo.database_url) as c:
+            with pytest.raises(psycopg.Error, match=ERROR):
+                c.execute(
+                    attempted_move + "WHERE client_id=%s AND destination_id=%s",
+                    (profile.client_id, profile.destination_id),
+                )
+            c.rollback()
+
     with psycopg.connect(repo.database_url) as c:
         _insert(c, "other-client", "fixture-other-client", destination.logical_uri)
         _insert(c, "other-route", profile.client_id, "client-sheet://fixture-sibling")
