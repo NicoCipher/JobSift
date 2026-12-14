@@ -102,7 +102,10 @@ def isolated_roles(request):
 def _blind_fixture(values, credential, handle):
     """Fixed input test broker. Production has no implementation of this privileged bridge."""
     repo, binding, batch, inputs, _, _ = values
+    control = delivery_profile_control_id(binding.client_id, binding.destination_id)
     with credential as caller:
+        if handle[:2] != (inputs["request"].request_id, control):
+            raise ValueError("fixture request is outside the endorsed control")
         admitted = caller.execute(
             "SELECT public.validation_fixture_blind_admission(%s,%s,%s)", handle,
         ).fetchone()[0]
@@ -157,13 +160,14 @@ def test_roles_cannot_self_endorse_or_mutate_the_private_boundary(isolated_roles
 
     with dial("foreign") as caller:
         assert caller.execute("SELECT * FROM client_delivery_profiles").fetchall() == []
-    with pytest.raises(psycopg.errors.InsufficientPrivilege), dial("foreign") as caller:
-        caller.execute(
-            "INSERT INTO daily_batches(batch_id,client_id,destination,idempotency_key,requested_quota,"
-            "selected_count,shortfall,status,assembled_at,request_json,counts_json,dedupe_version) "
-            "VALUES ('foreign-attempt',%s,%s,'foreign-attempt',1,0,1,'prepared',%s,'{}','{}','fixture')",
-            (profile.client_id, batch.destination, fanin.NOW.isoformat()),
-        )
+    for role, outside in (("foreign", profile.client_id), ("worker", FOREIGN)):
+        with pytest.raises(psycopg.errors.InsufficientPrivilege), dial(role) as caller:
+            caller.execute(
+                "INSERT INTO daily_batches(batch_id,client_id,destination,idempotency_key,requested_quota,"
+                "selected_count,shortfall,status,assembled_at,request_json,counts_json,dedupe_version) "
+                "VALUES ('foreign-attempt',%s,%s,'foreign-attempt',1,0,1,'prepared',%s,'{}','{}','fixture')",
+                (outside, batch.destination, fanin.NOW.isoformat()),
+            )
 
 
 def test_private_issuer_and_blind_preparer_keep_one_read_only_generation(isolated_roles, monkeypatch):
@@ -203,3 +207,23 @@ def test_private_issuer_and_blind_preparer_keep_one_read_only_generation(isolate
                 ("a" * 64, "b" * 64, first.batch_id, batch.destination),
             )
     assert sealed._counts(repo) == (1, 1, 0, 0)
+
+def test_blind_rechecks_immutable_evidence_inside_the_existing_lock(isolated_roles, monkeypatch):
+    values, handle, dial, _ = isolated_roles
+    repo, _, _, inputs, _, _ = values
+    with dial("issuer") as issuer:
+        assert issuer.execute("SELECT public.validation_fixture_endorse(%s,%s,%s)", handle).fetchone()[0]
+    real_seal = sealed._seal
+
+    def after_preverify(*args, **kwargs):
+        with repo.connect() as c:
+            c.execute("BEGIN IMMEDIATE")
+            c.execute("DELETE FROM inventory_run_jobs WHERE run_id=? AND job_id=?", (
+                inputs["report"].run_id, fanin.JOB,
+            ))
+        return real_seal(*args, **kwargs)
+
+    monkeypatch.setattr(sealed, "_seal", after_preverify)
+    with pytest.raises(ValueError, match="preverified evidence or consumption changed"):
+        _blind_fixture(values, dial("blind"), handle)
+    assert sealed._counts(repo) == (0, 0, 0, 0)
