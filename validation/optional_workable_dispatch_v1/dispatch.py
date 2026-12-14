@@ -95,6 +95,7 @@ def dispatch_once(
                 type(claim) is not CommittedWorkableClaim
                 or claim.logical_cohort != expected.cohort or claim.board != route.board
                 or claim.board_policy_blob_sha != route.policy_blob_sha
+                or not route.not_before <= claim.reserved_at < route.expires_at
             ):
                 raise ValueError("Committed claim does not match the attested Workable route")
             if not route.current(now()):

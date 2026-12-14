@@ -87,7 +87,9 @@ def test_reserved_does_not_fall_back_for_missing_invalid_or_unreadable_authority
     fixtures.local_pg.POSTGRES_URL != fixtures.local_pg.CI_SERVICE,
     reason="disposable loopback PostgreSQL only",
 )
-@pytest.mark.parametrize("case", ["exact", "wrong_board", "read_error", "adapter_error", "expires_during_claim"])
+@pytest.mark.parametrize(
+    "case", ["exact", "wrong_board", "old_claim", "read_error", "adapter_error", "expires_during_claim"],
+)
 def test_attested_route_is_exclusive_with_real_durable_claim(ledger, authorized, case):
     clock = datetime.now(UTC)
     scope = CoreScope(*authorized)
@@ -111,7 +113,9 @@ def test_attested_route_is_exclusive_with_real_durable_claim(ledger, authorized,
             if claim is None:
                 return None
             return CommittedWorkableClaim(
-                scope.cohort, claim.board, claim.token, claim.reserved_at, "a" * 40,
+                scope.cohort, claim.board, claim.token,
+                route.not_before - timedelta(microseconds=1) if case == "old_claim" else claim.reserved_at,
+                "a" * 40,
             )
 
         def confirm(self, claim, run_id):
@@ -137,7 +141,7 @@ def test_attested_route_is_exclusive_with_real_durable_claim(ledger, authorized,
         if case in {"adapter_error", "read_error"}:
             with pytest.raises(OSError, match="fixture"):
                 dispatch_once(**opts)
-        elif case == "wrong_board":
+        elif case in {"wrong_board", "old_claim"}:
             with pytest.raises(ValueError, match="attested Workable route"):
                 dispatch_once(**opts)
         elif case == "expires_during_claim":
