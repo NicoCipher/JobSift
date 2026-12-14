@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Barrier
+from time import monotonic, sleep
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -296,3 +297,38 @@ def test_oversize_detail_budget_consumes_claim_without_request(ledger, authorize
                 collector_factory=lambda: WorkableCollector(client, detail_budget=9),
             )
         assert _shadow(ledger, authorized, client) == ("held", None)
+
+
+def test_claim_expiration_is_rechecked_after_waiting_on_the_core_lock(ledger, authorized):
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        with ledger.repo.connect() as blocker:
+            blocker.execute(
+                "SELECT run_id FROM inventory_runs WHERE run_id=? FOR UPDATE", (authorized[1],),
+            )
+            with ledger.repo.connect() as authority:
+                expires = authority.execute(
+                    "UPDATE validation_optional_claim.authority "
+                    "SET available_until=clock_timestamp()+interval '4 seconds' "
+                    "WHERE cohort=? RETURNING available_until", (authorized[0],),
+                ).fetchone()[0]
+            claimed = worker.submit(ledger.claim, authorized)
+            wait_deadline = monotonic() + 3
+            while monotonic() < wait_deadline:
+                with ledger.repo.connect() as observer:
+                    waiting = observer.execute(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
+                        "WHERE datname=current_database() AND wait_event_type='Lock' "
+                        "AND query LIKE 'SELECT * FROM public.validation_claim_workable%')",
+                    ).fetchone()[0]
+                if waiting:
+                    break
+                sleep(0.03)
+            else:
+                pytest.fail("claim must reach the locked, initially current core")
+            blocker.execute(
+                "SELECT pg_sleep(greatest(0,extract(epoch FROM (?::timestamptz-clock_timestamp())))+0.05)",
+                (expires,),
+            )
+        assert claimed.result(timeout=10) is None
+    with ledger.repo.connect() as c:
+        assert c.execute("SELECT count(*) FROM validation_optional_claim.attempt").fetchone()[0] == 0

@@ -61,7 +61,9 @@ BEGIN
 
     RETURN QUERY
     INSERT INTO validation_optional_claim.attempt AS claimed (cohort,token,reserved_at)
-    VALUES (scope.cohort,gen_random_uuid(),clock_timestamp())
+    SELECT scope.cohort,gen_random_uuid(),stamp.captured_at
+    FROM (SELECT clock_timestamp() AS captured_at) stamp
+    WHERE stamp.captured_at < scope.available_until
     ON CONFLICT (cohort) DO NOTHING
     RETURNING claimed.token,scope.board,claimed.reserved_at;
 END
