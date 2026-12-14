@@ -4,8 +4,9 @@ import re
 
 _CLAUSES = re.compile(r"[\n;!?]+|(?<!\w\.\w)\.(?=\s|$)")
 _PHYSICAL = re.compile(
-    r"\b(?:in[- ]person|on[- ]?site|(?:in|at|to|from) (?:the |an? |our )?"
-    r"(?:[\w-]+ ){0,3}office(?!\s+hours\b))\b"
+    r"\b(?:in[- ]person|on[- ]?site|(?:in|at|to|from) "
+    r"(?:(?:(?:the|an?|our) )?|(?:our|the company\x27s) "
+    r"(?:(?!(?:home|remote|virtual)\b)[\w-]+ ){1,3})office(?!\s+hours\b))\b"
 )
 _RECURRENCE = re.compile(
     r"\b(?:daily|weekly|monthly|quarterly|annually|yearly|"
