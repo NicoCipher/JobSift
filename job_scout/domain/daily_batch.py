@@ -6,7 +6,14 @@ from bisect import bisect_left
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from job_scout.domain.models import UnknownEligibilityPolicy
 from job_scout.posting_freshness import OriginalPublicationProof

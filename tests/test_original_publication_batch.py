@@ -107,6 +107,12 @@ def test_preappend_rechecks_original_age_but_reconciles_exact_prior_append(repo,
             return (now + timedelta(hours=2)).astimezone(tz)
 
     monkeypatch.setattr(batch_store, "datetime", Later)
+    recovered = batches.finalize_daily_batch(
+        repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway,
+    )
+    assert recovered.status == "delivered"
+    assert gateway.append_calls == 1
+
     # A new attempt from a historical preparation has expired before append.
     past = now - timedelta(hours=3)
     old = prepare(repo, request(
@@ -120,9 +126,4 @@ def test_preappend_rechecks_original_age_but_reconciles_exact_prior_append(repo,
     )
     assert held.status == "failed"
     assert "stale_posting" in (held.error or "")
-    assert gateway.append_calls == 1
-    recovered = batches.finalize_daily_batch(
-        repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway,
-    )
-    assert recovered.status == "delivered"
     assert gateway.append_calls == 1
