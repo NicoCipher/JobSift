@@ -29,7 +29,7 @@ _OBLIGATION = re.compile(
     r"gatherings?|(?:office|on[- ]?site)\s+(?:days?|visits?))\b"
     r"|\b(?:attendance|meetings?|sessions?|off[- ]?sites?|retreats?|gatherings?|"
     r"(?:office|on[- ]?site)\s+(?:days?|visits?))\b"
-    r"[^.:]{0,48}\b(?:is|are|will be)\s+(?:mandatory|compulsory|required|expected)\b"
+    r"\s+(?:is|are|will be)\s+(?:mandatory|compulsory|required|expected)\b"
 )
 _NOT_OBLIGATORY = re.compile(
     r"\b(?:optional|voluntar(?:y|ily)|not\s+(?:mandatory|compulsory|required|expected)|"
@@ -43,6 +43,10 @@ _NOT_OBLIGATORY = re.compile(
     r"(?:have to|need to|expect|require|attend|travel|join))\b"
 )
 _INTERVIEW = re.compile(r"\b(?:interviews?|interviewing|interview loops?|hiring process)\b")
+_ONE_OFF_ONBOARDING = re.compile(
+    r"\b(?:once|one[- ]time)\s+(?:as part of|during|at|for)\s+"
+    r"(?:(?:the|your|initial)\s+)?onboarding\b"
+)
 _NON_VISIT = re.compile(r"\bmust not\s+(?:attend|travel|join|meet|work|be)\b")
 
 
@@ -58,8 +62,7 @@ def has_recurring_physical_attendance(description: str) -> bool:
     # Splitting contrasting clauses prevents a voluntary activity from
     # softening a distinct, expressly obligatory attendance clause.
     divided = re.sub(
-        r"\s+(?:but|whereas)\s+|,\s+(?:while|and)\s+"
-        r"(?=(?:you|staff|employees|team members|attendance|participation)\b)",
+        r"\s+(?:but|whereas)\s+|,\s+(?:while|and)\s+",
         "; ",
         normal,
     )
@@ -74,6 +77,7 @@ def has_recurring_physical_attendance(description: str) -> bool:
             and _OBLIGATION.search(clean)
             and not _NOT_OBLIGATORY.search(clean)
             and not _INTERVIEW.search(clean)
+            and not _ONE_OFF_ONBOARDING.search(clean)
             and not _NON_VISIT.search(clean)
         ):
             return True
