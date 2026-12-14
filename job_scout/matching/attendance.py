@@ -70,6 +70,93 @@ _OPTIONAL_ANCILLARY = re.compile(
 )
 
 
+# The following two patterns require evidence in one bounded description line.
+# The travel qualification is intentionally stricter than a generic travel rule.
+_REQUIREMENT_HEADING = re.compile(
+    r"(?:minimum\s+|essential\s+|role\s+|job\s+)?(?:requirements|qualifications)"
+    r"|what (?:we(?: are|'re) looking for(?: in you)?|you(?: will|'ll) bring)"
+)
+_OTHER_HEADING = re.compile(
+    r"benefits(?: and perks)?|perks|compensation(?: and benefits)?|what we offer|"
+    r"responsibilities|what (?:you will|you'll) do|about (?:us|the company|the role)|"
+    r"nice to have|preferred qualifications|bonus(?: points)?|hiring process"
+)
+_TRAVEL_QUALIFICATION = re.compile(
+    r"\bability to travel (?:abroad|internationally|overseas)\b[^;]*?"
+    r"\b(?:for|to attend|to participate in)\b"
+)
+_EMPLOYER_EVENTS = re.compile(
+    r"\b(?:our\s+)?(?:internal(?:\s+company)?|company[- ]wide|company|internal\s+team)"
+    r"\s+(?:events?|gatherings?|retreats?|off[- ]?sites?|meetings?)\b"
+)
+_COLLECTIVE_REQUIRED = re.compile(
+    r"\brequire(?:s)?\s+all\s+(?:our\s+)?(?:colleagues|employees|staff|team members)"
+    r"\s+to\s+(?:meet\s+in[- ]person|(?:attend|join|participate in)\b)"
+)
+_COUNTED_CADENCE = re.compile(
+    r"\b[1-9][0-9]?(?:\s*-\s*[1-9][0-9]?)?\s+"
+    r"(?:(?:in[- ]person\s+)?(?:internal\s+|company(?:[- ]wide)?\s+)?)?"
+    r"(?:times?|events?)\s*(?:a\s+|per\s+|each\s+|every\s+|/\s*)year\b"
+)
+_EXTERNAL_OR_CAVEAT = re.compile(
+    r"\b(?:clients?|customers?|vendors?|partners?|prospects?|sales calls?|"
+    r"not (?:a condition|an obligation)|never required|free to (?:choose|decide)|"
+    r"(?:can|may) (?:decline|skip)|one[- ]off|"
+    r"(?:or|alternatively)\s+(?:remotely|online|virtually|(?:by|via) video))\b"
+)
+
+
+def _scoped_employer_events(normal: str) -> bool:
+    section = ""
+    for raw in normal.splitlines():
+        line = raw.strip(" \t*•-")
+        if not line:
+            continue
+        heading, colon, body = line.partition(":")
+        if _REQUIREMENT_HEADING.fullmatch(heading):
+            section = "requirements"
+            if not colon:
+                continue
+            line = body
+        elif _OTHER_HEADING.fullmatch(heading):
+            section = "other"
+            if not colon:
+                continue
+            line = body
+        elif colon and not body.strip():
+            section = ""
+
+        for clause in _CLAUSES.split(_OPTIONAL_ANCILLARY.sub("; ", line)):
+            if (
+                _NOT_OBLIGATORY.search(clause) or _INTERVIEW.search(clause)
+                or _ONE_OFF_ONBOARDING.search(clause) or _NON_VISIT.search(clause)
+                or _EXTERNAL_OR_CAVEAT.search(clause)
+                or not (_RECURRENCE.search(clause) or _COUNTED_CADENCE.search(clause))
+            ):
+                continue
+            collective = _COLLECTIVE_REQUIRED.search(clause)
+            if section != "other" and collective and (
+                (
+                    collective[0].endswith(("meet in person", "meet in-person"))
+                    and (_RECURRENCE.match(clause[collective.end():].lstrip())
+                         or _COUNTED_CADENCE.match(clause[collective.end():].lstrip()))
+                )
+                or (_PHYSICAL.search(clause) and _EMPLOYER_EVENTS.search(clause[collective.end():]))
+            ):
+                return True
+            travel = _TRAVEL_QUALIFICATION.search(clause)
+            if section == "requirements" and travel:
+                destination = clause[travel.end():].lstrip()
+                event = _EMPLOYER_EVENTS.search(destination)
+                if event and (
+                    _RECURRENCE.search(travel[0])
+                    or _COUNTED_CADENCE.match(destination)
+                    or _RECURRENCE.match(destination[event.end():].lstrip())
+                ):
+                    return True
+    return False
+
+
 def has_recurring_physical_attendance(description: str) -> bool:
     """Require explicit recurring physical attendance and a scoped obligation.
 
@@ -115,4 +202,4 @@ def has_recurring_physical_attendance(description: str) -> bool:
             ):
                 return True
         previous = clean if not excluded else ""
-    return False
+    return _scoped_employer_events(normal)
