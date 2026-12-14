@@ -2,11 +2,11 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 import test_delivery_profile_release_guards as helpers
+
 from job_scout import delivery_profiles
 from job_scout.orchestration.daily_batch import finalize_daily_batch
 from job_scout.storage import daily_batches, sqlite
 from job_scout.storage.sqlite import SQLiteRepository
-
 
 BEFORE_LAGOS_MIDNIGHT = datetime(2026, 12, 14, 22, 59, tzinfo=UTC)
 AFTER_LAGOS_MIDNIGHT = BEFORE_LAGOS_MIDNIGHT + timedelta(minutes=2)
