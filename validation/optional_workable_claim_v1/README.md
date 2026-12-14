@@ -24,11 +24,12 @@ no token and cannot make a second request. The caller must see a successful
 transaction exit before it even constructs the provider callback.
 
 The shadow calls the actual Workable collector with the exact approved board
-over a mock transport. The completed observation passes through native
+over a mock transport, capped at the current native budget of eight detail
+reads. The completed observation passes through native
 Workable fan-in with the attempt token in its plan identity. Completion
 separately checks the durable successful run, observation, target and
 membership, with a start at or after reservation and no unrelated target.
-An uncertain claim, provider reply, or completion never frees the slot or
+An uncertain claim, provider, persistence, or completion reply never frees the slot or
 starts another provider. A known prior completion may be confirmed by exact
 token/run without another collection. A complete empty optional observation
 is still not a delivered or eligible job. Original age, location, direct

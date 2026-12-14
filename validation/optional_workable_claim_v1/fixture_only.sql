@@ -42,8 +42,13 @@ BEGIN
       WHERE r.run_id=scope.core_run_id AND r.status='success' AND r.plan_id=scope.core_plan
         AND r.started_at::timestamptz=scope.core_started
         AND r.completed_at::timestamptz=scope.core_persisted AND r.membership_count=scope.core_members
-      FOR SHARE;
-    IF NOT FOUND OR (
+      FOR UPDATE;
+    IF NOT FOUND THEN RETURN; END IF;
+    -- Keep this exact receipt and its current evidence stable through the claim.
+    PERFORM 1 FROM public.inventory_target_observations o
+      WHERE o.run_id=scope.core_run_id FOR SHARE;
+    PERFORM 1 FROM public.inventory_run_jobs m WHERE m.run_id=scope.core_run_id FOR SHARE;
+    IF (
         SELECT array_agg(o.target_identity ORDER BY o.target_identity)
         FROM public.inventory_target_observations o WHERE o.run_id=scope.core_run_id
     ) IS DISTINCT FROM scope.core_targets OR EXISTS (
@@ -69,6 +74,9 @@ DECLARE
     scope validation_optional_claim.authority%ROWTYPE;
     attempt validation_optional_claim.attempt%ROWTYPE;
 BEGIN
+    IF requested_token IS NULL OR optional_run IS NULL
+       OR length(optional_run) NOT BETWEEN 1 AND 100
+    THEN RETURN false; END IF;
     SELECT a.* INTO scope
     FROM validation_optional_claim.authority a JOIN validation_optional_claim.attempt t USING(cohort)
     WHERE t.token=requested_token AND a.worker_login=session_user;
@@ -79,6 +87,11 @@ BEGIN
     IF attempt.completed_run_id IS NOT NULL THEN
         RETURN attempt.completed_run_id=optional_run;
     END IF;
+
+    PERFORM 1 FROM public.inventory_runs r WHERE r.run_id=optional_run FOR UPDATE;
+    IF NOT FOUND THEN RETURN false; END IF;
+    PERFORM 1 FROM public.inventory_target_observations o WHERE o.run_id=optional_run FOR SHARE;
+    PERFORM 1 FROM public.inventory_run_jobs m WHERE m.run_id=optional_run FOR SHARE;
 
     IF NOT EXISTS (
         SELECT 1 FROM public.inventory_runs r JOIN public.inventory_target_observations o

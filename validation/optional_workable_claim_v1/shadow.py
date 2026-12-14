@@ -6,6 +6,7 @@ from datetime import datetime
 from uuid import UUID
 
 from job_scout.ats_canary import persist_workable_canary
+from job_scout.collectors.workable import WorkableCollector
 from job_scout.domain.models import CollectionStatus
 from job_scout.production_registry import (
     WORKABLE_ALLOWED_BOARDS,
@@ -62,6 +63,11 @@ def run_workable_shadow(
     )
     collector = collector_factory()
     try:
+        if (
+            not isinstance(collector, WorkableCollector)
+            or type(collector.detail_budget) is not int or not 0 <= collector.detail_budget <= 8
+        ):
+            raise ValueError("use the unchanged native Workable detail budget")
         observed = collector.collect(target.source_target())
     finally:
         collector.close()
