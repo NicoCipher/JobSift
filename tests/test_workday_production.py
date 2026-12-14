@@ -260,6 +260,105 @@ def test_mgb_capped_slice_gives_positive_only_evidence(candidate, structural_cap
         assert collector.last_counts["partial_index_positive_only"] is True
 
 
+@pytest.mark.parametrize("valid_partition_metadata", [False, True])
+def test_mgb_real_scanner_reconstructs_bounded_cap_decision(
+    monkeypatch, valid_partition_metadata
+):
+    registry = load_production_registry(REGISTRY)
+    target = next(
+        item
+        for item in registry.targets
+        if item.source_target().board_id == workday_production.MGB_BOARD_ID
+    )
+    target_url = "https://massgeneralbrigham.wd1.myworkdayjobs.com/mgbexternal"
+    candidate_path = "/job/Remote/Software-Engineer_R0"
+    cap = workday_index.CAP_TOTAL
+    index_calls = []
+    hydration_calls = []
+    monkeypatch.setattr(workday_index.time, "sleep", lambda _seconds: None)
+
+    def schedule_index(request):
+        assert request.method == "POST"
+        params = json.loads(request.content)
+        group = params["appliedFacets"].get("jobFamilyGroup")
+        offset = params["offset"]
+        index_calls.append((group, offset))
+        if group:
+            return httpx.Response(200, json={"total": 0, "jobPostings": []})
+        facets = (
+            [{"facetParameter": "jobFamilyGroup", "values": [
+                {"id": "a", "count": 1001}, {"id": "b", "count": 1001},
+            ]}]
+            if valid_partition_metadata
+            else []
+        )
+        return httpx.Response(200, json={
+            "total": cap,
+            "facets": facets,
+            "jobPostings": [
+                {
+                    "externalPath": candidate_path if n == 0 else f"/job/Other_R{n}",
+                    "title": "Software Engineer" if n == 0 else "Sales Associate",
+                    "postedOn": "Posted Today",
+                }
+                for n in range(offset, min(offset + params["limit"], cap))
+            ],
+        })
+
+    def schedule_hydration(request):
+        hydration_calls.append((request.method, request.url.path))
+        if request.method == "POST":
+            return httpx.Response(429, headers={"Retry-After": "60"})
+        assert request.url.path.endswith(candidate_path)
+        return httpx.Response(200, json={"jobPostingInfo": {
+            "jobReqId": "R0",
+            "title": "Software Engineer",
+            "externalPath": candidate_path,
+            "externalUrl": target_url + candidate_path,
+            "jobDescription": "<p>Build internal applications.</p>",
+            "location": "Remote, United States",
+            "remoteType": "Remote",
+            "timeType": "Full time",
+            "postedOn": "Posted Today",
+        }})
+
+    collector = workday_production.IndexFirstWorkdayCollector(
+        registry=registry,
+        briefs=[SearchBrief(client_id="fixture", target_roles=["Software Engineer"])],
+        detail_concurrency=4,
+        scanner_factory=lambda: workday_index.WorkdayIndexScanner(
+            httpx.Client(transport=httpx.MockTransport(schedule_index)), delay=0
+        ),
+        hydration_factory=lambda concurrency: workday_production.WorkdayCollector(
+            httpx.Client(transport=httpx.MockTransport(schedule_hydration)),
+            delay=0,
+            detail_concurrency=concurrency,
+        ),
+    )
+
+    result = collector.collect(target.source_target())
+
+    broad_calls = [(None, offset) for offset in range(0, cap, workday_index.LIMIT)]
+    assert collector.last_counts["index_provider_rows_seen"] == cap
+    assert collector.last_counts["index_unique_postings"] == cap
+    if valid_partition_metadata:
+        assert index_calls == [*broad_calls, (["a"], 0), (["b"], 0)]
+        assert collector.last_counts["index_errors"] == 2
+        assert collector.last_counts["fallback_full_collection"] is True
+        assert {method for method, _ in hydration_calls} == {"POST"}
+        assert result.status is CollectionStatus.RATE_LIMITED
+    else:
+        assert index_calls == broad_calls
+        assert collector.last_counts["fallback_full_collection"] is False
+        assert collector.last_counts["partial_index_positive_only"] is True
+        assert [(method, path.endswith(candidate_path)) for method, path in hydration_calls] == [
+            ("GET", True),
+        ]
+        assert result.status is CollectionStatus.PARTIAL
+        assert result.errors == [workday_index.CAP_PARTITION_CONTRACT_MISSING]
+        assert [job.source_job_id for job in result.jobs] == ["R0"]
+
+
 def test_full_fallback_preserves_first_stage_numeric_evidence_without_error_text():
     registry, production_target = _target()
     first_errors = ["broad offset 0: HTTP 503", "broad offset 20: response is not JSON"]
