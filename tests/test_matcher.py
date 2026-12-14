@@ -155,6 +155,7 @@ STRICT_US_PATH = "config/search_briefs/taiwo_software_remote_us_v2.json"
         "Quarterly in-person gatherings aren't optional.",
         "Quarterly in-person offsites are optional, but you must meet at the office each week.",
         "Expect to meet in person every quarter.",
+        "Team members should expect to get together every three months for on-site work sessions.",
         "On-site attendance is mandatory twice a year.",
     ],
 )

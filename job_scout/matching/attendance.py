@@ -14,7 +14,7 @@ _RECURRENCE = re.compile(
 )
 _ATTENDANCE = re.compile(
     r"\b(?:attend(?:s|ing|ance)?|join(?:s|ing)?|travel(?:s|ing)?|meet(?:s|ings?|ups?)?|"
-    r"sessions?|off[- ]?sites?|retreats?|gatherings?|gather|"
+    r"sessions?|off[- ]?sites?|retreats?|gatherings?|gather|(?:get|come) together|"
     r"work(?:ing)?\s+(?:from|at|in)|(?:be|report)\s+(?:at|in)|"
     r"(?:office|on[- ]?site)\s+(?:days?|visits?))\b"
 )
@@ -22,7 +22,8 @@ _OBLIGATION = re.compile(
     r"\b(?:must|(?:required|expected)\s+to|expect(?:s)?"
     r"(?:\s+(?:you|staff|employees|team members))?\s+to|"
     r"requires?\s+(?:you|staff|employees|team members)\s+to)\s+"
-    r"(?:attend|join|travel|meet|gather|report|participate|work\s+(?:at|in)|be\s+(?:at|in))\b"
+    r"(?:attend|join|travel|meet|gather|report|participate|(?:get|come) together|"
+    r"work\s+(?:at|in)|be\s+(?:at|in))\b"
     r"|\b(?:mandatory|compulsory|required)\s+"
     r"(?:[\w-]+\s+){0,4}(?:attendance|meetings?|sessions?|off[- ]?sites?|retreats?|"
     r"gatherings?|(?:office|on[- ]?site)\s+(?:days?|visits?))\b"
