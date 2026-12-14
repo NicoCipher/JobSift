@@ -209,6 +209,57 @@ def test_incomplete_index_falls_back_to_legacy_full_collection():
     assert "HTTP 503" not in str(collector.last_counts)
 
 
+@pytest.mark.parametrize(
+    ("candidate", "structural_cap", "falls_back"),
+    [(True, True, False), (False, True, False), (True, False, True)],
+)
+def test_mgb_capped_slice_gives_positive_only_evidence(candidate, structural_cap, falls_back):
+    registry = load_production_registry(REGISTRY)
+    target = next(
+        item
+        for item in registry.targets
+        if item.source_target().board_id == workday_production.MGB_BOARD_ID
+    )
+    postings = [
+        WorkdayIndexPosting(
+            external_path=f"/job/example/Position_R{i}",
+            title="Software Engineer" if i == 0 and candidate else "Sales Associate",
+            posted_on="Posted Today",
+        )
+        for i in range(workday_index.CAP_TOTAL)
+    ]
+    error = (
+        workday_index.CAP_PARTITION_CONTRACT_MISSING
+        if structural_cap
+        else "jobFamilyGroup:abc offset 0: HTTP 503"
+    )
+    partial = _index_result(
+        target.target_identity, postings, status=CollectionStatus.PARTIAL, errors=[error]
+    )
+    hydrator = FakeHydrator(full_raw=12_524)
+    collector = workday_production.IndexFirstWorkdayCollector(
+        registry=registry,
+        briefs=[SearchBrief(client_id="client-a", target_roles=["Software Engineer"])],
+        detail_concurrency=4,
+        scanner_factory=lambda: FakeScanner(partial),
+        hydration_factory=lambda _concurrency: hydrator,
+    )
+
+    result = collector.collect(target.source_target())
+
+    assert hydrator.full_called is falls_back
+    assert collector.last_counts["fallback_full_collection"] is falls_back
+    if falls_back:
+        assert result.status is CollectionStatus.SUCCESS
+        assert hydrator.paths is None
+    else:
+        assert result.status is CollectionStatus.PARTIAL
+        assert result.errors == [error]
+        assert result.raw_postings_received == workday_index.CAP_TOTAL
+        assert hydrator.paths == (["/job/example/Position_R0"] if candidate else None)
+        assert collector.last_counts["partial_index_positive_only"] is True
+
+
 def test_full_fallback_preserves_first_stage_numeric_evidence_without_error_text():
     registry, production_target = _target()
     first_errors = ["broad offset 0: HTTP 503", "broad offset 20: response is not JSON"]

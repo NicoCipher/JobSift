@@ -3,7 +3,8 @@
 The production adapter uses the read-only Workday list index to avoid hydrating an
 entire board when only a small client-relevant subset can pass the deterministic
 matcher title gate. Negative filtering is allowed only after complete index
-coverage. Incomplete index evidence falls back to the legacy full collector.
+coverage. Incomplete index evidence normally falls back to the legacy full
+collector; a narrowly scoped capped slice may supply positive evidence only.
 """
 
 from __future__ import annotations
@@ -34,13 +35,16 @@ from job_scout.workday_index import (
     LIMIT as WORKDAY_INDEX_PAGE_LIMIT,
 )
 from job_scout.workday_index import (
+    CAP_TOTAL,
     TERMINAL_LISTING_STATUSES,
+    UNSAFE_CAP_PARTITION_ERRORS,
     WorkdayIndexScanner,
     definitely_older_than_72h,
     role_title_candidate,
 )
 
 HPE_POST_SCAN_DETAIL_COOLDOWN_SECONDS = 20.0
+MGB_BOARD_ID = "massgeneralbrigham.wd1.myworkdayjobs.com:massgeneralbrigham:mgbexternal"
 
 
 class WorkdayBriefBinding(BaseModel):
@@ -363,7 +367,20 @@ class IndexFirstWorkdayCollector:
                 errors=index.errors,
                 raw_postings_received=index.provider_rows_seen,
             )
-        if index.status is not CollectionStatus.SUCCESS:
+        # Three live scans collected the full capped slice, then the legacy
+        # fallback immediately hit 429. Use observed paths as positive evidence
+        # only when partition metadata, not an interrupted list fetch, is the gap.
+        capped_mgb_slice = (
+            target.board_id == MGB_BOARD_ID
+            and index.status is CollectionStatus.PARTIAL
+            and index.coverage_mode == "capped_partial"
+            and index.broad_total == index.provider_rows_seen == len(index.postings) == CAP_TOTAL
+            and len(index.errors) == 1
+            and index.errors[0] in UNSAFE_CAP_PARTITION_ERRORS
+        )
+        if capped_mgb_slice:
+            index_counts["partial_index_positive_only"] = True
+        if index.status is not CollectionStatus.SUCCESS and not capped_mgb_slice:
             # Negative filtering is unsafe when list coverage is incomplete. Preserve
             # the old semantics instead of silently losing unseen candidate paths.
             hydrator = self._hydrator()
@@ -401,6 +418,11 @@ class IndexFirstWorkdayCollector:
             else:
                 title_skipped += 1
 
+        # Empty candidate paths from a capped slice are not proof of absence.
+        observed_status = (
+            CollectionStatus.PARTIAL if capped_mgb_slice else CollectionStatus.SUCCESS
+        )
+        observed_errors = index.errors if capped_mgb_slice else []
         if not candidate_paths:
             self.last_counts = {
                 **index_counts,
@@ -415,7 +437,8 @@ class IndexFirstWorkdayCollector:
             return CollectionResult(
                 source=self.source,
                 target=target,
-                status=CollectionStatus.SUCCESS,
+                status=observed_status,
+                errors=observed_errors,
                 raw_postings_received=len(index.postings),
             )
 
@@ -446,9 +469,11 @@ class IndexFirstWorkdayCollector:
         return CollectionResult(
             source=result.source,
             target=result.target,
-            status=result.status,
+            status=(
+                observed_status if result.status is CollectionStatus.SUCCESS else result.status
+            ),
             jobs=result.jobs,
-            errors=result.errors,
+            errors=[*observed_errors, *result.errors],
             raw_postings_received=len(index.postings),
         )
 

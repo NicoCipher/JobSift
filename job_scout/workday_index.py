@@ -46,6 +46,20 @@ TERMINAL_LISTING_STATUSES = frozenset({
 
 LIMIT = 20
 CAP_TOTAL = 2000
+CAP_PARTITION_CONTRACT_MISSING = "broad result is capped and has no safe jobFamilyGroup partition contract"
+CAP_PARTITION_MALFORMED = "jobFamilyGroup partition metadata is malformed"
+CAP_PARTITION_UNSAFE = "jobFamilyGroup partition metadata is unsafe for cap recovery"
+CAP_PARTITION_DUPLICATE_IDS = "jobFamilyGroup partition identifiers are not unique"
+CAP_PARTITION_COUNTS_INSUFFICIENT = "jobFamilyGroup partition counts do not establish coverage beyond the cap"
+UNSAFE_CAP_PARTITION_ERRORS = frozenset(
+    {
+        CAP_PARTITION_CONTRACT_MISSING,
+        CAP_PARTITION_MALFORMED,
+        CAP_PARTITION_UNSAFE,
+        CAP_PARTITION_DUPLICATE_IDS,
+        CAP_PARTITION_COUNTS_INSUFFICIENT,
+    }
+)
 RETRIES = 2
 USER_AGENT = "JobSift/0.1 (+https://github.com/NicoCipher/JobSift)"
 MAX_INDEX_TARGETS = 536
@@ -527,11 +541,11 @@ class WorkdayIndexScanner:
         )
         values = facet.get("values") if isinstance(facet, dict) else None
         if not isinstance(values, list) or len(values) < 2:
-            return None, "broad result is capped and has no safe jobFamilyGroup partition contract"
+            return None, CAP_PARTITION_CONTRACT_MISSING
         partitions: list[_Partition] = []
         for value in values:
             if not isinstance(value, dict):
-                return None, "jobFamilyGroup partition metadata is malformed"
+                return None, CAP_PARTITION_MALFORMED
             identifier = value.get("id")
             count = value.get("count")
             if (
@@ -541,12 +555,12 @@ class WorkdayIndexScanner:
                 or count < 0
                 or count >= CAP_TOTAL
             ):
-                return None, "jobFamilyGroup partition metadata is unsafe for cap recovery"
+                return None, CAP_PARTITION_UNSAFE
             partitions.append(_Partition(identifier=identifier, advertised_count=count))
         if len({item.identifier for item in partitions}) != len(partitions):
-            return None, "jobFamilyGroup partition identifiers are not unique"
+            return None, CAP_PARTITION_DUPLICATE_IDS
         if sum(item.advertised_count for item in partitions) <= CAP_TOTAL:
-            return None, "jobFamilyGroup partition counts do not establish coverage beyond the cap"
+            return None, CAP_PARTITION_COUNTS_INSUFFICIENT
         return partitions, None
 
     @staticmethod
