@@ -132,6 +132,74 @@ def test_opt_in_cannot_increase_check_budget_or_health_age(tmp_path, budget, age
     assert not (tmp_path / "should-not-create.sqlite").exists()
 
 
+def test_case_alias_in_frozen_or_existing_targets_is_held_without_rewrite(tmp_path):
+    repo = SQLiteRepository(tmp_path / "reviewed.sqlite")
+    store = SourceDiscoveryStore(repo)
+    _known(store, "KeEbO", NOW - timedelta(minutes=15))
+    alias_before = _row(repo, "greenhouse:KeEbO")
+
+    result = source_discovery._queue_reviewed_greenhouse(
+        store, base_target_identities={"greenhouse:TurnkeyCareers"}, current=NOW
+    )
+
+    assert result["queued_candidates"] == 3
+    assert result["case_alias_held"] == 2
+    assert result["already_static"] == result["already_known"] == 0
+    assert _row(repo, "greenhouse:KeEbO") == alias_before
+    assert {r["target_identity"] for r in store.health_candidates(now=NOW, limit=10)} == {
+        "greenhouse:KeEbO", "greenhouse:caylent", "greenhouse:coalition", "greenhouse:datagrail",
+    }
+
+
+def test_new_case_aliases_hold_first_reviewed_probe_after_enqueue(tmp_path):
+    store = SourceDiscoveryStore(SQLiteRepository(tmp_path / "reviewed.sqlite"))
+    source_discovery._queue_reviewed_greenhouse(
+        store, base_target_identities=set(), current=NOW
+    )
+    _known(store, "KeEbO", NOW + timedelta(minutes=1))
+
+    picked = store.health_candidates(
+        now=NOW + timedelta(minutes=1),
+        limit=10,
+        reviewed_baseline_matches={"greenhouse:turnkeycareers"},
+    )
+
+    assert {r["target_identity"] for r in picked} == {
+        "greenhouse:KeEbO", "greenhouse:caylent", "greenhouse:coalition", "greenhouse:datagrail",
+    }
+
+
+def test_first_reviewed_only_probe_expires_without_changing_general_selection(tmp_path):
+    store = SourceDiscoveryStore(SQLiteRepository(tmp_path / "reviewed.sqlite"))
+    source_discovery._queue_reviewed_greenhouse(
+        store, base_target_identities=set(), current=NOW
+    )
+    before = NOW + timedelta(hours=48, seconds=-1)
+    assert {r["target_identity"] for r in store.health_candidates(now=before, limit=10)} == EXPECTED
+    assert store.health_candidates(now=before + timedelta(seconds=1), limit=10) == []
+    # Eligibility is rechecked at real selection time, even when the ordinary
+    # run's scheduling/context timestamp was captured before the boundary.
+    assert store.health_candidates(
+        now=before, limit=10, reviewed_authority_as_of=before + timedelta(seconds=1)
+    ) == []
+
+    _known(store, "fixture-old", NOW - timedelta(hours=72))
+    _known(store, "datagrail", NOW + timedelta(hours=48))
+    store.record_health(
+        target_identity="greenhouse:coalition",
+        checked_at=NOW + timedelta(hours=47),
+        result={"classification": "rate_limited", "request_count": 1, "http_status": 429},
+    )
+    after = NOW + timedelta(hours=53)
+    picked = store.health_candidates(now=after, limit=10)
+    assert {r["target_identity"]: r["health_selection_reason"] for r in picked} == {
+        "greenhouse:fixture-old": "new_candidate",
+        "greenhouse:datagrail": "new_candidate",
+        "greenhouse:coalition": "routine",
+    }
+    assert store.admitted_targets(now=after) == []
+
+
 def test_manual_opt_in_uses_normal_urgent_order_cap_and_health_gate(tmp_path, monkeypatch):
     database = tmp_path / "reviewed.sqlite"
     repo = SQLiteRepository(database)
@@ -184,6 +252,7 @@ def test_manual_opt_in_uses_normal_urgent_order_cap_and_health_gate(tmp_path, mo
 
     first = source_discovery.run_once(**options, now=NOW, include_reviewed_greenhouse_v1=True)
     assert first["reviewed_seed"]["queued_candidates"] == 5
+    assert first["reviewed_seed"]["case_alias_held"] == 0
     assert first["health"]["checked"] == 2
     assert first["health"]["selection_reasons"] == {"expiry_guard": 1, "new_candidate": 1}
     assert first["health"]["newly_admitted"] == 0

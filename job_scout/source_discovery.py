@@ -25,6 +25,7 @@ from job_scout.production_registry import (
 from job_scout.reviewed_greenhouse_seeds import (
     REVIEWED_GREENHOUSE_BATCH,
     REVIEWED_GREENHOUSE_CHECKED_AT,
+    REVIEWED_GREENHOUSE_DISCOVERY_SOURCE,
     REVIEWED_GREENHOUSE_MAX_AGE,
     REVIEWED_GREENHOUSE_SEEDS,
 )
@@ -634,33 +635,39 @@ def _queue_reviewed_greenhouse(
         "reviewed_coordinates": len(REVIEWED_GREENHOUSE_SEEDS),
         "already_static": 0,
         "already_known": 0,
+        "case_alias_held": 0,
         "queued_candidates": 0,
     }
     if current < checked or current >= checked + REVIEWED_GREENHOUSE_MAX_AGE:
         return {**summary, "status": "review_not_current"}
 
     values = []
+    base_folded = {identity.casefold() for identity in base_target_identities}
     for seed in REVIEWED_GREENHOUSE_SEEDS:
         if seed.identity in base_target_identities:
             summary["already_static"] += 1
+            continue
+        if seed.identity.casefold() in base_folded:
+            summary["case_alias_held"] += 1
             continue
         candidate = candidate_from_url(seed.posting_url)
         if candidate is None or candidate["target_identity"] != seed.identity:
             raise ValueError("reviewed Greenhouse evidence does not match canonical coordinates")
         values.append({
             **candidate,
-            "discovery_source": "reviewed-greenhouse-v1",
+            "discovery_source": REVIEWED_GREENHOUSE_DISCOVERY_SOURCE,
             "crawl_id": REVIEWED_GREENHOUSE_BATCH,
             "query_id": seed.employer_careers_url,
             "captured_at": checked.strftime("%Y%m%d%H%M%S"),
             "discovered_url": seed.posting_url,
             "observed_at": checked,
         })
-    queued, _ = store.observe_candidates(values, new_targets_only=True)
+    queued, dynamic_aliases = store.observe_reviewed_greenhouse_candidates(values)
     return {
         **summary,
         "status": "processed",
-        "already_known": len(values) - queued,
+        "already_known": len(values) - queued - dynamic_aliases,
+        "case_alias_held": summary["case_alias_held"] + dynamic_aliases,
         "queued_candidates": queued,
     }
 
@@ -716,17 +723,25 @@ def run_once(
                 discovery = {"status": "failed", "error": str(exc)}
 
     reviewed_seed = None
+    base_identities = {target.target_identity for target in base.targets}
+    reviewed_authority_as_of = current if now is not None else utc_now()
     if include_reviewed_greenhouse_v1 is True:
         reviewed_seed = _queue_reviewed_greenhouse(
             store,
-            base_target_identities={target.target_identity for target in base.targets},
-            current=current,
+            base_target_identities=base_identities,
+            current=reviewed_authority_as_of,
         )
 
+    base_folded = {identity.casefold() for identity in base_identities}
     candidates = store.health_candidates(
         now=current,
         limit=max_health_checks,
         admission_max_age_hours=admission_max_age_hours,
+        reviewed_authority_as_of=reviewed_authority_as_of,
+        reviewed_baseline_matches={
+            seed.identity for seed in REVIEWED_GREENHOUSE_SEEDS
+            if seed.identity.casefold() in base_folded
+        },
     )
     selection_reasons = Counter(
         candidate["health_selection_reason"] for candidate in candidates

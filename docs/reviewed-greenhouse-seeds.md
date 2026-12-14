@@ -43,14 +43,20 @@ do not run the option against production.
   discovery provenance in the existing schema.
 - Frozen registry matches are skipped. Already-known targets are skipped
   atomically without rewriting discovery provenance or health evidence;
-  replay adds no duplicate targets/evidence. A new queue entry has no health
-  result, admission, reserved slot, or freshness permission.
+  replay adds no duplicate targets/evidence. If a frozen or dynamic route
+  differs only in case, retain its exact coordinate and hold the reviewed
+  route rather than creating another probe. A future alias appearing after
+  insertion still holds that first reviewed probe. A new queue entry has no
+  health result, admission, reserved slot, or freshness permission.
 - The normal expiry guard, ordering and total check cap remain responsible
   for deciding which boards to probe. The opt-in cannot raise 300 checks
   or the 48-hour admission-health window. A queued source may remain
   unprobed; a 404, restriction, rate limit, malformed response, or empty
-  feed does not establish active health. Checks on previously queued leads
-  still follow the ordinary logic even when an attempted reseed is expired.
+  feed does not establish active health. A never-probed reviewed-only entry
+  cannot be selected at or beyond 48 hours after its fixed ownership review.
+  This insert-only batch cannot refresh a held row. An independent regular
+  discovery observation, or a first probe already completed while eligible,
+  leaves later selection under normal health rules.
 - Board health and a job's original 72-hour posting check are different.
   The public witness job may be old. A later check or update timestamp
   does not make it new, nor does an active feed prove any deliverable links.

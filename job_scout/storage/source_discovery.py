@@ -8,6 +8,10 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from job_scout.production_registry import ProductionTarget
+from job_scout.reviewed_greenhouse_seeds import (
+    REVIEWED_GREENHOUSE_DISCOVERY_SOURCE,
+    REVIEWED_GREENHOUSE_MAX_AGE,
+)
 from job_scout.storage.sqlite import SQLiteRepository
 
 SOURCE_DISCOVERY_SCHEMA = """
@@ -362,10 +366,8 @@ class SourceDiscoveryStore:
         )
         return inserted_target, inserted_evidence
 
-    def observe_candidates(
-        self, values: list[dict[str, Any]], *, new_targets_only: bool = False
-    ) -> tuple[int, int]:
-        """Persist one discovery page; optionally leave known targets and evidence untouched."""
+    def observe_candidates(self, values: list[dict[str, Any]]) -> tuple[int, int]:
+        """Persist a discovery page in one transaction and one remote sync."""
         if not values:
             return 0, 0
         inserted_targets = 0
@@ -373,12 +375,38 @@ class SourceDiscoveryStore:
         with self.repository.connect() as connection:
             _begin_write(connection)
             for value in values:
-                target_added, evidence_added = self._observe_one(
-                    connection, value, new_targets_only=new_targets_only
-                )
+                target_added, evidence_added = self._observe_one(connection, value)
                 inserted_targets += int(target_added)
                 inserted_evidence += int(evidence_added)
         return inserted_targets, inserted_evidence
+
+    def observe_reviewed_greenhouse_candidates(
+        self, values: list[dict[str, Any]]
+    ) -> tuple[int, int]:
+        """Atomically insert only new reviewed routes and count case-alias holds."""
+        if not values:
+            return 0, 0
+        added = held = 0
+        with self.repository.connect() as connection:
+            _begin_write(connection)
+            for value in values:
+                if (
+                    value["source"] != "greenhouse"
+                    or value["discovery_source"] != REVIEWED_GREENHOUSE_DISCOVERY_SOURCE
+                ):
+                    raise ValueError("reviewed Greenhouse queue requires reviewed source evidence")
+                identity = value["target_identity"]
+                alias = connection.execute(
+                    "SELECT 1 FROM source_discovery_targets WHERE "
+                    "LOWER(target_identity)=? AND target_identity<>? LIMIT 1",
+                    (identity.lower(), identity),
+                ).fetchone()
+                if alias is not None:
+                    held += 1
+                    continue
+                target_added, _ = self._observe_one(connection, value, new_targets_only=True)
+                added += int(target_added)
+        return added, held
 
     def observe_candidate(
         self,
@@ -421,6 +449,8 @@ class SourceDiscoveryStore:
         limit: int,
         admission_max_age_hours: int = 48,
         expiry_guard_hours: int = 6,
+        reviewed_authority_as_of: datetime | None = None,
+        reviewed_baseline_matches: set[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Select due health work without starving either admission or rechecks.
 
@@ -456,6 +486,24 @@ class SourceDiscoveryStore:
         due_clause = (
             "WHERE (next_health_check_at IS NULL OR next_health_check_at<=?) "
         )
+        # A reviewed-only row has never gained independent discovery authority:
+        # reviewed intake is insert-only, while normal discovery replaces the
+        # last source. Hold only its first probe; checked rows keep normal policy.
+        reviewed_cutoff = (
+            _aware(reviewed_authority_as_of or current_dt) - REVIEWED_GREENHOUSE_MAX_AGE
+        ).isoformat()
+        baseline_matches = sorted(reviewed_baseline_matches or ())
+        baseline_hold = (
+            "AND target_identity NOT IN (" + ",".join("?" for _ in baseline_matches) + ") "
+            if baseline_matches else ""
+        )
+        reviewed_eligibility = (
+            "AND (last_discovery_source<>? OR (first_discovered_at>? "
+            "AND NOT EXISTS (SELECT 1 FROM source_discovery_targets AS case_alias "
+            "WHERE LOWER(case_alias.target_identity)=LOWER(source_discovery_targets.target_identity) "
+            "AND case_alias.target_identity<>source_discovery_targets.target_identity) "
+            + baseline_hold + ")) "
+        )
         with self.repository.connect() as connection:
             urgent = connection.execute(
                 select_columns
@@ -471,8 +519,10 @@ class SourceDiscoveryStore:
                 select_columns
                 + due_clause
                 + "AND latest_health_checked_at IS NULL "
-                "ORDER BY first_discovered_at,target_identity LIMIT ?",
-                (current, limit),
+                + reviewed_eligibility
+                + "ORDER BY first_discovered_at,target_identity LIMIT ?",
+                (current, REVIEWED_GREENHOUSE_DISCOVERY_SOURCE, reviewed_cutoff,
+                 *baseline_matches, limit),
             ).fetchall()
             routine = connection.execute(
                 select_columns

@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 
 REVIEWED_GREENHOUSE_CHECKED_AT = datetime(2026, 12, 14, 17, tzinfo=UTC)
 REVIEWED_GREENHOUSE_MAX_AGE = timedelta(hours=48)
+REVIEWED_GREENHOUSE_DISCOVERY_SOURCE = "reviewed-greenhouse-v1"
 REVIEWED_GREENHOUSE_BATCH = "reviewed-greenhouse-2026-12-14-52119d874df1"
 
 
