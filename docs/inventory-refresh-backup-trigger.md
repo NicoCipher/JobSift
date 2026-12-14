@@ -48,3 +48,10 @@ recent successful native or ordinary manual run covers the hour. A readback
 cannot make the dispatch race-free: keep the existing shared queue with
 cancellation off and require an atomic durable slot reservation. Nothing in
 this proof activates a backup or changes the native schedule.
+
+The staged local SQLite reservation admits one caller per slot and one pending
+slot per durable file, including across process restarts. A matched but queued
+run or GitHub success alone does not release the hold: the host must verify
+terminal inventory evidence. Do not mount separate copies, or use this as
+cross-host coordination; real credentials/storage, race replay and production
+activation are separate approvals.
