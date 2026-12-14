@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 from test_daily_batch import CLIENT, finalize, history, posting, prepare, request, seed
+from test_discovery_renewal_budget_runtime import exercise_renewal_selector
 
 from job_scout.delivery_destinations import ClientSheetDestinationStore
 from job_scout.delivery_profiles import ClientDeliveryProfileStore
@@ -1288,3 +1289,11 @@ def test_postgres_repeat_invalid_is_a_bounded_read_only_planner_hint(migration_d
             ("not-a-timestamp", "invalid-postgres-3", invalid),
         )
     assert select(now, opt_in=True) == invalid
+
+
+@pytest.mark.skipif(
+    POSTGRES_URL != "postgresql://postgres:postgres@127.0.0.1:5432/postgres",
+    reason="requires the standard disposable PostgreSQL CI service",
+)
+def test_postgres_discovery_renewal_budget_is_identical_to_sqlite(migration_database):
+    exercise_renewal_selector(SourceDiscoveryStore(PostgresRepository(migration_database)))

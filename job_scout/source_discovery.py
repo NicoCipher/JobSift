@@ -30,6 +30,7 @@ from job_scout.reviewed_greenhouse_seeds import (
     REVIEWED_GREENHOUSE_SEEDS,
     review_is_current,
 )
+from job_scout.storage.discovery_renewal_budget import RenewalBudgetEvidence, eligible_evidence
 from job_scout.storage.factory import create_repository
 from job_scout.storage.source_discovery import SourceDiscoveryStore
 from job_scout.target_universe import HistoricalLink, derive_link
@@ -698,6 +699,7 @@ def run_once(
     skip_discovery: bool = False,
     include_reviewed_greenhouse_v1: bool = False,
     now: datetime | None = None,
+    renewal_budget: RenewalBudgetEvidence | None = None,
 ) -> dict[str, Any]:
     if include_reviewed_greenhouse_v1 is True and (
         not 1 <= max_health_checks <= 300 or not 1 <= admission_max_age_hours <= 48
@@ -750,6 +752,18 @@ def run_once(
         )
 
     base_folded = {identity.casefold() for identity in base_identities}
+    renewal_options = {}
+    if eligible_evidence(
+        renewal_budget,
+        current=current,
+        limit=max_health_checks,
+        admission_max_age_hours=admission_max_age_hours,
+        expiry_guard_hours=6,
+    ):
+        assert renewal_budget is not None
+        decision_at = utc_now()
+        if renewal_budget.current.starts_at <= decision_at < renewal_budget.current.complete_by:
+            renewal_options["renewal_budget"] = renewal_budget
     candidates = store.health_candidates(
         now=current,
         limit=max_health_checks,
@@ -759,6 +773,7 @@ def run_once(
             seed.identity for seed in REVIEWED_GREENHOUSE_SEEDS
             if seed.identity.casefold() in base_folded
         },
+        **renewal_options,
     )
     selection_reasons = Counter()
     classifications = Counter()
@@ -784,6 +799,10 @@ def run_once(
             delay_seconds=health_delay_seconds,
         )
         for candidate in candidates:
+            if candidate["health_selection_reason"] == "budget_first_probe":
+                assert renewal_budget is not None
+                if utc_now() >= renewal_budget.current.complete_by:
+                    continue
             if "reviewed_first_discovered_at" in candidate:
                 attempt_time = current if now is not None else utc_now()
                 if not _reviewed_first_probe_is_current(
