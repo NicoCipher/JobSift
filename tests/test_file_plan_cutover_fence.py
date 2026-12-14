@@ -25,6 +25,7 @@ from job_scout.delivery_profiles import ClientDeliveryProfileStore, delivery_pro
 from job_scout.export.batch_sheets import sheet_destination
 from job_scout.operator_clients import OperatorClientStore, brief_sha256
 from job_scout.orchestration.daily_batch import finalize_daily_batch
+from job_scout.search_brief import load_search_brief
 from job_scout.sourcing_plan import evaluate_recent_inventory, load_recent_inventory_snapshot
 from job_scout.storage.daily_batches import DailyBatchStore
 from job_scout.storage.inventory_runs import InventoryRunStore
@@ -174,7 +175,8 @@ def test_retained_scope_timestamp_is_not_successful_new_inventory(tmp_path, monk
     brief = strict_fixture_brief()
     first = load_recent_inventory_snapshot(repository=repo, evaluated_at=at)
     second = load_recent_inventory_snapshot(repository=repo, evaluated_at=at + timedelta(seconds=1))
-    assert first.jobs == second.jobs == (job,)
+    assert first.jobs == second.jobs
+    assert [(j.id, j.content_fingerprint) for j in first.jobs] == [(job.id, job.content_fingerprint)]
     reports = [
         evaluate_recent_inventory(repository=repo, brief=brief, evaluated_at=s.evaluated_at, snapshot=s)[0]
         for s in (first, second)
@@ -209,6 +211,8 @@ def test_exact_managed_brief_leaves_same_client_sibling_file_brief_unchanged(tmp
         daily_quota=5, status="active", delivery_mode="review", timezone="UTC",
     )
     managed = strict_fixture_brief()
+    file_brief = tmp_path / "one-brief.json"
+    file_bytes = file_brief.read_bytes()
     DailyBatchStore(repo)
     assert _rehearse_locked_cas(repo, current, destination, managed_brief=managed) == "swapped_in_fixture"
     lookup = OperatorClientStore(repo)
@@ -229,6 +233,5 @@ def test_exact_managed_brief_leaves_same_client_sibling_file_brief_unchanged(tmp
         )
         assert result[0]["action"] == "verified_fixture_route"
     assert actual == {current.destination_id: managed, "sibling": None}
-    assert '"reject_recurring_in_person_attendance":false' in (
-        tmp_path / "one-brief.json"
-    ).read_text(encoding="utf-8")
+    assert file_brief.read_bytes() == file_bytes
+    assert load_search_brief(file_brief).work_mode.reject_recurring_in_person_attendance is False
