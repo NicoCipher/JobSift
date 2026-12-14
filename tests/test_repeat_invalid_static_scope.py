@@ -140,6 +140,7 @@ def test_static_trial_cli_keeps_overlay_in_planner_but_out_of_deferral(tmp_path,
         return hits
 
     monkeypatch.setattr(refresh, "recently_persistent_invalid_targets", reader)
+
     def run(label, *args):
         _run_cli(monkeypatch, path, database, tmp_path / label, *args)
 
@@ -163,3 +164,19 @@ def test_static_trial_cli_keeps_overlay_in_planner_but_out_of_deferral(tmp_path,
     record("recovered", "success", initial_now - timedelta(minutes=1), [static])
     run("recovered", *flags)
     assert reads[-1] == (exact, set())
+
+    # Never let an in-place overlay repoint the route object used as the original pin.
+    reads_before = len(reads)
+    original_overlay = refresh.overlay_admitted_targets
+
+    def mutating_overlay(baseline, admitted):
+        effective, evidence = original_overlay(baseline, admitted)
+        current = next(t for t in effective.targets if t.target_identity == static.target_identity)
+        current.coordinates["board"] = "repointed"
+        current.target_identity = "greenhouse:repointed"
+        effective.targets.sort(key=lambda target: target.target_identity)
+        return effective, evidence
+
+    monkeypatch.setattr(refresh, "overlay_admitted_targets", mutating_overlay)
+    run("mutating-overlay", *flags)
+    assert len(reads) == reads_before

@@ -1510,8 +1510,12 @@ def main() -> None:
             if static_trial != (pin is not None):
                 raise ValueError("static-only repeat-invalid trial needs both mode and registry pin")
             base_registry = load_production_registry(args.registry)
-            if static_trial and pin != sha256_json(base_registry.model_dump(mode="json")):
-                raise ValueError("static-only repeat-invalid registry pin does not match")
+            pinned_static_registry = None
+            if static_trial:
+                if pin != sha256_json(base_registry.model_dump(mode="json")):
+                    raise ValueError("static-only repeat-invalid registry pin does not match")
+                # Keep the pin's pre-overlay route data separate from the effective objects.
+                pinned_static_registry = base_registry.model_copy(deep=True)
             args.database.parent.mkdir(parents=True, exist_ok=True)
             planning_repository = create_repository(args.database)
             discovery_store = SourceDiscoveryStore(planning_repository)
@@ -1557,8 +1561,10 @@ def main() -> None:
                 defer_recent_hpe_failure=args.defer_recent_hpe_failure,
                 defer_repeated_invalid_targets=args.defer_repeated_invalid_targets or static_trial,
                 repeat_invalid_static_scope=(
-                    _pinned_static_repeat_invalid_scope(base_registry, registry, admitted_targets)
-                    if static_trial else None
+                    _pinned_static_repeat_invalid_scope(
+                        pinned_static_registry, registry, admitted_targets
+                    )
+                    if pinned_static_registry is not None else None
                 ),
             )
             yield_state = load_target_yield_state(
