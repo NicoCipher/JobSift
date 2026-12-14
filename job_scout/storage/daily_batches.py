@@ -25,7 +25,7 @@ from job_scout.domain.daily_batch import (
 )
 from job_scout.domain.models import Job, JobMatch, MatchDecision
 from job_scout.normalization.company import employer_key
-from job_scout.posting_freshness import posting_freshness_disposition
+from job_scout.posting_freshness import delivery_posting_freshness_disposition
 from job_scout.provider_delivery_policy import source_publish_allowed
 from job_scout.storage.factory import postgres_database_url
 from job_scout.storage.inventory_runs import latest_hpe_observation
@@ -68,6 +68,10 @@ class _StrictPreSendHold(RetryableDestinationConflict):
 
 class _ScopedObservationExpired(BatchConflict):
     """A degraded inventory window closed before release."""
+
+
+class _OriginalPublicationHeld(BatchConflict):
+    """The original-publication evidence prohibits a new write."""
 
 
 def canonical(value) -> str:
@@ -812,6 +816,18 @@ class DailyBatchStore:
                 "prepared posting is no longer fresh at delivery: source observation expired"
             )
 
+    @staticmethod
+    def _verify_posting_freshness(request, job, evaluated_at):
+        strict = request.original_publication_proofs is not None
+        value = delivery_posting_freshness_disposition(
+            job=job, proof=request.original_publication_proof_for(job.id),
+            require_original_proof=strict, max_age_hours=request.max_posting_age_hours,
+            unknown_policy=request.unknown_posting_age_policy, evaluated_at=evaluated_at,
+        )
+        if value is not None:
+            error_type = _OriginalPublicationHeld if strict else BatchConflict
+            raise error_type(f"prepared posting is no longer fresh at delivery: {value}")
+
     def _verify_selected(self, c, result):
         self._verify_observation_window(result)
         candidates = self._candidates(
@@ -840,16 +856,7 @@ class DailyBatchStore:
                     "prepared posting is no longer fresh at delivery: HPE refresh incomplete"
                 )
         for v in candidates:
-            freshness = posting_freshness_disposition(
-                posted_at=v.job.posted_at,
-                max_age_hours=result.request.max_posting_age_hours,
-                unknown_policy=result.request.unknown_posting_age_policy,
-                evaluated_at=datetime.now(UTC),
-            )
-            if freshness is not None:
-                raise BatchConflict(
-                    f"prepared posting is no longer fresh at delivery: {freshness}"
-                )
+            self._verify_posting_freshness(result.request, v.job, datetime.now(UTC))
             if (
                 v.evidence_sha256 != expected[v.job.id]
                 or v.historical
@@ -865,6 +872,7 @@ class DailyBatchStore:
                 or v.group_id in delivered_groups
             ):
                 raise BatchConflict("prepared evidence or delivery state changed")
+        return tuple(v.job for v in candidates)
 
     @staticmethod
     def _require_generation(
@@ -911,6 +919,29 @@ class DailyBatchStore:
             (error_to_restore, batch_id, generation_id, before, after),
         ).rowcount == 1
 
+    def _fail_before_publish(self, c, batch_id, generation_id, owned_journal, before, after, error):
+        from job_scout.strict_release_guard import _scope_errors
+
+        message = f"unsent journal could not be safely cleared: {error}"
+        try:
+            if (
+                owned_journal is None or owned_journal[:2] != (before, after)
+                or not self._clear_unattempted_journal(
+                    c, batch_id, generation_id, before, after, error_to_restore=owned_journal[2],
+                )
+            ):
+                raise RetryableDestinationConflict(message)
+            c.execute(
+                "UPDATE daily_batches SET status='failed', error=? "
+                "WHERE batch_id=? AND generation_id=?",
+                (str(error), batch_id, generation_id),
+            )
+            return self._load(c, batch_id)
+        except _scope_errors(c):
+            # No failure-state write outside this transaction when ownership or
+            # cleanup cannot be proved. Keep the journal for reconciliation.
+            raise RetryableDestinationConflict(message) from None
+
     def finalize(
         self,
         batch_id,
@@ -932,6 +963,7 @@ class DailyBatchStore:
         journal_created = False
         owned_journal = None
         pinned_binding = None
+        original_pre_send_refusal = None
 
         def restore_before_send(c, refusal):
             try:
@@ -1037,6 +1069,8 @@ class DailyBatchStore:
                 current = inspect()
                 rows = self._frozen_rows(c, result)
                 provider_paused = not self._providers_allowed(result, rows)
+                require_original_proof = result.request.original_publication_proofs is not None
+                selected_jobs = ()
                 if current != after:
                     if provider_paused:
                         raise RetryableDestinationConflict(
@@ -1049,36 +1083,32 @@ class DailyBatchStore:
                             "destination differs from both journal states; reconcile"
                         )
                     if (
-                        result.request.observation_expires_at is not None or strict_binding is not None
+                        result.request.observation_expires_at is not None
+                        or strict_binding is not None
+                        or require_original_proof
                     ) and not journal_created:
                         # An unchanged read cannot rule out a delayed Sheets append.
                         # A later invocation can reconcile the after state, but may
                         # never send this scoped batch a second time.
                         message = (
                             "strict Sheet append is uncertain; wait for reconciliation"
-                            if strict_binding is not None else
+                            if strict_binding is not None or require_original_proof else
                             "degraded refresh append is uncertain; reconcile before retry"
                         )
                         raise RetryableDestinationConflict(message)
                     try:
-                        self._verify_selected(c, result)
+                        selected_jobs = self._verify_selected(c, result)
                         self._verify_observation_window(result)
-                    except _ScopedObservationExpired as error:
-                        # Only this invocation created the scoped journal and no
-                        # invocation can send an existing scoped journal. We hold
-                        # the write lock and have not called publish, so clear it
-                        # and record the stale failure in the same transaction.
-                        if not journal_created:
-                            raise
-                        c.execute(
-                            "UPDATE daily_batches SET status='failed', error=?, "
-                            "export_before_sha256=NULL, export_after_sha256=NULL "
-                            "WHERE batch_id=? AND generation_id=?",
-                            (str(error), batch_id, generation_id),
+                    except (_ScopedObservationExpired, _OriginalPublicationHeld) as error:
+                        # The scoped journal is new and publish was never called.
+                        if isinstance(error, _OriginalPublicationHeld):
+                            original_pre_send_refusal = error
+                        return self._fail_before_publish(
+                            c, batch_id, generation_id, owned_journal, before, after, error,
                         )
-                        return self._load(c, batch_id)
-                mapped_sheet_already_confirmed = (
-                    current == after and result.request.destination.startswith("client-sheet://")
+                mapped_sheet_already_confirmed = current == after and (
+                    result.request.destination.startswith("client-sheet://")
+                    or (require_original_proof and result.request.destination.startswith("gsheet://"))
                 )
                 # The exact registered Sheet image proves the prior append. Do
                 # not enter another read-and-append path, which could observe a
@@ -1089,31 +1119,46 @@ class DailyBatchStore:
                     and not provider_paused
                     and (current != after or result.request.observation_expires_at is None)
                 ):
-                    if strict_binding is None:
+                    if strict_binding is None and not require_original_proof:
                         publish(rows, before, after)
                     else:
                         if publish_checked is None:
                             raise RetryableDestinationConflict(
-                                "strict delivery requires an append-time scope check"
+                                "strict delivery requires an append-time evidence check"
                             )
 
                         def verify_before_append():
-                            try:
-                                check_locked_scope(
-                                    c, result.request, batch_id, generation_id=generation_id,
-                                    pinned_binding=strict_binding,
-                                )
-                            except RetryableDestinationConflict as error:
-                                # The mapped publisher runs this after its final
-                                # read and before it calls the append gateway.
-                                raise _StrictPreSendHold(str(error)) from None
+                            if strict_binding is not None:
+                                try:
+                                    check_locked_scope(
+                                        c, result.request, batch_id, generation_id=generation_id,
+                                        pinned_binding=strict_binding,
+                                    )
+                                except RetryableDestinationConflict as error:
+                                    # The publisher invokes this before its write.
+                                    raise _StrictPreSendHold(str(error)) from None
+                            if require_original_proof:
+                                if current == after:
+                                    raise RetryableDestinationConflict(
+                                        "confirmed export changed; reconcile before retry"
+                                    )
+                                now = datetime.now(UTC)
+                                for job in selected_jobs:
+                                    self._verify_posting_freshness(result.request, job, now)
 
                         try:
-                            publish_checked(rows, before, after, verify_before_append)
+                            publish_checked(rows, before, after, before_append=verify_before_append)
                         except _StrictPreSendHold as refusal:
                             if owned_journal is not None and owned_journal[:2] == (before, after):
                                 restore_before_send(c, refusal)
                             raise
+                        except _OriginalPublicationHeld as error:
+                            # This callback refused before any write. Only clear
+                            # the unsent exact journal owned by this invocation.
+                            original_pre_send_refusal = error
+                            return self._fail_before_publish(
+                                c, batch_id, generation_id, owned_journal, before, after, error,
+                            )
                 now = datetime.now(UTC).isoformat()
                 selected_ids = [
                     item.representative_job_id for item in result.items
@@ -1157,7 +1202,17 @@ class DailyBatchStore:
                     (now, batch_id),
                 )
                 return self._load(c, batch_id)
-        except (OSError, sqlite3.Error, ValueError, csv.Error) as error:
+        except Exception as error:
+            if original_pre_send_refusal is not None:
+                if isinstance(error, RetryableDestinationConflict):
+                    raise
+                # Connection exit may have failed before or after committing.
+                # Never follow it with an independent guessed status write.
+                raise RetryableDestinationConflict(
+                    f"original-publication transaction exit is uncertain: {original_pre_send_refusal}"
+                ) from None
+            if not isinstance(error, (OSError, sqlite3.Error, ValueError, csv.Error)):
+                raise
             if confirmed_existing_only or isinstance(error, RetryableDestinationConflict):
                 raise
             if isinstance(error, BatchConflict) and str(error) in {

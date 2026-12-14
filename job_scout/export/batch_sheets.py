@@ -235,13 +235,19 @@ class BatchSheetPublisher:
     def inspect(self) -> str:
         return self._digest(self._read())
 
-    def publish(self, frozen: list[dict[str, str]], before: str, after: str) -> None:
+    def publish(
+        self, frozen: list[dict[str, str]], before: str, after: str, *,
+        before_append: Callable[[], None] | None = None,
+    ) -> None:
         current = self.inspect()
         if current == after:
             return
         if current != before:
             raise RetryableDestinationConflict("Google Sheets changed; reconcile before retry")
-        self.gateway.append_rows(self.spreadsheet_id, self.tab, self._rows(frozen))
+        rows = self._rows(frozen)
+        if before_append is not None:
+            before_append()
+        self.gateway.append_rows(self.spreadsheet_id, self.tab, rows)
         if self.inspect() != after:
             raise RetryableDestinationConflict("Google Sheets append could not be verified; reconcile")
 
