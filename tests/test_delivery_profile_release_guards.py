@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import sys
 from dataclasses import asdict
 from datetime import UTC, datetime
@@ -830,9 +831,9 @@ def test_bound_review_pending_skips_proactive_link_observation(tmp_path, monkeyp
     }
 
 
-@pytest.mark.parametrize("change_at_read", [1, 3])
+@pytest.mark.parametrize(("change_at_read", "cleanup_fails"), [(1, False), (3, False), (3, True)])
 def test_file_authority_change_during_last_network_read_cannot_append(
-    tmp_path, monkeypatch, change_at_read,
+    tmp_path, monkeypatch, change_at_read, cleanup_fails,
 ):
     repo = SQLiteRepository(tmp_path / "jobs.db")
     _gateway, destination, _profiles, _profile = setup_profile(repo)
@@ -871,6 +872,11 @@ def test_file_authority_change_during_last_network_read_cannot_append(
             return super().append_table_rows(spreadsheet_id, tab, rows)
 
     gateway = ChangedFile()
+    if cleanup_fails:
+        def broken_cleanup(*_args, **_kwargs):
+            raise sqlite3.OperationalError("cleanup transaction failed")
+
+        monkeypatch.setattr(DailyBatchStore, "_clear_unattempted_journal", broken_cleanup)
     with pytest.raises(BatchConflict, match="strict_pending_scope_hold"):
         finalize_daily_batch(
             repository=repo, batch_id=batch.batch_id, expected_generation_id=batch.generation_id,
@@ -881,11 +887,19 @@ def test_file_authority_change_during_last_network_read_cannot_append(
     store = DailyBatchStore(repo, initialize=False)
     assert store.get(batch.batch_id).status == "prepared"
     state = store.export_journal(batch.batch_id, expected_generation_id=batch.generation_id)
-    assert state == (None, None)
+    assert (state == (None, None)) is not cleanup_fails
     with repo.connect() as c:
         assert c.execute("SELECT COUNT(*) FROM exports").fetchone()[0] == 0
 
     brief_path.write_bytes(data)
+    if cleanup_fails:
+        with pytest.raises(BatchConflict, match="strict Sheet append is uncertain"):
+            finalize_daily_batch(
+                repository=repo, batch_id=batch.batch_id, expected_generation_id=batch.generation_id,
+                sheets_gateway=gateway,
+            )
+        assert gateway.calls == 0
+        return
     same = finalize_daily_batch(
         repository=repo, batch_id=batch.batch_id, expected_generation_id=batch.generation_id,
         sheets_gateway=gateway,

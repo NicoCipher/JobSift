@@ -1,3 +1,4 @@
+import sqlite3
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -5,6 +6,7 @@ from pydantic import ValidationError
 from test_daily_batch import CLIENT, FakeSheets, posting, prepare, request, seed
 
 from job_scout.delivery_destinations import ClientSheetDestinationStore
+from job_scout.domain.daily_batch import RetryableDestinationConflict
 from job_scout.export import batch_csv
 from job_scout.export.batch_sheets import sheet_destination
 from job_scout.orchestration import daily_batch as batches
@@ -132,8 +134,10 @@ def test_preappend_rechecks_original_age_but_reconciles_exact_prior_append(repo,
 
 
 @pytest.mark.parametrize("mapped", [False, True])
-@pytest.mark.parametrize("over_limit", [False, True])
-def test_final_sheet_read_checks_exact_72h_boundary(repo, monkeypatch, mapped, over_limit):
+@pytest.mark.parametrize(("over_limit", "cleanup_fails"), [(False, False), (True, False), (True, True)])
+def test_final_sheet_read_checks_exact_72h_boundary(
+    repo, monkeypatch, mapped, over_limit, cleanup_fails,
+):
     now = datetime(2026, 12, 14, 19, tzinfo=UTC)
     clock = [now]
     job = posting(1, posted_at=now)
@@ -189,6 +193,23 @@ def test_final_sheet_read_checks_exact_72h_boundary(repo, monkeypatch, mapped, o
         original_publication_proofs=(proof(job, original, now),), **opts,
     ))
     assert batch.selected_count == 1
+
+    if cleanup_fails:
+        def broken_cleanup(*_args, **_kwargs):
+            raise sqlite3.OperationalError("cleanup transaction failed")
+
+        monkeypatch.setattr(batch_store.DailyBatchStore, "_clear_unattempted_journal", broken_cleanup)
+        with pytest.raises(RetryableDestinationConflict, match="unsent journal"):
+            batches.finalize_daily_batch(
+                repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway,
+            )
+        store = batch_store.DailyBatchStore(repo)
+        assert store.get(batch.batch_id).status == "prepared"
+        before, after = store.export_journal(batch.batch_id, expected_generation_id=batch.generation_id)
+        assert before and after and before != after
+        assert gateway.reads == 3
+        assert gateway.append_calls == 0
+        return
 
     initial = batches.finalize_daily_batch(
         repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway,

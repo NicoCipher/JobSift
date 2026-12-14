@@ -920,19 +920,27 @@ class DailyBatchStore:
         ).rowcount == 1
 
     def _fail_before_publish(self, c, batch_id, generation_id, owned_journal, before, after, error):
-        if (
-            owned_journal is None or owned_journal[:2] != (before, after)
-            or not self._clear_unattempted_journal(
-                c, batch_id, generation_id, before, after, error_to_restore=owned_journal[2],
+        from job_scout.strict_release_guard import _scope_errors
+
+        message = f"unsent journal could not be safely cleared: {error}"
+        try:
+            if (
+                owned_journal is None or owned_journal[:2] != (before, after)
+                or not self._clear_unattempted_journal(
+                    c, batch_id, generation_id, before, after, error_to_restore=owned_journal[2],
+                )
+            ):
+                raise RetryableDestinationConflict(message)
+            c.execute(
+                "UPDATE daily_batches SET status='failed', error=? "
+                "WHERE batch_id=? AND generation_id=?",
+                (str(error), batch_id, generation_id),
             )
-        ):
-            raise error
-        c.execute(
-            "UPDATE daily_batches SET status='failed', error=? "
-            "WHERE batch_id=? AND generation_id=?",
-            (str(error), batch_id, generation_id),
-        )
-        return self._load(c, batch_id)
+            return self._load(c, batch_id)
+        except _scope_errors(c):
+            # No failure-state write outside this transaction when ownership or
+            # cleanup cannot be proved. Keep the journal for reconciliation.
+            raise RetryableDestinationConflict(message) from None
 
     def finalize(
         self,
@@ -949,7 +957,7 @@ class DailyBatchStore:
         """Journal and deliver only the exact generation that was guarded."""
         if confirmed_existing_only and (not reconcile_only or expected_generation_id is None):
             raise ValueError("confirmed-only recovery requires an exact generation and reconcile-only mode")
-        from job_scout.strict_release_guard import check_locked_scope
+        from job_scout.strict_release_guard import _scope_errors, check_locked_scope
 
         generation_id = expected_generation_id
         journal_created = False
@@ -1114,18 +1122,23 @@ class DailyBatchStore:
 
                         try:
                             publish_checked(rows, before, after, before_append=verify_before_append)
-                        except _StrictPreSendHold:
-                            if (
-                                owned_journal is not None
-                                and owned_journal[:2] == (before, after)
-                                and self._clear_unattempted_journal(
-                                    c, batch_id, generation_id, before, after,
-                                    error_to_restore=owned_journal[2],
-                                )
-                            ):
-                                # Commit only restoration of our fresh journal.
-                                # An attempted or preexisting append never enters this branch.
-                                c.commit()
+                        except _StrictPreSendHold as refusal:
+                            try:
+                                if (
+                                    owned_journal is not None
+                                    and owned_journal[:2] == (before, after)
+                                    and self._clear_unattempted_journal(
+                                        c, batch_id, generation_id, before, after,
+                                        error_to_restore=owned_journal[2],
+                                    )
+                                ):
+                                    # Commit only restoration of our fresh journal.
+                                    # Attempted or preexisting appends never enter here.
+                                    c.commit()
+                            except _scope_errors(c):
+                                # A failed cleanup (including an aborted transaction)
+                                # must not become a separate failure-state write.
+                                raise refusal from None
                             raise
                         except _OriginalPublicationHeld as error:
                             # This callback refused before any write. Only clear
