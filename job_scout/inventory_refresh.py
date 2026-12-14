@@ -27,6 +27,7 @@ from job_scout.production_registry import (
     PROVIDERS,
     CollectionShardManifest,
     ProductionSourceRegistry,
+    ProductionTarget,
     build_shard_manifest,
     load_production_registry,
     sha256_json,
@@ -606,12 +607,39 @@ def build_observed_coverage_report(
         targets=target_reports,
     )
 
+def _pinned_static_repeat_invalid_scope(
+    pinned: ProductionSourceRegistry,
+    effective: ProductionSourceRegistry,
+    admitted: list[ProductionTarget],
+) -> frozenset[str]:
+    """Authorize exact surviving static routes, never overlay or alias matches."""
+    pinned_counts = Counter(target.target_identity.casefold() for target in pinned.targets)
+    effective_counts = Counter(target.target_identity.casefold() for target in effective.targets)
+    # An exact overlay duplicate can be collapsed by overlay_admitted_targets.
+    # Keep it out of this trial too: only unambiguous static provenance is in scope.
+    overlay_keys = {target.target_identity.casefold() for target in admitted}
+    by_exact_identity = {target.target_identity: target for target in effective.targets}
+    eligible: set[str] = set()
+    for initial in pinned.targets:
+        identity = initial.target_identity
+        key = identity.casefold()
+        if pinned_counts[key] != 1 or effective_counts[key] != 1 or key in overlay_keys:
+            continue
+        current = by_exact_identity.get(identity)
+        if current is not None and (
+            current.source == initial.source and current.coordinates == initial.coordinates
+        ):
+            eligible.add(identity)
+    return frozenset(eligible)
+
+
 def load_target_selection_state(
     repository,
     registry: ProductionSourceRegistry,
     *,
     defer_recent_hpe_failure: bool = False,
     defer_repeated_invalid_targets: bool = False,
+    repeat_invalid_static_scope: frozenset[str] | None = None,
     now: datetime | None = None,
 ) -> dict[str, dict[str, str | None]]:
     """Load durable fairness timestamps for the current approved registry.
@@ -641,12 +669,19 @@ def load_target_selection_state(
         ).fetchall()
 
         if defer_repeated_invalid_targets:
-            observed_at = now or datetime.now(UTC)
-            for identity, source in recently_persistent_invalid_targets(
-                connection, now=observed_at, approved=approved,
-            ).items():
-                if approved.get(identity) == source:
-                    state[identity]["repeat_invalid_deferred"] = "yes"
+            trial_approved = approved
+            if repeat_invalid_static_scope is not None:
+                trial_approved = {
+                    identity: source for identity, source in approved.items()
+                    if identity in repeat_invalid_static_scope
+                }
+            if trial_approved:
+                observed_at = now or datetime.now(UTC)
+                for identity, source in recently_persistent_invalid_targets(
+                    connection, now=observed_at, approved=trial_approved,
+                ).items():
+                    if trial_approved.get(identity) == source:
+                        state[identity]["repeat_invalid_deferred"] = "yes"
 
         if defer_recent_hpe_failure and HPE_TARGET_ID in approved:
             observation = latest_hpe_observation(connection)
@@ -1337,10 +1372,21 @@ def main() -> None:
     )
 
     plan.add_argument("--defer-recent-hpe-failure", action="store_true")
-    plan.add_argument(
+    repeat_invalid_options = plan.add_mutually_exclusive_group()
+    repeat_invalid_options.add_argument(
         "--defer-repeated-invalid-targets",
         action="store_true",
         help="Trial: briefly rank repeatedly invalid Ashby, Greenhouse and Lever routes last",
+    )
+
+    repeat_invalid_options.add_argument(
+        "--defer-repeated-invalid-static-only",
+        action="store_true",
+        help="Plan-only trial: defer only unchanged, unambiguous routes from a pinned registry",
+    )
+    plan.add_argument(
+        "--repeat-invalid-static-registry-sha256",
+        help="Required canonical registry SHA-256 for the static-only trial",
     )
 
     collect = commands.add_parser("collect")
@@ -1459,7 +1505,13 @@ def main() -> None:
             return
 
         if args.command == "plan":
+            pin = args.repeat_invalid_static_registry_sha256
+            static_trial = args.defer_repeated_invalid_static_only
+            if static_trial != (pin is not None):
+                raise ValueError("static-only repeat-invalid trial needs both mode and registry pin")
             base_registry = load_production_registry(args.registry)
+            if static_trial and pin != sha256_json(base_registry.model_dump(mode="json")):
+                raise ValueError("static-only repeat-invalid registry pin does not match")
             args.database.parent.mkdir(parents=True, exist_ok=True)
             planning_repository = create_repository(args.database)
             discovery_store = SourceDiscoveryStore(planning_repository)
@@ -1503,7 +1555,11 @@ def main() -> None:
                 planning_repository,
                 registry,
                 defer_recent_hpe_failure=args.defer_recent_hpe_failure,
-                defer_repeated_invalid_targets=args.defer_repeated_invalid_targets,
+                defer_repeated_invalid_targets=args.defer_repeated_invalid_targets or static_trial,
+                repeat_invalid_static_scope=(
+                    _pinned_static_repeat_invalid_scope(base_registry, registry, admitted_targets)
+                    if static_trial else None
+                ),
             )
             yield_state = load_target_yield_state(
                 planning_repository,
