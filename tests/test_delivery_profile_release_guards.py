@@ -105,7 +105,10 @@ def setup_profile(
     return gateway, destination, store, profile
 
 
-def prepare(repo: SQLiteRepository, destination, jobs: list[Job], *, binding=None):
+def prepare(
+    repo: SQLiteRepository, destination, jobs: list[Job], *,
+    binding=None, idempotency_key="scope-1", before_prepare=None,
+):
     for posting in jobs:
         repo.upsert_job(posting)
         match = JobMatch(
@@ -126,7 +129,7 @@ def prepare(repo: SQLiteRepository, destination, jobs: list[Job], *, binding=Non
         destination=destination.logical_uri,
         destination_id=destination.destination_id,
         destination_config_sha256=destination.config_sha256,
-        idempotency_key="scope-1",
+        idempotency_key=idempotency_key,
         requested_quota=len(jobs),
         max_jobs_per_employer_per_batch=1,
         max_posting_age_hours=24,
@@ -142,6 +145,8 @@ def prepare(repo: SQLiteRepository, destination, jobs: list[Job], *, binding=Non
             "client-a", ids, match_scope_id=binding.digest if binding is not None else None,
         ),
     )
+    if before_prepare is not None:
+        before_prepare()
     return prepare_daily_batch(repository=repo, request=request)
 
 
@@ -643,13 +648,7 @@ def test_bound_scope_cold_start_and_exact_pending_are_not_blocked(tmp_path, monk
     DailyBatchStore(repo)  # Provision the empty fixture schema before opting in.
     binding = bind_strict_profile(repo, monkeypatch)
     assert guard_before_mutation(database, binding) is None
-    batch = prepare(repo, destination, [make_job("job-1", "Acme")])
-    request = batch.request.model_dump(mode="json")
-    request.update(
-        brief_revision_id=binding.revision, brief_sha256=binding.digest, match_scope_id=binding.digest,
-    )
-    with repo.connect() as c:
-        c.execute("UPDATE daily_batches SET request_json=? WHERE batch_id=?", (json.dumps(request), batch.batch_id))
+    batch = prepare(repo, destination, [make_job("job-1", "Acme")], binding=binding)
     assert guard_before_mutation(database, binding, requested_batch_id=batch.batch_id) is None
 
 
@@ -791,7 +790,7 @@ def test_bound_link_observation_holds_if_authority_or_generation_changes_during_
     class RaceSheet(FakeSheet):
         def read_table_rows(self, spreadsheet_id, tab):
             if race == "new_pending":
-                prepare(repo, destination, [make_job("new-pending", "Acme")])
+                prepare(repo, destination, [make_job("new-pending", "Acme")], binding=binding)
             else:
                 with repo.connect() as c:
                     c.execute("BEGIN IMMEDIATE")
@@ -882,9 +881,17 @@ def test_file_authority_change_during_last_network_read_cannot_append(
     store = DailyBatchStore(repo, initialize=False)
     assert store.get(batch.batch_id).status == "prepared"
     state = store.export_journal(batch.batch_id, expected_generation_id=batch.generation_id)
-    assert (state == (None, None)) is (change_at_read == 1)
+    assert state == (None, None)
     with repo.connect() as c:
         assert c.execute("SELECT COUNT(*) FROM exports").fetchone()[0] == 0
+
+    brief_path.write_bytes(data)
+    same = finalize_daily_batch(
+        repository=repo, batch_id=batch.batch_id, expected_generation_id=batch.generation_id,
+        sheets_gateway=gateway,
+    )
+    assert same.status == "delivered"
+    assert gateway.calls == 1
 
 
 @pytest.mark.parametrize("authority", ["file", "managed"])
@@ -935,3 +942,77 @@ def test_bound_runner_does_not_hash_different_brief_bytes_from_ones_parsed(
         } if authority == "managed" else {}
     )
     assert run_once(config, **options) == {"action": "strict_pending_scope_hold"}
+
+
+@pytest.mark.parametrize("race", ["managed_revision", "competing_batch"])
+def test_bound_preparation_rechecks_authority_and_no_pending_after_evaluation(
+    tmp_path, monkeypatch, race,
+):
+    database = tmp_path / "jobs.db"
+    repo = SQLiteRepository(database)
+    _gateway, destination, _profiles, _profile = setup_profile(repo)
+    DailyBatchStore(repo)
+    binding = bind_strict_profile(repo, monkeypatch)
+    assert guard_before_mutation(database, binding) is None
+
+    def after_evaluation():
+        if race == "managed_revision":
+            with repo.connect() as c:
+                c.execute("BEGIN IMMEDIATE")
+                c.execute("UPDATE operator_clients SET brief_revision=brief_revision+1")
+        else:
+            prepare(
+                repo, destination, [make_job("winner", "Beta")],
+                binding=binding, idempotency_key="winner",
+            )
+
+    with pytest.raises(BatchConflict, match="strict_pending_scope_hold"):
+        prepare(
+            repo, destination, [make_job("evaluated", "Acme")],
+            binding=binding, idempotency_key="stale-attempt", before_prepare=after_evaluation,
+        )
+    with repo.connect() as c:
+        assert [row["idempotency_key"] for row in c.execute(
+            "SELECT idempotency_key FROM daily_batches"
+        )] == (["winner"] if race == "competing_batch" else [])
+
+
+def test_bound_prepare_checks_file_after_local_assembly_before_inserting(tmp_path, monkeypatch):
+    from job_scout.orchestration import daily_batch
+
+    database = tmp_path / "jobs.db"
+    repo = SQLiteRepository(database)
+    _gateway, destination, _profiles, _profile = setup_profile(repo)
+    DailyBatchStore(repo)
+    OperatorClientStore(repo)
+    plans = tmp_path / "plans"
+    plans.mkdir()
+    brief = plans / "fixture-v2.brief"
+    raw = strict_fixture_brief().model_dump_json().encode()
+    brief.write_bytes(raw)
+    (plans / "plan.json").write_text(json.dumps({
+        "plan_id": "software-us-v1", "search_brief": brief.name,
+        "database": "unused.db", "csv": "unused.csv",
+        "targets": [{"source": "greenhouse", "company": "Sample", "board": "sample"}],
+    }))
+    binding = Binding(
+        "client-a", "jobs", "software-us-v1", "file", brief.stem, sha256(raw).hexdigest(),
+    )
+    monkeypatch.setenv("JOBSIFT_PLAN_DIR", str(plans))
+    monkeypatch.setenv("JOBSIFT_STRICT_DELIVERY_BINDING", json.dumps(asdict(binding)))
+    assert guard_before_mutation(database, binding) is None
+
+    real_assemble = daily_batch._assemble
+
+    def change_file_during_assembly(request, candidates):
+        result = real_assemble(request, candidates)
+        brief.write_bytes(raw + b" ")
+        return result
+
+    monkeypatch.setattr(daily_batch, "_assemble", change_file_during_assembly)
+    with pytest.raises(BatchConflict, match="strict_pending_scope_hold"):
+        prepare(repo, destination, [make_job("candidate", "Acme")], binding=binding)
+    with repo.connect() as c:
+        assert c.execute("SELECT COUNT(*) FROM daily_batches").fetchone()[0] == 0
+        assert c.execute("SELECT COUNT(*) FROM daily_batch_items").fetchone()[0] == 0
+        assert c.execute("SELECT COUNT(*) FROM daily_batch_candidates").fetchone()[0] == 0

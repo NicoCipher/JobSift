@@ -247,7 +247,15 @@ def prepare_daily_batch(
     else:
         destination = str(Path(destination).resolve())
     request = DailyBatchRequest.model_validate({**request.model_dump(), "destination": destination})
-    return DailyBatchStore(repository).prepare(request, _assemble)
+    from job_scout.strict_release_guard import active_binding, matches
+
+    binding = active_binding()
+    store = (
+        DailyBatchStore(repository, initialize=False)
+        if binding is not None and matches(binding, request.client_id, request.destination_id)
+        else DailyBatchStore(repository)
+    )
+    return store.prepare(request, _assemble)
 
 
 def finalize_daily_batch(

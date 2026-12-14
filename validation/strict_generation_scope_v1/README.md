@@ -21,7 +21,12 @@ For an otherwise current bound generation, an existing journal with only a
 pre-image is uncertain, not evidence the request was unsent. Never append
 again from that state; wait for the owned-column after-image. A genuinely
 new generation with no journal can take its normal first attempt after
-scope and freshness verification.
+scope and freshness verification. A typed refusal inside that invocation's
+last pre-send callback can restore only its own newly created, unchanged
+journal under the exact generation lock; it does not resolve a preexisting
+journal or one whose append was attempted. The bound store also rechecks
+authority and absence of another pending generation immediately before
+inserting a new prepared generation.
 
 Normal release safety, Sheets dedupe, route caps, and unrelated profiles
 are unchanged while the optional binding is absent. No workflow, deployed
