@@ -7,7 +7,7 @@ The normal discovery workflow never supplies this evidence.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from itertools import pairwise
 
@@ -37,26 +37,34 @@ class RenewalBudgetEvidence:
     deferrable_overdue: tuple[str, ...] = ()
 
 
-def _aware(value: object) -> bool:
-    return isinstance(value, datetime) and value.utcoffset() is not None
+def _utc(value: object) -> datetime | None:
+    try:
+        if isinstance(value, datetime) and value.utcoffset() is not None:
+            return value.astimezone(UTC)
+    except (OverflowError, TypeError, ValueError):
+        pass
+    return None
 
 
-def eligible_evidence(
+def validated_evidence(
     proof: RenewalBudgetEvidence | None,
     *,
     current: datetime,
     limit: int,
     admission_max_age_hours: int,
     expiry_guard_hours: int,
-) -> bool:
-    """Reject unavailable windows and already spent slots without querying the DB."""
+) -> RenewalBudgetEvidence | None:
+    """Normalize all opportunity instants before validating the budget."""
+    if proof is None:
+        return None
+    current_utc = _utc(current)
     if (
         type(proof) is not RenewalBudgetEvidence
         or not 1 <= limit <= MAX_LOGICAL_CHECKS
         or admission_max_age_hours != 48
         or expiry_guard_hours != 6
-        or not _aware(proof.selected_at)
-        or proof.selected_at != current
+        or current_utc is None
+        or _utc(proof.selected_at) != current_utc
         or type(proof.future) is not tuple
         or type(proof.deferrable_overdue) is not tuple
         or not proof.deferrable_overdue
@@ -67,35 +75,39 @@ def eligible_evidence(
         )
         or len({key.casefold() for key in proof.deferrable_overdue}) != len(proof.deferrable_overdue)
     ):
-        return False
-    windows = (proof.current, *proof.future)
-    if any(
-        type(slot) is not RenewalOpportunity
-        or not _aware(slot.starts_at)
-        or not _aware(slot.complete_by)
-        or not slot.starts_at < slot.complete_by
-        or type(slot.unused_checks) is not int
-        or not 1 <= slot.unused_checks <= MAX_LOGICAL_CHECKS
-        or type(slot.reserved) is not tuple
-        or any(type(identity) is not str or not identity for identity in slot.reserved)
-        or len(set(slot.reserved)) != len(slot.reserved)
-        or len(slot.reserved) > slot.unused_checks
-        for slot in windows
-    ):
-        return False
+        return None
+    windows = []
+    for slot in (proof.current, *proof.future):
+        if (
+            type(slot) is not RenewalOpportunity
+            or type(slot.unused_checks) is not int
+            or not 1 <= slot.unused_checks <= MAX_LOGICAL_CHECKS
+            or type(slot.reserved) is not tuple
+            or any(type(identity) is not str or not identity for identity in slot.reserved)
+            or len(set(slot.reserved)) != len(slot.reserved)
+            or len(slot.reserved) > slot.unused_checks
+        ):
+            return None
+        starts_at, complete_by = _utc(slot.starts_at), _utc(slot.complete_by)
+        if starts_at is None or complete_by is None or not starts_at < complete_by:
+            return None
+        windows.append(replace(slot, starts_at=starts_at, complete_by=complete_by))
     # The narrow port cannot consume another owner's remaining portion of a
     # previously started invocation. The full existing capacity must be unused.
+    current_slot, *future_slots = windows
     if (
-        proof.current.starts_at != current
-        or proof.current.unused_checks != limit
-        or proof.current.reserved
+        current_slot.starts_at != current_utc
+        or current_slot.unused_checks != limit
+        or current_slot.reserved
         or any(right.starts_at < left.complete_by for left, right in pairwise(windows))
     ):
-        return False
+        return None
     try:
-        return windows[-1].complete_by < current + ADMISSION_AGE
+        if windows[-1].complete_by >= current_utc + ADMISSION_AGE:
+            return None
     except OverflowError:
-        return False
+        return None
+    return replace(proof, selected_at=current_utc, current=current_slot, future=tuple(future_slots))
 
 
 def _timestamps(rows, now: datetime) -> dict[str, datetime] | None:
@@ -114,10 +126,10 @@ def _timestamps(rows, now: datetime) -> dict[str, datetime] | None:
         ):
             return None
         try:
-            value = datetime.fromisoformat(row["latest_health_checked_at"])
-            if not _aware(value) or value > now:
+            value = _utc(datetime.fromisoformat(row["latest_health_checked_at"]))
+            if value is None or value > now:
                 return None
-            checked[identity] = value.astimezone(UTC)
+            checked[identity] = value
             folded.add(identity.casefold())
         except (OverflowError, TypeError, ValueError):
             return None
@@ -140,6 +152,9 @@ def verified_first_probe_lane(
     explicit future reservations. This does not predict provider success, infer
     a cron opportunity, or build another ranking engine.
     """
+    now = _utc(now)
+    if now is None:
+        return selected
     checked = _timestamps(previously_active, now)
     if checked is None:
         return selected

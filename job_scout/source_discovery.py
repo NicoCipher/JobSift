@@ -30,7 +30,7 @@ from job_scout.reviewed_greenhouse_seeds import (
     REVIEWED_GREENHOUSE_SEEDS,
     review_is_current,
 )
-from job_scout.storage.discovery_renewal_budget import RenewalBudgetEvidence, eligible_evidence
+from job_scout.storage.discovery_renewal_budget import RenewalBudgetEvidence, validated_evidence
 from job_scout.storage.factory import create_repository
 from job_scout.storage.source_discovery import SourceDiscoveryStore
 from job_scout.target_universe import HistoricalLink, derive_link
@@ -744,6 +744,21 @@ def run_once(
     reviewed_newly_admitted: set[str] = set()
     base_identities = {target.target_identity for target in base.targets}
     reviewed_authority_as_of = current if now is not None else utc_now()
+    renewal_options = {}
+    budget = validated_evidence(
+        renewal_budget,
+        current=current,
+        limit=max_health_checks,
+        admission_max_age_hours=admission_max_age_hours,
+        expiry_guard_hours=6,
+    )
+    if budget is not None:
+        decision_at = utc_now().astimezone(UTC)
+        if budget.current.starts_at <= decision_at < budget.current.complete_by:
+            reviewed_authority_as_of = decision_at
+            renewal_options["renewal_budget"] = budget
+        else:
+            budget = None
     if include_reviewed_greenhouse_v1 is True:
         reviewed_seed = _queue_reviewed_greenhouse(
             store,
@@ -752,18 +767,6 @@ def run_once(
         )
 
     base_folded = {identity.casefold() for identity in base_identities}
-    renewal_options = {}
-    if eligible_evidence(
-        renewal_budget,
-        current=current,
-        limit=max_health_checks,
-        admission_max_age_hours=admission_max_age_hours,
-        expiry_guard_hours=6,
-    ):
-        assert renewal_budget is not None
-        decision_at = utc_now()
-        if renewal_budget.current.starts_at <= decision_at < renewal_budget.current.complete_by:
-            renewal_options["renewal_budget"] = renewal_budget
     candidates = store.health_candidates(
         now=current,
         limit=max_health_checks,
@@ -799,12 +802,20 @@ def run_once(
             delay_seconds=health_delay_seconds,
         )
         for candidate in candidates:
-            if candidate["health_selection_reason"] == "budget_first_probe":
-                assert renewal_budget is not None
-                if utc_now() >= renewal_budget.current.complete_by:
+            promoted = candidate["health_selection_reason"] == "budget_first_probe"
+            reviewed_only = "reviewed_first_discovered_at" in candidate
+            attempt_time = (
+                utc_now().astimezone(UTC)
+                if budget is not None and (promoted or reviewed_only)
+                else None
+            )
+            if promoted:
+                assert budget is not None and attempt_time is not None
+                if not budget.current.starts_at <= attempt_time < budget.current.complete_by:
                     continue
-            if "reviewed_first_discovered_at" in candidate:
-                attempt_time = current if now is not None else utc_now()
+            if reviewed_only:
+                if attempt_time is None:
+                    attempt_time = current if now is not None else utc_now()
                 if not _reviewed_first_probe_is_current(
                     candidate["reviewed_first_discovered_at"], attempt_time
                 ):

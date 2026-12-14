@@ -2,11 +2,17 @@ import json
 from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from job_scout import source_discovery as runner
-from job_scout.storage.discovery_renewal_budget import RenewalBudgetEvidence, RenewalOpportunity
+from job_scout.reviewed_greenhouse_seeds import REVIEWED_GREENHOUSE_DISCOVERY_SOURCE
+from job_scout.storage.discovery_renewal_budget import (
+    RenewalBudgetEvidence,
+    RenewalOpportunity,
+    validated_evidence,
+)
 from job_scout.storage.source_discovery import SourceDiscoveryStore
 from job_scout.storage.sqlite import SQLiteRepository
 
@@ -122,11 +128,66 @@ def test_existing_first_probe_and_routine_choices_are_preserved(store):
     assert store.health_candidates(now=NOW, limit=20, renewal_budget=proof) == baseline
 
 
-def test_runtime_exercises_real_selector_without_provider_or_workflow(monkeypatch, store, tmp_path):
+def test_folded_windows_use_utc_instants_and_exact_boundaries():
+    ny = ZoneInfo("America/New_York")
+    start = datetime(2026, 11, 1, 0, 55, tzinfo=ny)
+    end = datetime(2026, 11, 1, 1, 30, tzinfo=ny, fold=1)
+    overlaps = datetime(2026, 11, 1, 1, 45, tzinfo=ny, fold=0)
+    future_end = datetime(2026, 11, 1, 2, 5, tzinfo=ny)
+
+    def verify(current, later_start, selected_at=start, current_end=end):
+        return validated_evidence(
+            RenewalBudgetEvidence(
+                selected_at,
+                RenewalOpportunity(start, current_end, 20),
+                (RenewalOpportunity(later_start, future_end, 1),),
+                (key("old"),),
+            ),
+            current=current, limit=20, admission_max_age_hours=48, expiry_guard_hours=6,
+        )
+
+    assert end.astimezone(UTC) > overlaps.astimezone(UTC)
+    assert verify(start, overlaps) is None
+    assert verify(start, end.astimezone(UTC) - timedelta(microseconds=1)) is None
+    valid = verify(start, end.astimezone(UTC))
+    assert valid is not None
+    assert valid.current.complete_by == valid.future[0].starts_at
+    assert valid.current.complete_by.tzinfo is UTC
+    assert verify(start, end, current_end=start) is None
+    assert verify(start, end, selected_at=start.replace(tzinfo=None)) is None
+    # Same wall time can refer to different instants, so the invocation cannot
+    # bind a selection recorded in the other fold.
+    early_end = end.replace(fold=0)
+    assert early_end == end  # Ordinary datetime equality ignores this fold.
+    wrong_fold = RenewalBudgetEvidence(
+        early_end,
+        RenewalOpportunity(early_end, future_end, 20),
+        (),
+        (key("old"),),
+    )
+    assert validated_evidence(
+        wrong_fold, current=end, limit=20, admission_max_age_hours=48, expiry_guard_hours=6,
+    ) is None
+
+
+@pytest.mark.parametrize(
+    ("elapsed", "expected_new", "expected_review_holds"),
+    [(0, 1, 0), (1, 0, 1), (2, 0, 1), (300_000_000, 0, 0)],
+)
+def test_runtime_exercises_real_selector_without_provider_or_workflow(
+    monkeypatch, store, tmp_path, elapsed, expected_new, expected_review_holds,
+):
     seed(store, "fresh", NOW - AGE + timedelta(minutes=15))
     for index in range(19):
         seed(store, f"old-{index:03}", NOW - AGE - timedelta(hours=1))
     seed(store, "new")
+    authority = NOW - AGE + timedelta(microseconds=1)
+    with store.repository.connect() as connection:
+        connection.execute(
+            "UPDATE source_discovery_targets SET first_discovered_at=?, "
+            "last_discovery_source=? WHERE target_identity=?",
+            (authority.isoformat(), REVIEWED_GREENHOUSE_DISCOVERY_SOURCE, key("new")),
+        )
     probed = []
 
     def fake_probe(self, candidate):
@@ -134,7 +195,9 @@ def test_runtime_exercises_real_selector_without_provider_or_workflow(monkeypatc
         assert candidate["source"] == "greenhouse"
         return {"classification": "valid_empty", "current_postings": 0}
 
-    monkeypatch.setattr(runner, "utc_now", lambda: NOW)
+    monkeypatch.setattr(
+        runner, "utc_now", lambda: NOW + timedelta(microseconds=elapsed if probed else 0),
+    )
     monkeypatch.setattr(runner.httpx, "Client", lambda **_kwargs: nullcontext(object()))
     monkeypatch.setattr(runner, "create_repository", lambda path: store.repository)
     monkeypatch.setattr(runner.SourceAdmissionProbe, "probe", fake_probe)
@@ -155,9 +218,10 @@ def test_runtime_exercises_real_selector_without_provider_or_workflow(monkeypatc
         now=NOW,
         renewal_budget=proof,
     )
-    assert len(probed) == result["health"]["checked"] == 20
+    assert len(probed) == result["health"]["checked"] == 19 + expected_new
     assert probed[0] == key("fresh")
-    assert probed[-1] == key("new")
+    assert (key("new") in probed) is bool(expected_new)
     assert key("old-018") not in probed
-    assert result["health"]["selection_reasons"]["budget_first_probe"] == 1
+    assert result["health"]["selection_reasons"].get("budget_first_probe", 0) == expected_new
+    assert result["health"].get("expired_reviewed_before_probe", 0) == expected_review_holds
     assert result["health"]["newly_admitted"] == 0

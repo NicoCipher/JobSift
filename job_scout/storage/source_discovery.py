@@ -14,7 +14,7 @@ from job_scout.reviewed_greenhouse_seeds import (
 )
 from job_scout.storage.discovery_renewal_budget import (
     RenewalBudgetEvidence,
-    eligible_evidence,
+    validated_evidence,
     verified_first_probe_lane,
 )
 from job_scout.storage.sqlite import SQLiteRepository
@@ -510,7 +510,7 @@ class SourceDiscoveryStore:
             "AND case_alias.target_identity<>source_discovery_targets.target_identity) "
             + baseline_hold + ")) "
         )
-        budget_eligible = eligible_evidence(
+        budget = validated_evidence(
             renewal_budget,
             current=current_dt,
             limit=limit,
@@ -518,7 +518,7 @@ class SourceDiscoveryStore:
             expiry_guard_hours=expiry_guard_hours,
         )
         with self.repository.connect() as connection:
-            if budget_eligible:
+            if budget is not None:
                 # All candidate queues and active proof must be one DB view.
                 if getattr(connection, "is_postgres", False):
                     connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -557,7 +557,7 @@ class SourceDiscoveryStore:
                 "COALESCE(next_health_check_at,''),target_identity LIMIT ?",
                 (current, urgent_cutoff, limit),
             ).fetchall()
-            if budget_eligible:
+            if budget is not None:
                 previously_active = connection.execute(
                     "SELECT target_identity,latest_health_checked_at,"
                     "latest_health_evidence_sha256 FROM source_discovery_targets WHERE "
@@ -582,13 +582,12 @@ class SourceDiscoveryStore:
                 for row in unchecked[reserve : reserve + remaining]
             )
 
-        if budget_eligible:
-            assert renewal_budget is not None
+        if budget is not None:
             selected = verified_first_probe_lane(
                 selected,
                 unchecked,
                 previously_active,
-                proof=renewal_budget,
+                proof=budget,
                 limit=limit,
                 now=current_dt,
             )
