@@ -17,24 +17,29 @@ unapproved target; and the fail-open readiness gap below.
   selection state **after** constructing the admission overlay. A still
   approved admitted board can therefore receive the hint, while a discovered
   but unapproved board cannot. Do not describe today's scope as static only.
-- The query filters and ranks textual `completed_at` before parsing it. A
-  newer committed target attempt whose completion sorts below the textual
-  lower bound can disappear. Then three older invalid attempts can still
-  trigger a hint despite a contradictory newer receipt. The synthetic
-  fixture proves this using a newer throttle and marks the result as an
-  activation blocker, not a desirable behavior. A canonical, valid throttle
-  disables the hint. Malformed timestamps or ambiguous order should fail
-  closed for just the affected route.
+- The earlier query could lose a newer committed receipt because its
+  malformed target completion sorted below a textual lower bound. Candidate
+  anchoring may now use an indexed loose window, but does not authorize a
+  hint; the planner reads and validates exact route evidence first and ranks
+  parsed UTC times in Python. A malformed or ambiguous recent receipt keeps
+  only its route in ordinary fairness. A valid newer throttle, partial or
+  success still ends the hint. A matching time at the fourth/latest-three
+  boundary cannot be used as proof of three consecutive attempts.
+- The proof reads no more than 256 observations plus one overflow detection
+  row per candidate route. PostgreSQL uses batches of indexable exact-route
+  probes; SQLite executes the same limited probes locally. A route exceeding
+  the budget receives no hint rather than trusting an incomplete history.
+  This deliberately sacrifices the optional optimization for long histories;
+  the normal fairness path remains available.
 
-No provider, live DB, Sheet or workflow was used. No flags, budgets, routes,
-jobs, invalidation, cron or production code are changed.
+No provider, live DB, Sheet or workflow was used. No active flags, slot budgets, routes, jobs, invalidation or cron are changed.
+The correction only runs within the existing explicitly opted-in planner hint.
 
 ## Before even proposing activation
 
-1. Repair/verify recent receipt provenance and chronological ordering. A
-   missing or malformed completion that could be newer must withhold the
-   hint for that exact route without affecting healthy peers. Test on
-   PostgreSQL, including interrupted and replayed evidence.
+1. Recheck the bounded reader with representative archived volumes on a
+   disposable target before any pilot. PostgreSQL/SQLite regression coverage
+   is not a production query-cost measurement.
 2. Explicitly choose whether admitted overlay routes are allowed and pin the
    approved exact identities. Do not silently enlarge a static-board trial.
 3. On disposable archived inputs only, compare default vs trial for the same

@@ -1,30 +1,39 @@
 """Activation-readiness evidence for the inactive repeat-invalid planner hint."""
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 import test_postgres_integration as postgres_fixtures
 from test_shard_fanin import _registry
 
 from job_scout import inventory_refresh
-from job_scout.production_registry import ProductionTarget
+from job_scout.production_registry import ProductionTarget, canonical_json
 from job_scout.source_discovery import overlay_admitted_targets
+from job_scout.storage import inventory_runs
 from job_scout.storage.inventory_runs import InventoryRunStore
 from job_scout.storage.postgres import PostgresRepository
 from job_scout.storage.source_discovery import SourceDiscoveryStore
+from job_scout.storage.sqlite import SQLiteRepository
 
 POSTGRES_FIXTURE = "postgresql://postgres:postgres@127.0.0.1:5432/postgres"
-pytestmark = pytest.mark.skipif(
-    postgres_fixtures.POSTGRES_URL != POSTGRES_FIXTURE, reason="disposable loopback PostgreSQL only",
-)
 disposable_postgres = postgres_fixtures.migration_database
 NOW = datetime(2026, 12, 14, 5, tzinfo=UTC)
 HINT = "repeat_invalid_deferred"
 
 
-@pytest.fixture
-def store(disposable_postgres):
-    repository = PostgresRepository(disposable_postgres)
+@pytest.fixture(params=[
+    "sqlite",
+    pytest.param("postgres", marks=pytest.mark.skipif(
+        postgres_fixtures.POSTGRES_URL != POSTGRES_FIXTURE, reason="disposable loopback PostgreSQL only",
+    )),
+])
+def store(request, tmp_path, monkeypatch):
+    if request.param == "postgres":
+        repository = PostgresRepository(request.getfixturevalue("disposable_postgres"))
+    else:
+        monkeypatch.delenv("TURSO_DATABASE_URL", raising=False)
+        monkeypatch.delenv("TURSO_AUTH_TOKEN", raising=False)
+        repository = SQLiteRepository(tmp_path / "exact-evidence.sqlite")
     SourceDiscoveryStore(repository)
     return InventoryRunStore(repository)
 
@@ -53,7 +62,7 @@ def states(store, registry, *, at=NOW, trial=True):
     )
 
 
-def test_postgres_exact_seven_day_start_boundary_in_actual_planner(store):
+def test_exact_seven_day_start_boundary_in_actual_planner(store):
     registry = _registry()
     candidate = "greenhouse:a"
     repeated(store, [candidate])
@@ -62,7 +71,7 @@ def test_postgres_exact_seven_day_start_boundary_in_actual_planner(store):
     assert HINT not in states(store, registry, at=NOW + timedelta(microseconds=1))[candidate]
 
 
-def test_postgres_transport_scope_includes_admitted_but_not_unapproved_observations(store):
+def test_transport_scope_includes_admitted_but_not_unapproved_observations(store):
     static, dynamic, absent = "greenhouse:a", "greenhouse:fixture-admitted", "greenhouse:fixture-unapproved"
     repeated(store, [static, dynamic, absent])
     discovery = SourceDiscoveryStore(store.repository)
@@ -91,18 +100,17 @@ def test_postgres_transport_scope_includes_admitted_but_not_unapproved_observati
     assert {k: {x: y for x, y in v.items() if x != HINT} for k, v in current.items()} == ordinary
 
 
-def test_postgres_readiness_gap_text_filter_can_hide_a_newer_bad_completion(store):
+def test_malformed_newer_completion_cannot_hide_an_intervening_throttle(store):
     base = _registry()
     target = "greenhouse:a"
-    repeated(store, [target])
+    other = "greenhouse:b"
+    repeated(store, [target, other])
     recent = NOW - timedelta(minutes=1)
     record(store, "new-rate-limited", [target], recent, recent, "rate_limited")
     assert HINT not in states(store, base)[target]
 
-    # Synthetic old/imported evidence: the core run remains committed with
-    # current times, but an unusable target completion sorts below the SQL
-    # time bounds. This asserts the known activation blocker, not a desired
-    # behavior. Flip to a hold when the deferral query is repaired.
+    # The committed parent remains recent. Its malformed target completion
+    # would have sorted below a textual SQL lower bound.
     with store.repository.connect() as c:
         c.execute(
             "UPDATE inventory_target_observations SET completed_at=? "
@@ -110,4 +118,45 @@ def test_postgres_readiness_gap_text_filter_can_hide_a_newer_bad_completion(stor
             ("0000-invalid", "new-rate-limited", target),
         )
     assert store.get("new-rate-limited").completed_at == recent
-    assert states(store, base)[target][HINT] == "yes"
+    actual = states(store, base)
+    assert HINT not in actual[target]
+    assert actual[other][HINT] == "yes"
+
+
+def test_recent_valid_offset_is_ranked_by_time_not_its_text(store):
+    target = "greenhouse:a"
+    repeated(store, [target])
+    newest = (NOW - timedelta(minutes=1)).astimezone(timezone(timedelta(hours=-10)))
+    record(store, "offset-throttle", [target], newest, newest, "rate_limited")
+    assert HINT not in states(store, _registry())[target]
+
+
+def test_tie_with_the_fourth_attempt_has_no_chronological_proof(store):
+    target = "greenhouse:a"
+    repeated(store, [target])
+    started = NOW - timedelta(days=7)
+    record(store, "tied-throttle", [target], started, started + timedelta(seconds=1), "rate_limited")
+    assert HINT not in states(store, _registry())[target]
+
+
+def test_evidence_cap_holds_only_its_overflow_route(store, monkeypatch):
+    target, other = "greenhouse:a", "greenhouse:b"
+    repeated(store, [target, other])
+    old = NOW - timedelta(days=10)
+    record(store, "extra-history", [target], old, old)
+    monkeypatch.setattr(inventory_runs, "_REPEAT_INVALID_ROUTE_LIMIT", 3)
+    actual = states(store, _registry())
+    assert HINT not in actual[target]
+    assert actual[other][HINT] == "yes"
+
+
+def test_default_does_not_open_trial_scan_and_state_bytes_match_explicit_off(store, monkeypatch):
+    baseline = _registry()
+    repeated(store, ["greenhouse:a"])
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("default planning must not read trial evidence")
+
+    monkeypatch.setattr(inventory_refresh, "recently_persistent_invalid_targets", forbidden)
+    default = inventory_refresh.load_target_selection_state(store.repository, baseline)
+    assert canonical_json(default) == canonical_json(states(store, baseline, trial=False))
