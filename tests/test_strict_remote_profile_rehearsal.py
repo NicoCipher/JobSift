@@ -105,6 +105,9 @@ def test_bound_strict_profile_prepares_against_the_effective_brief(
         _role(4, "Our quarterly on-site gatherings are optional."),
         _role(5, "There are no required quarterly in-person team sessions."),
         _role(6, "An on-site final interview is required once during hiring."),
+        _role(7, "Mandatory quarterly in-person working sessions with optional evening activities."),
+        _role(8, "You must join office hours from your home office every month."),
+        _role(9, "We hold quarterly in-person planning sessions. Attendance at these sessions is optional."),
     )
     now = datetime(2026, 12, 14, tzinfo=UTC)
     snapshot = SimpleNamespace(jobs=jobs, evaluated_at=now)
@@ -143,14 +146,14 @@ def test_bound_strict_profile_prepares_against_the_effective_brief(
         f"operator-r{2 if enabled else 1}" if authority == "managed" else "strict-fixture"
     )
     matches = evaluated["matches"]
-    for number in (1, 2, 3):
+    for number in (1, 2, 3, 7):
         match = matches[f"job-{number}"]
         if enabled:
             assert match.decision is MatchDecision.REJECT
             assert match.rejection_reasons == [REASON]
         else:
             assert match.decision in {MatchDecision.STRONG_MATCH, MatchDecision.POSSIBLE_MATCH}
-    for number in (4, 5, 6):
+    for number in (4, 5, 6, 8, 9):
         assert matches[f"job-{number}"].decision in {
             MatchDecision.STRONG_MATCH, MatchDecision.POSSIBLE_MATCH,
         }
