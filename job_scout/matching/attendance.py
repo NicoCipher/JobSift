@@ -37,6 +37,8 @@ _OBLIGATION = re.compile(
 )
 _NOT_OBLIGATORY = re.compile(
     r"\b(?:optional|voluntar(?:y|ily)|not\s+(?:mandatory|compulsory|required|expected)|"
+    r"(?:only\s+)?if\s+you\s+(?:choose\s+to|opt\s+in|volunteer)|"
+    r"(?:for\s+volunteers\s+only|for\s+only\s+volunteers)|"
     r"(?:isn't|aren't|is not|are not)\s+(?:mandatory|compulsory|required|expected)|"
     r"\bno\s+(?:mandatory|compulsory|required|expected)\s+"
     r"(?:[\w-]+\s+){0,4}(?:attendance|meetings?|sessions?|retreats?|"

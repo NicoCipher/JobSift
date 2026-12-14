@@ -112,6 +112,9 @@ def test_bound_strict_profile_prepares_against_the_effective_brief(
         _role(7, "Mandatory quarterly in-person working sessions with optional evening activities."),
         _role(8, "You must join office hours from your home office every month."),
         _role(9, "We hold quarterly in-person planning sessions. Attendance at these sessions is optional."),
+        _role(10, "We hold quarterly in-person sessions. You must attend these sessions only if you volunteer."),
+        _role(11, "We hold quarterly in-person meetings. Attendance at these meetings is required for volunteers only."),
+        _role(12, "Build APIs and improve service reliability with the platform team."),
     )
     now = datetime(2026, 12, 14, tzinfo=UTC)
     repository.upsert_jobs(jobs)
@@ -154,7 +157,7 @@ def test_bound_strict_profile_prepares_against_the_effective_brief(
     )
     excluded = {1, 2, 3, 7} if enabled else set()
     assert set(prepared[0].candidate_job_ids) == {
-        f"job-{number}" for number in range(1, 10) if number not in excluded
+        f"job-{number}" for number in range(1, 13) if number not in excluded
     }
     matches = evaluated["matches"]
     for number in (1, 2, 3, 7):
@@ -164,7 +167,7 @@ def test_bound_strict_profile_prepares_against_the_effective_brief(
             assert match.rejection_reasons == [REASON]
         else:
             assert match.decision in {MatchDecision.STRONG_MATCH, MatchDecision.POSSIBLE_MATCH}
-    for number in (4, 5, 6, 8, 9):
+    for number in (4, 5, 6, 8, 9, 10, 11, 12):
         assert matches[f"job-{number}"].decision in {
             MatchDecision.STRONG_MATCH, MatchDecision.POSSIBLE_MATCH,
         }
