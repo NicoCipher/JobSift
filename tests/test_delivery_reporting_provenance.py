@@ -87,7 +87,7 @@ def test_exact_after_image_confirmation_is_not_original_append_day(tmp_path, clo
     assert profiles.public_status(profile, now=clock[0])["delivered_today"] == 0
     guarded, observed, remaining = profiles.guard_batch_release(profile, batch.batch_id, gateway=gateway)
     assert guarded.batch_id == batch.batch_id
-    assert remaining == 0
+    assert remaining == int(seen_before_midnight)
     assert observed == {"observed_links": 1, "newly_recorded_links": int(not seen_before_midnight)}
     assert finalize_daily_batch(**args).status == "delivered"
     assert len(gateway.values) == 2 and gateway.sends == 1
