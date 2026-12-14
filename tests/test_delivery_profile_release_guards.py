@@ -884,3 +884,53 @@ def test_file_authority_change_during_last_network_read_cannot_append(
     assert (state == (None, None)) is (change_at_read == 1)
     with repo.connect() as c:
         assert c.execute("SELECT COUNT(*) FROM exports").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("authority", ["file", "managed"])
+def test_bound_runner_does_not_hash_different_brief_bytes_from_ones_parsed(
+    tmp_path, monkeypatch, authority,
+):
+    from job_scout.live_runner import LiveRunnerConfig, run_once
+    from job_scout.operator_clients import brief_sha256
+
+    current = strict_fixture_brief()
+    previous = current.model_copy(update={"preferred_terms": ["synthetic-previous-criteria"]})
+    raw = current.model_dump_json().encode()
+    path = tmp_path / "approved-v1.brief"
+    path.write_text(previous.model_dump_json())
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({
+        "plan_id": "software-us-v1", "search_brief": path.name,
+        "database": "unused.db", "csv": "unused.csv",
+        "targets": [{"source": "greenhouse", "company": "Sample", "board": "sample"}],
+    }))
+    binding = Binding(
+        "client-a", "jobs", "software-us-v1", authority,
+        path.stem if authority == "file" else "operator-r1",
+        sha256(raw).hexdigest() if authority == "file" else brief_sha256(current),
+    )
+    monkeypatch.setenv("JOBSIFT_STRICT_DELIVERY_BINDING", json.dumps(asdict(binding)))
+
+    def fake_preflight(*_args, **_kwargs):
+        # The authority lookup sees the approved bytes, but evaluation
+        # parsed the older criteria before that swap.
+        path.write_bytes(raw)
+
+    def no_factory(*_args, **_kwargs):
+        pytest.fail("mismatched matched-content digest must hold before repository startup")
+
+    monkeypatch.setattr("job_scout.strict_release_guard.guard_before_mutation", fake_preflight)
+    monkeypatch.setattr("job_scout.live_runner.create_repository", no_factory)
+    config = LiveRunnerConfig(
+        plan_path=plan, database_path=tmp_path / "jobs.db", csv_path=tmp_path / "jobs.csv",
+        reports_dir=tmp_path, spreadsheet_id=None, sheet_tab=None, quota=1, interval_seconds=60,
+        timezone="UTC", auto_release=True, allow_partial=False, run_once=True,
+        destination_id="jobs", source_before_delivery=False,
+    )
+    options = (
+        {
+            "brief_override": previous, "plan_id_override": binding.plan_id,
+            "brief_revision_id_override": binding.revision, "brief_sha256_override": binding.digest,
+        } if authority == "managed" else {}
+    )
+    assert run_once(config, **options) == {"action": "strict_pending_scope_hold"}
