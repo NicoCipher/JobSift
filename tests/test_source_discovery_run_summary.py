@@ -36,3 +36,26 @@ def test_missing_and_malformed_report_do_not_invent_zero_admissions():
     summary = discovery_summary(data)
     assert "health: unknown" in summary
     assert "admitted boards: unknown" in summary
+
+
+def test_reviewed_pilot_summary_keeps_queue_admission_and_delivery_separate():
+    data = report("partial")
+    data["reviewed_seed"] = {
+        "reviewed_coordinates": 5,
+        "queued_candidates": 4,
+        "case_alias_held": 1,
+        "probe_classifications": {},
+        "not_probed_identities": ["a", "b", "c", "d", "e"],
+        "newly_admitted_identities": [],
+        "active_in_final_overlay": ["b"],
+    }
+    summary = discovery_summary(data)
+    assert "Expected boards: 5" in summary
+    assert "Newly queued (not admitted): 4" in summary
+    assert "Case aliases held: 1" in summary
+    assert "Actually probed: 0" in summary
+    assert "Not probed this pass: 5" in summary
+    assert "Newly admitted this pass: 0" in summary
+    assert "Active in final overlay: 1" in summary
+    assert "No job was verified or delivered" in summary
+    assert "Reviewed Greenhouse pilot" not in discovery_summary(report("success"))

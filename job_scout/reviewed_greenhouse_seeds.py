@@ -9,6 +9,14 @@ REVIEWED_GREENHOUSE_DISCOVERY_SOURCE = "reviewed-greenhouse-v1"
 REVIEWED_GREENHOUSE_BATCH = "reviewed-greenhouse-2026-12-14-52119d874df1"
 
 
+def review_is_current(now: datetime) -> bool:
+    return (
+        now.utcoffset() is not None
+        and REVIEWED_GREENHOUSE_CHECKED_AT <= now
+        < REVIEWED_GREENHOUSE_CHECKED_AT + REVIEWED_GREENHOUSE_MAX_AGE
+    )
+
+
 @dataclass(frozen=True)
 class ReviewedGreenhouseSeed:
     board: str

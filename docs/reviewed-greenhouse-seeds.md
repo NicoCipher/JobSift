@@ -31,8 +31,29 @@ not replace or add support for the separate bare-board intake path.
 
 The existing source-discovery `run` command accepts
 `--include-reviewed-greenhouse-v1`. Without that explicit flag it does
-nothing new. Any real use needs separate rollout approval; these tests
-do not run the option against production.
+nothing new. The only supported workflow entry for this pilot is a
+first-attempt manual dispatch of `.github/workflows/live-source-discovery.yml`
+in `NicoCipher/JobSift`, ref `main`, input `reviewed_greenhouse_v1=true`.
+It defaults false. The scheduled and native inventory paths do not get
+the flag. The workflow refuses the pilot off main, on rerun, or once
+review evidence has expired (Dec 16, 2026, 17:00 UTC).
+
+Obtain explicit approval to run that exact workflow and current reviewed
+main commit once; approval to merge is not approval to dispatch. Verify
+the `jobsift-live-source-discovery` group is idle first. It still has the
+existing non-overlap protection and ordinary GitHub pending behavior:
+a new queued run can replace the one pending run, so do not dispatch
+against pending work or automatically retry a canceled/failed run.
+
+Read the same run's `jobsift-source-discovery-<run ID>` artifact,
+`report.json` → `reviewed_seed`. Compare the five expected exact identities,
+newly queued count, static/already-known/alias holds, actual checked board
+classifications, never-checked-in-this-pass identities, newly admitted
+identities, and the final active overlay. These are distinct outcomes.
+Urgent existing renewals may consume the entire cap; a report can show
+only queued boards and no first probes. Neither board admission nor an
+active post proves original job freshness, client eligibility, or delivery.
+The tests do not run the option against production.
 
 - A current review is required before inserting queue entries. V1 is fixed to
   the review at 17:00 UTC on Dec 14, 2026, and refuses seeding at or beyond
