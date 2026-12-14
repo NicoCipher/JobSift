@@ -2,6 +2,15 @@
 CREATE SCHEMA validation_sealed_review;
 REVOKE ALL ON SCHEMA validation_sealed_review FROM PUBLIC;
 
+CREATE TABLE validation_sealed_review.cutover_marker (
+    client_id text NOT NULL,
+    destination_id text NOT NULL,
+    cutover_id text NOT NULL UNIQUE,
+    profile_epoch text NOT NULL,
+    cutoff text NOT NULL,
+    PRIMARY KEY(client_id, destination_id)
+);
+
 CREATE TABLE validation_sealed_review.authorization (
     request_id text PRIMARY KEY,
     attempt_id text NOT NULL UNIQUE,

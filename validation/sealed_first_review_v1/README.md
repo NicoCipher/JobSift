@@ -7,7 +7,8 @@ DB, provider, Sheet, release, workflow, real identities, or data are involved.
 
 The fixture's trusted owner pins the exact authorized attempt, reference,
 request/report/artifact/run evidence, profile/control epoch, registration, and
-full review request. Verify durable fan-in observations and membership,
+full review request. The independent cutoff marker is persisted in the same
+transaction as arming, before the synthetic native fan-in starts. Verify durable fan-in observations and membership,
 unconsumed evidence, exact brief/scope and no logical or legacy pending work
 under the existing writer lock and locked profile/registration rows. Require
 local match evidence and unchanged candidate payloads. The proof has a trusted

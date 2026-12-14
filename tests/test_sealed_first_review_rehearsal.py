@@ -69,7 +69,12 @@ def _seal(repo, binding, request, inputs, *, attempt, fixture_clock, fail_before
             "SELECT * FROM validation_sealed_review.authorization WHERE request_id=? FOR UPDATE",
             (cutover.request_id,),
         ).fetchone()
-        if row is None or approved is None or ref is None or report is None:
+        marker = c.execute(
+            "SELECT * FROM validation_sealed_review.cutover_marker "
+            "WHERE client_id=? AND destination_id=? FOR UPDATE",
+            (binding.client_id, binding.destination_id),
+        ).fetchone()
+        if row is None or approved is None or marker is None or ref is None or report is None:
             raise ValueError("missing sealed authority")
         scope = f"{binding.plan_id}:{report.run_id}:sealed-first-review"
         exact = (
@@ -81,7 +86,9 @@ def _seal(repo, binding, request, inputs, *, attempt, fixture_clock, fail_before
             and approved["artifact_sha"] == report.artifact_set_sha256
             and approved["run_id"] == report.run_id
             and approved["approved_batch_request"] == _body(request)
-            and approved["profile_epoch"] == row["updated_at"]
+            and approved["profile_epoch"] == row["updated_at"] == marker["profile_epoch"]
+            and cutover.cutover_id == marker["cutover_id"]
+            and cutover.cutoff.isoformat() == marker["cutoff"]
             and approved["control_id"] == delivery_profile_control_id(row["client_id"], row["destination_id"])
             and (approved["client_id"], approved["destination_id"]) == (binding.client_id, binding.destination_id)
             and (cutover.client_id, cutover.destination_id) == (binding.client_id, binding.destination_id)
@@ -201,9 +208,6 @@ def prepared_inputs(request, monkeypatch):
         })
 
     monkeypatch.setattr(fanin, "_job", remote)
-    inputs = fanin._run(repo)
-    cutover = replace(inputs["request"], client_id=profile.client_id, destination_id=profile.destination_id)
-    inputs = fanin._seal(inputs, request=cutover)
     brief = strict_fixture_brief().model_copy(update={"target_roles": ["Software Engineer"]})
     managed = OperatorClientStore(repo).upsert(
         client_id=profile.client_id, destination_id=profile.destination_id, sourcing_plan_id=profile.sourcing_plan_id,
@@ -213,6 +217,18 @@ def prepared_inputs(request, monkeypatch):
         profile.client_id, profile.destination_id, profile.sourcing_plan_id, "managed",
         f"operator-r{managed.brief_revision}", managed.brief_sha256,
     )
+    with repo.connect() as c:
+        assert _arm_in_fixture(BorrowedTransaction(c), profile, destination) == "armed"
+        c.execute(
+            "INSERT INTO validation_sealed_review.cutover_marker VALUES (?,?,?,?,?)",
+            (profile.client_id, profile.destination_id, "fixture-cutover",
+             profile.updated_at.isoformat(), fanin.NOW.isoformat()),
+        )
+
+    # Native synthetic collection starts only after the marker commits.
+    inputs = fanin._run(repo)
+    cutover = replace(inputs["request"], client_id=profile.client_id, destination_id=profile.destination_id)
+    inputs = fanin._seal(inputs, request=cutover)
     store = DailyBatchStore(repo)
     ids = (fanin.JOB,)
     for job_id in ids:
@@ -229,7 +245,6 @@ def prepared_inputs(request, monkeypatch):
         evidence_scope_id=scope, evaluation_id=scope, brief_revision_id=binding.revision,
         brief_sha256=binding.digest, match_scope_id=binding.digest,
     )
-    assert _arm_in_fixture(repo, profile, destination) == "armed"
     ref, report = inputs["reference"], inputs["report"]
     with repo.connect() as c:
         c.execute(
@@ -284,7 +299,9 @@ def test_first_review_is_atomic_replayable_and_cannot_make_a_journal(prepared_in
     assert _counts(repo) == (1, 1, 0, 0)
 
 
-@pytest.mark.parametrize("case", ["untrusted", "expired", "no_authority", "extra_pending", "epoch", "tampered_report"])
+@pytest.mark.parametrize("case", [
+    "untrusted", "expired", "no_authority", "extra_pending", "epoch", "tampered_report", "cutoff",
+])
 def test_unproved_or_changed_handoff_never_creates_review(prepared_inputs, case):
     repo, binding, _, inputs, _, profile = prepared_inputs
     kwargs = {}
@@ -313,6 +330,11 @@ def test_unproved_or_changed_handoff_never_creates_review(prepared_inputs, case)
                 "UPDATE client_delivery_profiles SET updated_at=? WHERE client_id=? AND destination_id=?",
                 ((fanin.NOW + timedelta(days=1)).isoformat(), binding.client_id, binding.destination_id),
             )
+    elif case == "cutoff":
+        with repo.connect() as c:
+            c.execute("UPDATE validation_sealed_review.cutover_marker SET cutoff=?", (
+                (fanin.NOW + timedelta(seconds=1)).isoformat(),
+            ))
     elif case == "tampered_report":
         inputs["report"] = inputs["report"].model_copy(update={"replayed": True})
     with pytest.raises(ValueError):
