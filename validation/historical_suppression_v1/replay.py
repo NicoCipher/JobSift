@@ -75,8 +75,13 @@ def explain_historical_blocks(
     if len(rows) > 10000:
         raise ValueError("History replay exceeds the bounded diagnostic size")
     flags: dict[str, set[str]] = {}
+    saved_groups: dict[str, str] = {}
     for job_id, saved, current, evidence_id, first_seen, source, seen_at in rows:
         state = flags.setdefault(job_id, set())
+        if not isinstance(saved, str) or not saved:
+            raise ValueError("Missing saved delivery group for historical candidate")
+        if saved_groups.setdefault(job_id, saved) != saved:
+            raise ValueError("Historical candidate has conflicting saved groups")
         if not current or current != saved:
             state.add("group_changed")
         # A journal record speaks for the saved group, even if live group
@@ -100,7 +105,9 @@ def explain_historical_blocks(
             state.add(f"{'direct' if evidence_id == job_id else 'peer'}_{source}")
     counts = dict.fromkeys(
         ("blocked_postings", "direct_import", "direct_observed", "group_only", "unresolved",
-         "later_evidence", "group_changed", "undated", "same_scope_delivery", "delivery_after_assembly"), 0
+         "later_evidence", "group_changed", "undated", "same_scope_delivery", "delivery_after_assembly",
+         "blocked_groups", "groups_all_direct", "groups_mixed_direct_and_peer", "groups_peer_only",
+         "groups_insufficient_evidence"), 0
     )
     for state in flags.values():
         counts["blocked_postings"] += 1
@@ -113,4 +120,22 @@ def explain_historical_blocks(
         peer = state & {"peer_import", "peer_observed"}
         counts["group_only"] += int(bool(peer and not direct))
         counts["unresolved"] += int(not direct and not peer)
+    # Group-level counters are exclusive and sum to the live suppressed-group
+    # unit. A direct sighting of one candidate is not proof for all its peers.
+    states_by_group: dict[str, list[set[str]]] = {}
+    for job_id, state in flags.items():
+        states_by_group.setdefault(saved_groups[job_id], []).append(state)
+    counts["blocked_groups"] = len(states_by_group)
+    for group in states_by_group.values():
+        direct = [bool(s & {"direct_import", "direct_observed"}) for s in group]
+        peer = [bool(s & {"peer_import", "peer_observed"}) for s in group]
+        if all(direct):
+            reason = "groups_all_direct"
+        elif not all(d or p for d, p in zip(direct, peer, strict=True)):
+            reason = "groups_insufficient_evidence"
+        elif any(direct):
+            reason = "groups_mixed_direct_and_peer"
+        else:
+            reason = "groups_peer_only"
+        counts[reason] += 1
     return counts
