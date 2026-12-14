@@ -259,9 +259,12 @@ def finalize_daily_batch(
 ) -> DailyBatchResult:
     if confirmed_existing_only and (not reconcile_only or expected_generation_id is None):
         raise ValueError("confirmed-only recovery requires an exact generation and reconcile-only mode")
+    from job_scout.strict_release_guard import active_binding
+
+    initialized_only = confirmed_existing_only or active_binding() is not None
     store = (
         DailyBatchStore(repository, initialize=False)
-        if confirmed_existing_only else DailyBatchStore(repository)
+        if initialized_only else DailyBatchStore(repository)
     )
     result = store.get(batch_id)
     generation_id = DailyBatchStore._require_generation(
@@ -300,7 +303,7 @@ def finalize_daily_batch(
             destination_id = parse_logical_destination(result.request.destination)
             destination_store = (
                 ClientSheetDestinationStore(repository, initialize=False)
-                if confirmed_existing_only else ClientSheetDestinationStore(repository)
+                if initialized_only else ClientSheetDestinationStore(repository)
             )
             destination = destination_store.get(result.request.client_id, destination_id)
             publisher = ClientSheetPublisher(

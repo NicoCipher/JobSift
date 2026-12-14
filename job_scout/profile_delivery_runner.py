@@ -103,7 +103,8 @@ def run_active_profiles(
 
     binding = active_binding()
     bound_result = None
-    if binding is not None and control_id in {None, bound_control_id(binding)}:
+    bound_path = binding is not None and control_id in {None, bound_control_id(binding)}
+    if bound_path:
         plan_path = None
         if binding.authority == "file":
             try:
@@ -130,7 +131,7 @@ def run_active_profiles(
 
     repository = (
         create_repository(database_path, initialized_only=True)
-        if binding is not None else create_repository(database_path)
+        if bound_path else create_repository(database_path)
     )
     profile_store = ClientDeliveryProfileStore(repository)
     operator_clients = OperatorClientStore(repository)

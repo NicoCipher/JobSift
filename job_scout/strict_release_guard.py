@@ -212,10 +212,15 @@ def requested_bound(database: Path, binding: Binding, batch_id: str) -> bool:
 
 def check_locked_scope(c, request, batch_id: str) -> None:
     """Revalidate inside the existing writer lock, before journal or publish."""
-    binding = active_binding()
-    if binding is None:
-        return
+    errors = (OSError, RuntimeError, TypeError, ValueError, sqlite3.Error)
+    if getattr(c, "is_postgres", False):
+        from psycopg import Error
+
+        errors += (Error,)
     try:
+        binding = active_binding()
+        if binding is None:
+            return
         if not (
             matches(binding, request.client_id, request.destination_id)
             or _target_matches(c, binding, request.client_id, request.destination)
@@ -225,7 +230,8 @@ def check_locked_scope(c, request, batch_id: str) -> None:
             c, binding, binding_files(binding), postgres=getattr(c, "is_postgres", False),
             expected_batch_id=batch_id,
         )
-    except (OSError, RuntimeError, TypeError, ValueError, sqlite3.Error):
+    except errors:
+        # Driver failures in the authorization read must not mark the batch failed.
         raise RetryableDestinationConflict(_HOLD) from None
     if proof.outcome != "exact_comparable":
         raise RetryableDestinationConflict(_HOLD)

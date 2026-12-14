@@ -622,6 +622,7 @@ def test_bound_scope_cold_start_and_exact_pending_are_not_blocked(tmp_path, monk
     database = tmp_path / "jobs.db"
     repo = SQLiteRepository(database)
     _gateway, destination, _profiles, _profile = setup_profile(repo)
+    DailyBatchStore(repo)  # Provision the empty fixture schema before opting in.
     binding = bind_strict_profile(repo, monkeypatch)
     assert guard_before_mutation(database, binding) is None
     batch = prepare(repo, destination, [make_job("job-1", "Acme")])
@@ -676,3 +677,43 @@ def test_direct_finalizer_cannot_append_old_scope_even_if_entrypoint_is_bypassed
         )
     assert DailyBatchStore(repo, initialize=False).get(batch.batch_id) == before
     assert len(gateway.values) == 1
+
+
+def test_bound_profile_global_hold_still_processes_an_unrelated_active_profile(tmp_path, monkeypatch):
+    from job_scout.profile_delivery_runner import run_active_profiles
+
+    database = tmp_path / "jobs.db"
+    repo = SQLiteRepository(database)
+    _gateway, destination, _profiles, _profile = setup_profile(repo)
+    prepare(repo, destination, [make_job("job-1", "Acme")])
+    bind_strict_profile(repo, monkeypatch)
+    # A separate active profile is sufficient for fanout; its reader is stubbed
+    # so this test does not exercise any company or Sheet data.
+    with repo.connect() as c:
+        c.execute(
+            "INSERT INTO client_delivery_profiles "
+            "SELECT 'other-client','other-dest','other-plan',daily_quota,status,delivery_mode,"
+            "timezone,created_at,updated_at FROM client_delivery_profiles"
+        )
+    processed = []
+    before = database.read_bytes()
+
+    def reconcile(_self, value, *, gateway):
+        assert value.client_id == "other-client"
+        processed.append("other-reconciled")
+        return {"observed_links": 0, "newly_recorded_links": 0}
+
+    def run(config, *, repository, **_kwargs):
+        assert config.destination_id == "other-dest"
+        assert repository.initialized_only is True
+        processed.append("other-ran")
+        return {"action": "prepared"}
+
+    monkeypatch.setattr("job_scout.profile_delivery_runner.GoogleSheetsGateway", lambda: object())
+    monkeypatch.setattr(ClientDeliveryProfileStore, "reconcile_destination_sheet", reconcile)
+    monkeypatch.setattr("job_scout.profile_delivery_runner.resolve_plan", lambda *_: tmp_path)
+    monkeypatch.setattr("job_scout.profile_delivery_runner.run_once", run)
+    results = run_active_profiles(database_path=database, plan_dir=tmp_path, reports_dir=tmp_path)
+    assert [value["action"] for value in results] == ["strict_pending_scope_hold", "prepared"]
+    assert processed == ["other-reconciled", "other-ran"]
+    assert database.read_bytes() == before
