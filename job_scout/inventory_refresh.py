@@ -76,6 +76,7 @@ DEFAULT_LIMITS = {
     "lever": 19,
     "smartrecruiters": 7,
     "workable": 1,
+    "breezy": 1,
 }
 DEFAULT_SHARDS = {
     "greenhouse": 6,
@@ -84,6 +85,7 @@ DEFAULT_SHARDS = {
     "lever": 4,
     "smartrecruiters": 2,
     "workable": 1,
+    "breezy": 1,
 }
 MAX_TARGETS_PER_SHARD = {
     "greenhouse": 20,
@@ -92,6 +94,7 @@ MAX_TARGETS_PER_SHARD = {
     "lever": 10,
     "smartrecruiters": 10,
     "workable": 1,
+    "breezy": 1,
 }
 MAX_REFRESH_SHARDS = 128
 DEFAULT_WORKDAY_DETAIL_CONCURRENCY = 4

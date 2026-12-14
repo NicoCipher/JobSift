@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from job_scout.collectors.ashby import AshbyCollector
 from job_scout.collectors.base import JobCollector
+from job_scout.collectors.breezy import BreezyCollector
 from job_scout.collectors.greenhouse import GreenhouseCollector
 from job_scout.collectors.lever import LeverCollector
 from job_scout.collectors.smartrecruiters import SmartRecruitersCollector
@@ -38,6 +39,7 @@ def default_collector_factory(source: str) -> JobCollector:
         "lever": LeverCollector,
         "smartrecruiters": SmartRecruitersCollector,
         "workable": WorkableCollector,
+        "breezy": BreezyCollector,
     }[source]()
 
 

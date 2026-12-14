@@ -4,7 +4,10 @@ import os
 
 
 def source_publish_allowed(source: str, request) -> bool:
-    if source.strip().casefold() != "workable":
+    name = source.strip().casefold()
+    if name == "breezy":
+        return False  # Observation candidate; no configured publish scope.
+    if name != "workable":
         return True
     # Only an explicitly selected registered profile can publish this canary.
     # Disabling collection also stops publication of older retained results.

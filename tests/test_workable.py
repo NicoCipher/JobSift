@@ -7,6 +7,7 @@ from test_client_sheet_destinations import CLIENT, FakeClientSheet, register
 
 from job_scout import inventory_refresh
 from job_scout.ats_canary import persist_workable_canary
+from job_scout.canary_slot import CanarySlot
 from job_scout.collectors.workable import WorkableCollector
 from job_scout.domain.daily_batch import DailyBatchRequest
 from job_scout.domain.models import CollectionStatus, RemoteStatus, SearchBrief, SourceTarget
@@ -442,7 +443,10 @@ def test_workable_optional_runner_defers_without_opening_database(tmp_path):
     assert not path.exists()
 
 
-def test_workable_optional_runner_persists_only_bound_board(tmp_path):
+@pytest.mark.parametrize(
+    ("slot", "board"), [(None, "lawnstarter"), (CanarySlot("workable", "methods"), "methods")]
+)
+def test_workable_optional_runner_persists_only_bound_board(tmp_path, slot, board):
     calls = []
 
     def serve(req):
@@ -460,12 +464,26 @@ def test_workable_optional_runner_persists_only_bound_board(tmp_path):
             clock=lambda: NOW,
             collector=WorkableCollector(client, clock=lambda: NOW),
             open_repository=lambda: repo,
+            reserved_slot=slot,
         )
-    assert result["board"] == "lawnstarter" and result["persisted"]
+    assert result["board"] == board and result["persisted"]
     assert result["known_publication"] == 1
-    assert len(calls) == 2 and all("/lawnstarter" in url for url in calls)
+    assert len(calls) == 2 and all(f"/{board}" in url for url in calls)
     assert len(InventoryRunStore(repo).job_ids(result["inventory_run_id"])) == 1
 
+
+@pytest.mark.parametrize("slot", [CanarySlot("breezy", "methods"), CanarySlot("workable", "unreviewed")])
+def test_invalid_workable_reserved_board_does_not_fetch_or_persist(slot):
+    with httpx.Client(
+        transport=httpx.MockTransport(lambda _req: pytest.fail("invalid slot must not fetch"))
+    ) as client, pytest.raises(ValueError, match="Invalid reserved Workable board"):
+        collect_workable_canary(
+            logical_cohort=5,
+            board_policy_blob_sha="a" * 40,
+            collector=WorkableCollector(client, clock=lambda: NOW),
+            open_repository=lambda: pytest.fail("invalid slot must not open repository"),
+            reserved_slot=slot,
+        )
 
 @pytest.mark.parametrize(
     "change",
