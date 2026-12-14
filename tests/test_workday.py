@@ -676,6 +676,8 @@ def test_retry_after_accepts_http_date_and_expired_or_invalid_values(monkeypatch
     ("host", "tenant", "site"),
     [
         ("transamerica.wd5.myworkdayjobs.com", "transamerica", "US"),
+        ("hitachi.wd1.myworkdayjobs.com", "hitachi", "hitachi"),
+        ("taylor.wd1.myworkdayjobs.com", "taylor", "external"),
         ("kiongroup.wd3.myworkdayjobs.com", "kiongroup", "kiongroup"),
         ("ncr.wd1.myworkdayjobs.com", "ncr", "ext_us"),
         ("abbott.wd5.myworkdayjobs.com", "abbott", "abbottcareers"),
@@ -715,21 +717,29 @@ def test_observed_throttled_boards_serialize_and_respect_provider_retry_after(
 
 
 @pytest.mark.parametrize("retry_after", ["41", "86400"])
+@pytest.mark.parametrize(
+    ("host", "tenant", "site"),
+    [
+        ("ncr.wd1.myworkdayjobs.com", "ncr", "ext_us"),
+        ("hitachi.wd1.myworkdayjobs.com", "hitachi", "hitachi"),
+        ("taylor.wd1.myworkdayjobs.com", "taylor", "external"),
+    ],
+)
 def test_over_budget_non_hpe_throttle_leaves_partial_result_and_stops_requests(
-    monkeypatch, retry_after
+    monkeypatch, retry_after, host, tenant, site
 ) -> None:
-    config = WorkdayTargetConfig(host="ncr.wd1.myworkdayjobs.com", tenant="ncr", site="ext_us")
-    target = SourceTarget(board_id=config.board_id, company="NCR", workday=config)
+    config = WorkdayTargetConfig(host=host, tenant=tenant, site=site)
+    target = SourceTarget(board_id=config.board_id, company=tenant, workday=config)
     paths = [f"/job/Remote/Software-Engineer_R{i}" for i in range(8)]
     calls, waits = [], []
     monkeypatch.setattr(workday.time, "sleep", waits.append)
 
     def handler(request):
-        path = request.url.path.split("/ext_us", 1)[1]
+        path = "/job/" + request.url.path.partition("/job/")[2]
         calls.append(path)
         if path == paths[0]:
             payload = detail(path)
-            payload["jobPostingInfo"]["externalUrl"] = f"https://{config.host}/ext_us{path}"
+            payload["jobPostingInfo"]["externalUrl"] = f"https://{config.host}/{site}{path}"
             return httpx.Response(200, json=payload)
         return httpx.Response(429, headers={"Retry-After": retry_after})
 
