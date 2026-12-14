@@ -1297,3 +1297,13 @@ def test_postgres_repeat_invalid_is_a_bounded_read_only_planner_hint(migration_d
 )
 def test_postgres_discovery_renewal_budget_is_identical_to_sqlite(migration_database):
     exercise_renewal_selector(SourceDiscoveryStore(PostgresRepository(migration_database)))
+
+
+@pytest.mark.skipif(
+    POSTGRES_URL != "postgresql://postgres:postgres@127.0.0.1:5432/postgres",
+    reason="requires the standard dedicated disposable PostgreSQL CI service",
+)
+def test_postgres_reviewed_claim_is_durable_but_does_not_fence_legacy_writers(migration_database):
+    from validation.reviewed_greenhouse_claim_v1.exercise import exercise_durable_claim
+
+    exercise_durable_claim(migration_database)
