@@ -12,6 +12,11 @@ from job_scout.reviewed_greenhouse_seeds import (
     REVIEWED_GREENHOUSE_DISCOVERY_SOURCE,
     REVIEWED_GREENHOUSE_MAX_AGE,
 )
+from job_scout.storage.discovery_renewal_budget import (
+    RenewalBudgetEvidence,
+    validated_evidence,
+    verified_first_probe_lane,
+)
 from job_scout.storage.sqlite import SQLiteRepository
 
 SOURCE_DISCOVERY_SCHEMA = """
@@ -451,6 +456,7 @@ class SourceDiscoveryStore:
         expiry_guard_hours: int = 6,
         reviewed_authority_as_of: datetime | None = None,
         reviewed_baseline_matches: set[str] | None = None,
+        renewal_budget: RenewalBudgetEvidence | None = None,
     ) -> list[dict[str, Any]]:
         """Select due health work without starving either admission or rechecks.
 
@@ -504,7 +510,20 @@ class SourceDiscoveryStore:
             "AND case_alias.target_identity<>source_discovery_targets.target_identity) "
             + baseline_hold + ")) "
         )
+        budget = validated_evidence(
+            renewal_budget,
+            current=current_dt,
+            limit=limit,
+            admission_max_age_hours=admission_max_age_hours,
+            expiry_guard_hours=expiry_guard_hours,
+        )
         with self.repository.connect() as connection:
+            if budget is not None:
+                # All candidate queues and active proof must be one DB view.
+                if getattr(connection, "is_postgres", False):
+                    connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                else:
+                    connection.execute("BEGIN")
             urgent = connection.execute(
                 select_columns
                 + due_clause
@@ -538,6 +557,13 @@ class SourceDiscoveryStore:
                 "COALESCE(next_health_check_at,''),target_identity LIMIT ?",
                 (current, urgent_cutoff, limit),
             ).fetchall()
+            if budget is not None:
+                previously_active = connection.execute(
+                    "SELECT target_identity,latest_health_checked_at,"
+                    "latest_health_evidence_sha256 FROM source_discovery_targets WHERE "
+                    "(admitted=1 OR admitted_at IS NOT NULL) "
+                    "AND latest_health_classification='active'"
+                ).fetchall()
 
         selected: list[tuple[Any, str]] = [
             (row, "expiry_guard") for row in urgent[:limit]
@@ -554,6 +580,16 @@ class SourceDiscoveryStore:
             selected.extend(
                 (row, "new_candidate")
                 for row in unchecked[reserve : reserve + remaining]
+            )
+
+        if budget is not None:
+            selected = verified_first_probe_lane(
+                selected,
+                unchecked,
+                previously_active,
+                proof=budget,
+                limit=limit,
+                now=current_dt,
             )
 
         return [
