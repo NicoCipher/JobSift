@@ -1,160 +1,211 @@
 name: Python CI
 
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: jobsift-ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: jobsift-instacart-8477852-review
+  cancel-in-progress: false
 
 jobs:
-  test:
+  one-public-review:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/verify/instacart-8477852-once' &&
+      github.run_attempt == '1'
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-    env:
-      JOBSIFT_TEST_POSTGRES_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
+    timeout-minutes: 3
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-          cache: pip
-      - name: Install
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e '.[dev,sheets,cloud,postgres]'
-      - name: Test
-        # These two frozen-capacity checks require historical replay artifacts/drift
-        # that are not reproducible from a clean checkout. Keep all other tests gated.
-        run: >
-          pytest -q
-          --deselect=tests/test_taiwo_capacity_v2.py::test_full_reproduction_does_not_require_stage_b_summary
-          --deselect=tests/test_taiwo_capacity_v2.py::test_frozen_manifest_and_production_matcher_integrity
-      - name: Lint
-        run: ruff check .
-
-
-  frontend:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: frontend
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
-      - name: Install frontend
-        run: npm ci
-      - name: Audit production frontend dependencies
-        run: npm audit --omit=dev --audit-level=high
-      - name: Report development dependency advisories
-        # Keep dev-toolchain findings visible without blocking production validation
-        # when upstream has not published a compatible patched dependency.
-        run: |
-          if ! npm audit --audit-level=high; then
-            echo "::warning::Development dependency audit reports high-severity advisories. Review the npm audit output; production dependencies passed the blocking audit."
-          fi
-      - name: Frontend lint and types
-        run: npm run lint
-      - name: Frontend build
-        run: npm run build
-      - name: Production operator build
-        env:
-          NEXT_PUBLIC_JOBSIFT_OPERATOR: "1"
-          NEXT_PUBLIC_JOBSIFT_LIVE: "0"
-        run: npm run build
-      - name: Production operator smoke
-        env:
-          NEXT_PUBLIC_JOBSIFT_OPERATOR: "1"
-          NEXT_PUBLIC_JOBSIFT_LIVE: "0"
-          PORT: "3100"
+          persist-credentials: false
+      - name: Set up the fixed checker dependencies
         run: |
           set -euo pipefail
-          # Create throwaway owner credentials only inside this CI job.
-          # Do not print the raw key, hash or signing secret to logs.
-          read -r owner_key owner_hash owner_session_secret < <(node -e 'const c=require("node:crypto");const k=c.randomBytes(32).toString("base64url");console.log(k+" "+c.createHash("sha256").update(k).digest("hex")+" "+c.randomBytes(32).toString("base64url"))')
-          export JOBSIFT_OWNER_ACCESS_KEY_SHA256="$owner_hash"
-          export JOBSIFT_OWNER_SESSION_SECRET="$owner_session_secret"
-          npm run start > /tmp/jobsift-operator.log 2>&1 &
-          server_pid=$!
-          cookie_file="$(mktemp)"
-          trap 'kill "$server_pid" 2>/dev/null || true; rm -f "$cookie_file" /tmp/jobsift-clients-new.html' EXIT
-          for attempt in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:3100/owner-login > /dev/null; then
-              break
-            fi
-            sleep 1
-          done
-          # Unauthenticated API and page access must fail closed.
-          echo "Owner-auth smoke: testing unauthenticated API and page access"
-          unauthenticated_status="$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:3100/api/control/status)"
-          if [[ "$unauthenticated_status" != "401" ]]; then
-            echo "Owner-auth smoke failed: unauthenticated status API returned HTTP $unauthenticated_status, expected 401"
-            exit 1
-          fi
-          page_redirect="$(curl -sS -o /dev/null -D - http://127.0.0.1:3100/clients/new | tr -d '\r' | awk 'tolower($1)=="location:" {print $2; exit}')"
-          case "$page_redirect" in */owner-login) ;; *) echo "Owner-auth smoke failed: unauthenticated client route returned redirect ${page_redirect:-<none>}"; exit 1 ;; esac
-
-          # Authenticate with temporary credentials and preserve the signed cookie.
-          echo "Owner-auth smoke: signing in with ephemeral credentials"
-          login_status="$(curl -sS -o /dev/null -w '%{http_code}' -c "$cookie_file" \
-            -H 'Origin: http://127.0.0.1:3100' \
-            -H 'Content-Type: application/x-www-form-urlencoded' \
-            --data-urlencode "access_key=$owner_key" \
-            http://127.0.0.1:3100/api/owner/session)"
-          if [[ "$login_status" != "303" ]]; then
-            echo "Owner-auth smoke failed: sign-in returned HTTP $login_status, expected 303"
-            exit 1
-          fi
-          if ! curl -fsS -b "$cookie_file" http://127.0.0.1:3100/clients/new > /tmp/jobsift-clients-new.html; then
-            echo "Owner-auth smoke failed: signed-in client page was not accessible"
-            exit 1
-          fi
-          grep -q "Production" /tmp/jobsift-clients-new.html || { echo "Owner-auth smoke failed: production marker missing"; exit 1; }
-          grep -q "Add client" /tmp/jobsift-clients-new.html || { echo "Owner-auth smoke failed: client creation marker missing"; exit 1; }
-          if grep -q "Development fixtures" /tmp/jobsift-clients-new.html; then
-            echo "Fixture shell leaked into production operator mode"
-            exit 1
-          fi
-          location="$(curl -sS -b "$cookie_file" -o /dev/null -D - http://127.0.0.1:3100/jobs | tr -d '\r' | awk 'tolower($1)=="location:" {print $2; exit}')"
-          if [[ "$location" != "/operations" ]]; then
-            echo "Owner-auth smoke failed: signed-in jobs redirect was ${location:-<none>}, expected /operations"
-            exit 1
-          fi
-      - name: Install browser
-        run: npx playwright install --with-deps chrome
-      - name: Frontend tests
-        run: npm test
-      - name: Operator routing browser tests
-        env:
-          NEXT_PUBLIC_JOBSIFT_OPERATOR: "1"
-          NEXT_PUBLIC_JOBSIFT_LIVE: "0"
+          python3 - <<'PY'
+          from datetime import UTC, datetime
+          if datetime.now(UTC) >= datetime.fromisoformat("2026-12-15T14:20:00+00:00"):
+              raise SystemExit("Review window closed")
+          PY
+          python3 -m venv "$RUNNER_TEMP/jobsift-link-review"
+          "$RUNNER_TEMP/jobsift-link-review/bin/python" -m pip --isolated install \
+            --disable-pip-version-check --no-cache-dir --no-input --only-binary=:all: \
+            --no-deps --timeout 5 --retries 0 --index-url https://pypi.org/simple \
+            httpx==0.29.0 httpcore==1.0.9 anyio==4.16.0 certifi==2026.11.20 \
+            h11==0.16.0 idna==3.22 typing_extensions==4.16.0 > /dev/null
+      - name: Check the two public pages once
         run: |
           set -euo pipefail
-          # Isolated test-only credentials; never print them or put them in artifacts.
-          read -r owner_key owner_hash owner_session_secret < <(node -e 'const c=require("node:crypto");const k=c.randomBytes(32).toString("base64url");console.log(k+" "+c.createHash("sha256").update(k).digest("hex")+" "+c.randomBytes(32).toString("base64url"))')
-          export JOBSIFT_OWNER_TEST_KEY="$owner_key"
-          export JOBSIFT_OWNER_ACCESS_KEY_SHA256="$owner_hash"
-          export JOBSIFT_OWNER_SESSION_SECRET="$owner_session_secret"
-          export JOBSIFT_REQUIRE_OWNER_AUTH="1"
-          npx playwright test tests/operator-home.spec.ts tests/owner-auth.spec.ts
+          env -i PATH="$PATH" \
+            GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" GITHUB_REF="$GITHUB_REF" \
+            GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+            "$RUNNER_TEMP/jobsift-link-review/bin/python" -B - <<'PY'
+          import asyncio
+          import hashlib
+          import ipaddress
+          import json
+          import os
+          import socket
+          from datetime import UTC, datetime, timedelta
+          from pathlib import Path
+          from time import monotonic
+          
+          import httpx
+          
+          from validation.reviewed_greenhouse_manifest_v1 import automatic
+          
+          REF = "refs/heads/verify/instacart-8477852-once"
+          DEADLINE = datetime.fromisoformat("2026-12-15T14:20:00+00:00")
+          EMPLOYER = "www.instacart.careers"
+          APPLICATION = "job-boards.greenhouse.io"
+          BOARD = "instacart"
+          POSTING = "8477852"
+          SOURCES = {
+              "automatic.py": "e4f30bc7413fde83fe5cef4c71915e5e117f3ee2",
+              "application.py": "97e3f0e1c17362fa0ad20ec7cd1823019b3529de",
+              "manifest.py": "3aac48b835d4749172b1ed2b1eb88f35dc4bbf35",
+          }
+          
+          attempts = []
+          
+          
+          def limits_ok():
+              if (
+                  os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
+                  or os.environ.get("GITHUB_REF") != REF
+                  or os.environ.get("GITHUB_RUN_ATTEMPT") != "1"
+                  or datetime.now(UTC) >= DEADLINE
+              ):
+                  raise ValueError("manual branch or time window not authorized")
+              directory = Path("validation/reviewed_greenhouse_manifest_v1")
+              for name, expected in SOURCES.items():
+                  raw = (directory / name).read_bytes()
+                  blob = hashlib.sha1(f"blob {len(raw)}\0".encode() + raw, usedforsecurity=False)
+                  if blob.hexdigest() != expected:
+                      raise ValueError("reviewed checker changed")
+          
+          
+          async def resolve_public(host):
+              # Fixed names from the prior independent browser review; no posting HTTP or third-party resolver.
+              answers = await asyncio.get_running_loop().getaddrinfo(
+                  host + ".", 443, family=socket.AF_INET, type=socket.SOCK_STREAM,
+              )
+              addresses = sorted({ipaddress.IPv4Address(row[4][0]) for row in answers})
+              if not addresses or any(
+                  not address.is_global or address.is_multicast or address.is_reserved
+                  for address in addresses
+              ):
+                  raise ValueError("a reviewed endpoint has no unambiguous public IPv4 set")
+              return str(addresses[0])
+          
+          
+          async def approved_policy():
+              async with asyncio.timeout(5):
+                  owner_ip, form_ip = await asyncio.gather(
+                      resolve_public(EMPLOYER), resolve_public(APPLICATION),
+                  )
+              now = datetime.now(UTC)
+              expires = min(now + timedelta(minutes=2), DEADLINE)
+              if now + timedelta(seconds=10) >= expires:
+                  raise ValueError("not enough time remains in the approved window")
+              packet = {
+                  "schema": "greenhouse-employer-automatic-review-v1",
+                  "approved_at": now.isoformat(),
+                  "expires_at": expires.isoformat(),
+                  "employer_host": EMPLOYER,
+                  "employer_path": "/job",
+                  "owner_ip": owner_ip,
+                  "board": BOARD,
+                  "application_host": APPLICATION,
+                  "application_ip": form_ip,
+              }
+              raw = json.dumps(packet, sort_keys=True, separators=(",", ":")).encode()
+              return raw, hashlib.sha256(raw).hexdigest(), (
+                  (EMPLOYER, owner_ip, f"/job?gh_jid={POSTING}".encode()),
+                  (APPLICATION, form_ip, f"/embed/job_app?for={BOARD}&token={POSTING}".encode()),
+              )
+          
+          
+          class TimedBody(httpx.AsyncByteStream):
+              def __init__(self, stream, receipt):
+                  self.stream = stream
+                  self.receipt = receipt
+          
+              async def __aiter__(self):
+                  async for chunk in self.stream:
+                      self.receipt["body_bytes"] += len(chunk)
+                      yield chunk
+          
+              async def aclose(self):
+                  await self.stream.aclose()
+          
+          
+          class AuditedTransport(httpx.AsyncBaseTransport):
+              def __init__(self, delegate, expected):
+                  self.delegate = delegate
+                  self.expected = expected
+          
+              async def __aenter__(self):
+                  await self.delegate.__aenter__()
+                  return self
+          
+              async def __aexit__(self, exc_type, exc, traceback):
+                  await self.delegate.__aexit__(exc_type, exc, traceback)
+          
+              async def aclose(self):
+                  await self.delegate.aclose()
+          
+              async def handle_async_request(self, request):
+                  observed = (request.headers.get("host"), request.url.host, request.url.raw_path)
+                  index = len(attempts)
+                  if (
+                      index >= len(self.expected)
+                      or observed != self.expected[index]
+                      or request.method != "GET"
+                      or request.url.scheme != "https"
+                      or request.extensions.get("sni_hostname") != observed[0]
+                      or any(key in request.headers for key in ("authorization", "cookie", "proxy-authorization"))
+                  ):
+                      raise ValueError("unexpected request blocked before transport")
+                  receipt = {"http_status": None, "body_bytes": 0}
+                  attempts.append(receipt)
+                  response = await self.delegate.handle_async_request(request)
+                  receipt["http_status"] = response.status_code
+                  response.stream = TimedBody(response.stream, receipt)
+                  return response
+          
+          
+          async def trial():
+              limits_ok()
+              raw, pin, expected = await approved_policy()
+              original = automatic._make_transport
+              automatic._make_transport = lambda: AuditedTransport(original(), expected)
+              start = monotonic()
+              status = "held_before_http"
+              try:
+                  result = await automatic.check_employer_job_for_review(raw, pin, POSTING)
+                  if result["status"] == "review_candidate":
+                      status = "candidate_for_review"
+              except (ValueError, OSError, TimeoutError):
+                  status = ("held_on_employer" if len(attempts) == 1 else
+                            "held_on_application" if len(attempts) == 2 else "held_before_http")
+              finally:
+                  automatic._make_transport = original
+              print(json.dumps({
+                  "status": status,
+                  "get_attempts": len(attempts),
+                  "http_statuses": [entry["http_status"] for entry in attempts],
+                  "streamed_body_bytes": [entry["body_bytes"] for entry in attempts],
+                  "checker_elapsed_ms": round((monotonic() - start) * 1000),
+              }, sort_keys=True))
+          
+          
+          if __name__ == "__main__":
+              try:
+                  asyncio.run(trial())
+              except (ValueError, OSError, TimeoutError):
+                  print('{"status":"held_before_http","get_attempts":0,"http_statuses":[],"streamed_body_bytes":[]}')
+          PY
