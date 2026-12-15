@@ -26,7 +26,7 @@ ReviewReason = Literal[
 def _verified(job: Job, at: datetime) -> bool:
     return (
         job.source == "workable"
-        and bool(job.id and job.source_job_id and job.source_board_id and job.employer_id)
+        and bool(job.id and job.source_job_id and job.source_board_id)
         and job.raw_metadata.get("detail_verified") is True
         and job.raw_metadata.get("date_evidence") == "corroborated_created_and_publication_day"
         and job.apply_url is not None
