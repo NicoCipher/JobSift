@@ -115,6 +115,21 @@ def test_single_exact_candidate_uses_two_fixed_gets_without_cookies(wire):
     ({}, OWNER, "0" * 64),
     ({}, OWNER.replace(EMPLOYER, "mirror.invalid"), None),
     ({}, OWNER + "&gh_jid=1", None),
+    (
+        {"owner_url": OWNER.replace("/job?", "/roles/../job?")},
+        OWNER.replace("/job?", "/roles/../job?"),
+        None,
+    ),
+    (
+        {"owner_url": OWNER.replace("/job?", "/roles/%2e%2e/job?")},
+        OWNER.replace("/job?", "/roles/%2e%2e/job?"),
+        None,
+    ),
+    (
+        {"owner_url": OWNER.replace("https:", "HTTPS:")},
+        OWNER.replace("https:", "HTTPS:"),
+        None,
+    ),
     ({"board": "different"}, OWNER, None),
     ({"job_id": 1}, OWNER, None),
     ({"employer_host": "mirror.invalid"}, OWNER, None),
