@@ -13,6 +13,7 @@ from job_scout import source_discovery
 from job_scout.greenhouse_request import (
     CommittedClaim,
     GreenhouseAttemptDenied,
+    LocalHoldPhase,
     Permit,
     greenhouse_attempt_permit,
 )
@@ -81,6 +82,11 @@ def run_mode(mode):
         raw = b'{"generation":7,' + raw[1:]
         pin = replace(pin, envelope_sha256=sha256(raw).hexdigest())
     events = []
+    now = NOW
+    if mode == "claim-expires":
+        envelope["boards"][0]["ends"] = stamp(90)
+        raw = json.dumps(envelope, sort_keys=True).encode()
+        pin = replace(pin, envelope_sha256=sha256(raw).hexdigest())
 
     def reply(request):
         board = request.url.path.split("/")[-2]
@@ -92,14 +98,17 @@ def run_mode(mode):
         return httpx.MockTransport(reply)
 
     def committed_claim(scope, _):
+        nonlocal now
         events.append("claim:" + scope.board)
+        if mode == "claim-expires":
+            now = NOW + timedelta(seconds=90)
         return CommittedClaim(scope, "synthetic fixture commit")
 
-    def probe(board):
+    def probe(board, source="greenhouse"):
         events.append("ordinary factory")
         with httpx.Client(transport=httpx.MockTransport(reply), trust_env=False) as mock:
             return source_discovery.SourceAdmissionProbe(mock, delay_seconds=0).probe({
-                "source": "greenhouse", "coordinates": {"board": board},
+                "source": source, "coordinates": {"board": board},
             })
 
     if mode == "legacy":
@@ -107,11 +116,34 @@ def run_mode(mode):
         return events
     try:
         with require_startup_envelope(
-            raw, verified_pin=pin, measured_execution=actual, clock=lambda: NOW,
+            raw, verified_pin=pin, measured_execution=actual, clock=lambda: now,
             committed_claim=committed_claim, transport_factory=protected_transport,
         ):
             events.append("entrypoint")
             assert probe("Unrelated")["classification"] == "active"
+            if mode in {"live-expiry", "clock-lost"}:
+                now = NOW + timedelta(seconds=90) if mode == "live-expiry" else None
+                for board in ("Unrelated", "Synthetic-Current"):
+                    try:
+                        probe(board)
+                    except GreenhouseAttemptDenied as error:
+                        assert error.phase is LocalHoldPhase.BEFORE_EGRESS
+                        events.append("held:" + board)
+                    else:
+                        raise AssertionError("expired or unverifiable roster reached mock HTTP")
+                assert probe("OtherProvider", source="ashby")["request_count"] == 1
+                return events
+            if mode == "claim-expires":
+                expiring = Permit("Synthetic-Current", MANIFEST, "fixture", "g", TOKEN)
+                with greenhouse_attempt_permit(expiring):
+                    try:
+                        probe("Synthetic-Current")
+                    except GreenhouseAttemptDenied as error:
+                        assert error.phase is LocalHoldPhase.CLAIM_BURNED_OR_UNKNOWN
+                        events.append("held after claim")
+                    else:
+                        raise AssertionError("expired grant reached mock HTTP")
+                return events
             # This deliberately fabricates the deny-only sentinel permit; the
             # adapter still cannot submit it to the authorized claim function.
             tombstone = Permit("Synthetic-Retired", "a"*64, "deny-only", "deny-only", TOMBSTONE_TOKEN)
@@ -159,6 +191,19 @@ def test_independent_opted_in_processes_and_unretired_legacy():
     assert all(
         results[mode] == ["startup held"] for mode in variants if mode not in {"legacy", "valid"}
     )
+
+
+def test_active_envelope_bounds_greenhouse_egress_only():
+    for mode in ("live-expiry", "clock-lost"):
+        assert run_mode(mode) == [
+            "protected factory", "entrypoint", "ordinary factory", "mock:Unrelated",
+            "ordinary factory", "held:Unrelated", "ordinary factory",
+            "held:Synthetic-Current", "ordinary factory", "mock:job-board",
+        ]
+    assert run_mode("claim-expires") == [
+        "protected factory", "entrypoint", "ordinary factory", "mock:Unrelated",
+        "ordinary factory", "claim:Synthetic-Current", "held after claim",
+    ]
 
 
 if __name__ == "__main__":

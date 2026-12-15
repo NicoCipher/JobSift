@@ -82,6 +82,7 @@ class _Gate:
     # before returning a receipt. Nothing in this module implements the adapter.
     claim: Callable[[Scope, Permit], CommittedClaim | None]
     transport: httpx.BaseTransport
+    lease_until: datetime | None
     attempted: set[str] = field(default_factory=set)
 
 
@@ -123,10 +124,14 @@ def scoped_attempt_gate(
     clock: Callable[[], datetime],
     claim: Callable[[Scope, Permit], CommittedClaim | None],
     single_hop_transport: httpx.BaseTransport,
+    lease_until: datetime | None = None,
 ) -> Iterator[None]:
     """Tests/dormant adapter interface. No process installs this from live settings."""
     global _INSTALLED
-    gate = _Gate(_scope_index(scopes), clock, claim, single_hop_transport)
+    gate = _Gate(
+        _scope_index(scopes), clock, claim, single_hop_transport,
+        _utc(lease_until) if lease_until is not None else None,
+    )
     with _STATE_LOCK:
         if _INSTALLED is not None:
             raise RuntimeError("a process Greenhouse gate is already configured")
@@ -167,12 +172,18 @@ def _board(url: str) -> str:
     return match[1].casefold()
 
 
-def _within_window(scope: Scope, gate: _Gate) -> bool:
+def _now(gate: _Gate) -> datetime:
     try:
-        now = _utc(gate.clock())
+        return _utc(gate.clock())
     except Exception:  # noqa: BLE001 - an untrusted clock never permits egress.
         raise GreenhouseAttemptDenied("attempt clock is unavailable") from None
-    return _utc(scope.slot_starts) <= now < min(_utc(scope.slot_ends), _utc(scope.original_expiry))
+
+def _within_window(scope: Scope, gate: _Gate) -> bool:
+    now = _now(gate)
+    return (
+        scope.slot_starts <= now < min(scope.slot_ends, scope.original_expiry)
+        and (gate.lease_until is None or now < gate.lease_until)
+    )
 
 
 def greenhouse_request(
@@ -183,7 +194,7 @@ def greenhouse_request(
     *,
     greenhouse_only: bool = False,
 ) -> httpx.Response:
-    """Preserve the caller exactly when off, or when its board is outside scope."""
+    """Preserve ordinary traffic while off or inside a configured startup lease."""
     with _STATE_LOCK:
         gate = _INSTALLED
     if gate is None:
@@ -198,6 +209,13 @@ def greenhouse_request(
     key = _board(url)
     scope = gate.scopes.get(key)
     if scope is None:
+        # An expired roster cannot tell us if a previously ordinary board is
+        # now protected. Check before invoking the caller's Greenhouse sender.
+        if gate.lease_until is not None:
+            with _STATE_LOCK:
+                installed = _INSTALLED is gate
+            if not installed or _now(gate) >= gate.lease_until:
+                raise GreenhouseAttemptDenied("Greenhouse startup lease is no longer current")
         return send_ordinary()
 
     expected_url = f"https://{_GLOBAL_API}/v1/boards/{scope.board}/jobs"
