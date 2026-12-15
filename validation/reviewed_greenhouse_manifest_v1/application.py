@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import argparse
+import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from hashlib import sha256
+from pathlib import Path
 from urllib.parse import parse_qs, urlencode
 
 from validation.reviewed_greenhouse_manifest_v1.manifest import (
@@ -121,7 +124,80 @@ def validate_reviewed_application(
     # The external back-link parameter is not part of the observed ATS board/posting identity.
     query = urlencode({"for": board, "token": str(job_id)})
     assert approved_evidence_sha256 is not None
+    canonical = f"https://{final.netloc}{_EMBED}?{query}"
+    if final_url != canonical:
+        raise ValueError("application capture must be for the exact clean returned URL")
     return ReviewedApplicationRoute(
-        board, job_id, f"https://{final.netloc}{_EMBED}?{query}", approved_evidence_sha256,
+        board, job_id, canonical, approved_evidence_sha256,
         min(owner_expiry, application_expiry),
     )
+
+
+def _read_private_file(path: Path) -> bytes:
+    """Read only an explicitly selected, bounded private local file."""
+    if not path.is_file():
+        raise ValueError("the selected evidence input is not a local regular file")
+    with path.open("rb") as stream:
+        data = stream.read(_MAX_BYTES + 1)
+    if not 0 < len(data) <= _MAX_BYTES:
+        raise ValueError("the selected evidence input is empty or oversized")
+    return data
+
+
+def _review_key(value: str) -> str:
+    source, sep, posting = value.rpartition(":")
+    if (
+        not sep or not source.startswith("greenhouse:")
+        or not _BOARD.fullmatch(source.removeprefix("greenhouse:"))
+        or not re.fullmatch(r"[1-9][0-9]{0,11}", posting)
+    ):
+        raise argparse.ArgumentTypeError("expected greenhouse:BOARD:POSTING_ID")
+    return value
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Normalize exactly one authorized route for review; print no job eligibility decision."""
+    parser = argparse.ArgumentParser(description=main.__doc__)
+    parser.add_argument("--review-only", action="store_true", required=True)
+    parser.add_argument("--manifest", type=Path, required=True)
+    parser.add_argument("--approved-sha256", required=True, help="Pin from independent reviewer")
+    parser.add_argument("--owner-capture", type=Path, required=True)
+    parser.add_argument("--application-capture", type=Path, required=True)
+    parser.add_argument(
+        "--known-review-key", action="append", type=_review_key,
+        help="Previously reviewed exact key; repeat to suppress known matches",
+    )
+    args = parser.parse_args(argv)
+    if args.known_review_key is not None and len(args.known_review_key) > 100:
+        parser.error("at most 100 known review keys are accepted")
+    try:
+        manifest = _read_private_file(args.manifest)
+        originals = [_read_private_file(path) for path in (args.owner_capture, args.application_capture)]
+        route = validate_reviewed_application(
+            manifest, approved_evidence_sha256=args.approved_sha256,
+            captures={sha256(raw).hexdigest(): raw for raw in originals}, now=datetime.now(UTC),
+        )
+    except OSError:
+        parser.exit(2, "Review held: could not read private evidence inputs\n")
+    except ValueError as error:
+        parser.exit(2, f"Review held: {error}\n")
+    key = f"greenhouse:{route.board}:{route.job_id}"
+    if key in (args.known_review_key or ()):
+        print(json.dumps({"status": "duplicate_known_review", "review_key": key}, sort_keys=True))
+        return 0
+    print(json.dumps({
+        "status": "review_candidate",
+        "source": "greenhouse",
+        "source_board_id": route.board,
+        "source_job_id": str(route.job_id),
+        "apply_url": route.application_url,
+        "review_key": key,
+        "evidence_sha256": route.evidence_sha256,
+        "evidence_valid_until": route.valid_until.isoformat(),
+        "duplicate_check": "supplied_keys_only" if args.known_review_key else "not_checked",
+    }, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
