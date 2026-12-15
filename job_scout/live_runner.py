@@ -1185,6 +1185,13 @@ def run_once(
                     continue
                 action = "released" if batch.status == "delivered" else "release_failed"
                 break
+    # Skip the final presentation read only for a confirmed delivered public report.
+    summary_options = (
+        {"include_selected_jobs": False}
+        if not config.include_delivered_selected_jobs
+        and getattr(batch, "status", None) == "delivered"
+        else {}
+    )
     payload = _batch_payload(
         store,
         batch,
@@ -1192,10 +1199,7 @@ def run_once(
         sourcing=report,
         evaluation=evaluation,
         retention=retention,
-        # This presentation-only read would otherwise repeat after verified delivery.
-        include_selected_jobs=(
-            config.include_delivered_selected_jobs or batch.status != "delivered"
-        ),
+        **summary_options,
     )
     if profile is not None and profile_store is not None:
         delivered_after = profile_store.delivered_today(profile)
