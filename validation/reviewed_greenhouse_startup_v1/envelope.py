@@ -162,13 +162,14 @@ def require_startup_envelope(
             return None
         return committed_claim(scope, permit)
 
-    # A deployed supervisor must end the unit before the envelope lease ends,
-    # not let an old board set pass new IDs as ordinary. Protected grants also
-    # cannot spend after the lease (before and after claim via #182).
+    # Keep the common sender closed to both protected and ordinary Greenhouse
+    # board requests once this roster expires. A deployed supervisor must still
+    # retire/drain old units and prevent unconfigured runtimes from sending.
     transport = transport_factory()
     try:
         with scoped_attempt_gate(
             scopes, clock=clock, claim=claim, single_hop_transport=transport,
+            lease_until=expires,
         ):
             yield
     finally:
