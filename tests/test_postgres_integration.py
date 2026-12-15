@@ -5,16 +5,21 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 from test_daily_batch import CLIENT, finalize, history, posting, prepare, request, seed
 from test_discovery_renewal_budget_runtime import exercise_renewal_selector
 
 from job_scout.delivery_destinations import ClientSheetDestinationStore
 from job_scout.delivery_profiles import ClientDeliveryProfileStore
 from job_scout.domain.daily_batch import BatchConflict, DailyBatchCounts, DailyBatchRequest
-from job_scout.domain.models import Job, JobLifecycle
+from job_scout.domain.models import Job, JobLifecycle, RuleIntent, SearchBrief
 from job_scout.orchestration.daily_batch import prepare_daily_batch
 from job_scout.reviewed_greenhouse_seeds import REVIEWED_GREENHOUSE_CHECKED_AT
 from job_scout.source_discovery import _queue_reviewed_greenhouse, candidate_from_url
+from job_scout.sourcing_plan import (
+    _POSTGRES_RUN_MATCH_INVENTORY_SQL,
+    evaluate_inventory_run,
+)
 from job_scout.storage.daily_batches import DailyBatchStore
 from job_scout.storage.inventory_runs import InventoryRunStore
 from job_scout.storage.migrate_to_postgres import migrate
@@ -455,6 +460,99 @@ def migration_database():
     finally:
         with psycopg.connect(POSTGRES_URL, autocommit=True) as connection:
             connection.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+
+
+def test_postgres_run_matching_projects_only_unused_payload_fields(migration_database, tmp_path):
+    now = datetime(2026, 12, 14, tzinfo=UTC)
+    old = now - timedelta(hours=73)
+    cutoff = now - timedelta(hours=72)
+    jobs = [
+        posting(
+            n,
+            posted_at=cutoff if n == 0 else now,
+            description_html="<p>" + "x" * 4096 + "</p>",
+            raw_metadata={"provider_evidence": "y" * 512},
+        )
+        for n in range(250)
+    ]
+    jobs[1] = jobs[1].model_copy(update={"raw_metadata": {"nul": chr(0)}})
+    jobs[2] = jobs[2].model_copy(update={"title": "Sales Manager"})
+    pg = PostgresRepository(migration_database)
+    sqlite = SQLiteRepository(tmp_path / "run-matching.sqlite3")
+    brief = SearchBrief(
+        client_id="job-39-run-match",
+        target_roles=["Support Engineer"],
+        management_roles=RuleIntent.IGNORE,
+    )
+    run_id = "egress-run"
+    matches = []
+    for repo in (sqlite, pg):
+        repo.upsert_jobs(jobs)
+        store = InventoryRunStore(repo)
+        store.create(run_id=run_id, plan_id="fixture", started_at=now)
+        store.create(run_id="other-run", plan_id="fixture", started_at=now)
+        store.add_jobs(run_id=run_id, target_identity="greenhouse:acme", jobs=jobs[:-1])
+        store.add_jobs(run_id=run_id, target_identity="greenhouse:alias", jobs=jobs[:1])
+        store.add_jobs(run_id="other-run", target_identity="greenhouse:acme", jobs=jobs[-1:])
+        store.finish(run_id=run_id, status="success", completed_at=now)
+        with repo.connect() as connection:
+            connection.execute("UPDATE jobs SET lifecycle='closed' WHERE id=?", (jobs[3].id,))
+            connection.execute(
+                "INSERT OR REPLACE INTO job_retention_evidence (job_id,posted_at) VALUES (?,?)",
+                (jobs[4].id, old.isoformat()),
+            )
+        report = evaluate_inventory_run(
+            repository=repo,
+            run_id=run_id,
+            brief=brief,
+            retention_hours=72,
+            evaluated_at=now,
+            match_scope_id="fixture-scope",
+        )
+        with repo.connect() as connection:
+            scoped = connection.execute(
+                "SELECT * FROM scoped_job_matches ORDER BY job_id"
+            )
+            outcomes = [tuple(row) for row in scoped]
+        matches.append((report.model_dump(), outcomes))
+
+    assert matches[0] == matches[1]
+    assert report.total_evaluated == 247
+    assert report.total_rejected == 1
+
+    with pg.connect() as connection:
+        baseline = connection.execute(
+            "SELECT DISTINCT j.id,j.payload_json,j.first_seen_at,"
+            "e.posted_at AS retention_posted_at FROM inventory_run_jobs r "
+            "JOIN jobs j ON j.id=r.job_id "
+            "LEFT JOIN job_retention_evidence e ON e.job_id=j.id "
+            "WHERE r.run_id=? AND j.lifecycle!='closed' ORDER BY j.id",
+            (run_id,),
+        ).fetchall()
+        reduced = connection.execute(_POSTGRES_RUN_MATCH_INVENTORY_SQL, (run_id,)).fetchall()
+        assert [row["id"] for row in reduced] == [row["id"] for row in baseline]
+        raw = {row["id"]: row["payload_json"] for row in baseline}
+        projected = {row["id"]: row["payload_json"] for row in reduced}
+        assert projected[jobs[1].id] == raw[jobs[1].id]
+        assert "description_html" in json.loads(raw[jobs[0].id])
+        assert "description_html" not in json.loads(projected[jobs[0].id])
+        assert json.loads(projected[jobs[0].id])["raw_metadata"] == jobs[0].raw_metadata
+        raw_bytes = sum(len(payload.encode()) for payload in raw.values())
+        projected_bytes = sum(len(payload.encode()) for payload in projected.values())
+        print(f"Run matcher PostgreSQL result payloads: {raw_bytes:,} to {projected_bytes:,} B")
+        assert projected_bytes < raw_bytes / 3
+
+        malformed = json.loads(raw[jobs[0].id])
+        malformed["raw_metadata"] = []
+        connection.execute(
+            "UPDATE jobs SET payload_json=? WHERE id=?",
+            (json.dumps(malformed), jobs[0].id),
+        )
+
+    with pytest.raises(ValidationError, match="raw_metadata"):
+        evaluate_inventory_run(
+            repository=pg, run_id=run_id, brief=brief, retention_hours=72, evaluated_at=now,
+        )
 
 
 def test_postgres_reviewed_greenhouse_first_probe_holds_alias_and_expired_proof(
