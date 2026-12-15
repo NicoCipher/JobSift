@@ -15,7 +15,7 @@ from typing import Any, Literal
 from urllib.parse import quote, urlsplit
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 from job_scout.collectors.workday import (
     HPE_BOARD_ID,
@@ -46,6 +46,9 @@ TERMINAL_LISTING_STATUSES = frozenset({
 
 LIST_TOTAL_ERROR = "response has no non-negative integer total"
 LIST_ROWS_ERROR = "jobPostings is not a list"
+# Only the initial broad-page blind spots; existing 429/5xx and denial
+# telemetry already identifies those classes without a second field.
+FirstPageFailureClass = Literal["http_other_4xx", "http_unexpected_status", "transport", "invalid_shape"]
 FIRST_LISTING_SHAPE_ERRORS = frozenset(
     f"broad offset 0: {message}" for message in (LIST_TOTAL_ERROR, LIST_ROWS_ERROR)
 )
@@ -117,6 +120,12 @@ class WorkdayIndexTargetResult(BaseModel):
     ] = "unknown"
     postings: list[WorkdayIndexPosting] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
+    # Runtime hint only; the standalone index artifact schema/hash stays unchanged.
+    _first_page_failure_class: FirstPageFailureClass | None = PrivateAttr(default=None)
+
+    @property
+    def first_page_failure_class(self) -> FirstPageFailureClass | None:
+        return self._first_page_failure_class
 
     @model_validator(mode="after")
     def validate_result(self) -> WorkdayIndexTargetResult:
@@ -253,6 +262,7 @@ class _QueryResult(BaseModel):
     facets: list[dict[str, Any]]
     initial_status: CollectionStatus | None = None
     terminal_status: CollectionStatus | None = None
+    first_page_failure_class: FirstPageFailureClass | None = None
 
     @property
     def complete(self) -> bool:
@@ -371,23 +381,27 @@ class WorkdayIndexScanner:
         payload: dict[str, Any],
         *,
         pace_listing: bool = False,
-    ) -> tuple[httpx.Response | None, CollectionStatus | None, str | None]:
+    ) -> tuple[
+        httpx.Response | None, CollectionStatus | None, str | None, FirstPageFailureClass | None,
+    ]:
         throttled = False
         for attempt in range(RETRIES + 1):
+            failure_class: FirstPageFailureClass | None = None
             try:
                 response = self.client.post(url, json=payload)
             except httpx.RequestError as exc:
                 status = CollectionStatus.NETWORK_FAILURE
+                failure_class = "transport"
                 error = f"network {type(exc).__name__}: {exc}"
             else:
                 if response.status_code == 200:
-                    return response, None, None
+                    return response, None, None, None
                 if response.status_code == 404:
-                    return None, CollectionStatus.INVALID_TARGET, "HTTP 404"
+                    return None, CollectionStatus.INVALID_TARGET, "HTTP 404", None
                 if response.status_code == 401:
-                    return None, CollectionStatus.AUTHENTICATION_FAILURE, "HTTP 401"
+                    return None, CollectionStatus.AUTHENTICATION_FAILURE, "HTTP 401", None
                 if response.status_code == 403:
-                    return None, CollectionStatus.FORBIDDEN, "HTTP 403"
+                    return None, CollectionStatus.FORBIDDEN, "HTTP 403", None
                 if response.status_code == 429:
                     status = CollectionStatus.RATE_LIMITED
                     error = "HTTP 429"
@@ -395,7 +409,12 @@ class WorkdayIndexScanner:
                     status = CollectionStatus.PROVIDER_ERROR
                     error = f"HTTP {response.status_code}"
                 else:
-                    return None, CollectionStatus.PROVIDER_ERROR, f"HTTP {response.status_code}"
+                    failure_class = (
+                        "http_other_4xx" if 400 <= response.status_code < 500 else "http_unexpected_status"
+                    )
+                    return (
+                        None, CollectionStatus.PROVIDER_ERROR, f"HTTP {response.status_code}", failure_class,
+                    )
             throttled |= status is CollectionStatus.RATE_LIMITED
             if attempt < RETRIES:
                 if pace_listing or throttled:
@@ -406,15 +425,15 @@ class WorkdayIndexScanner:
                     wait = max(self.delay, HPE_REQUEST_SPACING_SECONDS * 2**attempt, retry_after)
                     if wait > HPE_MAX_RETRY_WAIT_SECONDS:
                         if throttled and status is not CollectionStatus.RATE_LIMITED:
-                            return None, CollectionStatus.RATE_LIMITED, f"HTTP 429 followed by {error}"
-                        return None, status, error
+                            return None, CollectionStatus.RATE_LIMITED, f"HTTP 429 followed by {error}", None
+                        return None, status, error, failure_class
                     time.sleep(wait)
                 else:
                     self._pause(attempt + 1)
                 continue
             if throttled and status is not CollectionStatus.RATE_LIMITED:
-                return None, CollectionStatus.RATE_LIMITED, f"HTTP 429 followed by {error}"
-            return None, status, error
+                return None, CollectionStatus.RATE_LIMITED, f"HTTP 429 followed by {error}", None
+            return None, status, error, failure_class
         raise AssertionError("unreachable")
 
     def _query(
@@ -431,13 +450,14 @@ class WorkdayIndexScanner:
         result_facets: list[dict[str, Any]] = []
         errors: list[str] = []
         initial_status: CollectionStatus | None = None
+        first_page_failure_class: FirstPageFailureClass | None = None
         provider_rows_seen = 0
         offset = 0
         pace_listing = target.source_target().board_id in _PACED_LISTING_BOARDS
         terminal_status = None
 
         while first_total is None or offset < first_total:
-            response, status, request_error = self._request(
+            response, status, request_error, failure_class = self._request(
                 url,
                 {
                     "appliedFacets": facets,
@@ -450,6 +470,7 @@ class WorkdayIndexScanner:
             if response is None:
                 terminal_status = status if status in TERMINAL_LISTING_STATUSES else None
                 initial_status = status if offset == 0 else None
+                first_page_failure_class = failure_class if offset == 0 else None
                 errors.append(f"{scope} offset {offset}: {request_error}")
                 break
             try:
@@ -458,23 +479,27 @@ class WorkdayIndexScanner:
                 errors.append(f"{scope} offset {offset}: response is not JSON")
                 if offset == 0:
                     initial_status = CollectionStatus.PARSE_FAILURE
+                    first_page_failure_class = "invalid_shape"
                 break
             if not isinstance(body, dict):
                 errors.append(f"{scope} offset {offset}: response is not an object")
                 if offset == 0:
                     initial_status = CollectionStatus.PARSE_FAILURE
+                    first_page_failure_class = "invalid_shape"
                 break
             rows = body.get("jobPostings")
             if not isinstance(rows, list):
                 errors.append(f"{scope} offset {offset}: {LIST_ROWS_ERROR}")
                 if offset == 0:
                     initial_status = CollectionStatus.PARSE_FAILURE
+                    first_page_failure_class = "invalid_shape"
                 break
             if first_total is None:
                 total = body.get("total")
                 if type(total) is not int or total < 0:
                     errors.append(f"{scope} offset 0: {LIST_TOTAL_ERROR}")
                     initial_status = CollectionStatus.PARSE_FAILURE
+                    first_page_failure_class = "invalid_shape"
                     break
                 first_total = total
                 raw_facets = body.get("facets") or []
@@ -535,6 +560,7 @@ class WorkdayIndexScanner:
             facets=result_facets,
             initial_status=initial_status,
             terminal_status=terminal_status,
+            first_page_failure_class=first_page_failure_class,
         )
 
     @staticmethod
@@ -595,7 +621,7 @@ class WorkdayIndexScanner:
         broad = self._query(target, {}, scope="broad")
         if broad.total is None:
             completed_at = utc_now()
-            return WorkdayIndexTargetResult(
+            result = WorkdayIndexTargetResult(
                 target_identity=target.target_identity,
                 status=broad.initial_status or CollectionStatus.PARSE_FAILURE,
                 started_at=started_at,
@@ -607,6 +633,8 @@ class WorkdayIndexScanner:
                 postings=[],
                 errors=broad.errors or ["missing broad total"],
             )
+            result._first_page_failure_class = broad.first_page_failure_class
+            return result
 
         errors = list(broad.errors)
         terminal_status = broad.terminal_status
