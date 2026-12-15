@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import re
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from ipaddress import ip_address
@@ -68,9 +69,11 @@ def _approved_route(raw: bytes, pin: str, submitted_url: str, now: datetime) -> 
         raise ValueError("invalid approved board or posting")
     owner, query = manual._route(value["owner_url"], "approved employer")
     if (
-        owner.netloc != value["employer_host"] or not owner.path.strip("/")
+        owner.netloc != value["employer_host"]
+        or not re.fullmatch(r"(?:/[A-Za-z0-9][A-Za-z0-9_-]*)+/?", owner.path)
         or owner.netloc == "greenhouse.io" or owner.netloc.endswith(".greenhouse.io")
         or query != {"gh_jid": str(job_id)}
+        or value["owner_url"].partition("?")[2] != f"gh_jid={job_id}"
         or submitted_url != value["owner_url"]
     ):
         raise ValueError("submitted URL is not the exact approved employer posting")
@@ -79,6 +82,13 @@ def _approved_route(raw: bytes, pin: str, submitted_url: str, now: datetime) -> 
     canonical = f"https://{app.netloc}{manual._EMBED}?" + urlencode({"for": board, "token": str(job_id)})
     if canonical != value["application_url"]:
         raise ValueError("application URL must be the exact clean allowed route")
+    for endpoint in (value["owner_url"], value["application_url"]):
+        try:
+            exact = str(httpx.URL(endpoint)) == endpoint
+        except httpx.InvalidURL:
+            exact = False
+        if not exact:
+            raise ValueError("approved endpoint is changed by HTTP URL normalization")
     value["owner_ip"] = _public_address(value["owner_ip"])
     value["application_ip"] = _public_address(value["application_ip"])
     return value
