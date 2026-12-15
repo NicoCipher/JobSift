@@ -315,8 +315,12 @@ class DailyBatchStore:
         row = c.execute("SELECT * FROM daily_batches WHERE batch_id=?", (batch_id,)).fetchone()
         if row is None:
             raise BatchConflict("batch not found")
+        # Batch status only exposes item metadata. Frozen export rows can
+        # contain long descriptions and are read separately by review/delivery.
         items = c.execute(
-            "SELECT * FROM daily_batch_items WHERE batch_id=? ORDER BY ordinal", (batch_id,)
+            "SELECT ordinal,delivery_group_id,representative_job_id,evidence_sha256,matcher_version "
+            "FROM daily_batch_items WHERE batch_id=? ORDER BY ordinal",
+            (batch_id,),
         ).fetchall()
         try:
             generation_id = row["generation_id"]

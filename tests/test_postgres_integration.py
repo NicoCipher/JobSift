@@ -10,10 +10,11 @@ from test_daily_batch import CLIENT, finalize, history, posting, prepare, reques
 from test_discovery_renewal_budget_runtime import exercise_renewal_selector
 
 from job_scout.delivery_destinations import ClientSheetDestinationStore
-from job_scout.delivery_profiles import ClientDeliveryProfileStore
+from job_scout.delivery_profiles import ClientDeliveryProfileStore, delivery_profile_control_id
 from job_scout.domain.daily_batch import BatchConflict, DailyBatchCounts, DailyBatchRequest
-from job_scout.domain.models import Job, JobLifecycle, RuleIntent, SearchBrief
+from job_scout.domain.models import Job, JobLifecycle, JobMatch, RuleIntent, SearchBrief
 from job_scout.orchestration.daily_batch import prepare_daily_batch
+from job_scout.review_snapshot import review_snapshot
 from job_scout.reviewed_greenhouse_seeds import REVIEWED_GREENHOUSE_CHECKED_AT
 from job_scout.source_discovery import _queue_reviewed_greenhouse, candidate_from_url
 from job_scout.sourcing_plan import (
@@ -24,7 +25,7 @@ from job_scout.storage.daily_batches import DailyBatchStore
 from job_scout.storage.inventory_runs import InventoryRunStore
 from job_scout.storage.migrate_to_postgres import migrate
 from job_scout.storage.operator_state import OperatorStateStore
-from job_scout.storage.postgres import PostgresRepository
+from job_scout.storage.postgres import PostgresConnection, PostgresRepository
 from job_scout.storage.refresh_schedule import InventoryRefreshScheduleStore
 from job_scout.storage.source_discovery import SourceDiscoveryStore
 from job_scout.storage.sqlite import SQLiteRepository
@@ -584,6 +585,118 @@ def test_postgres_reviewed_greenhouse_first_probe_holds_alias_and_expired_proof(
     expired = store.health_candidates(now=reviewed + timedelta(hours=48), limit=10)
     assert [row["target_identity"] for row in expired] == ["greenhouse:KeEbO"]
     assert store.admitted_targets(now=reviewed) == []
+
+
+def test_postgres_review_avoids_duplicate_frozen_exports(migration_database, monkeypatch):
+    class Sheet:
+        def sheet_metadata(self, _spreadsheet_id):
+            return [{"sheet_id": 1, "title": "Jobs"}]
+
+        def read_rows(self, _spreadsheet_id, _tab):
+            return [["URL"]]
+
+    repo = PostgresRepository(migration_database)
+    destination = ClientSheetDestinationStore(repo).register_google_sheet(
+        client_id="review-transfer",
+        destination_id="jobs",
+        display_name="Transfer test",
+        spreadsheet="test123",
+        tab_name="Jobs",
+        column_mapping={"Job Link": "URL"},
+        gateway=Sheet(),
+    )
+    profile = ClientDeliveryProfileStore(repo).upsert(
+        client_id=destination.client_id,
+        destination_id=destination.destination_id,
+        sourcing_plan_id="transfer-test",
+        daily_quota=100,
+        status="active",
+        delivery_mode="review",
+        timezone="UTC",
+    )
+    now = datetime.now(UTC)
+    jobs = [
+        posting(
+            n,
+            company=f"Company {n}",
+            title=f"Support Engineer {n}",
+            posted_at=now,
+            description_text="é" * 2048,
+        )
+        for n in range(100)
+    ]
+    repo.upsert_jobs(jobs)
+    repo.save_matches([
+        JobMatch(
+            job_id=job.id,
+            client_id=profile.client_id,
+            decision="strong_match",
+            evaluated_at=now,
+            matcher_version="test",
+        )
+        for job in jobs
+    ])
+    ids = tuple(job.id for job in jobs)
+    store = DailyBatchStore(repo)
+    batch = prepare_daily_batch(
+        repository=repo,
+        request=DailyBatchRequest(
+            client_id=profile.client_id,
+            destination=destination.logical_uri,
+            destination_id=profile.destination_id,
+            destination_config_sha256=destination.config_sha256,
+            idempotency_key="review-transfer",
+            requested_quota=len(jobs),
+            include_needs_review=True,
+            evidence_scope_id="review-transfer",
+            evaluation_id="review-transfer",
+            candidate_job_ids=ids,
+            evidence_sha256=store.evidence_digest(profile.client_id, ids),
+        ),
+    )
+    assert batch.selected_count == len(jobs)
+
+    execute = PostgresConnection.execute
+    before = True
+    measurements = []
+
+    def trace(connection, statement, parameters=()):
+        if before and statement.startswith("SELECT ordinal,delivery_group_id,representative_job_id,"):
+            statement = "SELECT * FROM daily_batch_items WHERE batch_id=? ORDER BY ordinal"
+        cursor = execute(connection, statement, parameters)
+        if not statement.startswith("SELECT") or "FROM daily_batch_items" not in statement:
+            return cursor
+        fetchall = cursor.fetchall
+        columns = {column.name for column in cursor.description}
+
+        def measured_fetchall():
+            rows = fetchall()
+            measurements.append((
+                "export_row_json" in columns,
+                sum(len(str(value).encode()) for row in rows for value in row),
+            ))
+            return rows
+
+        cursor.fetchall = measured_fetchall
+        return cursor
+
+    monkeypatch.setattr(PostgresConnection, "execute", trace)
+    profile_id = delivery_profile_control_id(profile.client_id, profile.destination_id)
+    original = review_snapshot(repo, profile_id=profile_id, batch_id=batch.batch_id)
+    old_measurements = measurements.copy()
+    before = False
+    measurements.clear()
+    current = review_snapshot(repo, profile_id=profile_id, batch_id=batch.batch_id)
+    original.pop("observed_at")
+    current.pop("observed_at")
+    assert current == original
+    assert current["safe_to_release"]
+    assert [has_export for has_export, _ in old_measurements] == [True, True, True]
+    assert [has_export for has_export, _ in measurements] == [False, False, True]
+    old_bytes = sum(size for _, size in old_measurements)
+    new_bytes = sum(size for _, size in measurements)
+    assert old_bytes - new_bytes > 2 * len(jobs) * 4096
+    print(f"Review item query result bytes: {old_bytes:,} to {new_bytes:,} B")
 
 
 def test_postgres_review_batch_and_auto_transition_share_storage_guard(migration_database):
