@@ -11,15 +11,17 @@ import pytest
 from job_scout.collectors.lever import LeverCollector
 from job_scout.delivery_destinations import ClientSheetDestinationStore
 from job_scout.delivery_profiles import ClientDeliveryProfileStore, delivery_profile_control_id
-from job_scout.domain.daily_batch import DailyBatchRequest
+from job_scout.domain.daily_batch import BatchConflict, DailyBatchRequest
 from job_scout.domain.models import (
     CollectionStatus,
+    Job,
     LeverTargetConfig,
     MatchDecision,
     SearchBrief,
     SourceTarget,
 )
 from job_scout.matching.attendance import LEVER_PUBLIC_ATTENDANCE_KEY
+from job_scout.matching.lever_requirements_review import review_lever_public_requirements
 from job_scout.matching.matcher import match_job
 from job_scout.orchestration.daily_batch import prepare_daily_batch
 from job_scout.review_snapshot import review_snapshot
@@ -137,18 +139,35 @@ def test_only_public_bound_recurring_required_lists_exclude_strict_remote(
     assert LEVER_PUBLIC_ATTENDANCE_KEY not in default.raw_metadata
     assert match_job(default, _brief(strict=True)).decision is not MatchDecision.REJECT
 
+    brief = _brief(strict=True)
+    repository.upsert_job(default)
+    old_match, old_scope = review_lever_public_requirements(default, brief)
+    assert old_match.decision is not MatchDecision.REJECT
+    repository.save_scoped_match(old_match, old_scope)
+
     job = _collect(now=now, row_update=provider_row, enabled=True)
     assert job.description_text == default.description_text == _BODY
     assert job.posted_at == default.posted_at
-    assert match_job(job, _brief(strict=False)).decision is not MatchDecision.REJECT
-    match = match_job(job, _brief(strict=True))
-    assert (_REASON in match.rejection_reasons) is excluded
-    assert (job.raw_metadata.get(LEVER_PUBLIC_ATTENDANCE_KEY) is True) is excluded
-    if not excluded:
-        assert job.content_fingerprint == default.content_fingerprint
-
+    assert job.id == default.id
     repository.upsert_job(job)
-    repository.save_match(match)
+    with repository.connect() as connection:
+        row = connection.execute("SELECT payload_json FROM jobs WHERE id=?", (job.id,)).fetchone()
+    persisted = Job.model_validate_json(row["payload_json"])
+    assert (persisted.content_fingerprint != default.content_fingerprint) is excluded
+    assert (persisted.raw_metadata.get(LEVER_PUBLIC_ATTENDANCE_KEY) is True) is excluded
+    assert match_job(persisted, brief).decision is not MatchDecision.REJECT
+    unscoped, _ = review_lever_public_requirements(persisted, _brief(strict=False))
+    assert unscoped.decision is not MatchDecision.REJECT
+    match, scope = review_lever_public_requirements(persisted, brief)
+    assert (scope != old_scope) is excluded
+    assert (_REASON in match.rejection_reasons) is excluded
+    if excluded:
+        # The stale permissible match still exists, but this exact new scope
+        # cannot read it instead of evaluating the changed requirements.
+        with pytest.raises(BatchConflict, match="missing authoritative posting/match"):
+            DailyBatchStore(repository).evidence_digest(_CLIENT, (job.id,), match_scope_id=scope)
+
+    repository.save_scoped_match(match, scope)
     destination = ClientSheetDestinationStore(repository).register_google_sheet(
         client_id=_CLIENT, destination_id=_RESOURCE, display_name="Fixture review",
         spreadsheet="fixture123", tab_name="Jobs", gateway=NoSendDestination(),
@@ -166,7 +185,10 @@ def test_only_public_bound_recurring_required_lists_exclude_strict_remote(
             requested_quota=1, max_posting_age_hours=72, unknown_posting_age_policy="reject",
             freshness_evaluated_at=now, evidence_scope_id="fixture-scope",
             evaluation_id="fixture-eval", candidate_job_ids=(job.id,), completeness="complete",
-            evidence_sha256=DailyBatchStore(repository).evidence_digest(_CLIENT, (job.id,)),
+            match_scope_id=scope,
+            evidence_sha256=DailyBatchStore(repository).evidence_digest(
+                _CLIENT, (job.id,), match_scope_id=scope,
+            ),
         ),
     )
     review = review_snapshot(
