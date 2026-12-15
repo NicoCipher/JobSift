@@ -1,6 +1,7 @@
 import json
 from datetime import timedelta
 from html import escape
+from types import SimpleNamespace
 
 import pytest
 from test_matcher import STRICT_US_PATH, make_job
@@ -36,7 +37,7 @@ def packet(template='<iframe src="{src}" title="Application"></iframe>'):
         "owner_page": snapshot(OWNER_URL, owner, captures),
         "observed_iframe": OBSERVED,
         "application": snapshot(
-            FINAL + "&b=https://other.example/ignore-me",
+            FINAL,
             b"<h1>Software engineer</h1><button>Submit Application</button>",
             captures,
         ),
@@ -86,6 +87,7 @@ def test_id_alone_guessed_link_and_inert_markup_are_not_evidence(template):
     ("application", FINAL.replace("for=exampleco", "for=other")),
     ("application", FINAL.replace(str(JOB), "1")),
     ("application", FINAL + f"&token={JOB}"),
+    ("application", FINAL + "&b=https://other.example/only-observed-with-b"),
     ("application", FINAL.replace("greenhouse.io", "greenhouse.io.other.example")),
     ("application", FINAL.replace("job-boards", "job-boards.eu")),
     ("application", FINAL.replace("greenhouse.io", "greenhouse.io:443")),
@@ -121,15 +123,20 @@ def test_capture_cannot_be_missing_reapproved_when_stale_or_pinned_by_submitter(
     ),
 ])
 def test_same_good_route_cannot_override_existing_original_date_or_attendance_gates(
-    original_age, description, status, decision,
+    original_age, description, status, decision, tmp_path, capsys, monkeypatch,
 ):
     row, captures = packet()
-    route = validate(row, captures)
+    args = command_inputs(tmp_path, row, captures, monkeypatch)
+    assert application.main(args) == 0
+    candidate = json.loads(capsys.readouterr().out)
+    assert candidate["status"] == "review_candidate"
     # Synthetic first-publish proof is independent of the application receipt. A new provider
     # date on the job (e.g. after updating a listing) is deliberately left in every case.
     job = make_job(
-        source="greenhouse", source_board_id=route.board, source_job_id=str(route.job_id),
-        job_url=route.application_url, canonical_url=route.application_url,
+        source="greenhouse",
+        source_board_id=candidate["source_board_id"],
+        source_job_id=candidate["source_job_id"],
+        apply_url=candidate["apply_url"],
         posted_at=NOW, eligible_countries=["United States"], description_text=description,
     )
     original = None if original_age is None else proof(job, NOW - timedelta(hours=original_age), NOW)
@@ -143,3 +150,57 @@ def test_same_good_route_cannot_override_existing_original_date_or_attendance_ga
     assert result.decision is decision
     if decision is MatchDecision.REJECT:
         assert result.rejection_reasons == ["recurring in-person attendance is required or expected"]
+
+
+def command_inputs(tmp_path, row, captures, monkeypatch):
+    monkeypatch.setattr(application, "datetime", SimpleNamespace(now=lambda _zone: NOW))
+    manifest = tmp_path / "manifest.json"
+    owner = tmp_path / "employer.html"
+    form = tmp_path / "application.html"
+    original = json.dumps(row).encode()
+    manifest.write_bytes(original)
+    owner.write_bytes(captures[row["owner_page"]["sha256"]])
+    form.write_bytes(captures[row["application"]["sha256"]])
+    return [
+        "--review-only", "--manifest", str(manifest), "--approved-sha256", digest(original),
+        "--owner-capture", str(owner), "--application-capture", str(form),
+    ]
+
+
+def test_operator_cli_is_opt_in_and_read_only_dedupe_is_explicit(tmp_path, capsys, monkeypatch):
+    args = command_inputs(tmp_path, *packet(), monkeypatch)
+    key = f"greenhouse:{BOARD}:{JOB}"
+    assert application.main(args) == 0
+    row = json.loads(capsys.readouterr().out)
+    assert row["apply_url"] == FINAL
+    assert row["review_key"] == key
+    assert row["duplicate_check"] == "not_checked"
+    assert "eligible" not in row and "posted_at" not in row
+
+    assert application.main([*args, "--known-review-key", key]) == 0
+    row = json.loads(capsys.readouterr().out)
+    assert row == {"status": "duplicate_known_review", "review_key": key}
+
+    with pytest.raises(SystemExit) as failure:
+        application.main(args[1:])  # Without the explicit opt-in, nothing is read or returned.
+    assert failure.value.code == 2
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("problem", ["wrong_board", "missing_capture", "stale_capture"])
+def test_operator_cli_holds_without_a_usable_exact_route(
+    problem, tmp_path, capsys, monkeypatch,
+):
+    row, captures = packet()
+    if problem == "wrong_board":
+        row["board"] = "differentco"
+    args = command_inputs(tmp_path, row, captures, monkeypatch)
+    if problem == "missing_capture":
+        (tmp_path / "application.html").unlink()
+    elif problem == "stale_capture":
+        later = NOW + timedelta(hours=48)
+        monkeypatch.setattr(application, "datetime", SimpleNamespace(now=lambda _zone: later))
+    with pytest.raises(SystemExit) as failure:
+        application.main(args)
+    result = capsys.readouterr()
+    assert failure.value.code == 2 and result.out == "" and "Review held:" in result.err
