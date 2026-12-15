@@ -61,6 +61,11 @@ def _require_serialized_profile_mutation(repository, command: str) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(prog="job-scout")
     commands = parser.add_subparsers(dest="command", required=True)
+    link_review = commands.add_parser("review-link", help="Check one job link for private review")
+    link_review.add_argument("--review-only", required=True, action="store_true")
+    link_review.add_argument("--job-id", required=True, help="Numeric Instacart Greenhouse job ID")
+    link_review.add_argument("--approved-policy", required=True, type=Path)
+    link_review.add_argument("--approved-sha256", required=True)
     collect = commands.add_parser("collect")
     collect.add_argument(
         "--source", choices=("greenhouse", "ashby", "workday", "lever", "smartrecruiters"), default="greenhouse"
@@ -247,6 +252,16 @@ def main() -> None:
                 help="Repeat the reviewed batch ID to authorize delivery",
             )
     args = parser.parse_args()
+    if args.command == "review-link":
+        from job_scout.review_link import review_link
+
+        try:
+            result = review_link(args.job_id, args.approved_policy, args.approved_sha256)
+        except ValueError as error:
+            parser.exit(2, f"Review held: {error}\n")
+        print(json.dumps(result, sort_keys=True))
+        return
+
     if args.command == "destination":
         from job_scout.domain.daily_batch import BatchConflict
 
