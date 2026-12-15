@@ -1,0 +1,182 @@
+import sys
+from collections import Counter
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from job_scout import inventory_refresh as refresh
+from job_scout.production_registry import ProductionSourceRegistry, ProductionTarget, sha256_json
+from job_scout.storage.inventory_runs import InventoryRunStore
+from job_scout.storage.sqlite import SQLiteRepository
+
+
+def _target(board):
+    return ProductionTarget(
+        target_identity=f"greenhouse:{board}",
+        source="greenhouse",
+        coordinates={"board": board},
+        company_hint="Synthetic Board",
+    )
+
+
+def _registry(*targets):
+    return ProductionSourceRegistry(
+        registry_id="synthetic-static",
+        target_universe_git_blob_sha="a" * 40,
+        health_manifest_sha256="b" * 64,
+        health_evidence_updated_at="2026-12-13T00:00:00+00:00",
+        target_counts_by_source=dict(Counter(t.source for t in targets)),
+        targets=sorted(targets, key=lambda target: target.target_identity),
+    )
+
+
+def test_only_exact_unambiguous_and_unchanged_routes_survive():
+    good, removed, renamed, coords, provider, alias, dup, admitted = map(
+        _target, ("good", "removed", "renamed", "coords", "provider", "alias", "dup", "admitted")
+    )
+    pre_alias, admitted_dup = _target("pre-alias"), _target("admitted-dup")
+    pinned = _registry(good, removed, renamed, coords, provider, alias, dup, admitted_dup,
+                       pre_alias, _target("Pre-Alias"))
+    effective = pinned.model_copy(update={"targets": [
+        good, _target("Renamed"), coords.model_copy(update={"coordinates": {"board": "other"}}),
+        provider.model_copy(update={"source": "ashby"}), alias, _target("Alias"),
+        dup, dup, admitted, admitted_dup, pre_alias,
+    ]})
+    # model_copy simulates a malformed caller; validated registries reject exact duplicates.
+    assert refresh._pinned_static_repeat_invalid_scope(
+        pinned, effective, [admitted, admitted_dup]
+    ) == {good.target_identity}
+
+
+def _run_cli(monkeypatch, registry_file, database, output, *flags):
+    monkeypatch.setattr(sys, "argv", [
+        "inventory_refresh", "plan", "--registry", str(registry_file), "--cohort", "0",
+        "--output-dir", str(output), "--database", str(database), *flags,
+    ])
+    refresh.main()
+
+
+@pytest.mark.parametrize("flags", [
+    ("--defer-repeated-invalid-static-only",),
+    ("--repeat-invalid-static-registry-sha256", "wrong"),
+    ("--defer-repeated-invalid-static-only", "--repeat-invalid-static-registry-sha256", "wrong"),
+    ("--defer-repeated-invalid-static-only", "--defer-repeated-invalid-targets"),
+])
+def test_static_trial_fails_before_opening_storage_on_wrong_pin_or_flags(tmp_path, monkeypatch,
+                                                                      flags):
+    base = tmp_path / "base.json"
+    base.write_text(_registry(_target("static")).model_dump_json())
+    database = tmp_path / "unused.sqlite"
+    output = tmp_path / "unused-output"
+    with pytest.raises(SystemExit) as raised:
+        _run_cli(monkeypatch, base, database, output, *flags)
+    assert raised.value.code == 2
+    assert not database.exists() and not output.exists()
+
+
+def test_static_trial_cli_keeps_overlay_in_planner_but_out_of_deferral(tmp_path, monkeypatch):
+    database = tmp_path / "inventory.sqlite"
+    repo = SQLiteRepository(database)
+    discovery = refresh.SourceDiscoveryStore(repo)
+    store = InventoryRunStore(repo)
+    initial_now = datetime(2026, 12, 14, 5, tzinfo=UTC)
+
+    class Clock(datetime):
+        current = initial_now
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current.astimezone(tz) if tz else cls.current.replace(tzinfo=None)
+
+    monkeypatch.setattr(refresh, "datetime", Clock)
+    monkeypatch.setattr(refresh, "create_repository", lambda path: repo)
+
+    static, same, alias, dynamic = map(_target, ("static", "same", "alias", "dynamic"))
+    overlay = [same, _target("Alias"), dynamic]
+    for target in overlay:
+        discovery.observe_candidate(
+            target_identity=target.target_identity, source=target.source,
+            coordinates=target.coordinates, company_hint="Synthetic Board",
+            discovery_source="fixture", crawl_id="fixture", query_id="fixture",
+            captured_at="20261214010000", discovered_url="https://example.invalid/synthetic",
+            observed_at=initial_now - timedelta(hours=4),
+        )
+        discovery.record_health(
+            target_identity=target.target_identity, checked_at=initial_now - timedelta(hours=4),
+            result={
+                "classification": "active", "request_count": 1, "http_status": 200,
+                "current_postings": 1, "inventory_exact": True, "error": None,
+            },
+        )
+
+    def record(run_id, status, at, targets):
+        start = at - timedelta(seconds=1)
+        store.create(run_id=run_id, plan_id="synthetic", started_at=start)
+        store.persist_jobs_and_finish(
+            run_id=run_id, jobs=[], memberships=[],
+            target_observations=[
+                (target.target_identity, target.source, status, start, at, 1, 0, 0, 0, 0)
+                for target in targets
+            ],
+            status="success" if status == "success" else "partial", completed_at=at,
+        )
+
+    recent = initial_now - timedelta(hours=1)
+    for i in range(3):
+        record(f"failure-{i}", "invalid_target", recent - timedelta(hours=i),
+               [static, same, alias, *overlay[1:]])
+    base = _registry(static, same, alias)
+    path = tmp_path / "base.json"
+    path.write_text(base.model_dump_json())
+    pin = sha256_json(base.model_dump(mode="json"))
+    flags = ("--defer-repeated-invalid-static-only", "--repeat-invalid-static-registry-sha256", pin)
+
+    native_reader = refresh.recently_persistent_invalid_targets
+    reads = []
+
+    def reader(connection, *, now, approved):
+        hits = native_reader(connection, now=now, approved=approved)
+        reads.append((set(approved), set(hits)))
+        return hits
+
+    monkeypatch.setattr(refresh, "recently_persistent_invalid_targets", reader)
+
+    def run(label, *args):
+        _run_cli(monkeypatch, path, database, tmp_path / label, *args)
+
+    run("ordinary")
+    assert reads == []
+    run("legacy-trial", "--defer-repeated-invalid-targets")
+    full_scope = {target.target_identity for target in [*base.targets, *overlay]}
+    assert reads[-1] == (full_scope, full_scope)
+    run("static-trial", *flags)
+    exact = {static.target_identity}
+    assert reads[-1] == (exact, exact)
+    for artifact in ("admission.json", "parent-registry.json"):
+        assert (tmp_path / "ordinary" / artifact).read_bytes() == (
+            tmp_path / "static-trial" / artifact
+        ).read_bytes()
+
+    Clock.current = recent + timedelta(hours=6)
+    run("expired", *flags)
+    assert reads[-1] == (exact, set())
+    Clock.current = initial_now
+    record("recovered", "success", initial_now - timedelta(minutes=1), [static])
+    run("recovered", *flags)
+    assert reads[-1] == (exact, set())
+
+    # Never let an in-place overlay repoint the route object used as the original pin.
+    reads_before = len(reads)
+    original_overlay = refresh.overlay_admitted_targets
+
+    def mutating_overlay(baseline, admitted):
+        effective, evidence = original_overlay(baseline, admitted)
+        current = next(t for t in effective.targets if t.target_identity == static.target_identity)
+        current.coordinates["board"] = "repointed"
+        current.target_identity = "greenhouse:repointed"
+        effective.targets.sort(key=lambda target: target.target_identity)
+        return effective, evidence
+
+    monkeypatch.setattr(refresh, "overlay_admitted_targets", mutating_overlay)
+    run("mutating-overlay", *flags)
+    assert len(reads) == reads_before

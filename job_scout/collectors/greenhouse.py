@@ -15,6 +15,7 @@ from job_scout.domain.models import (
     Job,
     SourceTarget,
 )
+from job_scout.greenhouse_request import greenhouse_request
 from job_scout.incremental_collection import IncrementalTargetState
 from job_scout.normalization.core import (
     canonicalize_url,
@@ -86,6 +87,11 @@ class GreenhouseCollector:
         self.incremental_enabled = incremental_states is not None
         self.last_counts: dict[str, int] = {}
 
+    def _get(self, url: str, **kwargs: Any) -> httpx.Response:
+        return greenhouse_request(
+            "GET", url, kwargs, lambda: self.client.get(url, **kwargs), greenhouse_only=True,
+        )
+
     def collect(self, target: SourceTarget) -> CollectionResult:
         board = target.board_id.strip()
         url = f"{self.base_url}/{board}/jobs"
@@ -109,7 +115,7 @@ class GreenhouseCollector:
             "quarantined": 0,
         }
         try:
-            response = self.client.get(url, params={"content": "true"})
+            response = self._get(url, params={"content": "true"})
             if response.status_code == 404:
                 return self._failure(target, CollectionStatus.INVALID_TARGET, "board not found")
             if response.status_code == 429:
@@ -169,7 +175,7 @@ class GreenhouseCollector:
                         continue
 
                     self.last_counts["detail_requests"] += 1
-                    detail_response = self.client.get(f"{url}/{item.id}")
+                    detail_response = self._get(f"{url}/{item.id}")
                     if detail_response.status_code in {404, 410}:
                         # Vanished postings are terminal evidence for this index row.
                         # They must not consume the hydration cap, otherwise a run can

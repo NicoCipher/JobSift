@@ -27,7 +27,7 @@ from job_scout.export.batch_sheets import (
     parse_sheet_destination,
 )
 from job_scout.export.csv_exporter import export_row
-from job_scout.posting_freshness import posting_freshness_disposition
+from job_scout.posting_freshness import delivery_posting_freshness_disposition
 from job_scout.provider_delivery_policy import source_publish_allowed
 from job_scout.storage.daily_batches import DailyBatchStore
 from job_scout.storage.sqlite import SQLiteRepository
@@ -58,8 +58,10 @@ def _delivery_priority_key(candidate):
 def _freshness_disposition(request, candidate) -> str | None:
     if not source_publish_allowed(candidate.job.source, request):
         return "provider_publication_paused"
-    return posting_freshness_disposition(
-        posted_at=candidate.job.posted_at,
+    return delivery_posting_freshness_disposition(
+        job=candidate.job,
+        proof=request.original_publication_proof_for(candidate.job.id),
+        require_original_proof=request.original_publication_proofs is not None,
         max_age_hours=request.max_posting_age_hours,
         unknown_policy=request.unknown_posting_age_policy,
         evaluated_at=request.freshness_evaluated_at,
@@ -245,7 +247,15 @@ def prepare_daily_batch(
     else:
         destination = str(Path(destination).resolve())
     request = DailyBatchRequest.model_validate({**request.model_dump(), "destination": destination})
-    return DailyBatchStore(repository).prepare(request, _assemble)
+    from job_scout.strict_release_guard import active_binding, matches
+
+    binding = active_binding()
+    store = (
+        DailyBatchStore(repository, initialize=False)
+        if binding is not None and matches(binding, request.client_id, request.destination_id)
+        else DailyBatchStore(repository)
+    )
+    return store.prepare(request, _assemble)
 
 
 def finalize_daily_batch(
@@ -255,14 +265,25 @@ def finalize_daily_batch(
     sheets_gateway: SheetsGateway | None = None,
     expected_generation_id: str | None = None,
     reconcile_only: bool = False,
+    confirmed_existing_only: bool = False,
 ) -> DailyBatchResult:
-    store = DailyBatchStore(repository)
+    if confirmed_existing_only and (not reconcile_only or expected_generation_id is None):
+        raise ValueError("confirmed-only recovery requires an exact generation and reconcile-only mode")
+    from job_scout.strict_release_guard import active_binding
+
+    binding = active_binding()
+    initialized_only = confirmed_existing_only or binding is not None
+    store = (
+        DailyBatchStore(repository, initialize=False)
+        if initialized_only else DailyBatchStore(repository)
+    )
     result = store.get(batch_id)
     generation_id = DailyBatchStore._require_generation(
         result, expected_generation_id
     )
     if result.status == "delivered":
         return result
+    require_original_proof = result.request.original_publication_proofs is not None
     if reconcile_only and not result.request.destination.startswith("client-sheet:"):
         raise ValueError("reconcile-only is supported for registered client Sheets")
     if result.request.destination.startswith("gsheet:"):
@@ -274,6 +295,7 @@ def finalize_daily_batch(
                 publisher.inspect,
                 publisher.publish,
                 expected_generation_id=generation_id,
+                **({"publish_checked": publisher.publish} if require_original_proof else {}),
             )
         except BatchConflict as error:
             if str(error).startswith("prepared posting is no longer fresh at delivery:"):
@@ -292,9 +314,11 @@ def finalize_daily_batch(
     if result.request.destination.startswith("client-sheet:"):
         try:
             destination_id = parse_logical_destination(result.request.destination)
-            destination = ClientSheetDestinationStore(repository).get(
-                result.request.client_id, destination_id
+            destination_store = (
+                ClientSheetDestinationStore(repository, initialize=False)
+                if initialized_only else ClientSheetDestinationStore(repository)
             )
+            destination = destination_store.get(result.request.client_id, destination_id)
             publisher = ClientSheetPublisher(
                 result,
                 sheets_gateway or GoogleSheetsGateway(),
@@ -307,14 +331,25 @@ def finalize_daily_batch(
                 publisher.publish,
                 expected_generation_id=generation_id,
                 reconcile_only=reconcile_only,
+                **(
+                    {"publish_checked": publisher.publish}
+                    if binding is not None or require_original_proof else {}
+                ),
+                **({"confirmed_existing_only": True} if confirmed_existing_only else {}),
             )
         except RetryableDestinationConflict:
             raise
         except (BatchConflict, OSError, ValueError) as error:
+            if confirmed_existing_only:
+                raise
             return store.fail(
                 batch_id, error, expected_generation_id=generation_id
             )
     path = Path(result.request.destination)
+
+    def publish_checked(rows, before, after, before_append):
+        return publish_csv(path, rows, before, after, before_append=before_append)
+
     try:
         with destination_lock(path):
             return store.finalize(
@@ -323,6 +358,7 @@ def finalize_daily_batch(
                 lambda: file_digest(path),
                 lambda rows, before, after: publish_csv(path, rows, before, after),
                 expected_generation_id=generation_id,
+                **({"publish_checked": publish_checked} if require_original_proof else {}),
             )
     except OSError as error:
         return store.fail(

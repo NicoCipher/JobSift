@@ -4,7 +4,16 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    HttpUrl,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 
 def utc_now() -> datetime:
@@ -187,11 +196,24 @@ class WorkModeRule(BaseModel):
     modes: set[RemoteStatus] = Field(default_factory=set)
     intent: RuleIntent = RuleIntent.IGNORE
     unknown_policy: UnknownEligibilityPolicy = UnknownEligibilityPolicy.REVIEW
+    reject_recurring_in_person_attendance: bool = Field(default=False, strict=True)
+
+    @model_serializer(mode="wrap")
+    def serialize_work_mode(self, handler: SerializerFunctionWrapHandler):
+        data = handler(self)
+        # Keep existing serialized briefs and their persisted fingerprints stable.
+        if not self.reject_recurring_in_person_attendance:
+            data.pop("reject_recurring_in_person_attendance", None)
+        return data
 
     @model_validator(mode="after")
     def configured_intent_requires_modes(self) -> WorkModeRule:
         if self.intent is not RuleIntent.IGNORE and not self.modes:
             raise ValueError("work mode rule requires at least one mode")
+        if self.reject_recurring_in_person_attendance and (
+            self.intent is not RuleIntent.MUST or self.modes != {RemoteStatus.REMOTE}
+        ):
+            raise ValueError("recurring attendance exclusion requires a remote-only must rule")
         return self
 
 

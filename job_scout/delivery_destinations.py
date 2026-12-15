@@ -235,8 +235,10 @@ def destination_config_sha(
 
 
 class ClientSheetDestinationStore:
-    def __init__(self, repository):
+    def __init__(self, repository, *, initialize: bool = True):
         self.repository = repository
+        if not initialize or getattr(repository, "initialized_only", False) is True:
+            return
         try:
             with repository.connect() as connection:
                 connection.executescript(DESTINATION_SCHEMA)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 from dataclasses import replace
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from job_scout.delivery_profiles import (
     ClientDeliveryProfileStore,
     delivery_profile_control_id,
 )
+from job_scout.domain.daily_batch import RetryableDestinationConflict
 from job_scout.export.batch_sheets import GoogleSheetsGateway
 from job_scout.live_runner import LiveRunnerConfig, run_once
 from job_scout.operator_clients import OperatorClientStore
@@ -92,7 +94,48 @@ def run_active_profiles(
     control_id: str | None = None,
     degraded_refresh: FanInReport | None = None,
 ) -> list[dict[str, object]]:
-    repository = create_repository(database_path)
+    from job_scout.strict_release_guard import (
+        active_binding,
+        canonical_control_id,
+        guard_before_mutation,
+        matches,
+        reading,
+    )
+    from job_scout.strict_release_guard import control_id as bound_control_id
+
+    binding = active_binding()
+    bound_result = None
+    requested_control = canonical_control_id(control_id)
+    bound_path = binding is not None and requested_control in {None, bound_control_id(binding)}
+    if bound_path:
+        plan_path = None
+        if binding.authority == "file":
+            try:
+                plan_path = resolve_plan(plan_dir, binding.plan_id)
+            except (OSError, ValueError):
+                bound_result = {"action": "strict_pending_scope_hold"}
+        if bound_result is None:
+            bound_result = guard_before_mutation(database_path, binding, plan_path=plan_path)
+        if bound_result is not None:
+            bound_result["profile_id"] = bound_control_id(binding)
+            if control_id is not None:
+                return [bound_result]
+            try:
+                with reading(database_path) as c:
+                    other = c.execute(
+                        "SELECT 1 FROM client_delivery_profiles WHERE status='active' "
+                        "AND NOT (client_id=? AND destination_id=?) LIMIT 1",
+                        (binding.client_id, binding.destination_id),
+                    ).fetchone()
+            except (OSError, RuntimeError, ValueError, sqlite3.Error):
+                return [bound_result]
+            if other is None:
+                return [bound_result]
+
+    repository = (
+        create_repository(database_path, initialized_only=True)
+        if bound_path else create_repository(database_path)
+    )
     profile_store = ClientDeliveryProfileStore(repository)
     operator_clients = OperatorClientStore(repository)
     operator_clients_by_profile = {
@@ -115,7 +158,7 @@ def run_active_profiles(
                 }
             ]
         profiles = (selected,)
-    results: list[dict[str, object]] = []
+    results: list[dict[str, object]] = [bound_result] if bound_result is not None else []
     gateway = GoogleSheetsGateway() if profiles else None
 
     # The retained job payloads are the largest recurring Neon read. Load them
@@ -147,10 +190,15 @@ def run_active_profiles(
         return recent_inventory_snapshot
 
     for profile in profiles:
+        if bound_result is not None and matches(binding, profile.client_id, profile.destination_id):
+            continue
         try:
             assert gateway is not None
             reconciliation = profile_store.reconcile_destination_sheet(
-                profile, gateway=gateway
+                profile, gateway=gateway,
+                **({"defer_if_pending": True} if binding is not None and matches(
+                    binding, profile.client_id, profile.destination_id,
+                ) else {}),
             )
             managed = operator_clients_by_profile.get(
                 (profile.client_id, profile.destination_id)
@@ -205,7 +253,12 @@ def run_active_profiles(
                     "profile_id": delivery_profile_control_id(
                         profile.client_id, profile.destination_id
                     ),
-                    "action": "profile_runner_error",
+                    "action": (
+                        "strict_pending_scope_hold"
+                        if isinstance(error, RetryableDestinationConflict)
+                        and str(error) == "strict_pending_scope_hold"
+                        else "profile_runner_error"
+                    ),
                     "error_type": type(error).__name__,
                 }
             )
@@ -225,6 +278,9 @@ def main() -> None:
     if report_path:
         raw = json.loads(Path(report_path).read_text(encoding="utf-8"))
         report = FanInReport.model_validate(raw["fan_in"])
+        if report.local_authorization_holds:
+            print(json.dumps({"action": "inventory_local_authorization_hold", "profiles": []}))
+            raise SystemExit(1)
     results = run_active_profiles(
         database_path=database_path,
         plan_dir=plan_dir,
@@ -241,6 +297,7 @@ def main() -> None:
         "release_blocked_quota",
         "release_blocked_profile",
         "degraded_pending_batch",
+        "strict_pending_scope_hold",
         "degraded_observation_expired",
     }
     if any(

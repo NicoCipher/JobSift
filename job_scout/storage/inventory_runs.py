@@ -29,72 +29,127 @@ def latest_hpe_observation(connection):
     ).fetchone()
 
 
-def recently_persistent_invalid_targets(connection, *, now: datetime) -> dict[str, str]:
-    """Return exact provider/target pairs eligible for a short scheduling deferral.
+# Each exact-route probe is indexable and bounded even when observations accumulate.
+# A route with more evidence than this budget stays in ordinary fairness.
+_REPEAT_INVALID_ROUTE_LIMIT = 256
+_REPEAT_INVALID_POSTGRES_BATCH = 64
 
-    This is not invalidation evidence. Require three distinct, consecutive
-    committed invalid_target observations of the same route, not raw HTTP
-    response evidence. A recent other status, reused attempt, malformed
-    timestamp, or elapsed cool-off cancels the hint.
+
+def _invalid_route_evidence(connection, identities: tuple[str, ...]):
+    """Read bounded route history; never order or exclude evidence by text time."""
+    fields = (
+        "o.target_identity,o.source,o.started_at,o.completed_at,o.status,"
+        "o.raw_postings_received,o.normalized_jobs,r.status AS run_status,"
+        "r.started_at AS run_started_at,r.completed_at AS run_completed_at "
+    )
+    if getattr(connection, "is_postgres", False):
+        for start in range(0, len(identities), _REPEAT_INVALID_POSTGRES_BATCH):
+            group = identities[start:start + _REPEAT_INVALID_POSTGRES_BATCH]
+            placeholders = ",".join("(?)" for _ in group)
+            yield from connection.execute(
+                f"SELECT {fields} FROM (VALUES {placeholders}) AS wanted(identity) "
+                "CROSS JOIN LATERAL (SELECT * FROM inventory_target_observations source_rows "
+                "WHERE source_rows.target_identity=wanted.identity LIMIT ?) o "
+                "JOIN inventory_runs r ON r.run_id=o.run_id",
+                (*group, _REPEAT_INVALID_ROUTE_LIMIT + 1),
+            ).fetchall()
+    else:
+        for identity in identities:
+            yield from connection.execute(
+                f"SELECT {fields} FROM (SELECT * FROM inventory_target_observations "
+                "WHERE target_identity=? LIMIT ?) o "
+                "JOIN inventory_runs r ON r.run_id=o.run_id",
+                (identity, _REPEAT_INVALID_ROUTE_LIMIT + 1),
+            ).fetchall()
+
+
+def _observation_time(value) -> datetime:
+    stamp = datetime.fromisoformat(value)
+    if stamp.utcoffset() is None:
+        raise ValueError("Observation has no time zone")
+    return stamp.astimezone(UTC)
+
+
+def _route_invalid_periods(rows, *, source: str, now: datetime, oldest: datetime):
+    if len(rows) > _REPEAT_INVALID_ROUTE_LIMIT:
+        return None
+    evidence = []
+    try:
+        for row in rows:
+            if row["run_status"] == "running":
+                continue
+            # A canonical committed run older than this window cannot be a
+            # recent observation. An unusable run time never proves it is old.
+            committed = _observation_time(row["run_completed_at"])
+            if committed < oldest:
+                continue
+            started = _observation_time(row["started_at"])
+            completed = _observation_time(row["completed_at"])
+            run_started = _observation_time(row["run_started_at"])
+            if row["source"] != source or not run_started <= started <= completed <= committed <= now:
+                return None
+            if completed >= oldest:
+                evidence.append((started, completed, row))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return sorted(evidence, key=lambda item: item[1], reverse=True)
+
+
+def recently_persistent_invalid_targets(
+    connection, *, now: datetime, approved: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Return a conservative six-hour fairness hint, never invalidation evidence.
+
+    The source/date index only finds promising routes. It does not select or
+    order the receipts used as proof: parse and validate exact committed
+    evidence before applying either time window or choosing the latest three.
     """
+    if now.utcoffset() is None:
+        return {}
+    now = now.astimezone(UTC)
     cooldown = timedelta(hours=6)
-    lookback = timedelta(days=7)
-    rows = connection.execute(
-        "WITH candidates AS ("
-        " SELECT DISTINCT o.source,o.target_identity"
-        " FROM inventory_target_observations o"
-        " JOIN inventory_runs r ON r.run_id=o.run_id"
-        " WHERE o.source IN ('ashby','greenhouse','lever')"
-        " AND o.completed_at>=? AND o.status='invalid_target'"
-        " AND r.status!='running'"
-        "), ranked AS ("
-        " SELECT o.source,o.target_identity,o.started_at,o.completed_at,o.status,"
-        " o.raw_postings_received,o.normalized_jobs,"
-        " ROW_NUMBER() OVER (PARTITION BY o.source,o.target_identity"
-        " ORDER BY o.completed_at DESC,o.run_id DESC) AS position"
-        " FROM inventory_target_observations o"
-        " JOIN candidates c ON c.target_identity=o.target_identity AND c.source=o.source"
-        " JOIN inventory_runs r ON r.run_id=o.run_id"
-        " WHERE o.completed_at>=? AND r.status!='running'"
-        ") SELECT * FROM ranked WHERE position<=3",
-        ((now - cooldown).isoformat(), (now - lookback).isoformat()),
+    oldest = now - timedelta(days=7)
+    anchors = connection.execute(
+        "SELECT DISTINCT o.source,o.target_identity "
+        "FROM inventory_target_observations o JOIN inventory_runs r ON r.run_id=o.run_id "
+        "WHERE o.source IN ('ashby','greenhouse','lever') "
+        "AND o.completed_at>=? AND o.completed_at<=? "
+        "AND o.status='invalid_target' AND r.status!='running'",
+        # A loose index anchor includes valid inputs carrying a UTC offset.
+        # A false positive here does not supply any evidence for a deferral.
+        ((now - cooldown - timedelta(days=1)).isoformat(), (now + timedelta(days=1)).isoformat()),
     ).fetchall()
-
+    routes = {}
+    for row in anchors:
+        identity, source = row["target_identity"], row["source"]
+        if approved is None or approved.get(identity) == source:
+            routes.setdefault(identity, set()).add(source)
     by_target = {}
-    for row in rows:
-        by_target.setdefault((row["source"], row["target_identity"]), []).append(row)
-    defer = {}
-    for (source, identity), observations in by_target.items():
-        if len(observations) != 3 or any(
-            row["status"] != "invalid_target"
-            or row["raw_postings_received"] or row["normalized_jobs"]
-            for row in observations
+    for row in _invalid_route_evidence(connection, tuple(sorted(routes))):
+        by_target.setdefault(row["target_identity"], []).append(row)
+
+    deferred = {}
+    for identity, sources in routes.items():
+        if len(sources) != 1:
+            continue
+        source = next(iter(sources))
+        periods = _route_invalid_periods(
+            by_target.get(identity, ()), source=source, now=now, oldest=oldest,
+        )
+        if not periods or len(periods) < 3:
+            continue
+        latest = periods[:3]
+        if (
+            now - latest[0][1] >= cooldown
+            or (len(periods) > 3 and periods[3][1] == latest[-1][1])
+            or any(started < oldest or row["status"] != "invalid_target"
+                   or row["raw_postings_received"] or row["normalized_jobs"]
+                   for started, _, row in latest)
+            or any(earlier[1] >= later[0] for later, earlier in pairwise(latest))
         ):
             continue
-        try:
-            periods = [
-                (
-                    datetime.fromisoformat(row["started_at"]),
-                    datetime.fromisoformat(row["completed_at"]),
-                )
-                for row in observations
-            ]
-        except (TypeError, ValueError):
-            # This route lacks trustworthy ordering. Keep it in the normal
-            # fairness path without blocking planning for the other routes.
-            continue
-        if any(
-            started.tzinfo is None or completed.tzinfo is None
-            or not now - lookback <= started <= completed <= now
-            for started, completed in periods
-        ):
-            continue
-        periods.sort()
-        if any(previous[1] >= following[0] for previous, following in pairwise(periods)):
-            continue
-        if now - periods[-1][1] < cooldown:
-            defer[identity] = source
-    return defer
+        deferred[identity] = source
+    return deferred
 
 
 INVENTORY_RUN_SCHEMA = """

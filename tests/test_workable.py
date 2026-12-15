@@ -5,7 +5,7 @@ import pytest
 from pydantic import BaseModel, ValidationError
 from test_client_sheet_destinations import CLIENT, FakeClientSheet, register
 
-from job_scout import inventory_refresh
+from job_scout import inventory_refresh, shard_fanin
 from job_scout.ats_canary import persist_workable_canary
 from job_scout.collectors.workable import WorkableCollector
 from job_scout.domain.daily_batch import DailyBatchRequest
@@ -14,6 +14,7 @@ from job_scout.orchestration.daily_batch import finalize_daily_batch, prepare_da
 from job_scout.production_registry import ProductionSourceRegistry, ProductionTarget
 from job_scout.shard_fanin import persist_shard_artifacts
 from job_scout.sourcing_plan import SourcingPlan, collect_inventory_plan, evaluate_inventory_run
+from job_scout.storage import daily_batches
 from job_scout.storage.daily_batches import DailyBatchStore
 from job_scout.storage.inventory_runs import InventoryRunStore
 from job_scout.storage.sqlite import SQLiteRepository
@@ -46,7 +47,20 @@ DETAIL = {
 }
 
 
-def collect(rows=None, detail=None, *, board_response=None, budget=24, target=TARGET):
+@pytest.fixture
+def align_workable_fixture_clocks(monkeypatch):
+    # Keep the integration boundaries on the synthetic provider timeline.
+    # Real-time retention and pre-append freshness remain enabled.
+    class FixtureDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.astimezone(tz) if tz is not None else NOW.replace(tzinfo=None)
+
+    monkeypatch.setattr(shard_fanin, "datetime", FixtureDateTime)
+    monkeypatch.setattr(daily_batches, "datetime", FixtureDateTime)
+
+
+def collect(rows=None, detail=None, *, board_response=None, budget=24, target=TARGET, now=NOW):
     requests = []
 
     def handler(request):
@@ -64,7 +78,7 @@ def collect(rows=None, detail=None, *, board_response=None, budget=24, target=TA
         )
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-        result = WorkableCollector(client, detail_budget=budget, clock=lambda: NOW).collect(target)
+        result = WorkableCollector(client, detail_budget=budget, clock=lambda: now).collect(target)
     return result, requests
 
 
@@ -79,6 +93,30 @@ def test_first_publication_needs_three_independent_fields_and_exact_detail():
     assert job.eligible_countries == {"United States"}
     assert str(job.apply_url) == f"https://apply.workable.com/flosum/j/{CODE}/apply"
     assert job.id == collect()[0].jobs[0].id
+
+
+@pytest.mark.parametrize(
+    ("published", "known"),
+    [
+        ("2026-12-12T19:00:00Z", False),
+        ("2026-12-11T19:03:00-05:00", False),
+        ("2026-12-12T00:01:00Z", True),
+        ("2026-12-11T19:01:00-05:00", True),
+        ("2026-12-12T00:02:00Z", True),
+        ("2026-12-12T00:01:00", False),
+        ("0001-01-01T00:00:00+01:00", False),
+    ],
+)
+def test_exact_publication_cannot_be_later_than_evaluation_on_the_same_utc_day(published, known):
+    result, requests = collect(
+        detail={**DETAIL, "published": published},
+        now=datetime(2026, 12, 12, 0, 2, tzinfo=UTC),
+    )
+    assert result.status == CollectionStatus.SUCCESS
+    assert len(requests) == 2
+    job = result.jobs[0]
+    assert job.posted_at == (datetime(2026, 12, 12, tzinfo=UTC) if known else None)
+    assert job.raw_metadata["date_precision"] == ("utc_day" if known else None)
 
 
 def test_repost_or_absent_original_evidence_cannot_become_fresh():
@@ -278,7 +316,9 @@ def _workable_canary_registry():
     )
 
 
-def test_workable_real_shard_fanin_and_sheet_retry(tmp_path, monkeypatch):
+def test_workable_real_shard_fanin_and_sheet_retry(
+    tmp_path, monkeypatch, align_workable_fixture_clocks
+):
     registry = _workable_canary_registry()
     plan, selected, manifest = inventory_refresh.build_refresh_plan(registry=registry, cohort=10)
     old = {**ROW, "shortcode": "001122AABB", "created_at": "2026-01-01"}
@@ -349,6 +389,7 @@ def test_workable_real_shard_fanin_and_sheet_retry(tmp_path, monkeypatch):
     sheet.uncertain = True
     args = {"repository": repo, "batch_id": batch.batch_id, "sheets_gateway": sheet}
     assert finalize_daily_batch(**args).status == "failed"
+    assert sheet.append_calls == 1
     monkeypatch.setenv("JOBSIFT_WORKABLE_CANARY_ENABLED", "false")
     assert finalize_daily_batch(**args).status == "delivered"
     assert sheet.append_calls == 1
@@ -442,7 +483,9 @@ def test_workable_optional_runner_defers_without_opening_database(tmp_path):
     assert not path.exists()
 
 
-def test_workable_optional_runner_persists_only_bound_board(tmp_path):
+def test_workable_optional_runner_persists_only_bound_board(
+    tmp_path, align_workable_fixture_clocks
+):
     calls = []
 
     def serve(req):

@@ -160,7 +160,10 @@ class OperatorProvisioningRequest(BaseModel):
 class OperatorClientStore:
     def __init__(self, repository) -> None:
         self.repository = repository
-        if not self._is_postgres():
+        if (
+            getattr(repository, "initialized_only", False) is not True
+            and not self._is_postgres()
+        ):
             with self.repository.connect() as connection:
                 connection.executescript(OPERATOR_CLIENT_SCHEMA)
 

@@ -16,12 +16,22 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
+from job_scout.greenhouse_request import GreenhouseAttemptDenied, greenhouse_request
 from job_scout.production_registry import (
     ProductionSourceRegistry,
     ProductionTarget,
     load_production_registry,
     sha256_json,
 )
+from job_scout.reviewed_greenhouse_seeds import (
+    REVIEWED_GREENHOUSE_BATCH,
+    REVIEWED_GREENHOUSE_CHECKED_AT,
+    REVIEWED_GREENHOUSE_DISCOVERY_SOURCE,
+    REVIEWED_GREENHOUSE_MAX_AGE,
+    REVIEWED_GREENHOUSE_SEEDS,
+    review_is_current,
+)
+from job_scout.storage.discovery_renewal_budget import RenewalBudgetEvidence, validated_evidence
 from job_scout.storage.factory import create_repository
 from job_scout.storage.source_discovery import SourceDiscoveryStore
 from job_scout.target_universe import HistoricalLink, derive_link
@@ -455,7 +465,9 @@ class SourceAdmissionProbe:
         for attempt in range(1, self.retries + 2):
             attempts = attempt
             try:
-                response = self.client.request(method, url, **kwargs)
+                response = greenhouse_request(
+                    method, url, kwargs, lambda: self.client.request(method, url, **kwargs),
+                )
             except httpx.RequestError as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
                 if attempt <= self.retries:
@@ -614,6 +626,70 @@ class SourceAdmissionProbe:
         return result
 
 
+def _queue_reviewed_greenhouse(
+    store: SourceDiscoveryStore,
+    *,
+    base_target_identities: set[str],
+    current: datetime,
+) -> dict[str, Any]:
+    """Queue reviewed coordinates without refreshing any known source evidence."""
+    checked = REVIEWED_GREENHOUSE_CHECKED_AT
+    summary: dict[str, Any] = {
+        "batch_id": REVIEWED_GREENHOUSE_BATCH,
+        "reviewed_at": checked.isoformat(),
+        "reviewed_coordinates": len(REVIEWED_GREENHOUSE_SEEDS),
+        "already_static": 0,
+        "already_known": 0,
+        "case_alias_held": 0,
+        "queued_candidates": 0,
+    }
+    if not review_is_current(current):
+        return {**summary, "status": "review_not_current"}
+
+    values = []
+    base_folded = {identity.casefold() for identity in base_target_identities}
+    for seed in REVIEWED_GREENHOUSE_SEEDS:
+        if seed.identity in base_target_identities:
+            summary["already_static"] += 1
+            continue
+        if seed.identity.casefold() in base_folded:
+            summary["case_alias_held"] += 1
+            continue
+        candidate = candidate_from_url(seed.posting_url)
+        if candidate is None or candidate["target_identity"] != seed.identity:
+            raise ValueError("reviewed Greenhouse evidence does not match canonical coordinates")
+        values.append({
+            **candidate,
+            "discovery_source": REVIEWED_GREENHOUSE_DISCOVERY_SOURCE,
+            "crawl_id": REVIEWED_GREENHOUSE_BATCH,
+            "query_id": seed.employer_careers_url,
+            "captured_at": checked.strftime("%Y%m%d%H%M%S"),
+            "discovered_url": seed.posting_url,
+            "observed_at": checked,
+        })
+    queued, dynamic_aliases = store.observe_reviewed_greenhouse_candidates(values)
+    return {
+        **summary,
+        "status": "processed",
+        "already_known": len(values) - queued - dynamic_aliases,
+        "case_alias_held": summary["case_alias_held"] + dynamic_aliases,
+        "queued_candidates": queued,
+    }
+
+
+def _reviewed_first_probe_is_current(raw_checked_at: object, now: datetime) -> bool:
+    if not isinstance(raw_checked_at, str):
+        return False
+    try:
+        checked_at = datetime.fromisoformat(raw_checked_at)
+        if checked_at.utcoffset() is None:
+            return False
+        checked_at = checked_at.astimezone(UTC)
+        return checked_at <= now < checked_at + REVIEWED_GREENHOUSE_MAX_AGE
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 def run_once(
     *,
     database: Path,
@@ -624,8 +700,14 @@ def run_once(
     health_delay_seconds: float = 0.1,
     admission_max_age_hours: int = 48,
     skip_discovery: bool = False,
+    include_reviewed_greenhouse_v1: bool = False,
     now: datetime | None = None,
+    renewal_budget: RenewalBudgetEvidence | None = None,
 ) -> dict[str, Any]:
+    if include_reviewed_greenhouse_v1 is True and (
+        not 1 <= max_health_checks <= 300 or not 1 <= admission_max_age_hours <= 48
+    ):
+        raise ValueError("reviewed Greenhouse intake cannot increase health budget or evidence age")
     current = (now or utc_now()).astimezone(UTC)
     database.parent.mkdir(parents=True, exist_ok=True)
     repository = create_repository(database)
@@ -659,15 +741,51 @@ def run_once(
                 # already persisted admission queue or current health evidence.
                 discovery = {"status": "failed", "error": str(exc)}
 
+    reviewed_seed = None
+    reviewed_expected = {seed.identity for seed in REVIEWED_GREENHOUSE_SEEDS}
+    reviewed_probe_results: dict[str, str] = {}
+    reviewed_newly_admitted: set[str] = set()
+    base_identities = {target.target_identity for target in base.targets}
+    reviewed_authority_as_of = current if now is not None else utc_now()
+    renewal_options = {}
+    budget = validated_evidence(
+        renewal_budget,
+        current=current,
+        limit=max_health_checks,
+        admission_max_age_hours=admission_max_age_hours,
+        expiry_guard_hours=6,
+    )
+    if budget is not None:
+        decision_at = utc_now().astimezone(UTC)
+        if budget.current.starts_at <= decision_at < budget.current.complete_by:
+            reviewed_authority_as_of = decision_at
+            renewal_options["renewal_budget"] = budget
+        else:
+            budget = None
+    if include_reviewed_greenhouse_v1 is True:
+        reviewed_seed = _queue_reviewed_greenhouse(
+            store,
+            base_target_identities=base_identities,
+            current=reviewed_authority_as_of,
+        )
+
+    base_folded = {identity.casefold() for identity in base_identities}
     candidates = store.health_candidates(
         now=current,
         limit=max_health_checks,
         admission_max_age_hours=admission_max_age_hours,
+        reviewed_authority_as_of=reviewed_authority_as_of,
+        reviewed_baseline_matches={
+            seed.identity for seed in REVIEWED_GREENHOUSE_SEEDS
+            if seed.identity.casefold() in base_folded
+        },
+        **renewal_options,
     )
-    selection_reasons = Counter(
-        candidate["health_selection_reason"] for candidate in candidates
-    )
+    selection_reasons = Counter()
     classifications = Counter()
+    local_holds = Counter()
+    checked = 0
+    expired_reviewed_before_probe = 0
     newly_admitted = 0
     reactivated = 0
     health_results: list[tuple[str, datetime, dict[str, Any]]] = []
@@ -688,13 +806,43 @@ def run_once(
             delay_seconds=health_delay_seconds,
         )
         for candidate in candidates:
+            promoted = candidate["health_selection_reason"] == "budget_first_probe"
+            reviewed_only = "reviewed_first_discovered_at" in candidate
+            attempt_time = (
+                utc_now().astimezone(UTC)
+                if budget is not None and (promoted or reviewed_only)
+                else None
+            )
+            if promoted:
+                assert budget is not None and attempt_time is not None
+                if not budget.current.starts_at <= attempt_time < budget.current.complete_by:
+                    continue
+            if reviewed_only:
+                if attempt_time is None:
+                    attempt_time = current if now is not None else utc_now()
+                if not _reviewed_first_probe_is_current(
+                    candidate["reviewed_first_discovered_at"], attempt_time
+                ):
+                    expired_reviewed_before_probe += 1
+                    continue
+            try:
+                result = probe.probe(candidate)
+            except GreenhouseAttemptDenied as hold:
+                local_holds[hold.phase.value] += 1
+                continue
+            checked += 1
+            selection_reasons[candidate["health_selection_reason"]] += 1
             before = candidate.get("latest_health_classification")
-            result = probe.probe(candidate)
             health_results.append((candidate["target_identity"], current, result))
             classifications[result["classification"]] += 1
+            identity = candidate["target_identity"]
+            if reviewed_seed is not None and identity in reviewed_expected:
+                reviewed_probe_results[identity] = result["classification"]
             if result["classification"] == "active":
                 if not candidate["ever_admitted"]:
                     newly_admitted += 1
+                    if reviewed_seed is not None and identity in reviewed_expected:
+                        reviewed_newly_admitted.add(identity)
                 elif before != "active":
                     reactivated += 1
             if len(health_results) >= health_batch_size:
@@ -720,7 +868,7 @@ def run_once(
             **evidence_cleanup,
         },
         "health": {
-            "checked": len(candidates),
+            "checked": checked,
             "selection_reasons": dict(sorted(selection_reasons.items())),
             "classifications": dict(sorted(classifications.items())),
             "newly_admitted": newly_admitted,
@@ -733,6 +881,21 @@ def run_once(
         "runtime_overlay": overlay,
         "runtime_registry_sha256": sha256_json(runtime.model_dump(mode="json")),
     }
+    if reviewed_seed is not None:
+        payload["reviewed_seed"] = {
+            **reviewed_seed,
+            "expected_identities": sorted(reviewed_expected),
+            "probe_classifications": dict(sorted(reviewed_probe_results.items())),
+            "not_probed_identities": sorted(reviewed_expected - reviewed_probe_results.keys()),
+            "newly_admitted_identities": sorted(reviewed_newly_admitted),
+            "active_in_final_overlay": sorted(
+                reviewed_expected & {target.target_identity for target in admitted}
+            ),
+        }
+    if expired_reviewed_before_probe:
+        payload["health"]["expired_reviewed_before_probe"] = expired_reviewed_before_probe
+    if local_holds:
+        payload["health"]["local_authorization_holds"] = dict(sorted(local_holds.items()))
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(
         json.dumps(payload, indent=2, sort_keys=True) + "\n",
@@ -754,6 +917,11 @@ def main() -> None:
     run.add_argument("--health-delay-seconds", type=float, default=0.1)
     run.add_argument("--admission-max-age-hours", type=int, default=48)
     run.add_argument("--skip-discovery", action="store_true")
+    run.add_argument(
+        "--include-reviewed-greenhouse-v1",
+        action="store_true",
+        help="Queue the approved-coordinate review batch; normal health admission still applies",
+    )
 
     status = commands.add_parser("status")
     status.add_argument("--database", type=Path, required=True)
@@ -773,6 +941,7 @@ def main() -> None:
             health_delay_seconds=args.health_delay_seconds,
             admission_max_age_hours=args.admission_max_age_hours,
             skip_discovery=args.skip_discovery,
+            include_reviewed_greenhouse_v1=args.include_reviewed_greenhouse_v1,
         )
         print(json.dumps(payload, sort_keys=True))
         return

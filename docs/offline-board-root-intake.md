@@ -1,0 +1,34 @@
+# Offline employer-board root intake
+
+The company/career board registry is potential seed material, not a job list.
+A board root cannot demonstrate employer ownership, an active provider feed,
+a current opening, a first publication date, remote scope, or permission to
+deliver. This offline helper does not fetch, probe, persist, enqueue, register,
+or publish anything. It is not wired into discovery or the posting parser.
+
+Call `intake_board_roots(urls, static_identities=..., admitted_identities=...)`
+with plain URL strings and independently obtained sets of exact canonical
+registry IDs. The function does no I/O. It returns deterministic deduplicated
+seeds with counts, observed provider/instance, preserved coordinate spelling,
+canonical root URL, registry membership, and a conservative disposition.
+Rejected URLs are counted by reason but not echoed or stored.
+
+- Only exact hosted Greenhouse and Lever HTTPS authorities with one unencoded
+  ASCII board segment and an optional trailing slash are accepted. Queries,
+  fragments, credentials, alternate ports, posting URLs, employer sites, API
+  routes and other providers are outside this first pass. These conservative
+  exclusions need review, not an automatic guess.
+- Greenhouse’s legacy/current host aliases deduplicate within an instance.
+  A European Greenhouse root remains visible but held: the existing registry
+  omits Greenhouse instance and its collector targets the global API. Same
+  token roots across both regions are held, rather than merged or redirected.
+- Lever global and EU have separate canonical IDs even for the same site.
+  Slug casing follows the existing posting parser. Conflicting spellings in
+  input or supplied identity sets are held, not silently merged.
+- An unlisted compatible seed is `unverified_probe_only`. A future separate
+  step would verify the employer link and exact provider feed before using the
+  established discovery/admission process. The current freshness and delivery
+  rules still apply to individual verified postings.
+
+Only synthetic URLs belong in tests or committed examples; keep the original
+private workbook and any real seed export out of the repository.

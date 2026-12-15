@@ -1,3 +1,8 @@
+from datetime import UTC, datetime
+
+import pytest
+
+from job_scout.domain import models
 from job_scout.domain.models import (
     CandidateProfile,
     EmploymentType,
@@ -9,8 +14,10 @@ from job_scout.domain.models import (
     Skills,
     UnknownEligibilityPolicy,
 )
+from job_scout.matching import matcher
 from job_scout.matching.matcher import match_job
 from job_scout.normalization.core import content_fingerprint
+from job_scout.search_brief import load_search_brief
 
 
 def make_job(**changes):
@@ -136,3 +143,179 @@ def test_unknown_employment_type_follows_explicit_policy() -> None:
     assert match_job(make_job(employment_type=None), p).decision is MatchDecision.NEEDS_REVIEW
     p.unknown_employment_type_policy = UnknownEligibilityPolicy.REJECT
     assert match_job(make_job(employment_type=None), p).decision is MatchDecision.REJECT
+
+
+ATTENDANCE_REJECTION = "recurring in-person attendance is required or expected"
+STRICT_US_PATH = "config/search_briefs/taiwo_software_remote_us_v2.json"
+
+
+@pytest.mark.parametrize(
+    "description",
+    [
+        "This US remote role expects staff to join quarterly in-person planning sessions.",
+        "On-site office visits are required once per month.",
+        "You must attend sessions in the office every three months.",
+        "Attend a monthly in-person retreat. Participation in the weekly on-site meeting is mandatory.",
+        "Quarterly in-person gatherings aren't optional.",
+        "Quarterly in-person offsites are optional, but you must meet at the office each week.",
+        "Expect to meet in person every quarter.",
+        "Expected quarterly in-person team sessions.",
+        "Quarterly retreats are optional, and staff must attend monthly meetings in person.",
+        "Team members should expect to get together every three months for on-site work sessions.",
+        "On-site attendance is mandatory twice a year.",
+    ],
+)
+def test_recurring_in_person_requirement_only_blocks_opted_in_strict_us_brief(description):
+    job = make_job(eligible_countries=["United States"], description_text=description)
+
+    legacy = load_search_brief(STRICT_US_PATH)
+    unchanged = match_job(job, legacy)
+    assert unchanged.decision in {MatchDecision.STRONG_MATCH, MatchDecision.POSSIBLE_MATCH}
+
+    strict = load_search_brief(STRICT_US_PATH)
+    strict.work_mode.reject_recurring_in_person_attendance = True
+    rejected = match_job(job, strict)
+    assert rejected.decision is MatchDecision.REJECT
+    assert rejected.rejection_reasons == [ATTENDANCE_REJECTION]
+
+
+@pytest.mark.parametrize(
+    "description",
+    [
+        "Quarterly in-person retreats are optional.",
+        "Employees can voluntarily attend quarterly on-site gatherings.",
+        "We offer optional quarterly offsites in person. Design and write production services.",
+        "Applicants must attend an in-person final interview.",
+        "Quarterly in-person interviews with our customers are optional.",
+        "You are not expected to attend quarterly in-person gatherings.",
+        "Quarterly in-person meetings aren't required.",
+        "There are no required quarterly in-person team sessions.",
+        "There are no expected quarterly on-site working sessions.",
+        "We don't require in-person attendance at quarterly meetings.",
+        "No required travel: code with stakeholders at quarterly virtual sessions.",
+        "You must not attend weekly in-person client meetings.",
+        "Collaborate with customer engineering teams on quarterly reviews.",
+        "You must write tooling for quarterly in-person meetings.",
+        "You must attend a yearly in-person event once during onboarding.",
+        "Quarterly in-person meetings happen, and written reporting is required.",
+        "Quarterly in-person meetings happen and written reporting is required.",
+        "You must join quarterly video conferences from home.",
+        "Own quarterly releases. Offices are available for remote staff.",
+        "Work in person with an interviewer once if selected.",
+    ],
+)
+def test_unrelated_or_optional_physical_attendance_keeps_strict_remote_match(description):
+    job = make_job(eligible_countries=["United States"], description_text=description)
+    strict = load_search_brief(STRICT_US_PATH)
+    strict.work_mode.reject_recurring_in_person_attendance = True
+
+    result = match_job(job, strict)
+    assert result.decision in {MatchDecision.STRONG_MATCH, MatchDecision.POSSIBLE_MATCH}
+    assert ATTENDANCE_REJECTION not in result.rejection_reasons
+
+
+def test_remote_attendance_opt_in_does_not_change_country_or_other_modes():
+    job = make_job(eligible_countries=["Canada"], description_text="Fully remote in Canada.")
+    strict = load_search_brief(STRICT_US_PATH)
+    strict.work_mode.reject_recurring_in_person_attendance = True
+    assert match_job(job, strict).rejection_reasons == [
+        "target market countries [Canada] do not match the brief"
+    ]
+
+    mode = type(strict.work_mode)
+    with pytest.raises(ValueError, match="remote-only"):
+        mode(modes={RemoteStatus.REMOTE, RemoteStatus.HYBRID}, intent="must",
+             reject_recurring_in_person_attendance=True)
+
+
+def test_attendance_flag_preserves_disabled_brief_shape_and_round_trips_when_active():
+    brief = load_search_brief(STRICT_US_PATH)
+    assert brief.model_dump(mode="json")["work_mode"] == {
+        "intent": "must", "modes": ["remote"], "unknown_policy": "reject",
+    }
+
+    brief.work_mode.reject_recurring_in_person_attendance = True
+    restored = type(brief).model_validate_json(brief.model_dump_json())
+    assert restored.work_mode.reject_recurring_in_person_attendance is True
+
+
+# Separate synthetic description and application-only controls. No ATS fields or
+# application-question ingestion are added by the strict matcher.
+RECURRING_REQUIREMENT = (
+    "What we are looking for in you\n"
+    "Experience maintaining software systems.\n"
+    "Ability to travel internationally twice a year for company gatherings."
+)
+RECURRING_APPLICATION_TEXT = "We require all colleagues to meet in person 2–4 times per year."
+
+
+@pytest.mark.parametrize("description", [
+    RECURRING_REQUIREMENT,
+    RECURRING_APPLICATION_TEXT,
+    "Requirements: Ability to travel abroad twice yearly to attend internal company events.",
+    "We require all employees to attend 2–4 in-person company events/year.",
+])
+def test_recurring_employer_travel_requires_strict_opt_in(description, monkeypatch):
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 14, 19, tzinfo=UTC).astimezone(tz)
+
+    monkeypatch.setattr(models, "datetime", FixedClock)
+    job = make_job(eligible_countries=["United States"], description_text=description)
+    legacy = load_search_brief(STRICT_US_PATH)
+    baseline = match_job(job, legacy)
+
+    def never(_description):
+        pytest.fail("disabled attendance gate must not read description for this rule")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(matcher, "has_recurring_physical_attendance", never)
+        untouched = match_job(job, legacy)
+    assert baseline.model_dump_json() == untouched.model_dump_json()
+    assert untouched.decision in {MatchDecision.STRONG_MATCH, MatchDecision.POSSIBLE_MATCH}
+
+    strict = load_search_brief(STRICT_US_PATH)
+    strict.work_mode.reject_recurring_in_person_attendance = True
+    assert match_job(job, strict).rejection_reasons == [ATTENDANCE_REJECTION]
+
+
+@pytest.mark.parametrize("description", [
+    "Ability to travel internationally twice a year for company gatherings.",
+    "Benefits\nAbility to travel twice a year for company gatherings.",
+    "Requirements\nBenefits: Ability to travel abroad twice a year for company gatherings.",
+    "Requirements\nAbility to travel abroad twice yearly for customer company events.",
+    "Requirements\nAbility to travel abroad twice a year for optional company retreats.",
+    "Requirements\nAbility to travel internationally for a one-off company event and quarterly planning.",
+    "Requirements\nAbility to travel internationally to company events as needed.",
+    "Requirements\nAbility to travel abroad twice a year for a series of interviews.",
+    "We do not require all colleagues to meet in person 2–4 times per year.",
+    "We require all colleagues to meet in person 2–4 times per year for customer visits.",
+    "We require all colleagues to meet in person once for onboarding and work on quarterly reports.",
+    "We invite all colleagues to optional in-person company gatherings twice yearly.",
+    "We require all colleagues to attend 2–4 virtual company events/year.",
+    "We require all colleagues to meet in person and file quarterly administrative reports.",
+    "We require all colleagues to meet in person twice a year or via video.",
+])
+def test_travel_or_event_wording_without_scoped_recurring_obligation_is_not_blocked(description):
+    job = make_job(eligible_countries=["United States"], description_text=description)
+    brief = load_search_brief(STRICT_US_PATH)
+    brief.work_mode.reject_recurring_in_person_attendance = True
+    assert ATTENDANCE_REJECTION not in match_job(job, brief).rejection_reasons
+
+
+def test_strict_employer_event_rule_does_not_supply_missing_location_or_country():
+    brief = load_search_brief(STRICT_US_PATH)
+    brief.work_mode.reject_recurring_in_person_attendance = True
+    missing_status = make_job(
+        eligible_countries=["United States"], description_text=RECURRING_REQUIREMENT,
+        remote_status=RemoteStatus.UNKNOWN,
+    )
+    missing = match_job(missing_status, brief)
+    assert missing.decision is MatchDecision.REJECT
+    assert ATTENDANCE_REJECTION not in missing.rejection_reasons
+
+    europe = make_job(eligible_countries=["Germany"], description_text=RECURRING_REQUIREMENT)
+    result = match_job(europe, brief)
+    assert result.decision is MatchDecision.REJECT
+    assert "target market countries [Germany] do not match the brief" in result.rejection_reasons
