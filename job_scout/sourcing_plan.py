@@ -651,7 +651,9 @@ SELECT CASE
       AND COALESCE(jsonb_typeof(payload->'raw_metadata'), 'object') = 'object'
     THEN (payload - ARRAY['description_html', 'raw_metadata'])::text
     ELSE j.payload_json
-END AS payload_json
+END AS payload_json,
+CASE WHEN payload IS NULL AND NULLIF(e.posted_at,'') IS NULL
+    THEN j.first_seen_at END AS fallback_first_seen_at
 FROM jobs j
 LEFT JOIN job_retention_evidence e ON e.job_id=j.id
 CROSS JOIN LATERAL (
@@ -659,8 +661,10 @@ CROSS JOIN LATERAL (
         THEN j.payload_json::jsonb END AS payload
 ) decoded
 WHERE j.lifecycle!='closed'
-  AND COALESCE(NULLIF(e.posted_at,''), NULLIF(j.payload_json::jsonb->>'posted_at',''),
-               j.first_seen_at)::timestamptz >= ?::timestamptz
+  AND CASE WHEN payload IS NULL AND NULLIF(e.posted_at,'') IS NULL THEN TRUE
+      ELSE COALESCE(NULLIF(e.posted_at,''), NULLIF(payload->>'posted_at',''),
+                    j.first_seen_at)::timestamptz >= ?::timestamptz
+      END
 ORDER BY j.id
 """
 
@@ -693,7 +697,17 @@ def load_recent_inventory_snapshot(
                 (cutoff.isoformat(),),
             )
             for row in cursor:
-                jobs.append(Job.model_validate_json(row["payload_json"]))
+                job = Job.model_validate_json(row["payload_json"])
+                # A rare Python-compatible payload can fail JSONB decoding.
+                # If there is no independent retention evidence, apply the
+                # same typed cutoff as SQLite; never assume the job is fresh.
+                if row["fallback_first_seen_at"] is not None and retention_basis(
+                    retention_posted_at=None,
+                    posted_at=job.posted_at,
+                    first_seen_at=datetime.fromisoformat(row["fallback_first_seen_at"]),
+                ) < cutoff:
+                    continue
+                jobs.append(job)
         else:
             # Keep SQLite semantics independent of JSON SQL extensions.
             cursor = connection.execute(
