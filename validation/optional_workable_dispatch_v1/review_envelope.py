@@ -251,10 +251,14 @@ def supervise_review_worker(
 
     The isolated host chooses that worker, supplies only its claim capability,
     and drains legacy execution. No shell, inherited environment, credentials or
-    retry are supplied here. Process-group SIGKILL is POSIX-only.
+    retry are supplied here. This supervisor must be the only reaper of its
+    child. Group cleanup does not stop a deliberately detached process; the
+    isolated host owns that trust boundary.
     """
-    if os.name != "posix":
-        raise RuntimeError("POSIX supervisor required")
+    if os.name != "posix" or not hasattr(os, "waitid") or not hasattr(os, "WNOWAIT"):
+        raise RuntimeError("POSIX supervisor with non-reaping child status required")
+    if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+        raise RuntimeError("supervisor requires exclusive child ownership")
     if (
         approved_board not in WORKABLE_ALLOWED_BOARDS or not trusted_argv
         or not os.path.isabs(trusted_argv[0])
@@ -289,8 +293,16 @@ def supervise_review_worker(
                 receipt.extend(chunk)
                 if len(receipt) > max_receipt_bytes:
                     return {"status": "held_receipt"}
-        if proc.wait(timeout=remaining()) != 0:
-            return {"status": "held_worker"}
+        # Read the exit status without giving up ownership of the PID/PGID.
+        # EOF alone is not proof that the original child exited.
+        while True:
+            remaining()
+            ended = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            if ended is not None:
+                if ended.si_code != os.CLD_EXITED or ended.si_status != 0:
+                    return {"status": "held_worker"}
+                break
+            time.sleep(min(0.01, remaining()))
         result = _checked_receipt(receipt, approved_board)
         remaining()
         return result
@@ -299,10 +311,18 @@ def supervise_review_worker(
     except (TypeError, ValueError):
         return {"status": "held_receipt"}
     finally:
-        if proc.poll() is None:
+        try:
+            # start_new_session made the leader PID the session's group ID.
+            # Confirm it remains our child (running or unreaped after exit)
+            # before signaling that group. Do not poll/wait before SIGKILL.
+            try:
+                os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            except ChildProcessError as exc:
+                raise RuntimeError("worker ownership lost; group not signaled") from exc
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-        proc.wait()
-        proc.stdout.close()
+            proc.wait()
+        finally:
+            proc.stdout.close()
