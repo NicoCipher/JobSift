@@ -23,6 +23,11 @@ from job_scout.domain.models import (
     RemoteStatus,
     SourceTarget,
 )
+from job_scout.matching.attendance import (
+    LEVER_PUBLIC_ATTENDANCE_KEY,
+    exact_lever_public_posting,
+    lever_public_requirements_show_attendance,
+)
 from job_scout.normalization.core import canonicalize_url, html_to_text
 from job_scout.normalization.location import normalize_location
 
@@ -83,6 +88,7 @@ class _LeverJob(BaseModel):
     descriptionBodyPlain: str | None = None
     createdAt: Any = None
     salaryRange: Any = None
+    lists: Any = None
 
 
 class LeverCollector:
@@ -95,13 +101,17 @@ class LeverCollector:
 
     source = "lever"
 
-    def __init__(self, client: httpx.Client | None = None, *, delay: float = 0.5) -> None:
+    def __init__(
+        self, client: httpx.Client | None = None, *, delay: float = 0.5,
+        capture_public_requirements: bool = False,
+    ) -> None:
         self.client = client or httpx.Client(
             timeout=httpx.Timeout(20.0),
             headers={"Accept": "application/json", "User-Agent": USER_AGENT},
             transport=httpx.HTTPTransport(retries=RETRIES),
         )
         self.delay = delay
+        self.capture_public_requirements = capture_public_requirements
         self.last_counts: dict[str, int | str] = {}
 
     def collect(self, target: SourceTarget) -> CollectionResult:
@@ -259,6 +269,12 @@ class LeverCollector:
             "createdAt": item.createdAt,
             "salaryRange": item.salaryRange,
         }
+        if (
+            self.capture_public_requirements is True
+            and exact_lever_public_posting(config.board_id, provider_id, job_url, apply_url)
+            and lever_public_requirements_show_attendance(item.lists)
+        ):
+            raw_metadata[LEVER_PUBLIC_ATTENDANCE_KEY] = True
         fingerprint = hashlib.sha256(
             json.dumps(
                 {
