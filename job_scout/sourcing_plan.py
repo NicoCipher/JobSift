@@ -521,6 +521,30 @@ def collect_inventory_plan(
     return report
 
 
+# Matching reads normalized evidence, not the rendered description or provider
+# report. If decoding or a projected field's type is unexpected, return the
+# original so Python still validates it (including JSONB-unsupported values).
+_POSTGRES_RUN_MATCH_INVENTORY_SQL = """
+SELECT j.id, CASE
+    WHEN jsonb_typeof(decoded.payload) = 'object'
+      AND COALESCE(jsonb_typeof(decoded.payload->'description_html'), 'null') IN ('null', 'string')
+      AND COALESCE(jsonb_typeof(decoded.payload->'raw_metadata'), 'object') = 'object'
+    THEN (decoded.payload - ARRAY['description_html', 'raw_metadata'])::text
+    ELSE j.payload_json
+END AS payload_json, j.first_seen_at, e.posted_at AS retention_posted_at
+FROM (SELECT DISTINCT job_id FROM inventory_run_jobs WHERE run_id=?) r
+JOIN jobs j ON j.id=r.job_id
+LEFT JOIN job_retention_evidence e ON e.job_id=j.id
+CROSS JOIN LATERAL (
+    SELECT CASE WHEN pg_input_is_valid(j.payload_json, 'jsonb')
+        THEN j.payload_json::jsonb END AS payload
+    OFFSET 0 -- keep decoding once per joined job
+) decoded
+WHERE j.lifecycle!='closed'
+ORDER BY j.id
+"""
+
+
 def evaluate_inventory_run(
     *,
     repository: SQLiteRepository,
@@ -549,15 +573,18 @@ def evaluate_inventory_run(
     scoped_rows: list[tuple[object, ...]] = []
     with repository.connect() as connection:
         connection.execute("BEGIN IMMEDIATE")
-        cursor = connection.execute(
-            "SELECT DISTINCT j.id,j.payload_json,j.first_seen_at,"
-            "e.posted_at AS retention_posted_at FROM inventory_run_jobs r "
-            "JOIN jobs j ON j.id=r.job_id "
-            "LEFT JOIN job_retention_evidence e ON e.job_id=j.id "
-            "WHERE r.run_id=? AND j.lifecycle!='closed' "
-            "ORDER BY j.id",
-            (run_id,),
-        )
+        if getattr(connection, "is_postgres", False):
+            cursor = connection.execute(_POSTGRES_RUN_MATCH_INVENTORY_SQL, (run_id,))
+        else:
+            cursor = connection.execute(
+                "SELECT DISTINCT j.id,j.payload_json,j.first_seen_at,"
+                "e.posted_at AS retention_posted_at FROM inventory_run_jobs r "
+                "JOIN jobs j ON j.id=r.job_id "
+                "LEFT JOIN job_retention_evidence e ON e.job_id=j.id "
+                "WHERE r.run_id=? AND j.lifecycle!='closed' "
+                "ORDER BY j.id",
+                (run_id,),
+            )
         for row in cursor:
             job = Job.model_validate_json(row["payload_json"])
             retention_posted_at = (
