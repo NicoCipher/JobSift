@@ -83,16 +83,20 @@ def collect_reserved_workable_canary(
     *,
     claimant: WorkableClaimant,
     collector_factory: Callable[[], WorkableCollector],
-    open_repository: Callable,
+    open_repository: Callable | None = None,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    review_only: bool = False,
 ) -> dict:
     """Collect only the board in an injected committed claim; never use rotation.
 
     An absent claim holds before creating a client or opening storage. Errors,
     partial collection and uncertain replies never select another board or use
     the standalone path. Confirmation is delegated to the same trusted claimant.
+    Review-only keeps no job payload and cannot confirm inventory completion.
     The CLI has no route to this entrypoint.
     """
+    if type(review_only) is not bool or (open_repository is None) != review_only:
+        raise ValueError("Choose either review-only collection or an inventory repository")
     claim = claimant.claim_once()
     if claim is None:
         return {"status": "skipped_no_committed_claim", "completed": False}
@@ -114,6 +118,8 @@ def collect_reserved_workable_canary(
         claim=claim,
         started_at=started_at,
     )
+    if review_only:
+        return {**metrics, "cohort": claim.logical_cohort, "review_only": True, "completed": False}
     completed = (
         committed is not None
         and committed.status == "success"
@@ -161,7 +167,7 @@ def _collect_exact_workable_board(
     board: str,
     board_policy_blob_sha: str,
     collector,
-    open_repository: Callable,
+    open_repository: Callable | None,
     clock: Callable[[], datetime],
     claim: CommittedWorkableClaim | None = None,
     started_at: datetime | None = None,
@@ -200,7 +206,7 @@ def _collect_exact_workable_board(
         "persisted": False,
         "detail_budget_exhausted": bool(getattr(collector, "detail_budget_exhausted", False)),
     }
-    if observed.status is not CollectionStatus.SUCCESS:
+    if open_repository is None or observed.status is not CollectionStatus.SUCCESS:
         return metrics, None
     evidence = {
         "board": board,
