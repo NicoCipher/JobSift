@@ -4,15 +4,40 @@ This command checks one independently approved employer posting and one
 exact Greenhouse application on the global Greenhouse host. It does not
 approve a job, check duplicates, collect inventory, write data, or publish.
 
-A trusted reviewer first confirms employer ownership, the exact page, the
-observed Greenhouse iframe and the board/posting ID. Separately confirm the
-public IPv4 addresses for both named HTTPS endpoints and record a short-lived
-approval file. Do not use an address or approval hash supplied with a link.
-The automatic check connects only to the pinned addresses and checks TLS
-against the original authority. A changed address, redirect, unsupported raw
-HTML, or expired approval means hold, not a retry.
+## Approve one employer, then check numeric job IDs
 
-The private JSON has these fields:
+A trusted reviewer confirms a single employer host and exact posting path
+(for example /job), its official global Greenhouse board and application
+host, and the public IPv4 addresses of the two authorities. Use a short-lived
+independent approval. The private JSON has these fields:
+
+- schema: greenhouse-employer-automatic-review-v1.
+- approved_at, expires_at: aware ISO 8601 timestamps, at most 48 hours apart.
+  Use a short window where practical.
+- employer_host, employer_path, owner_ip: exact authorized employer authority,
+  literal posting path, and independently approved public IPv4.
+- board, application_host, application_ip: exact official global Greenhouse
+  board and named application authority, and its approved public IPv4.
+
+    python -m validation.reviewed_greenhouse_manifest_v1.automatic \
+      --review-only --approved-route PRIVATE_EMPLOYER_APPROVAL.json \
+      --approved-sha256 APPROVED_PIN --job-id NUMERIC_ID
+
+Use the same independently approved employer file for other numeric IDs on
+that board while it is still current. The command accepts digits only in
+this mode. The approved hosts and paths determine the two requests; the
+ID supplies only the two query values. The employer page must contain one
+visible official Greenhouse iframe proving the same board and ID before
+the exact clean form is checked. It does not learn employers, paths or
+boards from arbitrary links. A missing, changed, ambiguous or blocked
+answer means hold, not a retry.
+
+## Optional: approve one exact posting instead
+
+For the older per-posting path, a reviewer confirms the exact employer page,
+the prior observed Greenhouse iframe and the board/posting ID, then separately
+confirms the public IPv4 addresses for both named HTTPS endpoints. The
+private JSON has these fields:
 
 - schema: greenhouse-automatic-review-v1.
 - approved_at, expires_at: aware ISO 8601 timestamps. Authority lasts at most
