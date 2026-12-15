@@ -3,10 +3,12 @@
 import hmac
 import json
 from datetime import UTC, datetime, timedelta
+from uuid import UUID
 
 import httpx
 import pytest
 import test_optional_workable_claim_rehearsal as fixtures
+from test_workable import ROW
 
 from job_scout.collectors.workable import WorkableCollector
 from job_scout.workable_canary_runner import CommittedWorkableClaim, collect_workable_canary
@@ -157,3 +159,53 @@ def test_attested_route_is_exclusive_with_real_durable_claim(ledger, authorized,
         elif case != "adapter_error":
             assert dispatch_once(**opts)["status"] == "skipped_no_committed_claim"
     assert paths == (["/api/v1/widget/accounts/methods"] if case == "exact" else [])
+
+
+@pytest.mark.parametrize(
+    ("boundary", "expected_paths"),
+    [
+        ("factory", []),
+        ("between_requests", ["/api/v1/widget/accounts/methods"]),
+        ("after_response", ["/api/v1/widget/accounts/methods"]),
+    ],
+)
+def test_expired_route_never_starts_new_egress_or_persistence(boundary, expected_paths):
+    clock = datetime(2026, 12, 14, 19, tzinfo=UTC)
+    scope = CoreScope(5, "fixture-core", "a" * 64)
+    route = ReservedRoute(
+        scope, "methods", "b" * 40, clock - timedelta(seconds=1), clock + timedelta(minutes=1),
+    )
+    claim = CommittedWorkableClaim(
+        scope.cohort, route.board, UUID(int=1), clock, route.policy_blob_sha,
+    )
+    paths = []
+
+    class Claimant:
+        def claim_once(self):
+            return claim
+        confirm = forbidden
+
+    def serve(req):
+        nonlocal clock
+        paths.append(req.url.path)
+        clock = route.expires_at
+        rows = [ROW] if boundary == "between_requests" else []
+        return httpx.Response(200, json={"jobs": rows})
+
+    with httpx.Client(transport=httpx.MockTransport(serve)) as http:
+        def factory():
+            nonlocal clock
+            if boundary == "factory":
+                clock = route.expires_at
+            return WorkableCollector(
+                http, detail_budget=8, clock=lambda: route.not_before,
+            )
+
+        result = dispatch_once(
+            standalone=forbidden, mode="reserved", expected=scope, route=route,
+            signature=sign(route.signed_bytes()), authenticate=authentic,
+            open_claimant=lambda _route: Claimant(), collector_factory=factory,
+            open_repository=forbidden, now=lambda: clock,
+        )
+    assert result == {"status": "reserved_route_held", "completed": False}
+    assert paths == expected_paths
