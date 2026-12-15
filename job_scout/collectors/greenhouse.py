@@ -25,6 +25,12 @@ from job_scout.normalization.core import (
 )
 from job_scout.normalization.location import normalize_location
 
+_BOARD_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}")
+_DEADLINE_TIME = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
+
 
 class _Location(BaseModel):
     name: str | None = None
@@ -70,6 +76,7 @@ class GreenhouseCollector:
         *,
         incremental_states: list[IncrementalTargetState] | None = None,
         incremental_detail_limit: int = 200,
+        capture_detail_deadline: bool = False,
     ) -> None:
         if incremental_detail_limit < 1:
             raise ValueError("incremental_detail_limit must be at least 1")
@@ -79,6 +86,7 @@ class GreenhouseCollector:
             transport=httpx.HTTPTransport(retries=2),
         )
         self.incremental_detail_limit = incremental_detail_limit
+        self.capture_detail_deadline = capture_detail_deadline
         self.incremental_states = {
             state.board_id.casefold(): state
             for state in (incremental_states or [])
@@ -230,7 +238,8 @@ class GreenhouseCollector:
                         continue
                     detail_response.raise_for_status()
                     try:
-                        detail = _GreenhouseJob.model_validate(detail_response.json())
+                        detail_payload = detail_response.json()
+                        detail = _GreenhouseJob.model_validate(detail_payload)
                         if detail.id != item.id:
                             raise ValueError(
                                 "hydrated posting id does not match indexed posting"
@@ -249,7 +258,12 @@ class GreenhouseCollector:
                         errors.append(f"detail[{item.id}] rejected: {exc}")
                         self.last_counts["quarantined"] += 1
                         continue
-                    jobs.append(self._normalize(detail, target))
+                    job = self._normalize(detail, target)
+                    if self.capture_detail_deadline is True:
+                        evidence = self._detail_deadline(detail_response, detail_payload, board, item.id)
+                        if evidence is not None:
+                            job.raw_metadata["greenhouse_detail_application_deadline"] = evidence
+                    jobs.append(job)
                 except (httpx.TimeoutException, httpx.NetworkError) as exc:
                     errors.append(f"detail job[{index}] failed: {type(exc).__name__}")
                     terminal_status = CollectionStatus.NETWORK_FAILURE
@@ -288,6 +302,42 @@ class GreenhouseCollector:
             return self._failure(
                 target, CollectionStatus.PROVIDER_ERROR, f"HTTP {exc.response.status_code}"
             )
+
+    @staticmethod
+    def _detail_deadline(
+        response: httpx.Response, payload: dict[str, Any], board: str, post_id: int
+    ) -> dict[str, str] | None:
+        # The public jobs index does not establish a deadline. Do not trust
+        # redirects, provider-supplied application URLs, or any other board.
+        if (
+            not _BOARD_TOKEN.fullmatch(board)
+            or post_id < 1
+            or type(payload.get("id")) is not int
+            or payload["id"] != post_id
+            or response.status_code != 200
+            or response.history
+            or response.request.method != "GET"
+            or response.url != httpx.URL(
+                f"https://boards-api.greenhouse.io/v1/boards/{board}/jobs/{post_id}"
+            )
+        ):
+            return None
+        value = payload.get("application_deadline")
+        if (
+            not isinstance(value, str)
+            or not _DEADLINE_TIME.fullmatch(value)
+            or value.endswith("-00:00")
+        ):
+            return None
+        try:
+            deadline = datetime.fromisoformat(value).astimezone(UTC)
+        except (ValueError, OverflowError):
+            return None
+        return {
+            "board": board,
+            "post_id": str(post_id),
+            "deadline_utc": deadline.isoformat(),
+        }
 
     @classmethod
     def _outside_incremental_overlap(cls, posted_at: datetime) -> bool:
