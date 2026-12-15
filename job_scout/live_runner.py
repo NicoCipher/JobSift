@@ -92,6 +92,7 @@ class LiveRunnerConfig:
     source_before_delivery: bool = True
     manual_export: bool = False
     degraded_refresh: FanInReport | None = None
+    include_delivered_selected_jobs: bool = True
 
     def __post_init__(self) -> None:
         if self.degraded_refresh is not None and (
@@ -344,8 +345,8 @@ def _batch_payload(
     sourcing=None,
     evaluation=None,
     retention=None,
+    include_selected_jobs: bool = True,
 ) -> dict[str, object]:
-    rows = store.export_rows(batch.batch_id)
     payload: dict[str, object] = {
         "action": action,
         "batch_id": batch.batch_id,
@@ -368,7 +369,10 @@ def _batch_payload(
         "invalid_time_suppressed_groups": batch.counts.invalid_time_suppressed_groups,
         "completeness": batch.request.completeness,
         "error": batch.error,
-        "selected_jobs": [
+    }
+    if include_selected_jobs:
+        rows = store.export_rows(batch.batch_id)
+        payload["selected_jobs"] = [
             {
                 "title": row["Job Title"],
                 "company": row["Company Name"],
@@ -376,8 +380,7 @@ def _batch_payload(
                 "platform": row["Job Platform"],
             }
             for row in rows
-        ],
-    }
+        ]
     if retention is not None:
         payload["retention"] = retention
     if evaluation is not None:
@@ -1189,6 +1192,10 @@ def run_once(
         sourcing=report,
         evaluation=evaluation,
         retention=retention,
+        # This presentation-only read would otherwise repeat after verified delivery.
+        include_selected_jobs=(
+            config.include_delivered_selected_jobs or batch.status != "delivered"
+        ),
     )
     if profile is not None and profile_store is not None:
         delivered_after = profile_store.delivered_today(profile)
