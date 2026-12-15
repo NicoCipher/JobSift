@@ -1101,6 +1101,40 @@ def test_postgres_lean_inventory_keeps_jsonb_incompatible_payload(migration_data
     assert snapshot.jobs[0].raw_metadata == job.raw_metadata
 
 
+@pytest.mark.parametrize("age", [None, 1, 73])
+def test_postgres_shared_snapshot_keeps_cutoff_without_jsonb_or_retention_evidence(
+    migration_database, age
+):
+    from job_scout.sourcing_plan import load_recent_inventory_snapshot
+
+    repo = PostgresRepository(migration_database)
+    now = datetime(2026, 12, 4, 12, tzinfo=UTC)
+    job = Job(
+        id="legacy-escaped-nul",
+        source="greenhouse",
+        source_job_id="legacy-escaped-nul",
+        source_board_id="projection-board",
+        title="Software Engineer",
+        company="Projection QA",
+        job_url="https://example.com/legacy-escaped-nul",
+        canonical_url="https://example.com/legacy-escaped-nul",
+        posted_at=None if age is None else now - timedelta(hours=age),
+        discovered_at=now,
+        last_seen_at=now,
+        content_fingerprint="legacy-escaped-nul",
+        raw_metadata={"provider_value": "before\x00after"},
+    )
+    repo.upsert_job(job)
+    with repo.connect() as connection:
+        connection.execute("DELETE FROM job_retention_evidence WHERE job_id=?", (job.id,))
+
+    snapshot = load_recent_inventory_snapshot(repository=repo, evaluated_at=now)
+    assert [value.id for value in snapshot.jobs] == ([] if age == 73 else [job.id])
+    if snapshot.jobs:
+        assert snapshot.jobs[0].posted_at == job.posted_at
+        assert snapshot.jobs[0].raw_metadata == job.raw_metadata
+
+
 def test_postgres_deferred_hpe_preserves_retained_identity_and_commits_healthy_jobs(
     migration_database,
 ):
