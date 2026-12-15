@@ -272,12 +272,12 @@ class WorkableCollector:
         if isinstance(date_evidence, str) and original is not None:
             try:
                 t = datetime.fromisoformat(date_evidence)
-                # Earliest UTC boundary of a corroborated publication day.
-                if t.tzinfo is not None and t.astimezone(UTC).date() == original:
-                    start = datetime.combine(original, time.min, UTC)
-                    if start <= now:
-                        posted = start
-            except ValueError:
+                if t.utcoffset() is not None:
+                    instant = t.astimezone(UTC)
+                    if instant <= now and instant.date() == original:
+                        # Keep the conservative UTC day only after verifying the instant.
+                        posted = datetime.combine(original, time.min, UTC)
+            except (ValueError, OverflowError):
                 pass
         url = f"{_ORIGIN}/{board}/j/{code}"
         facts = {

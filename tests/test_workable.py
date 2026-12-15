@@ -60,7 +60,7 @@ def align_workable_fixture_clocks(monkeypatch):
     monkeypatch.setattr(daily_batches, "datetime", FixtureDateTime)
 
 
-def collect(rows=None, detail=None, *, board_response=None, budget=24, target=TARGET):
+def collect(rows=None, detail=None, *, board_response=None, budget=24, target=TARGET, now=NOW):
     requests = []
 
     def handler(request):
@@ -78,7 +78,7 @@ def collect(rows=None, detail=None, *, board_response=None, budget=24, target=TA
         )
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-        result = WorkableCollector(client, detail_budget=budget, clock=lambda: NOW).collect(target)
+        result = WorkableCollector(client, detail_budget=budget, clock=lambda: now).collect(target)
     return result, requests
 
 
@@ -93,6 +93,30 @@ def test_first_publication_needs_three_independent_fields_and_exact_detail():
     assert job.eligible_countries == {"United States"}
     assert str(job.apply_url) == f"https://apply.workable.com/flosum/j/{CODE}/apply"
     assert job.id == collect()[0].jobs[0].id
+
+
+@pytest.mark.parametrize(
+    ("published", "known"),
+    [
+        ("2026-12-12T19:00:00Z", False),
+        ("2026-12-11T19:03:00-05:00", False),
+        ("2026-12-12T00:01:00Z", True),
+        ("2026-12-11T19:01:00-05:00", True),
+        ("2026-12-12T00:02:00Z", True),
+        ("2026-12-12T00:01:00", False),
+        ("0001-01-01T00:00:00+01:00", False),
+    ],
+)
+def test_exact_publication_cannot_be_later_than_evaluation_on_the_same_utc_day(published, known):
+    result, requests = collect(
+        detail={**DETAIL, "published": published},
+        now=datetime(2026, 12, 12, 0, 2, tzinfo=UTC),
+    )
+    assert result.status == CollectionStatus.SUCCESS
+    assert len(requests) == 2
+    job = result.jobs[0]
+    assert job.posted_at == (datetime(2026, 12, 12, tzinfo=UTC) if known else None)
+    assert job.raw_metadata["date_precision"] == ("utc_day" if known else None)
 
 
 def test_repost_or_absent_original_evidence_cannot_become_fresh():
