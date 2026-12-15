@@ -53,6 +53,9 @@ def separate_connections():
             admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database)))
             created_database = True
         with psycopg.connect(dsn) as admin:
+            # Pin once through the trusted fixture bootstrap connection,
+            # never from one of the sessions whose identity is being proven.
+            backend_ip = admin.execute("SELECT host(inet_server_addr())").fetchone()[0]
             admin.execute(SETUP)
             for role in ("reviewer", "issuer", "ordinary"):
                 admin.execute(sql.SQL("GRANT USAGE ON SCHEMA review_scope TO {}").format(
@@ -72,7 +75,7 @@ def separate_connections():
             conn.read_only = read_only
             return conn
 
-        yield dial, names, database
+        yield dial, names, database, backend_ip
     finally:
         with psycopg.connect(CI_SERVICE, autocommit=True) as admin:
             if created_database:
@@ -84,7 +87,7 @@ def separate_connections():
 def test_masked_probe_refuses_shared_and_privileged_connections(separate_connections):
     from psycopg import sql
 
-    dial, names, _ = separate_connections
+    dial, names, _, _ = separate_connections
     reviewer = sql.Identifier(names["reviewer"])
     powerful = sql.Identifier(names["powerful"])
     probe = PROBE.read_text(encoding="utf-8")
@@ -134,11 +137,12 @@ def test_masked_probe_refuses_shared_and_privileged_connections(separate_connect
 def test_observe_catalog_uses_real_distinct_fixture_connections_only(separate_connections):
     from psycopg import sql
 
-    dial, names, database = separate_connections
+    dial, names, database, backend_ip = separate_connections
     keys = {"issuer": "issuer", "preparer": "reviewer", "writer": "ordinary"}
     # Execute the actual producer, not fabricated booleans or database IDs.
     inputs = {
         "dial": lambda key: dial(keys[key]), "database": database,
+        "expected_backend_ip": backend_ip,
         "issuer": names["issuer"], "preparer": names["reviewer"], "writer": names["ordinary"],
     }
     observation = observe_catalog(**inputs)
@@ -152,6 +156,9 @@ def test_observe_catalog_uses_real_distinct_fixture_connections_only(separate_co
 
     with pytest.raises(ValueError, match="fixture database"):
         observe_catalog(**(inputs | {"database": "postgres"}))
+    wrong_backend_ip = "127.0.0.2" if backend_ip != "127.0.0.2" else "127.0.0.3"
+    with pytest.raises(ValueError, match="unexpected authenticated fixture principal"):
+        observe_catalog(**(inputs | {"expected_backend_ip": wrong_backend_ip}))
     with pytest.raises(ValueError, match="distinct fixture principals"):
         observe_catalog(**(inputs | {"writer": names["issuer"]}))
     with pytest.raises(ValueError, match="exact disposable loopback"):

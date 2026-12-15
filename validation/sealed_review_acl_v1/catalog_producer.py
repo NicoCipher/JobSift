@@ -78,7 +78,9 @@ def _assert_dial(conn, database, login):
         raise ValueError("expected an exact disposable loopback read-only connection")
 
 
-def observe_catalog(*, dial, database: str, issuer: str, preparer: str, writer: str) -> CatalogObservation:
+def observe_catalog(
+    *, dial, database: str, expected_backend_ip: str, issuer: str, preparer: str, writer: str,
+) -> CatalogObservation:
     """Connect through the protected fixture dialer and observe, without publishing.
 
     The dialer may only open separately authenticated, fresh fixture connections.
@@ -90,6 +92,12 @@ def observe_catalog(*, dial, database: str, issuer: str, preparer: str, writer: 
 
     if not _DATABASE.fullmatch(database):
         raise ValueError("expected fixture database")
+    # The GitHub service publishes a container port to loopback. libpq
+    # must dial that loopback listener; PostgreSQL itself sees its container
+    # IP. Compare that backend against a separately pinned fixture route.
+    backend = ipaddress.ip_address(expected_backend_ip)
+    if not backend.is_private or backend.is_unspecified:
+        raise ValueError("expected a private disposable fixture backend")
     expected_logins = (issuer, preparer, writer)
     if len(set(expected_logins)) != 3 or any(not _LOGIN.fullmatch(name) for name in expected_logins):
         raise ValueError("expected three named, distinct fixture principals")
@@ -108,7 +116,7 @@ def observe_catalog(*, dial, database: str, issuer: str, preparer: str, writer: 
                 if (
                     identity["target_database"] != database
                     or not identity["server_ip"]
-                    or ipaddress.ip_address(identity["server_ip"]) != ipaddress.ip_address("127.0.0.1")
+                    or ipaddress.ip_address(identity["server_ip"]) != backend
                     or identity["server_port"] != 5432
                     or not 160000 <= identity["server_version"] < 170000
                     or any(identity[field] is not True for field in (
