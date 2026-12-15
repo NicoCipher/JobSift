@@ -22,7 +22,11 @@ def exact_evidence(job):
 def test_list_refresh_cannot_erase_frozen_deadline_for_new_preparation(tmp_path):
     repo = SQLiteRepository(tmp_path / "fixture.db")
     job = posting(
-        1, posted_at=NOW, raw_metadata={"greenhouse_detail_application_deadline": END.isoformat()}
+        1, posted_at=NOW, raw_metadata={
+            "greenhouse_detail_application_deadline": {
+                "board": "acme", "post_id": "1", "deadline_utc": END.isoformat(),
+            },
+        },
     )
     seed(repo, [job])
     reviewed = exact_evidence(job)
@@ -30,6 +34,12 @@ def test_list_refresh_cannot_erase_frozen_deadline_for_new_preparation(tmp_path)
     # reads independent frozen proof, not the new row as deadline authority.
     refreshed = job.model_copy(update={"raw_metadata": {}})
     seed(repo, [refreshed])
+    with repo.connect() as connection:
+        row = connection.execute(
+            "SELECT payload_json FROM jobs WHERE id=?", (refreshed.id,),
+        ).fetchone()
+    refreshed = type(job).model_validate_json(row["payload_json"])
+    assert refreshed.raw_metadata == {}
     assert deadline_hold(refreshed, reviewed, END) == "deadline_elapsed"
     assert deadline_hold(refreshed, None, END) == "deadline_unknown"
     assert deadline_hold(refreshed, replace(reviewed, board="other"), NOW) == (
@@ -84,7 +94,7 @@ def test_real_review_final_read_and_existing_receipt(tmp_path, monkeypatch, past
         freshness_evaluated_at=NOW, original_publication_proofs=(proof(job, NOW, NOW),),
     ))
     assert batch.selected_count == 1
-    args = dict(repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway)
+    args = {"repository": repo, "batch_id": batch.batch_id, "sheets_gateway": gateway}
     result = finalize_daily_batch(**args)
     assert gateway.reads == 3
     assert result.status == "failed"
