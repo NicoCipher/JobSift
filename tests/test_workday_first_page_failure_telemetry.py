@@ -1,4 +1,5 @@
 """Mocked first-page Workday diagnostics, with no provider or repository access."""
+
 import json
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
@@ -7,7 +8,11 @@ import httpx
 from pydantic import ValidationError
 
 from job_scout.collectors.workday import WorkdayCollector
-from job_scout.production_registry import ProductionSourceRegistry, ProductionTarget, build_shard_manifest
+from job_scout.production_registry import (
+    ProductionSourceRegistry,
+    ProductionTarget,
+    build_shard_manifest,
+)
 from job_scout.shard_collection import collect_shard
 from job_scout.workday_index import WorkdayIndexScanner, WorkdayIndexTargetResult
 from job_scout.workday_production import IndexFirstWorkdayCollector
