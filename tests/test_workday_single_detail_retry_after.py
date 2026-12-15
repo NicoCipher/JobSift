@@ -105,3 +105,32 @@ def test_healthy_single_detail_needs_no_retry(monkeypatch):
     status, calls, waits = run(monkeypatch, UCHICAGO, [None], success_attempt=1)
     assert status is CollectionStatus.SUCCESS
     assert len(calls) == 1 and waits == [0.5]
+
+
+@pytest.mark.parametrize(("hint", "failure", "expected_attempts", "ending"), [
+    ("40", "timeout", 2, "network ReadTimeout: synthetic"),
+    ("2", "503", 3, "HTTP 503"),
+])
+def test_valid_hint_keeps_429_after_later_transient_error(
+    monkeypatch, hint, failure, expected_attempts, ending,
+):
+    registry = load_production_registry(REGISTRY)
+    target = next(t.source_target() for t in registry.targets if t.source_target().board_id == ICF)
+    calls, waits = [], []
+    monkeypatch.setattr(workday.time, "sleep", waits.append)
+
+    def respond(request):
+        assert request.method == "GET" and request.url.path.endswith(PATH)
+        calls.append(request.url.path)
+        if len(calls) == 1:
+            return httpx.Response(429, headers={"Retry-After": hint})
+        if failure == "timeout":
+            raise httpx.ReadTimeout("synthetic", request=request)
+        return httpx.Response(503)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http:
+        outcome = workday.WorkdayCollector(http).hydrate_paths(target, [PATH])
+    assert outcome.status is CollectionStatus.PARTIAL and not outcome.jobs
+    assert len(calls) == expected_attempts and len(set(calls)) == 1
+    assert sum(waits[:-1]) <= workday.PACED_DETAIL_RETRY_BUDGET_SECONDS
+    assert outcome.errors == [f"detail {PATH}: HTTP 429 followed by {ending}"]
