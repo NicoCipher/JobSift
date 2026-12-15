@@ -8,6 +8,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
+
 from job_scout.delivery_destinations import destination_config_sha, logical_destination
 from job_scout.export.batch_sheets import sheet_destination
 from validation.sealed_review_acl_v1.destination_fixture_preflight import (
