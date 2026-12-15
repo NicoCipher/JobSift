@@ -4,10 +4,11 @@
 // All browser requests are intercepted. This test never contacts a real board.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { captureVisibleOpeningHrefs, rootSelector, rowSelector } from "./dom_capture.mjs";
+
 
 const rootUrl = "https://fixture-board.breezy.hr/";
 const listed = "/p/ab0000000001-listed";
@@ -36,7 +37,9 @@ function board(base) {
     ${row(hidden, 'class="position" aria-hidden="true"')}
     ${row(notListed + "/apply")}
     ${row("https://other.breezy.hr" + notListed)}
-  </ul></div></div><a href="${notListed}">Not in openings</a></body></html>`;
+  </ul><details><summary>Closed</summary><ul class="positions">
+    ${row(notListed)}
+  </ul></details></div></div><a href="${notListed}">Not in openings</a></body></html>`;
 }
 
 function review(paths) {
@@ -78,12 +81,16 @@ test("real Chromium confirms visible listing membership and rejects a different 
     });
 
     const page = await context.newPage();
-    const capture = () => page.evaluate(({source, url, rootSelector, rowSelector}) => {
-      const hiddenSelector = "[hidden],[aria-hidden='true'],[inert],template,noscript";
-      // Evaluate the actual module function, not a reimplementation.
-      const run = eval(`(${source})`);
-      return run(document, url);
-    }, {source: captureVisibleOpeningHrefs.toString(), url: rootUrl, rootSelector, rowSelector});
+    const source = await readFile(new URL("./dom_capture.mjs", import.meta.url), "utf8");
+    const capture = () => page.evaluate(async ({source, url}) => {
+      const moduleUrl = URL.createObjectURL(new Blob([source], {type: "text/javascript"}));
+      try {
+        const {captureVisibleOpeningHrefs} = await import(moduleUrl);
+        return captureVisibleOpeningHrefs(document, url);
+      } finally {
+        URL.revokeObjectURL(moduleUrl);
+      }
+    }, {source, url: rootUrl});
     const openBoard = async () => {
       const response = await page.goto(rootUrl, {waitUntil: "load"});
       assert.equal(response.status(), 200);

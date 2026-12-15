@@ -3,7 +3,7 @@
 export const rootSelector = "div.container.positions";
 export const rowSelector =
   ".positions-container ul.positions > li.position > ul.position-wrap > li.position-details > a[href]";
-const hiddenSelector = "[hidden],[aria-hidden='true'],[inert],template,noscript";
+const hiddenSelector = "[hidden],[aria-hidden='true'],[inert],details:not([open]),template,noscript";
 
 export function captureVisibleOpeningHrefs(document, expectedRootUrl) {
   if (
