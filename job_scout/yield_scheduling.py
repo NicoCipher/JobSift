@@ -21,6 +21,34 @@ YIELD_PRIORITY_SOURCES = frozenset(
 )
 
 
+_YIELD_PAYLOAD_FROM = """
+FROM jobs j JOIN (
+    SELECT DISTINCT r.job_id FROM inventory_target_observations o
+    JOIN inventory_run_jobs r
+        ON r.run_id=o.run_id AND r.target_identity=o.target_identity
+    WHERE o.status IN ('success','partial') AND o.completed_at>=?
+) retained ON retained.job_id=j.id
+"""
+_FULL_YIELD_PAYLOAD_SQL = "SELECT j.id,j.payload_json " + _YIELD_PAYLOAD_FROM + " ORDER BY j.id"
+
+# Yield computes freshness and matches the normalized job, not the rendered
+# provider HTML. Keep metadata and full unexpected/JSONB-incompatible payloads
+# so the typed model and failure behavior stay authoritative.
+_POSTGRES_YIELD_PAYLOAD_SQL = """
+SELECT j.id, CASE
+    WHEN jsonb_typeof(decoded.payload)='object'
+      AND COALESCE(jsonb_typeof(decoded.payload->'description_html'),'null') IN ('null','string')
+    THEN (decoded.payload - 'description_html')::text
+    ELSE j.payload_json
+END AS payload_json
+""" + _YIELD_PAYLOAD_FROM + """
+CROSS JOIN LATERAL (
+    SELECT CASE WHEN pg_input_is_valid(j.payload_json,'jsonb') THEN j.payload_json::jsonb END AS payload
+) decoded
+ORDER BY j.id
+"""
+
+
 class TargetYieldSignal(BaseModel):
     """Rolling client-relevant yield evidence for one approved target."""
 
@@ -98,14 +126,9 @@ def load_target_yield_state(
         # A posting can appear in many hourly observations. Fetch its large JSON
         # payload once per planning run instead of once per membership row.
         payload_rows = connection.execute(
-            "SELECT j.id,j.payload_json FROM jobs j "
-            "JOIN ("
-            "SELECT DISTINCT r.job_id FROM inventory_target_observations o "
-            "JOIN inventory_run_jobs r "
-            "ON r.run_id=o.run_id AND r.target_identity=o.target_identity "
-            "WHERE o.status IN ('success','partial') AND o.completed_at>=?"
-            ") retained ON retained.job_id=j.id "
-            "ORDER BY j.id",
+            _POSTGRES_YIELD_PAYLOAD_SQL
+            if getattr(connection, "is_postgres", False)
+            else _FULL_YIELD_PAYLOAD_SQL,
             (cutoff.isoformat(),),
         ).fetchall()
 
