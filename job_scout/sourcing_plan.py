@@ -652,8 +652,9 @@ SELECT CASE
     THEN (payload - ARRAY['description_html', 'raw_metadata'])::text
     ELSE j.payload_json
 END AS payload_json,
-CASE WHEN payload IS NULL AND NULLIF(e.posted_at,'') IS NULL
-    THEN j.first_seen_at END AS fallback_first_seen_at
+CASE WHEN NULLIF(e.posted_at,'') IS NOT NULL THEN NULL
+     WHEN payload IS NULL THEN j.first_seen_at
+END AS fallback_first_seen_at
 FROM jobs j
 LEFT JOIN job_retention_evidence e ON e.job_id=j.id
 CROSS JOIN LATERAL (
@@ -661,10 +662,12 @@ CROSS JOIN LATERAL (
         THEN j.payload_json::jsonb END AS payload
 ) decoded
 WHERE j.lifecycle!='closed'
-  AND CASE WHEN payload IS NULL AND NULLIF(e.posted_at,'') IS NULL THEN TRUE
-      ELSE COALESCE(NULLIF(e.posted_at,''), NULLIF(payload->>'posted_at',''),
-                    j.first_seen_at)::timestamptz >= ?::timestamptz
-      END
+  AND CASE
+      WHEN NULLIF(e.posted_at,'') IS NOT NULL THEN e.posted_at::timestamptz
+      -- Keep the rare unclassifiable payload for the typed cutoff below.
+      WHEN payload IS NULL THEN 'infinity'::timestamptz
+      ELSE COALESCE(NULLIF(payload->>'posted_at',''), j.first_seen_at)::timestamptz
+      END >= ?::timestamptz
 ORDER BY j.id
 """
 
