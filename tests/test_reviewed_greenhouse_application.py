@@ -6,12 +6,12 @@ import pytest
 from test_matcher import STRICT_US_PATH, make_job
 from test_original_publication_batch import proof
 from test_reviewed_greenhouse_manifest import NOW, digest, snapshot
-from validation.reviewed_greenhouse_manifest_v1.application import validate_reviewed_application
 
 from job_scout.domain.models import MatchDecision, UnknownEligibilityPolicy
 from job_scout.matching.matcher import match_job
 from job_scout.posting_freshness import delivery_posting_freshness_disposition
 from job_scout.search_brief import load_search_brief
+from validation.reviewed_greenhouse_manifest_v1 import application
 
 BOARD = "exampleco"
 JOB = 8477852
@@ -46,7 +46,7 @@ def packet(template='<iframe src="{src}" title="Application"></iframe>'):
 
 def validate(row, captures, *, approved=None, now=NOW):
     raw = json.dumps(row).encode()
-    return validate_reviewed_application(
+    return application.validate_reviewed_application(
         raw, approved_evidence_sha256=approved if approved is not None else digest(raw),
         captures=captures, now=now,
     )
