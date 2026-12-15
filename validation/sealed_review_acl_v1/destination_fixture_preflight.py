@@ -71,9 +71,12 @@ def physical_fingerprint(key: bytes, *, spreadsheet_id: str, sheet_id: int) -> s
 def probe_fixture(
     connection: sqlite3.Connection, *, pin: FixturePin, fingerprint_key: bytes
 ) -> MaskedObservation:
-    """Only an owned in-memory SQLite fixture; never opens an external connection.
+    """Only an owned anonymous SQLite fixture; never opens a connection.
 
-    Invoke after seeding and committing fixture data. Do not share the connection.
+    Invoke after seeding and committing fixture data. An empty main filename
+    accepts memory databases and anonymous disposable temp databases, not named
+    files or attached DBs. Do not share the connection: a completed probe leaves
+    query_only enabled.
     A negative report is confined to the two exact same-client destination
     strings as they are now; that does not prove drainage, absence of an append,
     or completeness of currently configured/historical routes.
