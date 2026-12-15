@@ -476,6 +476,8 @@ class WorkdayCollector:
                 retry_after = self._retry_after_seconds(response.headers.get("Retry-After"))
             elif single_detail_server_hint and failure.status_code == 429:
                 retry_after = _single_detail_retry_after_seconds(response.headers.get("Retry-After"))
+                # A later transient failure must not erase a valid throttle.
+                throttled |= retry_after > 0
             if attempt < RETRIES:
                 if detail_pacing is not None:
                     # A later timeout or 5xx must not reset the slower retry policy.
@@ -495,6 +497,8 @@ class WorkdayCollector:
                     server_hint_seen |= retry_after > 0
                     wait = max(self.delay, retry_after)
                     if server_hint_seen and server_wait_spent + wait > PACED_DETAIL_RETRY_BUDGET_SECONDS:
+                        if throttled and failure.status_code != 429:
+                            break
                         return None, failure
                     server_wait_spent += wait
                     if retry_after > 0:
