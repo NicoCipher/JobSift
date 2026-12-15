@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from test_daily_batch import CLIENT, finalize, history, posting, prepare, request, seed
 from test_discovery_renewal_budget_runtime import exercise_renewal_selector
+from test_workable_history_controls import assert_workable_history_order
 
 from job_scout.delivery_destinations import ClientSheetDestinationStore
 from job_scout.delivery_profiles import ClientDeliveryProfileStore
@@ -1307,3 +1308,11 @@ def test_postgres_reviewed_claim_is_durable_but_does_not_fence_legacy_writers(mi
     from validation.reviewed_greenhouse_claim_v1.exercise import exercise_durable_claim
 
     exercise_durable_claim(migration_database)
+
+
+@pytest.mark.parametrize("mode", ["intact", "stripped", "same_batch"])
+def test_workable_repost_order_in_bulk_delivery_history(request, mode):
+    if POSTGRES_URL != "postgresql://postgres:postgres@127.0.0.1:5432/postgres":
+        pytest.skip("requires the standard disposable CI database")
+    url = request.getfixturevalue("migration_database")
+    assert_workable_history_order(PostgresRepository(url), mode)
