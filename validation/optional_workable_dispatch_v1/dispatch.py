@@ -4,6 +4,9 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import datetime
 
+import httpx
+
+from job_scout.collectors.workable import WorkableCollector
 from job_scout.production_registry import WORKABLE_ALLOWED_BOARDS, canonical_json
 from job_scout.workable_canary_runner import (
     CommittedWorkableClaim,
@@ -45,6 +48,10 @@ def _digest(value: str, width: int) -> bool:
     return isinstance(value, str) and len(value) == width and all(
         char in "0123456789abcdef" for char in value
     )
+
+
+class _RouteExpired(RuntimeError):
+    """Local authority ended before a new side effect, not a provider failure."""
 
 
 def dispatch_once(
@@ -105,7 +112,37 @@ def dispatch_once(
         def confirm(self, claim, inventory_run_id):
             return claimant.confirm(claim, inventory_run_id)
 
-    return collect_reserved_workable_canary(
-        claimant=ExactRouteClaimant(), collector_factory=collector_factory,
-        open_repository=open_repository, clock=now,
-    )
+
+    def require_current() -> None:
+        if not route.current(now()):
+            raise _RouteExpired
+
+    def before_request(_request: httpx.Request) -> None:
+        require_current()
+
+    def guarded_collector() -> WorkableCollector:
+        require_current()
+        collector = collector_factory()
+        try:
+            require_current()
+            if type(collector) is not WorkableCollector or type(collector.client) is not httpx.Client:
+                raise TypeError("Reserved route requires the exact guarded HTTP client")
+            collector.client.event_hooks["request"].append(before_request)
+        except BaseException:
+            collector.close()
+            raise
+        return collector
+
+    def guarded_repository():
+        require_current()
+        repository = open_repository()
+        require_current()
+        return repository
+
+    try:
+        return collect_reserved_workable_canary(
+            claimant=ExactRouteClaimant(), collector_factory=guarded_collector,
+            open_repository=guarded_repository, clock=now,
+        )
+    except _RouteExpired:
+        return held
