@@ -536,11 +536,11 @@ def test_postgres_run_matching_projects_only_unused_payload_fields(migration_dat
         assert projected[jobs[1].id] == raw[jobs[1].id]
         assert "description_html" in json.loads(raw[jobs[0].id])
         assert "description_html" not in json.loads(projected[jobs[0].id])
-        assert "raw_metadata" not in json.loads(projected[jobs[0].id])
+        assert json.loads(projected[jobs[0].id])["raw_metadata"] == jobs[0].raw_metadata
         raw_bytes = sum(len(payload.encode()) for payload in raw.values())
         projected_bytes = sum(len(payload.encode()) for payload in projected.values())
         print(f"Run matcher PostgreSQL result payloads: {raw_bytes:,} to {projected_bytes:,} B")
-        assert projected_bytes < raw_bytes / 4
+        assert projected_bytes < raw_bytes / 3
 
         malformed = json.loads(raw[jobs[0].id])
         malformed["raw_metadata"] = []

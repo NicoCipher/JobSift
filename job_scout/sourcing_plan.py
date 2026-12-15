@@ -521,15 +521,14 @@ def collect_inventory_plan(
     return report
 
 
-# Matching reads normalized evidence, not the rendered description or provider
-# report. If decoding or a projected field's type is unexpected, return the
-# original so Python still validates it (including JSONB-unsupported values).
+# Matching reads normalized evidence, not rendered HTML. Keep provider metadata
+# for full Python validation. If decoding or the HTML type is unexpected,
+# return the original payload (including JSONB-unsupported values).
 _POSTGRES_RUN_MATCH_INVENTORY_SQL = """
 SELECT j.id, CASE
     WHEN jsonb_typeof(decoded.payload) = 'object'
       AND COALESCE(jsonb_typeof(decoded.payload->'description_html'), 'null') IN ('null', 'string')
-      AND COALESCE(jsonb_typeof(decoded.payload->'raw_metadata'), 'object') = 'object'
-    THEN (decoded.payload - ARRAY['description_html', 'raw_metadata'])::text
+    THEN (decoded.payload - 'description_html')::text
     ELSE j.payload_json
 END AS payload_json, j.first_seen_at, e.posted_at AS retention_posted_at
 FROM (SELECT DISTINCT job_id FROM inventory_run_jobs WHERE run_id=?) r
