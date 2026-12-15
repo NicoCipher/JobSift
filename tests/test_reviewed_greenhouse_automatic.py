@@ -222,7 +222,7 @@ def test_good_application_route_does_not_override_existing_job_rules(
     wire, age, description, countries, age_hold, decision,
 ):
     wire(html(OWNER_HTML), html(FORM_HTML))
-    candidate = run()
+    candidate = run_under_employer(str(JOB_ID), employer_approval())
     now = datetime.now(UTC)
     job = make_job(
         source_board_id=candidate["source_board_id"], source_job_id=candidate["source_job_id"],
@@ -249,3 +249,103 @@ def test_fixed_transport_has_host_verification_no_proxies_and_zero_retries(monke
     monkeypatch.setattr(httpx, "AsyncHTTPTransport", constructor)
     automatic._make_transport()
     assert options == {"verify": True, "retries": 0, "trust_env": False}
+
+
+def employer_approval(**changes):
+    now = datetime.now(UTC)
+    row = {
+        "schema": "greenhouse-employer-automatic-review-v1",
+        "approved_at": (now - timedelta(minutes=1)).isoformat(),
+        "expires_at": (now + timedelta(minutes=1)).isoformat(),
+        "employer_host": EMPLOYER,
+        "employer_path": "/job",
+        "owner_ip": "93.184.216.34",
+        "board": BOARD,
+        "application_host": "job-boards.greenhouse.io",
+        "application_ip": "1.1.1.1",
+    } | changes
+    raw = json.dumps(row).encode()
+    return raw, sha256(raw).hexdigest()
+
+
+def run_under_employer(job_id, approval):
+    return asyncio.run(automatic.check_employer_job_for_review(*approval, job_id))
+
+
+def test_one_employer_approval_checks_two_postings_without_per_job_approval(wire):
+    approval = employer_approval()
+    second_id = JOB_ID + 1
+    attempts = wire(
+        html(OWNER_HTML), html(FORM_HTML),
+        html(OWNER_HTML.replace(str(JOB_ID).encode(), str(second_id).encode())), html(FORM_HTML),
+    )
+    first = run_under_employer(str(JOB_ID), approval)
+    second = run_under_employer(str(second_id), approval)
+    assert len(attempts) == 4  # At most two requests for each explicit posting check.
+    assert first["approved_route_sha256"] == second["approved_route_sha256"] == approval[1]
+    assert first["source_job_id"] == str(JOB_ID) and second["source_job_id"] == str(second_id)
+    assert first["apply_url"] == FORM and second["apply_url"] == FORM.replace(
+        str(JOB_ID), str(second_id),
+    )
+    assert all("eligible" not in row and "posted_at" not in row for row in (first, second))
+    assert attempts[2].url.raw_path == f"/job?gh_jid={second_id}".encode()
+
+
+@pytest.mark.parametrize(("job_id", "change"), [
+    (OWNER, {}),
+    ("8e7", {}),
+    (" 8477852", {}),
+    ("08477852", {}),
+    (str(JOB_ID), {"employer_path": "/role/../job"}),
+    (str(JOB_ID), {"employer_path": "/role%2fjob"}),
+    (str(JOB_ID), {"employer_host": EMPLOYER + "/job"}),
+    (str(JOB_ID), {"expires_at": "2025-12-15T00:00:00+00:00"}),
+    (str(JOB_ID), {"application_host": "unrelated.example"}),
+])
+def test_employer_approval_rejects_unrelated_inputs_before_egress(wire, job_id, change):
+    attempts = wire()
+    with pytest.raises(ValueError):
+        run_under_employer(job_id, employer_approval(**change))
+    assert not attempts
+
+
+@pytest.mark.parametrize("owner_body", [
+    OWNER_HTML.replace(BOARD.encode(), b"wrong"),
+    OWNER_HTML.replace(str(JOB_ID).encode(), b"1"),
+    OWNER_HTML.replace(b"/embed/job_app", b"/embed/different"),
+    OWNER_HTML.replace(b"boards.greenhouse.io", b"other.example"),
+    OWNER_HTML.replace(b"<iframe ", b"<iframe srcdoc='other document' "),
+    OWNER_HTML + OWNER_HTML,
+    b"<p>Employer posting moved.</p>",
+])
+def test_employer_route_rechecks_live_embed_evidence_before_the_form(wire, owner_body):
+    attempts = wire(html(owner_body))
+    with pytest.raises(ValueError):
+        run_under_employer(str(JOB_ID), employer_approval())
+    assert len(attempts) == 1
+
+
+def test_employer_id_cli_uses_review_only_and_is_exclusive(wire, monkeypatch, capsys):
+    attempts = wire(html(OWNER_HTML), html(FORM_HTML))
+    raw, pin = employer_approval()
+    monkeypatch.setattr(automatic.manual, "_read_private_file", lambda _path: raw)
+    argv = [
+        "automatic", "--review-only", "--approved-route", "private.json",
+        "--approved-sha256", pin, "--job-id", str(JOB_ID),
+    ]
+    monkeypatch.setattr("sys.argv", argv)
+    assert automatic.main() == 0
+    assert json.loads(capsys.readouterr().out)["apply_url"] == FORM
+    assert len(attempts) == 2
+
+    monkeypatch.setattr("sys.argv", [*argv, "--submitted-url", OWNER])
+    with pytest.raises(SystemExit):
+        automatic.main()
+    assert not capsys.readouterr().out and len(attempts) == 2
+
+
+def test_bound_employer_application_block_is_not_retried(wire):
+    attempts = wire(html(OWNER_HTML), html(b"blocked", status=403))
+    with pytest.raises(ValueError, match="did not return complete plain HTML"):
+        run_under_employer(str(JOB_ID), employer_approval())
+    assert len(attempts) == 2
