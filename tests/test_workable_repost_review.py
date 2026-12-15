@@ -2,10 +2,18 @@ from datetime import timedelta
 
 import pytest
 from test_client_sheet_destinations import CLIENT, FakeClientSheet, register
-from test_postgres_integration import POSTGRES_URL
-from test_postgres_integration import migration_database  # noqa: F401 - pytest fixture registration
-from test_workable import CODE, DETAIL, NOW, ROW, collect
-from test_workable import align_workable_fixture_clocks  # noqa: F401 - pytest fixture registration
+from test_postgres_integration import (
+    POSTGRES_URL,
+    migration_database,  # noqa: F401 - pytest fixture registration
+)
+from test_workable import (
+    CODE,
+    DETAIL,
+    NOW,
+    ROW,
+    align_workable_fixture_clocks,  # noqa: F401 - pytest fixture registration
+    collect,
+)
 
 from job_scout.domain.daily_batch import DailyBatchRequest
 from job_scout.domain.models import JobMatch
