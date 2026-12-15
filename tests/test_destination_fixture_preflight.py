@@ -159,3 +159,10 @@ def test_query_budget_exhaustion_is_unknown(db, monkeypatch):
     )
     db.commit()
     assert probe_fixture(db, pin=_PIN, fingerprint_key=_KEY) == MaskedObservation()
+
+def test_anonymous_temporary_database_is_a_supported_fixture():
+    with sqlite3.connect("") as fixture:
+        assert tuple(fixture.execute("PRAGMA database_list")) == ((0, "main", ""),)
+        # This reaches the bounded probe but has no schema, so it cannot clear.
+        assert probe_fixture(fixture, pin=_PIN, fingerprint_key=_KEY) == MaskedObservation()
+        assert fixture.execute("PRAGMA query_only").fetchone() == (1,)
