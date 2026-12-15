@@ -29,11 +29,16 @@ class ReservedRoute:
     policy_blob_sha: str
     not_before: datetime
     expires_at: datetime
+    purpose: str = "inventory"
 
     def signed_bytes(self) -> bytes:
         fields = asdict(self)
         fields["not_before"] = self.not_before.isoformat()
         fields["expires_at"] = self.expires_at.isoformat()
+        # Preserve the existing inventory attestation bytes. A review-only
+        # signature binds a distinct purpose and cannot grant inventory writes.
+        if self.purpose == "inventory":
+            fields.pop("purpose")
         return canonical_json({"version": "optional-workable-reserved-v1", **fields}).encode()
 
     def current(self, now: datetime) -> bool:
@@ -76,8 +81,14 @@ def dispatch_once(
     if (
         mode != "reserved" or expected is None or type(route) is not ReservedRoute
         or not signature or authenticate is None or open_claimant is None
-        or collector_factory is None or open_repository is None or now is None
+        or collector_factory is None or now is None
     ):
+        return held
+
+    if route.purpose not in ("inventory", "review_only"):
+        return held
+    review_only = route.purpose == "review_only"
+    if (open_repository is None) != review_only:
         return held
 
     if (
@@ -140,9 +151,13 @@ def dispatch_once(
         return repository
 
     try:
-        return collect_reserved_workable_canary(
+        result = collect_reserved_workable_canary(
             claimant=ExactRouteClaimant(), collector_factory=guarded_collector,
-            open_repository=guarded_repository, clock=now,
+            open_repository=None if review_only else guarded_repository,
+            clock=now, review_only=review_only,
         )
+        if review_only:
+            require_current()
+        return result
     except _RouteExpired:
         return held
