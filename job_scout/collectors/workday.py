@@ -335,18 +335,18 @@ class WorkdayCollector:
                 initial_failure = failure
                 break
             assert body is not None
+            rows = body.get("jobPostings")
+            if not isinstance(rows, list):
+                errors.append(f"{scope} offset {offset}: jobPostings is not a list")
+                break
             if first_total is None:
                 total = body.get("total")
-                if not isinstance(total, int) or total < 0:
+                if type(total) is not int or total < 0:
                     errors.append(f"{scope} offset 0: response has no non-negative integer total")
                     break
                 first_total = total
                 raw_facets = body.get("facets") or []
                 result_facets = raw_facets if isinstance(raw_facets, list) else []
-            rows = body.get("jobPostings") or []
-            if not isinstance(rows, list):
-                errors.append(f"{scope} offset {offset}: jobPostings is not a list")
-                break
             page_paths = [
                 item.get("externalPath") if isinstance(item, dict) else None for item in rows
             ]
