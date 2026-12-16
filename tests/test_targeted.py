@@ -103,6 +103,9 @@ class Targeted(TestCase):
         self.assertNotIn(("reddit", "8486463"), chosen)
 
     def test_delivery_policy_and_lost_reply(self):
+        self._journal_trial()
+
+    def _journal_trial(self):
         book = "fixture"
         us = fingerprint(book, 1)
         self.enterContext(mock.patch("job_scout.cypher_guard.US", us))
@@ -241,3 +244,64 @@ class Targeted(TestCase):
             self.assertEqual(projected, old & wanted)
             if cutoff == "10":
                 self.assertEqual(projected, {"name:mercury", "id:fleetio"})
+
+    def test_shared_discovery(self):
+        from job_scout.targeted import combined_us, incremental_us
+        budget = TrialBudget(self.path / "mixed.sqlite")
+        budget.start()
+        calls = []
+        def query(q):
+            calls.append(q)
+            if len(calls) == 2:
+                raise TimeoutError
+            return [x["url"] for x in self.items] * 2
+
+        def reply(request):
+            calls.append(request.url.path)
+            board = request.url.path.split("/")[3]
+            rows = [dict(id=int(x["posting"]), title="Senior Software Engineer",
+                         location={"name":"Remote US"}, absolute_url=x["url"],
+                         first_published=(self.now - timedelta(hours=26 if board=="fleetio" else 0)).isoformat(),
+                         content="Remote US. Build application features and backend services for users. " * 20)
+                    for x in self.items if x["board"] == board]
+            return httpx.Response(200, json={"jobs": rows} if calls[-1].endswith("/jobs")
+                                  else next(r for r in rows if calls[-1].endswith(str(r["id"]))))
+        summary = combined_us(budget, httpx.MockTransport(reply), ["reddit"], query, limit=12)
+        self.assertEqual(summary["failures"], ["search"])
+        self.assertEqual(len(calls), 10)
+        self.assertEqual(len(summary["evidence"]), 4)
+        self.assertEqual(len(set(calls)), len(calls))
+        result = incremental_us(summary, self.approved, [], [], datetime.now(UTC))
+        self.assertEqual((result["requests"],result["new"],result["older"]), (10,2,1))
+        self.assertAlmostEqual(result["new_per_100"], 200/10)
+        self.assertEqual(set(result["urls"]), self.approved)
+        self.items = summary["evidence"]
+        self.raw = json.dumps(summary).encode()
+        self.digest = hashlib.sha256(self.raw).hexdigest()
+        self._journal_trial()
+        self.assertFalse(incremental_us(summary, self.approved, self.approved, [],
+                                        datetime.now(UTC))["urls"])
+        with self.assertRaises(ValueError):
+            combined_us(budget, httpx.MockTransport(reply), ["reddit"], query, limit=12)
+
+    def test_busy_board_preserves_search_budget(self):
+        budget = TrialBudget(self.path / "tight.sqlite")
+        budget.start()
+        paths = []
+
+        def reply(req):
+            paths.append(req.url.path)
+            board = paths[-1].split("/")[3]
+            rows = [dict(id=i, title="Software Engineer", location={"name":"Remote US"},
+                         first_published=self.now.isoformat(), absolute_url=f"{ROOT}/{board}/jobs/{i}",
+                         content="Remote US. Build application features and backend services for users. " * 20)
+                    for i in range(1, 20)]
+            return httpx.Response(200, json={"jobs":rows} if paths[-1].endswith("/jobs")
+                                  else rows[int(paths[-1].split("/")[-1])-1])
+
+        from job_scout.targeted import combined_us
+        summary = combined_us(budget, httpx.MockTransport(reply), ["busy"],
+                              lambda q: [f"{ROOT}/extra/jobs/1"], limit=8)
+        self.assertEqual(summary["counts"][1], 8)
+        self.assertEqual(len(paths), 6)
+        self.assertTrue(paths[-1].endswith("/extra/jobs/1"))
