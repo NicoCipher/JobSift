@@ -43,7 +43,13 @@ jobs:
         run: |
           test -n "$NEON_DATABASE_URL" || { echo "Missing NEON_DATABASE_URL secret"; exit 1; }
 
+      - name: Reserve shared Neon transfer
+        id: budget
+        timeout-minutes: 1
+        run: python -m job_scout.neon_budget discovery
+
       - name: Discover and health-gate ATS targets
+        if: steps.budget.outputs.allowed == 'true'
         env:
           REVIEWED_GREENHOUSE_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.reviewed_greenhouse_v1 == true }}
           REVIEWED_GREENHOUSE_AUTHORIZED: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.run_attempt == '1' }}
@@ -74,11 +80,11 @@ jobs:
             --output source-discovery-result/report.json "${reviewed_args[@]}"
 
       - name: Summarize source coverage
-        if: always()
+        if: always() && steps.budget.outputs.allowed == 'true'
         run: python scripts/source_discovery_run_summary.py source-discovery-result/report.json >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && steps.budget.outputs.allowed == 'true'
         with:
           name: jobsift-source-discovery-${{ github.run_id }}
           path: source-discovery-result/
