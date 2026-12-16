@@ -74,6 +74,25 @@ class Targeted(TestCase):
         self.digest = hashlib.sha256(self.raw).hexdigest()
         self.approved = {x["url"] for x in self.items if x["posting"] != "8486463"}
 
+    def test_manual_lock_and_budget(self):
+        from job_scout.targeted_delivery import run_locked
+        workflow = Path(".github/workflows/targeted-us.yml").read_text()
+        self.assertLess(workflow.index("group: jobsift-live-inventory-refresh"),
+                        workflow.index("group: jobsift-client-delivery-mutation"))
+        self.assertEqual(workflow.count("queue: max"), 2)
+        self.assertNotIn("schedule:", workflow)
+        with mock.patch.dict(os.environ, {
+            "GITHUB_REPOSITORY": "NicoCipher/JobSift",
+            "GITHUB_WORKFLOW": "JobSift targeted US delivery",
+            "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ATTEMPT": "1",
+        }):
+            with self.assertRaisesRegex(BatchConflict, "transfer meter"):
+                run_locked()
+            os.environ["GITHUB_RUN_ATTEMPT"] = "2"
+            with self.assertRaisesRegex(BatchConflict, "serialized"):
+                run_locked()
+
     def test_us_scope(self):
         excluded = f"{ROOT}/reddit/jobs/8486463"
         for urls in ({excluded}, self.approved | {excluded}):
@@ -107,10 +126,18 @@ class Targeted(TestCase):
             return rehearse(repo, gateway, "demo", "demo", self.raw, self.digest, self.approved,
                             allowance=lambda: (5_000_000_000, 3_900_000_000, 10_000_000))
 
+        with mock.patch.object(repo, "_scoped_match_row", side_effect=RuntimeError):
+            with self.assertRaises(RuntimeError):
+                send()
+        with repo.connect() as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM jobs").fetchone()[0], 0)
         self.assertEqual(send().status, "failed")
         confirmed = confirmed_links(send(), gateway, dest, set(), repo)
         self.assertEqual(len(confirmed), 5)
         self.assertEqual(send().status, "delivered")
+        gateway.rows["A"][1][2] = gateway.rows["A"][2][2]
+        with self.assertRaises(ValueError):
+            confirmed_links(send(), gateway, dest, set(), repo)
         self.assertEqual(gateway.calls, 1)
         self.assertEqual(len(gateway.rows["B"]), 1)
         with repo.connect() as c:
@@ -164,3 +191,4 @@ class Targeted(TestCase):
             report(start.date(), start, runs, [], [], [], closed=True)
         stats = report(start.date(), start+timedelta(days=1), runs, [], [], [], closed=True)
         self.assertEqual(stats["regions"]["US"], {"new":1, "older":1, "delivered":0})
+
