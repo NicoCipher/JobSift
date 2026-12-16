@@ -20,6 +20,7 @@ from job_scout.cypher_trial import MAX_BOARDS, MeteredTransport, TrialBudget, po
 from job_scout.domain.models import SourceTarget
 from job_scout.manual_yield import eligible, europe_brief
 from job_scout.manual_yield import explicit_remote_market, assess_manual_role
+from job_scout.reverse_check import admit_covergo
 from job_scout.production_registry import load_production_registry
 from job_scout.search_brief import load_search_brief
 
@@ -68,7 +69,7 @@ WIDGETS = [
     "rydoo",
 ]
 PREFERRED = set(
-    "reddit mozilla mercury impiricus affirm life360 kapitus gitlab canonical grafanalabs remotecom figma coinbase elastic zetaGlobal stackadapt natera planetlabs aura798 honeycomb doximity goodleap flex hatchit raya blackcloak 6sense".lower().split()
+    "fleetio postscript reddit mozilla mercury impiricus affirm life360 kapitus gitlab canonical grafanalabs remotecom figma coinbase elastic zetaGlobal stackadapt natera planetlabs aura798 honeycomb doximity goodleap flex hatchit raya blackcloak 6sense".lower().split()
 )
 
 
@@ -114,7 +115,7 @@ def confirmed(client, source, target, job):
 def main():
     if any(
         os.getenv(k)
-        for k in ("NEON_DATABASE_URL", "DATABASE_URL", "GOOGLE_APPLICATION_CREDENTIALS")
+        for k in ("TURSO_DATABASE_URL", "NEON_DATABASE_URL", "DATABASE_URL", "GOOGLE_APPLICATION_CREDENTIALS")
     ):
         raise RuntimeError("isolated runner required")
     snapshot = Path(os.environ["JOBSIFT_PRIVATE_SNAPSHOT"]).resolve(strict=True)
@@ -128,7 +129,9 @@ def main():
     budget.start()
     registry = load_production_registry(Path("config/source_registries/production_active_v1.json"))
     targets = []
-    for source, n in (("greenhouse", 310), ("lever", MAX_BOARDS - 310 - len(WIDGETS))):
+    if admit_covergo(budget):
+        targets.append(("workable", SourceTarget(board_id="covergo", company="CoverGo")))
+    for source, n in (("greenhouse", 310), ("lever", MAX_BOARDS - 310 - len(WIDGETS) - 1 - len(targets))):
         group = [t for t in registry.targets if t.source == source]
         group.sort(
             key=lambda t: (

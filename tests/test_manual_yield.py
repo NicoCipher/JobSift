@@ -500,13 +500,16 @@ def test_renew_expired_only_after_official_probe(setup, monkeypatch):
     assert manual_yield.renew_expired(store, None, now) == 0
 
 
-def test_explicit_market_and_application_duties():
+def test_postscript_growth_ai_market_and_fleetio_parts_application_duties():
     from job_scout.search_brief import load_search_brief
 
     brief = load_search_brief("config/search_briefs/taiwo_software_remote_us_v2.json")
     row = posting(47, datetime.now(UTC))
-    row.update(title="Senior Fullstack Engineer", location={"name": "Remote"},
-               content="This position is fully remote and can be based in the US or Canada.")
+    row.update(
+        title="Senior Fullstack Engineer, Growth / AI",
+        location={"name": "Remote"},
+        content="This position is fully remote and can be based in the US or Canada.",
+    )
     job = GreenhouseCollector()._normalize(
         _GreenhouseJob.model_validate(row), SourceTarget(board_id="yield-9", company="Example")
     )
@@ -519,11 +522,69 @@ def test_explicit_market_and_application_duties():
         assert not manual_yield.explicit_remote_market(unknown).eligible_countries
     spain = job.model_copy(update={"location_text": "Remote Spain"})
     assert manual_yield.explicit_remote_market(spain).eligible_countries == {"Spain"}
-    product = recovered.model_copy(update={
-        "title": "Senior Product Engineer, Orders",
-        "description_text": "Build software for customers to manage orders. Writing code in Ruby on Rails, ship new features.",
-    })
+    product = recovered.model_copy(
+        update={
+            "title": "Senior Product Engineer, Parts",
+            "description_text": "Build software for customers to manage orders. Writing code in Ruby on Rails, ship new features.",
+        }
+    )
     assert manual_yield.assess_manual_role(product, brief).decision.value == "strong_match"
     for change in ({"title": "Product Manager"}, {"description_text": "Support Rails users."}):
         rejected = product.model_copy(update=change)
         assert manual_yield.assess_manual_role(rejected, brief).decision.value == "reject"
+
+
+def test_reverse_search_precharges_retries_and_stops_at_cap(tmp_path):
+    from job_scout.cypher_trial import TrialBudget
+    from job_scout.reverse_check import search_leads
+
+    budget = TrialBudget(tmp_path / "budget.sqlite")
+    budget.start()
+    import sqlite3
+
+    with sqlite3.connect(budget.path) as db:
+        db.execute("UPDATE trial SET requests=1198")
+    seen = []
+
+    def search(query):
+        seen.append(budget.counts()[1])
+        return None if len(seen) == 1 else ["https://apply.workable.com/covergo/j/55F9BB51AF/"]
+
+    leads = {}
+    with pytest.raises(RuntimeError, match="exhausted"):
+        search_leads(budget, ["one", "two"], search, leads)
+    assert seen == [1199, 1200]
+    assert leads == {"workable:covergo": ["55F9BB51AF"]}
+
+
+def test_reverse_lagos_midnight():
+    from job_scout.reverse_check import lagos_bucket
+
+    now = datetime(2026, 12, 16, 12, tzinfo=UTC)
+    day = now.date() - timedelta(days=1)
+    start = datetime(2026, 12, 14, 23, tzinfo=UTC)
+    assert lagos_bucket(start - timedelta(seconds=1), day, now) == "older"
+    assert lagos_bucket(start, day, now) == "new"
+    assert lagos_bucket(start + timedelta(days=1), day, now) == "later"
+
+
+def test_covergo_health_admission_is_separate_from_canary(tmp_path, monkeypatch):
+    from job_scout.cypher_trial import TrialBudget
+    from job_scout.reverse_check import admit_covergo
+    from job_scout.production_registry import WORKABLE_ALLOWED_BOARDS
+    from job_scout.source_discovery import candidate_from_url
+
+    monkeypatch.delenv("TURSO_DATABASE_URL", raising=False)
+    monkeypatch.delenv("TURSO_AUTH_TOKEN", raising=False)
+    assert "covergo" not in WORKABLE_ALLOWED_BOARDS
+    assert not candidate_from_url("https://apply.workable.com/covergo/j/x/extra")
+    budget = TrialBudget(tmp_path / "budget.sqlite")
+    budget.start()
+
+    def respond(self, request):
+        assert request.url.path == "/api/v1/widget/accounts/covergo"
+        return httpx.Response(200, json={"jobs": [{"title": "Developer", "shortcode": "ABC"}]})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", respond)
+    assert admit_covergo(budget, tmp_path / "admit.sqlite")
+    assert budget.counts() == (1, 1, 1)
