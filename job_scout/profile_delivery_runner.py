@@ -93,6 +93,7 @@ def run_active_profiles(
     retention_hours: int = 72,
     control_id: str | None = None,
     degraded_refresh: FanInReport | None = None,
+    cypher_ranked: bool = False,
 ) -> list[dict[str, object]]:
     from job_scout.strict_release_guard import (
         active_binding,
@@ -103,6 +104,12 @@ def run_active_profiles(
     )
     from job_scout.strict_release_guard import control_id as bound_control_id
 
+    if cypher_ranked:
+        from job_scout import manual_yield
+
+        control_id, pinned = manual_yield.resolve(
+            create_repository(database_path, initialized_only=True)
+        )
     binding = active_binding()
     bound_result = None
     requested_control = canonical_control_id(control_id)
@@ -160,6 +167,12 @@ def run_active_profiles(
         profiles = (selected,)
     results: list[dict[str, object]] = [bound_result] if bound_result is not None else []
     gateway = GoogleSheetsGateway() if profiles else None
+    if cypher_ranked:
+        if len(profiles) != 1 or (profiles[0].client_id, profiles[0].destination_id) != (
+            pinned.client_id, pinned.destination_id
+        ):
+            raise ValueError("Cypher profile changed")
+        before = manual_yield.sheet_links(gateway, pinned)
 
     # The retained job payloads are the largest recurring Neon read. Load them
     # only when a profile actually reaches matching, then reuse the same
@@ -187,6 +200,14 @@ def run_active_profiles(
                             if (job.source, job.source_board_id) != ("workday", HPE_BOARD_ID)
                         ),
                     )
+            if cypher_ranked:
+                recent_inventory_snapshot = replace(
+                    recent_inventory_snapshot,
+                    jobs=tuple(
+                        job for job in recent_inventory_snapshot.jobs
+                        if manual_yield.eligible(job, recent_inventory_snapshot.evaluated_at)
+                    ),
+                )
         return recent_inventory_snapshot
 
     for profile in profiles:
@@ -263,6 +284,12 @@ def run_active_profiles(
                     "error_type": type(error).__name__,
                 }
             )
+    if cypher_ranked:
+        if len(results) != 1:
+            raise ValueError("Expected a single Cypher result")
+        results[0]["new_sheet_links"] = manual_yield.confirmed_count(
+            repository, pinned, results[0], before, manual_yield.sheet_links(gateway, pinned)
+        )
     return results
 
 
@@ -282,12 +309,16 @@ def main() -> None:
         if report.local_authorization_holds:
             print(json.dumps({"action": "inventory_local_authorization_hold", "profiles": []}))
             raise SystemExit(1)
+    ranked = os.getenv("JOBSIFT_CYPHER_RANKED") == "true"
+    if ranked and report is None:
+        raise ValueError("Cypher delivery requires the manual fan-in report")
     results = run_active_profiles(
         database_path=database_path,
         plan_dir=plan_dir,
         reports_dir=reports_dir,
         retention_hours=retention_hours,
         control_id=control_id,
+        **({"cypher_ranked": True} if ranked else {}),
         degraded_refresh=report if report is not None and report.hpe_deferred else None,
     )
     print(json.dumps({"profiles": results}, sort_keys=True))
@@ -301,6 +332,11 @@ def main() -> None:
         "strict_pending_scope_hold",
         "degraded_observation_expired",
     }
+    if ranked:
+        failed_actions.update({
+            "stale_release_requires_reconciliation", "awaiting_release",
+            "prepared", "profile_paused", "quota_reached", "release_failed",
+        })
     if any(
         result.get("action") in failed_actions or result.get("batch_status") == "failed"
         for result in results
