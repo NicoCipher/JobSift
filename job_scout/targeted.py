@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -46,6 +47,24 @@ def leads(urls):
         if p.scheme == "https" and p.netloc == "job-boards.greenhouse.io" and m:
             result.setdefault(m[1], set()).add(m[2])
     return result
+
+
+def shortlist(urls, recent=()):
+    """Use only recent public outcomes. Never retry a board twice in this pass."""
+    targets = leads(urls)
+    productive = {r["board"] for run in recent for r in run["evidence"]}
+    repeated = (set(recent[-1]["failures"]) & set(recent[-2]["failures"])
+                if len(recent) >= 2 else set())
+    chosen = leads([f"{ROOT}/{b}/jobs/{p}" for b, p in SIX])
+    left = 120 - len(SIX)
+    for board in sorted(targets, key=lambda b: b not in productive):
+        if board in repeated or (len(chosen) >= 60 and board not in chosen):
+            continue
+        add = sorted(targets[board] - chosen.get(board, set()))[:left]
+        if add:
+            chosen.setdefault(board, set()).update(add)
+            left -= len(add)
+    return chosen
 
 
 def excerpt(text, pattern):
@@ -101,6 +120,8 @@ def verify(client, budget, targets):
         api = f"https://boards-api.greenhouse.io/v1/boards/{board}/jobs"
         try:
             listed = client.get(api).raise_for_status().json()["jobs"]
+            if not isinstance(listed, list) or not all(isinstance(x, dict) for x in listed):
+                raise ValueError("malformed board")
         except (httpx.HTTPError, ValueError, TypeError, KeyError):
             failed.append(board)
             continue
@@ -133,16 +154,18 @@ def main():
     if any(os.getenv(k) for k in ("NEON_DATABASE_URL", "TURSO_DATABASE_URL", "DATABASE_URL",
                                   "GOOGLE_APPLICATION_CREDENTIALS")):
         raise RuntimeError("public inputs only")
+    if sys.argv[1:] == ["--queries"]:
+        print("\n".join(searches(datetime.now(UTC))))
+        return
     data = json.loads(Path("public-leads.json").read_text())
     budget = TrialBudget("targeted.sqlite")
     budget.start()
     queries = data["queries"]
-    if not queries or len(queries) > 20:
+    if not isinstance(queries, list) or not queries or len(queries) > 20:
         raise ValueError("missing search ledger")
     for _ in queries:
         budget.debit()
-    urls = [f"{ROOT}/{b}/jobs/{p}" for b, p in SIX]
-    targets = leads(urls + data["urls"])
+    targets = shortlist(data["urls"], data.get("recent", [])[-2:])
     if sum(map(len, targets.values())) > 120:
         raise ValueError("shortlist required")
     with httpx.Client(transport=MeteredTransport(budget, httpx.HTTPTransport(retries=0)),

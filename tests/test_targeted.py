@@ -1,0 +1,131 @@
+import hashlib
+import json
+import os
+import tempfile
+from copy import deepcopy
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from unittest import TestCase, mock
+
+import httpx
+
+from job_scout.cypher_guard import fingerprint
+from job_scout.cypher_trial import TrialBudget
+from job_scout.delivery_destinations import ClientSheetDestinationStore
+from job_scout.delivery_profiles import ClientDeliveryProfileStore
+from job_scout.domain.daily_batch import BatchConflict
+from job_scout.fresh_window import LAGOS
+from job_scout.storage.sqlite import SQLiteRepository
+from job_scout.targeted import ROOT, SIX, shortlist, verify
+from job_scout.targeted_day import report
+from job_scout.targeted_delivery import confirmed_links, rehearse, selected, transfer_room
+
+
+class TestCopy:
+    __test__ = False
+
+    def __init__(self):
+        self.rows = {k: [["Job Title", "Company Name", "Job Link", "Batch ID"]] for k in ("A", "B")}
+        self.calls = 0
+
+    def sheet_metadata(self, book):
+        return [{"title": "A", "sheet_id": 1}, {"title": "B", "sheet_id": 2}]
+
+    def read_table_rows(self, book, tab):
+        return deepcopy(self.rows[tab])
+
+    read_rows = read_table_rows
+
+    def append_table_rows(self, book, tab, rows):
+        self.calls += 1
+        self.rows[tab].extend(rows)
+        raise TimeoutError("lost response")
+
+
+class Targeted(TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name)
+        self.now = datetime.now(UTC)
+        self.items = [
+            dict(region="US", board=b, posting=p, company=name, title="Software Engineer "+p,
+                 countries=["United States"], location="Remote US", url=f"{ROOT}/{b}/jobs/{p}",
+                 checked=self.now.isoformat(), posted=(self.now - timedelta(hours=1)).isoformat(),
+                 duties="Build APIs", remote="Remote US", attendance="no recurring attendance detected",
+                 fingerprint="a"*64, open_evidence="official", matcher="fixture", decision="strong_match")
+            for (b,p),name in SIX.items()
+        ]
+        self.raw = json.dumps({"evidence": self.items}).encode()
+        self.digest = hashlib.sha256(self.raw).hexdigest()
+        self.approved = {x["url"] for x in self.items}
+
+    def test_delivery_policy_and_lost_reply(self):
+        book = "fixture"
+        us = fingerprint(book, 1)
+        self.enterContext(mock.patch("job_scout.cypher_guard.US", us))
+        self.enterContext(mock.patch("job_scout.targeted_delivery.US", us))
+        self.enterContext(mock.patch.dict(os.environ, {"JOBSIFT_CYPHER_EUROPE_TAB_ID":"2"}))
+        gateway = TestCopy()
+        repo = SQLiteRepository(self.path / "trial.db")
+        dest = ClientSheetDestinationStore(repo).register_google_sheet(
+            client_id="demo", destination_id="demo", display_name="test", spreadsheet=book,
+            tab_name="A", column_mapping={k:k for k in gateway.rows["A"][0]}, gateway=gateway)
+        ClientDeliveryProfileStore(repo).upsert(
+            client_id="demo", destination_id="demo", sourcing_plan_id="demo", daily_quota=500,
+            status="active", delivery_mode="auto", timezone="Africa/Lagos")
+
+        def send():
+            return rehearse(repo, gateway, "demo", "demo", self.raw, self.digest, self.approved)
+
+        self.assertEqual(send().status, "failed")
+        confirmed = confirmed_links(send(), gateway, dest, set(), repo)
+        self.assertEqual(len(confirmed), 5)
+        self.assertEqual(send().status, "delivered")
+        self.assertEqual(gateway.calls, 1)
+        self.assertEqual(len(gateway.rows["B"]), 1)
+        with repo.connect() as c:
+            for row in c.execute("SELECT payload_json FROM jobs"):
+                self.assertFalse(json.loads(row[0])["description_text"])
+
+    def test_evidence(self):
+        with self.assertRaises(BatchConflict):
+            selected(self.raw, self.digest, self.approved, self.now + timedelta(minutes=16))
+        with self.assertRaises(BatchConflict):
+            selected(self.raw, "stale", self.approved, self.now)
+        self.assertFalse(transfer_room(5000000000, 3999999999, 2))
+        self.assertFalse(transfer_room(5000000000, 1, None))
+
+    def test_public_only(self):
+        previous = {"failures":["failed"], "evidence":[]}
+        urls = [f"{ROOT}/failed/jobs/1", f"{ROOT}/valid/jobs/1", "https://invalid.example/jobs/1"]
+        picked = shortlist(urls, [previous, previous])
+        self.assertNotIn("failed", picked)
+        self.assertEqual(picked["valid"], {"1"})
+        budget = TrialBudget(self.path / "test.sqlite")
+        budget.start()
+        payload = dict(id=1, title="Senior Software Engineer", location={"name":"Remote US"},
+                       first_published=self.now.isoformat(), absolute_url=urls[1],
+                       content="Build application features and backend services for users. " * 20)
+
+        def response(req):
+            return httpx.Response(200, json=payload if req.url.path.endswith("/1") else {"jobs":[payload]})
+
+        with httpx.Client(transport=httpx.MockTransport(response)) as client:
+            items, failed = verify(client, budget, {"valid":{"1"}})
+            self.assertEqual(len(items), 1)
+            self.assertNotIn(payload["content"], json.dumps(items))
+            payload["content"] += " You must work in our office three days per week."
+            self.assertFalse(verify(client, budget, {"valid":{"1"}})[0])
+
+    def test_day_and_duplicates(self):
+        start = datetime(2026, 12, 17, tzinfo=LAGOS)
+        item, older = self.items[:2]
+        item.update(checked=start.isoformat(), posted=start.astimezone(UTC).isoformat())
+        older.update(checked=start.isoformat(), posted=(start-timedelta(seconds=1)).isoformat())
+        data = {"counts":[1,5,0], "evidence":[item, item, older]}
+        runs = [("id", data, {("US", x["url"]) for x in self.items})]
+        with self.assertRaises(ValueError):
+            report(start.date(), start, runs, [], [], [], closed=True)
+        stats = report(start.date(), start+timedelta(days=1), runs, [], [], [], closed=True)
+        self.assertEqual(stats["regions"]["US"], {"new":1, "older":1, "delivered":0})
