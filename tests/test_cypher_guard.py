@@ -1,8 +1,10 @@
+import os
+from copy import deepcopy
 from datetime import UTC, datetime
 from types import SimpleNamespace as Obj
 from unittest import TestCase, mock
 
-from job_scout.cypher_guard import US, Conflict
+from job_scout.cypher_guard import Conflict
 from job_scout.export.batch_sheets import ClientSheetPublisher
 from job_scout.fresh_window import END, START, cohort, fill_spare, private_counts
 
@@ -26,8 +28,12 @@ class Gateway:
 
 class Safety(TestCase):
     def setUp(self):
-        patch = mock.patch("job_scout.cypher_guard.fingerprint",
-                           side_effect=lambda book, tab: {1: US, 2: "fixture"}[tab])
+        from job_scout.cypher_guard import fingerprint
+
+        pin = mock.patch.dict(os.environ, {"JOBSIFT_CYPHER_EUROPE_TAB_ID": "2"})
+        pin.start()
+        self.addCleanup(pin.stop)
+        patch = mock.patch("job_scout.cypher_guard.US", fingerprint("book", 1))
         patch.start()
         self.addCleanup(patch.stop)
         g = self.g = Gateway()
@@ -40,6 +46,29 @@ class Safety(TestCase):
         self.p = ClientSheetPublisher(result, g, dest)
         self.rows = [{"Job Title": "Developer", "Company Name": "Example",
                       "Job Link": "https://job-boards.greenhouse.io/example/jobs/123"}]
+
+    def test_replacement_europe_tab_blocks_before_append(self):
+        before = deepcopy(self.g.tables)
+        self.g.append_table_rows = mock.Mock(side_effect=AssertionError("read only"))
+        pair = self.p.plan(self.rows)
+        changed = self.g.sheet_metadata("book")
+        changed[1]["sheet_id"] = 3  # Same title, headers and rows.
+        self.g.sheet_metadata = mock.Mock(return_value=changed)
+        pre_send = mock.Mock()
+        with self.assertRaisesRegex(Conflict, "Europe tab identity changed"):
+            self.p.publish(self.rows, *pair, before_append=pre_send)
+        with self.assertRaisesRegex(Conflict, "Europe tab identity changed"):
+            self.p.plan(self.rows)
+        pre_send.assert_not_called()
+        self.g.append_table_rows.assert_not_called()
+        self.assertEqual(self.g.tables, before)
+
+    def test_bad_europe_pin_fails_closed(self):
+        for value in ("", "invalid", "1", "3"):
+            with mock.patch.dict(os.environ, {"JOBSIFT_CYPHER_EUROPE_TAB_ID": value}):
+                with self.assertRaises(Conflict):
+                    self.p.plan(self.rows)
+        self.assertEqual(self.g.calls, 0)
 
     def test_secondary_changes_after_plan(self):
         pair = self.p.plan(self.rows)

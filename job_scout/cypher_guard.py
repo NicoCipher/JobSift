@@ -1,6 +1,8 @@
 """Final duplicate check inside the existing serialized client publisher."""
 import hashlib
+import os
 import re
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from job_scout.cypher_trial import posting_key
@@ -12,6 +14,19 @@ US = "7f8a8f269a258747cfbb70bfae21a2d53faebd0bffe2671481236e6dcccfedbb"
 
 def fingerprint(book, tab_id):
     return hashlib.sha256(f"{book}:{tab_id}".encode()).hexdigest()
+
+
+def europe_tab_id():
+    """Private operator setting. Never infer a replacement from live metadata."""
+    value = os.getenv("JOBSIFT_CYPHER_EUROPE_TAB_ID")
+    if value is None:
+        try:
+            value = (Path.home() / ".config/jobsift/cypher-europe-tab-id").read_text().strip()
+        except (OSError, UnicodeError, RuntimeError):
+            raise Conflict("Missing private Europe tab configuration") from None
+    if not re.fullmatch(r"0|[1-9][0-9]{0,9}", value) or int(value) > 2147483647:
+        raise Conflict("Invalid private Europe tab configuration")
+    return int(value)
 
 
 def identity(url):
@@ -40,7 +55,9 @@ def check(gateway, destination, expected, additions, batch_id, metadata):
         raise Conflict("Secondary tab has no delivery authority")
     if len(metadata) != 2 or len(pins) != 2 or US not in pins:
         raise Conflict("Unexpected workbook layout")
-    secondary = (pins - {US}).pop()
+    secondary = fingerprint(book, europe_tab_id())
+    if secondary == US or pins != {US, secondary}:
+        raise Conflict("Europe tab identity changed")
     seen, roles = set(), set()
     header = list(destination.header)
     link = header.index("Job Link")
