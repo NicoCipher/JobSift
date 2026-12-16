@@ -1,6 +1,8 @@
 """One local trial ledger. Never assume separate Actions runners share a file."""
 
+import json
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 from urllib.parse import urlsplit
 
@@ -30,7 +32,25 @@ class TrialBudget:
             c.execute(
                 "CREATE TABLE IF NOT EXISTS trial(id INTEGER PRIMARY KEY,boards INTEGER,requests INTEGER,health INTEGER)"
             )
+            c.execute(
+                "CREATE TABLE IF NOT EXISTS claims(posting TEXT PRIMARY KEY,tab TEXT NOT NULL)"
+            )
             c.execute("INSERT INTO trial VALUES(1,0,0,0)")
+
+    def claim(self, keys, tab):
+        # Commit before append. An ambiguous timeout must stay reserved,
+        # including after process restart, until a readback reconciles it.
+        try:
+            with sqlite3.connect(self.path) as c:
+                c.executemany(
+                    "INSERT INTO claims VALUES(?,?)", [(json.dumps(k), tab) for k in keys]
+                )
+        except sqlite3.IntegrityError as exc:
+            raise ValueError("duplicate posting reservation") from exc
+
+    def counts(self):
+        with sqlite3.connect(self.path) as c:
+            return c.execute("SELECT boards,requests,health FROM trial WHERE id=1").fetchone()
 
     def debit(self, *, board=False, health=False):
         # Health counts as both a board and a request. Reserve before sending.
@@ -92,7 +112,8 @@ class RegionalGateway:
 
     _writer = Lock()
 
-    def __init__(self, gateway, region, *, book, tabs, header):
+    def __init__(self, gateway, region, *, book, tabs, header, budget):
+        self.budget = budget
         if (
             set(tabs) != {"US", "Europe"}
             or len({n for n, _ in tabs.values()}) != 2
@@ -141,4 +162,45 @@ class RegionalGateway:
                 if key in seen:
                     raise ValueError("duplicate posting")
                 seen.add(key)
+            self.budget.claim([posting_key(row[self.link]) for row in rows], tab)
             self.gateway.append_table_rows(book, tab, rows)
+
+
+BOARDS = ("gamechanger", "voleon", "rula", "simspace-corporation", "bjakcareer")
+
+
+def collect_isolated(path, boards=BOARDS):
+    """One host, a single atomic budget and no production repository or credentials."""
+    from job_scout.collectors.ashby import AshbyCollector
+    from job_scout.domain.models import SourceTarget
+
+    budget = TrialBudget(path)
+    budget.start()
+
+    def collect(board):
+        budget.debit(board=True)
+        transport = MeteredTransport(budget, httpx.HTTPTransport(retries=0))
+        with httpx.Client(
+            transport=transport, timeout=15, trust_env=False, follow_redirects=False
+        ) as client:
+            return AshbyCollector(client).collect(SourceTarget(board_id=board, company=board))
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        return list(pool.map(collect, boards))
+
+
+if __name__ == "__main__":
+    from pathlib import Path
+
+    ledger = Path("isolated-trial.sqlite")
+    results = collect_isolated(ledger)
+    print(
+        json.dumps(
+            {
+                "counts": TrialBudget(ledger).counts(),
+                "boards": [[r.target.board_id, r.status.value, len(r.jobs)] for r in results],
+            }
+        )
+    )
+    if any(r.status.value != "success" for r in results):
+        raise SystemExit(1)
