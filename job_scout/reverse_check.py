@@ -10,19 +10,19 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
+
 from job_scout.collectors.greenhouse import GreenhouseCollector
 from job_scout.collectors.workable import WorkableCollector
 from job_scout.cypher_trial import MAX_BOARDS, MeteredTransport, TrialBudget
+from job_scout.domain.models import SourceTarget
 from job_scout.manual_yield import (
     assess_manual_role,
     eligible,
     europe_brief,
     explicit_remote_market,
 )
-from job_scout.search_brief import load_search_brief
-
-from job_scout.domain.models import SourceTarget
 from job_scout.matching.matcher import match_job
+from job_scout.search_brief import load_search_brief
 
 
 def admit_covergo(budget, database="trial-local.sqlite"):

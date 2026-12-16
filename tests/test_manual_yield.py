@@ -570,8 +570,8 @@ def test_reverse_lagos_midnight():
 
 def test_covergo_health_admission_is_separate_from_canary(tmp_path, monkeypatch):
     from job_scout.cypher_trial import TrialBudget
-    from job_scout.reverse_check import admit_covergo
     from job_scout.production_registry import WORKABLE_ALLOWED_BOARDS
+    from job_scout.reverse_check import admit_covergo
     from job_scout.source_discovery import candidate_from_url
 
     monkeypatch.delenv("TURSO_DATABASE_URL", raising=False)
