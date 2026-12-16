@@ -131,11 +131,11 @@ class JournalConnection:
 
     def execute(self, sql, params=()):
         text = sql.strip().rstrip(";")
-        if self.budget.closed or ";" in text or re.search(r"\bRETURNING\b", text, re.I):
+        if self.budget.closed or ";" in text or re.search(r"\bRETURNING\b", text, re.IGNORECASE):
             raise Hold("unsupported statement")
         if text.upper().startswith("SELECT "):
             return self.budget.query(lambda cap: self._select(text, params, cap))
-        if text in ("BEGIN", "BEGIN IMMEDIATE") or re.match(r"^(INSERT|UPDATE|DELETE)\s", text, re.I):
+        if text in ("BEGIN", "BEGIN IMMEDIATE") or re.match(r"^(INSERT|UPDATE|DELETE)\s", text, re.IGNORECASE):
             return self.db.execute(text, params)
         raise Hold("unexpected query type")
 
