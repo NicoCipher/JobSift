@@ -316,6 +316,10 @@ def main() -> None:
     ranked = os.getenv("JOBSIFT_CYPHER_RANKED") == "true"
     if ranked and report is None:
         raise ValueError("Cypher delivery requires the manual fan-in report")
+    if ranked:
+        from job_scout.cypher_trial import require_transfer_guard
+
+        require_transfer_guard()
     results = run_active_profiles(
         database_path=database_path,
         plan_dir=plan_dir,

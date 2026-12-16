@@ -1135,9 +1135,17 @@ def build_refresh_plan(
 
         if selection_state is None or yield_state is None or incremental_target_state is None:
             raise ValueError("manual ranking needs full planning evidence")
+        from job_scout.cypher_trial import MAX_BOARDS, MAX_HEALTH
+
         subset, promoted = prioritize(
             manual_repository, registry, subset, yield_state, selection_state,
         )
+        if len(subset.targets) + MAX_HEALTH > MAX_BOARDS:
+            raise ValueError("manual trial requires space for health checks")
+        fairness_limits = {
+            source: min(limit, subset.target_counts_by_source[source])
+            for source, limit in fairness_limits.items()
+        }
     effective_limits = dict(subset.target_counts_by_source)
     if shards is None:
         shards = {
@@ -1534,6 +1542,10 @@ def main() -> None:
             return
 
         if args.command == "plan":
+            if args.cypher_ranked:
+                from job_scout.cypher_trial import require_transfer_guard
+
+                require_transfer_guard()
             pin = args.repeat_invalid_static_registry_sha256
             static_trial = args.defer_repeated_invalid_static_only
             if static_trial != (pin is not None):

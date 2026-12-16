@@ -3,7 +3,7 @@
 import hashlib
 import json
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -148,13 +148,31 @@ def prioritize(repository, registry, subset, signals, selection, now=None):
             }
         )
     )
-    if not any(swaps.values()):
+    from job_scout.cypher_trial import MAX_BOARDS, MAX_HEALTH
+
+    excess = max(0, len(selected) + MAX_HEALTH - MAX_BOARDS)
+    sizes = Counter(t.source for t in selected.values())
+    # Only unproductive, still-selected repeat failures may fund rechecks.
+    for key in sorted(invalid):
+        if not excess:
+            break
+        if key not in selected or key.casefold() in protected:
+            continue
+        source = selected[key].source
+        if sizes[source] > 1:
+            sizes[source] -= 1
+            del selected[key]
+            excess -= 1
+    if excess:
+        raise ValueError("insufficient repeat failures for the trial board budget")
+    if not any(swaps.values()) and len(selected) == len(subset.targets):
         return subset, []
     targets = [selected[k] for k in sorted(selected)]
     digest = sha256_json([subset.registry_id, sorted(selected)])[:16]
     return subset.model_copy(
         update={
             "targets": targets,
+            "target_counts_by_source": dict(sizes),
             "registry_id": subset.registry_id.rsplit("-", 1)[0] + "-" + digest,
         }
     ), promoted
