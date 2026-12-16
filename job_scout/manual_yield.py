@@ -196,11 +196,65 @@ def _backend_duties(title: str, description: str) -> bool:
     )
 
 
+def explicit_remote_market(job):
+    """Only recover missing market evidence for already remote Greenhouse jobs."""
+    if (
+        job.source != "greenhouse"
+        or job.remote_status.value != "remote"
+        or job.country
+        or job.eligible_countries
+    ):
+        return job
+    location = (job.location_text or "").strip()
+    match = re.fullmatch(r"Remote\s*[-:,]?\s+([A-Za-z ]+)", location, re.IGNORECASE)
+    countries = set()
+    if match:
+        from job_scout.normalization.country_codes import country_name
+
+        name = match[1].strip()
+        if len(name) > 3 and (country := country_name(name)):
+            countries.add(country)
+    elif location.casefold() == "remote":
+        body = " ".join((job.description_text or "").split())
+        if re.search(
+            r"(?:^|[.!?] )This (?:position|role) is fully remote and can be based in "
+            r"the (?:US|United States) or Canada\.", body, re.IGNORECASE,
+        ) and not re.search(
+            r"\b(?:only in|must (?:reside|live|be based)|except|excluding|not open to|"
+            r"not eligible|cannot hire|restricted to|Canada only|hybrid)\b", body, re.IGNORECASE,
+        ):
+            countries.update({"United States", "Canada"})
+    if not countries:
+        return job
+    return job.model_copy(update={"eligible_countries": countries})
+
+
+def _product_developer(job):
+    title = normalize_title(job.title)
+    if not re.fullmatch(r"(?:(?:senior|staff|principal) )?product engineer(?: [a-z]+){0,3}", title):
+        return False
+    body = " ".join((job.description_text or "").casefold().split())
+    return all(re.search(pattern, body) for pattern in (
+        r"\b(?:ruby on rails|django|react|spring boot|node\.js)\b",
+        r"\b(?:writing code|codebase|writing software)\b",
+        r"\bship(?:ping)?\b.{0,400}\bfeatures\b",
+        r"\b(?:customers|users)\b.{0,150}\b(?:manage|pay|use|interact)\b",
+    ))
+
+
 def assess_manual_role(job, brief):
     from job_scout.domain.models import MatchDecision
     from job_scout.matching.matcher import match_job
 
     original = match_job(job, brief)
+    if (
+        original.decision == MatchDecision.REJECT
+        and original.rejection_reasons == ["title does not match a configured target role"]
+        and "software engineer" in {normalize_title(role) for role in brief.target_roles}
+        and _product_developer(job)
+    ):
+        # Preserve the original title for exclusions and apply every other rule.
+        return match_job(job, brief.model_copy(update={"target_roles": [job.title]}))
     if (
         original.decision != MatchDecision.REJECT
         or "backend engineer" not in {normalize_title(role) for role in brief.target_roles}

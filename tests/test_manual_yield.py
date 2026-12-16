@@ -498,3 +498,32 @@ def test_renew_expired_only_after_official_probe(setup, monkeypatch):
     assert manual_yield.renew_expired(store, None, now) == 1
     assert len(store.admitted_snapshot(now=now)[0]) == 1
     assert manual_yield.renew_expired(store, None, now) == 0
+
+
+def test_explicit_market_and_application_duties():
+    from job_scout.search_brief import load_search_brief
+
+    brief = load_search_brief("config/search_briefs/taiwo_software_remote_us_v2.json")
+    row = posting(47, datetime.now(UTC))
+    row.update(title="Senior Fullstack Engineer", location={"name": "Remote"},
+               content="This position is fully remote and can be based in the US or Canada.")
+    job = GreenhouseCollector()._normalize(
+        _GreenhouseJob.model_validate(row), SourceTarget(board_id="yield-9", company="Example")
+    )
+    job = job.model_copy(update={"country": None, "eligible_countries": set()})
+    recovered = manual_yield.explicit_remote_market(job)
+    assert recovered.eligible_countries == {"United States", "Canada"}
+    assert manual_yield.assess_manual_role(recovered, brief).decision.value == "strong_match"
+    for text in ("Our customers are in the US.", row["content"] + " Canada only."):
+        unknown = job.model_copy(update={"description_text": text})
+        assert not manual_yield.explicit_remote_market(unknown).eligible_countries
+    spain = job.model_copy(update={"location_text": "Remote Spain"})
+    assert manual_yield.explicit_remote_market(spain).eligible_countries == {"Spain"}
+    product = recovered.model_copy(update={
+        "title": "Senior Product Engineer, Orders",
+        "description_text": "Build software for customers to manage orders. Writing code in Ruby on Rails, ship new features.",
+    })
+    assert manual_yield.assess_manual_role(product, brief).decision.value == "strong_match"
+    for change in ({"title": "Product Manager"}, {"description_text": "Support Rails users."}):
+        rejected = product.model_copy(update=change)
+        assert manual_yield.assess_manual_role(rejected, brief).decision.value == "reject"

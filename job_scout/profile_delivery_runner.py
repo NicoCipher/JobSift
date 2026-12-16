@@ -202,6 +202,11 @@ def run_active_profiles(
                         ),
                     )
             if cypher_ranked:
+                recent_inventory_snapshot = replace(
+                    recent_inventory_snapshot,
+                    jobs=tuple(manual_yield.explicit_remote_market(job)
+                               for job in recent_inventory_snapshot.jobs),
+                )
                 europe_reviews = manual_yield.european_review(recent_inventory_snapshot, before)
                 recent_inventory_snapshot = replace(
                     recent_inventory_snapshot,
