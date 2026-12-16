@@ -1,6 +1,5 @@
-"""Single-host, read-only trial. Only encrypted identities enter this process."""
+"""Single-host, read-only trial. Private snapshot required on a trusted runner."""
 
-import base64
 import hashlib
 import json
 import os
@@ -13,9 +12,6 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from job_scout.collectors.greenhouse import GreenhouseCollector
 from job_scout.collectors.lever import LeverCollector
@@ -27,7 +23,50 @@ from job_scout.matching.matcher import match_job
 from job_scout.production_registry import load_production_registry
 from job_scout.search_brief import load_search_brief
 
-WIDGETS = ["workable", "hack-the-box", "learnworlds", "epignosis", "kaizen-gaming", "persado", "multicoin", "teamviewer", "peoplecert", "novibet", "founding-labs", "bryter", "remote", "morecom", "hugo", "booth-and-partners", "supportyourapp", "twine", "employment-hero", "instanda", "eu-dynamics", "european-dynamics", "seopa", "deel", "cloudlinux", "allwyn-uk", "lrn", "exely", "confluent", "avomas", "leadtech", "motorola", "software-mind", "upwork", "truelogic", "transperfect", "builderai", "codasip", "komoot", "iubenda", "speakup", "rydoo"]
+WIDGETS = [
+    "workable",
+    "hack-the-box",
+    "learnworlds",
+    "epignosis",
+    "kaizen-gaming",
+    "persado",
+    "multicoin",
+    "teamviewer",
+    "peoplecert",
+    "novibet",
+    "founding-labs",
+    "bryter",
+    "remote",
+    "morecom",
+    "hugo",
+    "booth-and-partners",
+    "supportyourapp",
+    "twine",
+    "employment-hero",
+    "instanda",
+    "eu-dynamics",
+    "european-dynamics",
+    "seopa",
+    "deel",
+    "cloudlinux",
+    "allwyn-uk",
+    "lrn",
+    "exely",
+    "confluent",
+    "avomas",
+    "leadtech",
+    "motorola",
+    "software-mind",
+    "upwork",
+    "truelogic",
+    "transperfect",
+    "builderai",
+    "codasip",
+    "komoot",
+    "iubenda",
+    "speakup",
+    "rydoo",
+]
 PREFERRED = set(
     "reddit mozilla mercury impiricus affirm life360 kapitus gitlab canonical grafanalabs remotecom figma coinbase elastic zetaGlobal stackadapt natera planetlabs aura798 honeycomb doximity goodleap flex hatchit raya blackcloak 6sense".lower().split()
 )
@@ -35,43 +74,6 @@ PREFERRED = set(
 
 def identity(url):
     return hashlib.sha256(json.dumps(posting_key(url)).encode()).hexdigest()
-
-
-def oaep():
-    return padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None)
-
-
-def keypair():
-    key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
-    path = Path(os.environ["RUNNER_TEMP"]) / "key.pem"
-    path.touch(mode=0o600, exist_ok=False)
-    path.write_bytes(
-        key.private_bytes(
-            serialization.Encoding.PEM,
-            serialization.PrivateFormat.PKCS8,
-            serialization.NoEncryption(),
-        )
-    )
-    Path("trial.pub").write_bytes(
-        key.public_key().public_bytes(
-            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
-        )
-    )
-
-
-def private_set(client):
-    path = Path(os.environ["RUNNER_TEMP"]) / "key.pem"
-    key = serialization.load_pem_private_key(path.read_bytes(), password=None)
-    path.unlink()
-    url = f"https://raw.githubusercontent.com/{os.environ['GITHUB_REPOSITORY']}/{os.environ['GITHUB_HEAD_REF']}/trial-input.b64"
-    for attempt in range(40):
-        r = client.get(url, params={"run": os.environ["GITHUB_RUN_ID"], "i": attempt})
-        if r.status_code == 200:
-            enc = base64.b64decode(r.text)
-            raw = AESGCM(key.decrypt(enc[:384], oaep())).decrypt(enc[384:396], enc[396:], None)
-            return set(json.loads(raw))
-        time.sleep(10)
-    raise RuntimeError("No private comparison available")
 
 
 def confirmed(client, source, target, job):
@@ -115,6 +117,13 @@ def main():
         for k in ("NEON_DATABASE_URL", "DATABASE_URL", "GOOGLE_APPLICATION_CREDENTIALS")
     ):
         raise RuntimeError("isolated runner required")
+    snapshot = Path(os.environ["JOBSIFT_PRIVATE_SNAPSHOT"]).resolve(strict=True)
+    if snapshot.is_relative_to(Path.cwd()) or os.getenv("GITHUB_ACTIONS"):
+        raise RuntimeError("private snapshot must stay outside the public checkout and CI")
+    tables = json.loads(snapshot.read_text())
+    if set(tables) != {"US", "Europe"} or not tables["US"]:
+        raise ValueError("two current sheet snapshots required")
+    known = {identity(url) for urls in tables.values() for url in urls}
     budget = TrialBudget("dated-trial.sqlite")
     budget.start()
     registry = load_production_registry(Path("config/source_registries/production_active_v1.json"))
@@ -202,11 +211,8 @@ def main():
         for source, stats, found in pool.map(collect, targets):
             totals[source].update(stats)
             jobs.extend(found)
-    with httpx.Client(
-        transport=MeteredTransport(budget, httpx.HTTPTransport(retries=0)), trust_env=False
-    ) as client:
-        known = private_set(client)
     seen = set()
+    unseen = []
     for row in jobs:
         try:
             k = identity(row[3])
@@ -214,10 +220,14 @@ def main():
             totals[row[-1]]["unknown_identity"] += 1
             continue
         totals[row[-1]]["prior" if k in known else "repeat" if k in seen else "unseen"] += 1
+        if k not in known and k not in seen:
+            unseen.append(row)
         seen.add(k)
     summary = {"sources": totals, "counts": budget.counts(), "now": datetime.now(UTC).isoformat()}
     print(summary)
-    Path("dated.json").write_text(json.dumps({"summary": summary, "jobs": jobs}))
+    snapshot.with_name("dated-review.json").write_text(
+        json.dumps({"summary": summary, "jobs": unseen})
+    )
 
 
 if __name__ == "__main__":
