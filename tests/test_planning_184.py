@@ -1,12 +1,15 @@
 """Offline replay on a disposable local PostgreSQL 16+ database with JobSift schema."""
 
-import os
 from collections import Counter
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
-from unittest import SkipTest, mock
+from unittest import mock
 
-from job_scout import inventory_refresh as ir, yield_scheduling as ys
+import pytest
+from test_postgres_integration import POSTGRES_URL, migration_database
+
+from job_scout import inventory_refresh as ir
+from job_scout import yield_scheduling as ys
 from job_scout.domain.models import Job, UnknownEligibilityPolicy
 from job_scout.posting_freshness import (
     OriginalPublicationProof,
@@ -17,8 +20,8 @@ from job_scout.search_brief import load_search_brief
 from job_scout.storage.inventory_runs import InventoryRunStore
 from job_scout.storage.postgres import PostgresRepository
 
-COUNTS = dict(ashby=146, greenhouse=118, lever=40, smartrecruiters=53, workday=25)
-SHARDS = dict(ashby=8, greenhouse=6, lever=4, smartrecruiters=6, workday=25)
+COUNTS = {"ashby": 146, "greenhouse": 118, "lever": 40, "smartrecruiters": 53, "workday": 25}
+SHARDS = {"ashby": 8, "greenhouse": 6, "lever": 4, "smartrecruiters": 6, "workday": 25}
 NOW = datetime(2026, 12, 16, 18, 25, tzinfo=UTC)
 
 BASELINE = (
@@ -44,11 +47,11 @@ def targets():
     for source, count in COUNTS.items():
         for i in range(count):
             board = f"replay{source}{i:03}"
-            coords = dict(board=board)
+            coords = {"board": board}
             if source == "lever":
-                coords = dict(instance="global", site=board)
+                coords = {"instance": "global", "site": board}
             if source == "workday":
-                coords = dict(host=board + ".invalid", tenant=board, site="careers")
+                coords = {"host": board + ".invalid", "tenant": board, "site": "careers"}
             yield ProductionTarget(
                 source=source,
                 coordinates=coords,
@@ -80,14 +83,15 @@ def posting(t, i, posted):
     )
 
 
-def test_planning_replay():
-    port = os.getenv("JOBSIFT_REPLAY_PORT")
-    if not port:
-        raise SkipTest("requires disposable local PostgreSQL with schema installed")
-    repo = PostgresRepository(
-        f"postgresql://test@127.0.0.1:{int(port)}/postgres?sslmode=disable",
-        initialized_only=True,
-    )
+__all__ = ["migration_database"]
+
+
+@pytest.mark.skipif(
+    POSTGRES_URL != "postgresql://postgres:postgres@127.0.0.1:5432/postgres",
+    reason="disposable local CI service only",
+)
+def test_planning_replay(migration_database):
+    repo = PostgresRepository(migration_database, initialized_only=True)
     store = InventoryRunStore(repo)
     with repo.connect() as c:
         assert not c.execute("SELECT 1 FROM inventory_runs LIMIT 1").fetchone()
