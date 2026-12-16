@@ -97,8 +97,9 @@ def _route_invalid_periods(rows, *, source: str, now: datetime, oldest: datetime
 
 def recently_persistent_invalid_targets(
     connection, *, now: datetime, approved: dict[str, str] | None = None,
+    manual_day: bool = False,
 ) -> dict[str, str]:
-    """Return a conservative six-hour fairness hint, never invalidation evidence.
+    """Return a conservative six-hour (manual trial: 24h) fairness hint, never invalidation evidence.
 
     The source/date index only finds promising routes. It does not select or
     order the receipts used as proof: parse and validate exact committed
@@ -107,7 +108,7 @@ def recently_persistent_invalid_targets(
     if now.utcoffset() is None:
         return {}
     now = now.astimezone(UTC)
-    cooldown = timedelta(hours=6)
+    cooldown = timedelta(hours=24 if manual_day else 6)
     oldest = now - timedelta(days=7)
     anchors = connection.execute(
         "SELECT DISTINCT o.source,o.target_identity "

@@ -220,6 +220,7 @@ class RefreshPlan(BaseModel):
     # provider identity/freshness memory so workers can crawl incrementally
     # without direct production-database access.
     incremental_target_state: list[IncrementalTargetState] | None = None
+    manual_greenhouse_boards: list[str] = Field(default_factory=list, max_length=6)
     matrix: dict[str, list[dict[str, str]]]
 
 
@@ -1095,6 +1096,7 @@ def build_refresh_plan(
     selection_state: dict[str, dict[str, str | None]] | None = None,
     yield_state: dict[str, TargetYieldSignal] | None = None,
     yield_extra_budget: int = YIELD_PRIORITY_EXTRA_BUDGET,
+    manual_repository=None,
 ):
     providers = tuple(source for source in PROVIDERS if source in registry.target_counts_by_source)
     fairness_limits = _refresh_limits(registry, limits, cohort=cohort)
@@ -1126,6 +1128,15 @@ def build_refresh_plan(
             extra_budget=yield_extra_budget,
         )
 
+    promoted = []
+    if manual_repository is not None:
+        from job_scout.manual_yield import prioritize
+
+        if selection_state is None or yield_state is None or incremental_target_state is None:
+            raise ValueError("manual ranking needs full planning evidence")
+        subset, promoted = prioritize(
+            manual_repository, registry, subset, yield_state, selection_state,
+        )
     effective_limits = dict(subset.target_counts_by_source)
     if shards is None:
         shards = {
@@ -1247,6 +1258,7 @@ def build_refresh_plan(
         workday_briefs=(None if workday_briefs is None else list(workday_briefs)),
         workday_retained_candidates=planned_retained_candidates,
         incremental_target_state=planned_incremental_state,
+        manual_greenhouse_boards=promoted,
         matrix=matrix,
     )
     return plan, subset, manifest
@@ -1260,6 +1272,7 @@ def _refresh_collector_factory(
     workday_briefs,
     workday_retained_candidates,
     incremental_target_state,
+    manual_greenhouse_boards=(),
 ):
     if source == "workday":
         if workday_briefs is None or workday_retained_candidates is None:
@@ -1270,7 +1283,9 @@ def _refresh_collector_factory(
             detail_concurrency=workday_detail_concurrency,
         )
     if incremental_target_state is not None and source == "greenhouse":
-        return GreenhouseCollector(incremental_states=incremental_target_state)
+        collector = GreenhouseCollector(incremental_states=incremental_target_state)
+        collector.list_only_boards = frozenset(manual_greenhouse_boards)
+        return collector
     if incremental_target_state is not None and source == "smartrecruiters":
         return SmartRecruitersCollector(incremental_states=incremental_target_state)
     return default_collector_factory(source)
@@ -1311,6 +1326,7 @@ def collect_refresh_shard(
             workday_briefs=workday_briefs,
             workday_retained_candidates=plan.workday_retained_candidates,
             incremental_target_state=plan.incremental_target_state,
+            manual_greenhouse_boards=plan.manual_greenhouse_boards,
         ),
     )
 
@@ -1372,6 +1388,7 @@ def main() -> None:
     )
 
     plan.add_argument("--defer-recent-hpe-failure", action="store_true")
+    plan.add_argument("--cypher-ranked", action="store_true")
     repeat_invalid_options = plan.add_mutually_exclusive_group()
     repeat_invalid_options.add_argument(
         "--defer-repeated-invalid-targets",
@@ -1518,6 +1535,10 @@ def main() -> None:
                 pinned_static_registry = base_registry.model_copy(deep=True)
             args.database.parent.mkdir(parents=True, exist_ok=True)
             planning_repository = create_repository(args.database)
+            if args.cypher_ranked:
+                from job_scout.manual_yield import resolve
+
+                resolve(planning_repository)
             discovery_store = SourceDiscoveryStore(planning_repository)
             admitted_targets, admission_health_evidence = (
                 discovery_store.admitted_snapshot(
@@ -1583,6 +1604,7 @@ def main() -> None:
                 selection_state=selection_state,
                 yield_state=yield_state,
                 yield_extra_budget=args.yield_extra_budget,
+                manual_repository=planning_repository if args.cypher_ranked else None,
             )
             _write_json(args.output_dir / "parent-registry.json", registry)
             _write_json(args.output_dir / "registry.json", subset)
