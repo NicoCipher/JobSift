@@ -2,9 +2,9 @@ from datetime import UTC, datetime
 from types import SimpleNamespace as Obj
 from unittest import TestCase, mock
 
-from job_scout.cypher_guard import Conflict, US
+from job_scout.cypher_guard import US, Conflict
 from job_scout.export.batch_sheets import ClientSheetPublisher
-from job_scout.fresh_window import END, START, cohort, fill_spare
+from job_scout.fresh_window import END, START, cohort, fill_spare, private_counts
 
 
 class Gateway:
@@ -87,3 +87,25 @@ class Safety(TestCase):
                        health_current_postings=1) for k in ["ONE", "two", "three"]]
         fill_spare(leads, targets, {"one", "two", "three"}, 1)
         self.assertEqual(leads, {"greenhouse:one": ["a"], "greenhouse:two": []})
+
+    def test_second_prepared_writer_and_same_batch_duplicates(self):
+        pair = self.p.plan(self.rows)
+        self.g.tables["a"].append(["Developer", "Example", self.rows[0]["Job Link"], "", "", "other"])
+        with self.assertRaises(Conflict):
+            self.p.publish(self.rows, *pair)
+        self.g.tables["a"].pop()
+        self.p.result.items *= 2
+        with self.assertRaises(Conflict):
+            self.p.plan(self.rows * 2)
+        self.assertEqual(self.g.calls, 0)
+
+    def test_private_baseline_and_regions(self):
+        def row(i, market="US"):
+            return [market, "board", str(i), f"url{i}", START.isoformat(), "", "",
+                    "greenhouse", False, "strong_match", [], "remote"]
+        baseline = [row(i) for i in range(9)]
+        candidates = [row(1), row(9), row(10, "Europe"), row(10, "Europe"), row(11)]
+        approved = {(r[0], r[3]) for r in candidates}
+        counts, rates = private_counts(candidates, approved, baseline, ["url11"], END, str, 200)
+        self.assertEqual(counts, {"US": 1, "Europe": 1})
+        self.assertEqual(rates, {"US": 0.5, "Europe": 0.5})
