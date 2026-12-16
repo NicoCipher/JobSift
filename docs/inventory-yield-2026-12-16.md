@@ -33,3 +33,15 @@ Read report.json fan_in.metrics and coverage.json observed.targets from artifact
 | datagrail | 8204094003 | Nov 16 | Board absent | Stale |
 
 Zero confirmed eligible misses among these six. No per-job evidence assigns a fresh miss to an unchecked admitted board, failed fetch, wrongful rejection or delivery block. For example, the [Hightouch and Apollo route failures](repeated-invalid-source-review-2026-12-13.md) establish missing feeds, but their 109 listed IDs still need original dates, eligibility and delivery history.
+
+## Replay a small substitution without writing to JobSift
+
+Run `python scripts/replay_board_swaps.py inputs.json 176/report.json 177/report.json 178/report.json 179/report.json` with extracted original reports in time order. The last report provides the planned identities and time. Score the decisions against its outcomes only after selection.
+
+Supply three private arrays in inputs.json. Use `verified` for ordered, independently checked Greenhouse identities, `known` for already covered routes and `protected` for productive identities. Use the full registry and yield history for any prospective test. The script trusts those lists and cannot establish independent verification, complete history or admission. It makes no network requests and never updates a scheduler, registry or job.
+
+Require continuous empty invalid observations in all supplied prior runs over at most seven days. Keep every productive, partial, throttled or ambiguous route. Allocate at most a tenth of repeated failures, capped at six Greenhouse listing requests. Keep two of those slots for individual job checks. No retries or pagination in this model. Due time stays 24 hours after the last real check. Do not extend it when skipping a board.
+
+For the December sample the four roots in order were greenhouse:coinbase, greenhouse:airbnb, greenhouse:elastic and greenhouse:okta. Exclude every route in the available #181 parent registry and protect every board returning postings in #176–178. This later registry screens candidate novelty only. The exact #179 parent and longer-term productivity history were unavailable.
+
+Of 388 checks, keep 382 and defer six Greenhouse routes (overstory, kunai, janeasystems, coverahealth, hightouch and gr8tech). All six actually returned invalid with zero postings in #179. Their next deadlines fall around 13:31 UTC on Dec 14. This is an offline budget model. The replacement observations were made two days later and cannot establish what would have been available in #179.
