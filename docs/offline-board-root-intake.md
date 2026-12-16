@@ -13,7 +13,7 @@ seeds with counts, observed provider/instance, preserved coordinate spelling,
 canonical root URL, registry membership, and a conservative disposition.
 Rejected URLs are counted by reason but not echoed or stored.
 
-- Only exact hosted Greenhouse and Lever HTTPS authorities with one unencoded
+- By default only exact hosted Greenhouse and Lever HTTPS authorities with one unencoded
   ASCII board segment and an optional trailing slash are accepted. Queries,
   fragments, credentials, alternate ports, posting URLs, employer sites, API
   routes and other providers are outside this first pass. These conservative
@@ -32,3 +32,17 @@ Rejected URLs are counted by reason but not echoed or stored.
 
 Only synthetic URLs belong in tests or committed examples; keep the original
 private workbook and any real seed export out of the repository.
+
+## Comparing new exports
+
+Pass `extended=True` to include hosted Ashby and SmartRecruiters roots.
+Combine the Board URL column from each new export with pending board roots
+before intake. Supply current static and admitted identities on every pass.
+SmartRecruiters tokens are case-folded to match the registry. Ashby tokens
+retain case. The default stays narrow for existing review manifests.
+
+Only unlisted, unambiguous seeds merit further investigation. Verify ownership
+and direct provider health separately. Do not add probes on top of the
+discovery budget. The existing health selector protects expiring admissions
+first and shares the remaining multi-target capacity between first checks
+and rechecks. This helper never writes into that queue.

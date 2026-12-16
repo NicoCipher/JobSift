@@ -134,3 +134,36 @@ def test_intake_matches_posting_identity_without_relaxing_the_posting_parser(roo
     derived = derive_link(HistoricalLink(sheet="Fixture", row=2, order=1, url=posting))
     assert derived.identity == seed.root.registry_identity
     assert intake(posting).rejected == {"not_board_root": 1}
+
+
+def test_extended_intake_deduplicates_sheet_and_backlog_using_posting_ids():
+    ashby = "https://jobs.ashbyhq.com/Fixture"
+    smart = "https://jobs.smartrecruiters.com/Fixture"
+    result = intake_board_roots(
+        [ashby, ashby + "/", smart, smart.lower(), smart + ".test", smart + "/123"],
+        static_identities={"smartrecruiters:fixture"},
+        admitted_identities=set(),
+        extended=True,
+    )
+    assert result.rejected == {"not_board_root": 2}
+    assert [(s.root.registry_identity, s.occurrences, s.disposition) for s in result.seeds] == [
+        ("ashby:Fixture", 2, "unverified_probe_only"),
+        ("smartrecruiters:fixture", 2, "already_listed"),
+    ]
+    for seed, posting in zip(
+        result.seeds,
+        [ashby + "/9cc1c31b-ced9-4e77-81f9-407c9cda44b4", smart + "/123-role"],
+        strict=True,
+    ):
+        link = HistoricalLink(sheet="Fixture", row=1, order=0, url=posting)
+        assert derive_link(link).identity == seed.root.registry_identity
+
+
+def test_extended_ashby_holds_ambiguous_spelling():
+    result = intake_board_roots(
+        ["https://jobs.ashbyhq.com/Fixture"],
+        static_identities=set(),
+        admitted_identities={"ashby:fixture"},
+        extended=True,
+    )
+    assert result.seeds[0].disposition == "hold_casing_conflict"
