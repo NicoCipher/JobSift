@@ -107,3 +107,34 @@ def test_bad_receipts(case):
         history.pop()
     with pytest.raises(ValueError):
         replay(history, report(3), inputs())
+
+
+def test_returning_board_uses_one_slot_and_unique_prior_delivery_ids():
+    data = inputs()
+    data["known"] = ["greenhouse:past", "greenhouse:dup", "greenhouse:8"]
+    data["prior_links"] = [
+        f"https://job-boards.greenhouse.io/{board}/jobs/{job}"
+        for board, ids in [
+            ("past", ["1", "2"]),
+            ("dup", ["1", "1?utm_source=alias", "1/"]),
+            ("unknown", ["1", "2", "3"]),
+            ("8", ["1", "2", "3", "4"]),
+        ]
+        for job in ids
+    ]
+    history = [report(i) for i in range(3)]
+    result = replay(history, report(3), data)
+    assert result["listing_checks"] == [
+        "greenhouse:past",
+        "greenhouse:new0",
+        "greenhouse:new1",
+        "greenhouse:new2",
+    ]
+    assert "greenhouse:8" not in result["recheck_at"]
+    assert result["retained_count"] + 4 + result["follow_up_limit"] == 62
+    data["verified"] = []
+    data["details"] = 1
+    result = replay(history, report(3), data)
+    assert result["listing_checks"] == ["greenhouse:past"]
+    assert result["retained_count"] == 60
+    assert not replay(history, report(26), data)["listing_checks"]

@@ -3,6 +3,7 @@
 import argparse
 import json
 import re
+from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -32,12 +33,29 @@ def _index(report):
     return by_id
 
 
-def plan(history, selected, at, verified, known, protected, *, details=2):
+def _prior_posts(links, known):
+    """Reserve at most one slot for a covered employer with repeated past deliveries."""
+    posts = defaultdict(set)
+    registry = set(known)
+    for link in links:
+        match = re.fullmatch(
+            r"https://job-boards\.greenhouse\.io/([A-Za-z0-9_-]+)/jobs/([1-9][0-9]*)/?(?:[?#].*)?",
+            link,
+        )
+        if match:
+            key = "greenhouse:" + match[1]
+            if key in registry:
+                posts[key].add(match[2])
+    return posts
+
+
+def plan(history, selected, at, verified, known, protected, *, details=2, prior_links=()):
     """Require three continuous empty invalid receipts. Never infer board admission.
 
     verified is an ordered list of independently reviewed Greenhouse roots.
-    known includes the parent registry and earlier discoveries already covered.
+    known is the active parent registry when using prior_links.
     protected includes productive boards from outside the supplied window.
+    prior_links must be verified deliveries for the same client frozen before the history window.
     Each request slot covers one listing OR one follow-up, with retries disabled.
     """
     if (
@@ -65,8 +83,9 @@ def plan(history, selected, at, verified, known, protected, *, details=2):
         seen.add(receipt["run_id"])
         last = end
         prior.append((start, end, _index(report)))
+    past = _prior_posts(prior_links, known)
     repeated = {}
-    for key in sorted(set(selected) - set(protected)):
+    for key in sorted(set(selected) - set(protected) - past.keys()):
         previous = None
         for start, end, rows in prior:
             row = rows.get(key)
@@ -91,10 +110,15 @@ def plan(history, selected, at, verified, known, protected, *, details=2):
         reverse=True,
     )
     limit = min(6, len(repeated) // 10, len(donors))
-    blocked = {k.casefold() for k in [*known, *selected, *protected]}
+    checked = {k.casefold() for k in selected}
     for _, _, rows in prior:
-        blocked.update(k.casefold() for k in rows)
-    boards = []
+        checked.update(k.casefold() for k in rows)
+    blocked = checked | {k.casefold() for k in [*known, *protected]}
+    ranked = sorted(
+        (k for k in past if len(past[k]) >= 2 and k.casefold() not in checked),
+        key=lambda k: (-len(past[k]), k),
+    )
+    boards = ranked[:1] if limit > details else []
     for key in verified:
         if len(boards) >= limit - details:
             break
