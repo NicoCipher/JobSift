@@ -44,6 +44,12 @@ TERMINAL_LISTING_STATUSES = frozenset({
     CollectionStatus.INVALID_TARGET,
 })
 
+LIST_TOTAL_ERROR = "response has no non-negative integer total"
+LIST_ROWS_ERROR = "jobPostings is not a list"
+FIRST_LISTING_SHAPE_ERRORS = frozenset(
+    f"broad offset 0: {message}" for message in (LIST_TOTAL_ERROR, LIST_ROWS_ERROR)
+)
+
 LIMIT = 20
 CAP_TOTAL = 2000
 CAP_PARTITION_CONTRACT_MISSING = "broad result is capped and has no safe jobFamilyGroup partition contract"
@@ -458,19 +464,21 @@ class WorkdayIndexScanner:
                 if offset == 0:
                     initial_status = CollectionStatus.PARSE_FAILURE
                 break
+            rows = body.get("jobPostings")
+            if not isinstance(rows, list):
+                errors.append(f"{scope} offset {offset}: {LIST_ROWS_ERROR}")
+                if offset == 0:
+                    initial_status = CollectionStatus.PARSE_FAILURE
+                break
             if first_total is None:
                 total = body.get("total")
-                if not isinstance(total, int) or total < 0:
-                    errors.append(f"{scope} offset 0: response has no non-negative integer total")
+                if type(total) is not int or total < 0:
+                    errors.append(f"{scope} offset 0: {LIST_TOTAL_ERROR}")
                     initial_status = CollectionStatus.PARSE_FAILURE
                     break
                 first_total = total
                 raw_facets = body.get("facets") or []
                 result_facets = raw_facets if isinstance(raw_facets, list) else []
-            rows = body.get("jobPostings") or []
-            if not isinstance(rows, list):
-                errors.append(f"{scope} offset {offset}: jobPostings is not a list")
-                break
             provider_rows_seen += len(rows)
             signature = hashlib.sha256(
                 json.dumps(

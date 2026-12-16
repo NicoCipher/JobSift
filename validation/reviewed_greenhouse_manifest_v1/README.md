@@ -30,3 +30,55 @@ default-off renewal budget guard checks attested remaining capacity, and the
 existing health/admission process still owns probe results. This manifest is
 not fuel for either of them. No board ownership receipt establishes freshness,
 remote eligibility, availability, or permission to deliver individual jobs.
+
+
+## Review one company-owned Greenhouse application link
+
+From a checkout with JobSift's Python dependencies installed, a trusted reviewer
+can inspect a single employer URL with `gh_jid` and its visible Greenhouse
+application iframe. Confirm the employer owns the page independently. Preserve
+the rendered employer HTML exactly as captured. Open the same allowed-host
+Greenhouse application with only its exact `for` and `token` query fields,
+confirm the posting and form match, and preserve that exact successful HTML
+response. A successful response on a URL with a different query (including a
+`b` back-link) is not sufficient to emit the clean URL.
+
+Keep the two captures and the following manifest in the approved private
+location, outside the repository:
+
+- Set `schema` to `reviewed-greenhouse-application-v1`. Record aware ISO 8601
+  `reviewed_at`, the authorized `employer_host`, the exact Greenhouse `board`,
+  and numeric `job_id`.
+- Set `observed_iframe` to the exact visible `src` on the captured employer
+  page. The owner URL's `gh_jid`, iframe token, and clean application token must
+  agree with the reviewed ID; both Greenhouse routes must identify the same
+  approved board.
+- Add `owner_page` and `application`, each containing the exact observed
+  `url`, response `status` (200), `content_type` (HTML), aware `captured_at`,
+  and SHA-256 `sha256` of that captured file. The `application.url` must be the
+  exact clean route, not just an instance of the same ID.
+- Get the manifest's SHA-256 from the independent reviewer who checked ownership
+  and the original captures. Do not use an untrusted submitter's approval hash
+  or reconstruct a captured file. Evidence expires no more than 48 hours after
+  the earlier capture.
+
+```sh
+python -m validation.reviewed_greenhouse_manifest_v1.application \
+  --review-only --manifest PRIVATE_MANIFEST.json --approved-sha256 APPROVED_SHA256 \
+  --owner-capture PRIVATE_EMPLOYER_CAPTURE.html \
+  --application-capture PRIVATE_CLEAN_APPLICATION_CAPTURE.html
+```
+
+The command prints a single review-only JSON object. `apply_url` is the
+exact captured allowed URL. Retain `review_key` in the existing private review
+record and, on a later review, pass it as `--known-review-key greenhouse:BOARD:ID`
+to suppress a repeat without emitting a second candidate. Input keys only
+cover the supplied review records; this is not a production duplicate check.
+
+Missing, changed, stale or mismatched inputs exit with a hold and no candidate.
+The command never fetches a URL, stages a job, writes a database or Sheet,
+admits a board, or checks live duplicates. Treat the result as a link for
+review, not a claim of current availability, original publication, remote
+eligibility or no mandatory attendance. Keep the job's original canonical
+identity and first-publication evidence separate; this output only supplies
+the candidate application link.

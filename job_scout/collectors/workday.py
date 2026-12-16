@@ -61,6 +61,12 @@ PACED_WORKDAY_DETAIL_BOARDS = frozenset({
     "hitachi.wd1.myworkdayjobs.com:hitachi:hitachi",
     "taylor.wd1.myworkdayjobs.com:taylor:external",
 })
+# Run 180 found one rate-limited detail on each route. Follow a usable
+# server hint only during single-path index hydration, not full collection.
+_SINGLE_DETAIL_SERVER_HINT_BOARDS = frozenset({
+    "icf.wd5.myworkdayjobs.com:icf:icfexternal_career_site",
+    "uchicago.wd5.myworkdayjobs.com:uchicago:external",
+})
 PACED_DETAIL_SPACING_SECONDS = 1.0
 PACED_DETAIL_BACKOFF_SECONDS = 5.0
 PACED_DETAIL_RETRY_BUDGET_SECONDS = 40.0
@@ -103,6 +109,21 @@ def workday_retry_after_seconds(value: str | None) -> float:
     if retry_at.tzinfo is None:
         retry_at = retry_at.replace(tzinfo=UTC)
     return max(0.0, (retry_at - datetime.now(UTC)).total_seconds())
+
+
+_RETRY_AFTER_HTTP_DATE = re.compile(
+    r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), [0-9]{2} "
+    r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) [0-9]{4} "
+    r"[0-9]{2}:[0-9]{2}:[0-9]{2} GMT",
+    re.ASCII,
+)
+
+
+def _single_detail_retry_after_seconds(value: str | None) -> float:
+    hint = (value or "").strip()
+    if hint.isascii() and hint.isdecimal() or _RETRY_AFTER_HTTP_DATE.fullmatch(hint):
+        return workday_retry_after_seconds(hint)
+    return 0.0
 
 
 @dataclass(frozen=True)
@@ -288,7 +309,12 @@ class WorkdayCollector:
             )
 
         self.last_counts["paths_discovered"] = len(unique_paths)
-        jobs, errors, path_ids = self._resolve_details(config, target, unique_paths)
+        jobs, errors, path_ids = self._resolve_details(
+            config, target, unique_paths,
+            single_detail_server_hint=(
+                len(unique_paths) == 1 and config.board_id in _SINGLE_DETAIL_SERVER_HINT_BOARDS
+            ),
+        )
         self.last_path_ids = dict(path_ids)
         self.last_counts.update(normalized=len(jobs), quarantined=len(errors))
         return CollectionResult(
@@ -335,18 +361,18 @@ class WorkdayCollector:
                 initial_failure = failure
                 break
             assert body is not None
+            rows = body.get("jobPostings")
+            if not isinstance(rows, list):
+                errors.append(f"{scope} offset {offset}: jobPostings is not a list")
+                break
             if first_total is None:
                 total = body.get("total")
-                if not isinstance(total, int) or total < 0:
+                if type(total) is not int or total < 0:
                     errors.append(f"{scope} offset 0: response has no non-negative integer total")
                     break
                 first_total = total
                 raw_facets = body.get("facets") or []
                 result_facets = raw_facets if isinstance(raw_facets, list) else []
-            rows = body.get("jobPostings") or []
-            if not isinstance(rows, list):
-                errors.append(f"{scope} offset {offset}: jobPostings is not a list")
-                break
             page_paths = [
                 item.get("externalPath") if isinstance(item, dict) else None for item in rows
             ]
@@ -415,6 +441,7 @@ class WorkdayCollector:
         *,
         payload: dict[str, Any] | None = None,
         detail_pacing: tuple[str, float, float, float] | None = None,
+        single_detail_server_hint: bool = False,
     ) -> tuple[httpx.Response | None, _RequestFailure | None]:
         """Make one serial CXS request with bounded transient retries.
 
@@ -424,6 +451,8 @@ class WorkdayCollector:
         """
         failure = _RequestFailure("parse", "request did not run")
         throttled = False
+        server_wait_spent = 0.0
+        server_hint_seen = False
         for attempt in range(RETRIES + 1):
             try:
                 response = (
@@ -445,6 +474,10 @@ class WorkdayCollector:
                 count_key = f"{detail_pacing[0]}_detail_429_responses"
                 self.last_counts[count_key] = int(self.last_counts.get(count_key, 0)) + 1
                 retry_after = self._retry_after_seconds(response.headers.get("Retry-After"))
+            elif single_detail_server_hint and failure.status_code == 429:
+                retry_after = _single_detail_retry_after_seconds(response.headers.get("Retry-After"))
+                # A later transient failure must not erase a valid throttle.
+                throttled |= retry_after > 0
             if attempt < RETRIES:
                 if detail_pacing is not None:
                     # A later timeout or 5xx must not reset the slower retry policy.
@@ -460,6 +493,18 @@ class WorkdayCollector:
                         return None, failure
                     time.sleep(wait)
                     self.last_counts[wait_key] = spent + wait
+                elif single_detail_server_hint:
+                    server_hint_seen |= retry_after > 0
+                    wait = max(self.delay, retry_after)
+                    if server_hint_seen and server_wait_spent + wait > PACED_DETAIL_RETRY_BUDGET_SECONDS:
+                        if throttled and failure.status_code != 429:
+                            break
+                        return None, failure
+                    server_wait_spent += wait
+                    if retry_after > 0:
+                        time.sleep(wait)
+                    else:
+                        self._pause()
                 else:
                     self._pause()
         if throttled and failure.status_code != 429:
@@ -518,10 +563,13 @@ class WorkdayCollector:
         config: WorkdayTargetConfig,
         target: SourceTarget,
         path: str,
+        *,
+        single_detail_server_hint: bool = False,
     ) -> _DetailResult:
         detail_pacing = self._detail_pacing(config.board_id)
         response, failure = self._request(
-            "get", f"{self._base(config)}{quote(path, safe='/')}", detail_pacing=detail_pacing
+            "get", f"{self._base(config)}{quote(path, safe='/')}",
+            detail_pacing=detail_pacing, single_detail_server_hint=single_detail_server_hint,
         )
         if response is None:
             assert failure is not None
@@ -549,12 +597,16 @@ class WorkdayCollector:
         config: WorkdayTargetConfig,
         target: SourceTarget,
         paths: list[str],
+        *,
+        single_detail_server_hint: bool = False,
     ) -> tuple[list[Job], list[str], dict[str, str]]:
         jobs: dict[str, Job] = {}
         path_ids: dict[str, str] = {}
         errors: list[str] = []
         attempts = 0
-        resolver = partial(self._resolve_detail, config, target)
+        resolver = partial(
+            self._resolve_detail, config, target, single_detail_server_hint=single_detail_server_hint,
+        )
 
         def record(detail: _DetailResult) -> None:
             nonlocal attempts

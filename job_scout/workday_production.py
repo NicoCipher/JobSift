@@ -33,6 +33,7 @@ from job_scout.search_brief import load_search_brief
 from job_scout.sourcing_plan import load_sourcing_plan
 from job_scout.workday_index import (
     CAP_TOTAL,
+    FIRST_LISTING_SHAPE_ERRORS,
     TERMINAL_LISTING_STATUSES,
     UNSAFE_CAP_PARTITION_ERRORS,
     WorkdayIndexScanner,
@@ -351,11 +352,17 @@ class IndexFirstWorkdayCollector:
 
         if is_hpe:
             index_counts["index_scans"] = scans
+        malformed_first_page = (
+            index.status is CollectionStatus.PARSE_FAILURE
+            and len(index.errors) == 1
+            and index.errors[0] in FIRST_LISTING_SHAPE_ERRORS
+        )
         if (
             (is_hpe and index.status is not CollectionStatus.SUCCESS)
             or index.status in TERMINAL_LISTING_STATUSES
+            or malformed_first_page
         ):
-            # A second collector would repeat the same endpoint's terminal failure.
+            # Do not reread the same terminal failure or an invalid first listing.
             # A non-success artifact still blocks any retained-job invalidation.
             self.last_counts = {
                 **index_counts,
