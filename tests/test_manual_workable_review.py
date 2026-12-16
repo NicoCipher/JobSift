@@ -17,6 +17,7 @@ from validation.optional_workable_dispatch_v1.dispatch import ReservedRoute
 from validation.optional_workable_dispatch_v1.manual_review import (
     CommittedManualCore,
     ManualRun,
+    VerifiedPlanArtifact,
     attested_manual_scope,
     collect_attested_manual_review,
 )
@@ -54,8 +55,13 @@ def evidence(**changes):
 
 def prepare(**changes):
     raw, pin = evidence()
-    return dict(observed=EVENT, expected=EVENT, cohort=220, committed=pin,
-                report_bytes=raw, **changes)
+    schedule = b'{"should_run":true,"cohort":220,"trigger":"workflow_dispatch"}'
+    values = {
+        "observed": EVENT, "expected": EVENT, "cohort": 220, "committed": pin,
+        "report_bytes": raw, "schedule_bytes": schedule,
+        "plan": VerifiedPlanArtifact(EVENT, 14, "f" * 64, sha256(schedule).hexdigest()),
+    }
+    return {**values, **changes}
 
 
 @pytest.mark.parametrize("changes", [
@@ -90,6 +96,31 @@ def test_identical_proof_digest_alone_is_not_enough(changes):
     assert attested_manual_scope(**args, now=NOW) is None
 
 
+@pytest.mark.parametrize("schedule", [
+    b'{"should_run":true,"cohort":220,"source":"scheduled"}',
+    b'{"should_run":true,"cohort":220,"trigger":"schedule"}',
+    b'{"should_run":true,"cohort":219,"trigger":"workflow_dispatch"}',
+    b'{"should_run":true,"cohort":220.0,"trigger":"workflow_dispatch"}',
+    b'{"should_run":1,"cohort":220,"trigger":"workflow_dispatch"}',
+    b'{"should_run":true,"cohort":220,"trigger":"workflow_dispatch","trigger":"workflow_dispatch"}',
+    b"[]" + b" " * 1024,
+])
+def test_manual_event_still_requires_original_manual_plan(schedule):
+    args = prepare()
+    plan = replace(args["plan"], schedule_sha256=sha256(schedule).hexdigest())
+    assert attested_manual_scope(**{**args, "plan": plan, "schedule_bytes": schedule}, now=NOW) is None
+
+
+def test_plan_artifact_must_belong_to_same_run_and_be_bound_in_reference():
+    args = prepare()
+    other = replace(args["plan"], run=replace(EVENT, workflow_run_id=9999898))
+    assert attested_manual_scope(**{**args, "plan": other}, now=NOW) is None
+    assert attested_manual_scope(**{**args, "schedule_bytes": args["schedule_bytes"] + b" "}, now=NOW) is None
+    first = attested_manual_scope(**args, now=NOW)
+    second = attested_manual_scope(**{**args, "plan": replace(args["plan"], artifact_id=15)}, now=NOW)
+    assert first and second and first != second
+
+
 def test_report_bytes_and_exact_github_event_are_bound():
     args = prepare()
     original = attested_manual_scope(**args, now=NOW)
@@ -98,8 +129,10 @@ def test_report_bytes_and_exact_github_event_are_bound():
     args["report_bytes"] += b" "
     assert attested_manual_scope(**args, now=NOW) is None
     replacement = replace(EVENT, workflow_run_id=9999998)
-    args = {**prepare(), "observed": replacement, "expected": replacement}
-    assert attested_manual_scope(**args, now=NOW) != original
+    args = prepare()
+    args.update(observed=replacement, expected=replacement, plan=replace(args["plan"], run=replacement))
+    new_scope = attested_manual_scope(**args, now=NOW)
+    assert new_scope and new_scope != original
 
 
 def test_manual_starts_only_one_review_and_cannot_persist(monkeypatch):

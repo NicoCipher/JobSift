@@ -22,6 +22,7 @@ from validation.optional_workable_dispatch_v1.dispatch import CoreScope, Reserve
 from validation.optional_workable_dispatch_v1.review_envelope import ReviewLimits, collect_review
 
 _MAX_PROOF_BYTES = 64 * 1024
+_MAX_SCHEDULE_BYTES = 1024
 _REPOSITORY_ID = 1356268330
 _INVENTORY_WORKFLOW_ID = 372329489
 _MAX_CORE_AGE = timedelta(minutes=30)
@@ -38,6 +39,16 @@ class ManualRun:
     event: str
     ref: str
     commit: str
+
+
+@dataclass(frozen=True)
+class VerifiedPlanArtifact:
+    """Metadata from an independently verified original run artifact."""
+
+    run: ManualRun
+    artifact_id: int
+    artifact_sha256: str
+    schedule_sha256: str
 
 
 @dataclass(frozen=True)
@@ -58,6 +69,36 @@ def _unique_fields(pairs):
     return result
 
 
+def _is_confirmed_manual_plan(
+    plan: VerifiedPlanArtifact, run: ManualRun, cohort: int, schedule_bytes: bytes,
+) -> bool:
+    if (
+        type(plan) is not VerifiedPlanArtifact
+        or type(plan.run) is not ManualRun
+        or plan.run != run
+        or type(plan.artifact_id) is not int
+        or plan.artifact_id <= 0
+        or any(not isinstance(digest, str) or re.fullmatch(r"[a-f0-9]{64}", digest) is None
+               for digest in (plan.artifact_sha256, plan.schedule_sha256))
+        or type(schedule_bytes) is not bytes
+        or not 1 <= len(schedule_bytes) <= _MAX_SCHEDULE_BYTES
+        or sha256(schedule_bytes).hexdigest() != plan.schedule_sha256
+    ):
+        return False
+    try:
+        schedule = json.loads(schedule_bytes.decode("utf-8"), object_pairs_hook=_unique_fields)
+    except (ValueError, UnicodeError):
+        return False
+    return (
+        isinstance(schedule, dict)
+        and set(schedule) == {"should_run", "cohort", "trigger"}
+        and schedule["should_run"] is True
+        and type(schedule["cohort"]) is int
+        and schedule["cohort"] == cohort
+        and schedule["trigger"] == "workflow_dispatch"
+    )
+
+
 def attested_manual_scope(
     *,
     observed: ManualRun,
@@ -65,6 +106,8 @@ def attested_manual_scope(
     cohort: int,
     committed: CommittedManualCore,
     report_bytes: bytes,
+    plan: VerifiedPlanArtifact,
+    schedule_bytes: bytes,
     now: datetime,
 ) -> CoreScope | None:
     """Bind one exact manual attempt and committed healthy core to the signed route."""
@@ -86,6 +129,7 @@ def attested_manual_scope(
         or re.fullmatch(r"[a-f0-9]{40}", observed.commit) is None
         or type(cohort) is not int
         or cohort < 0
+        or not _is_confirmed_manual_plan(plan, observed, cohort, schedule_bytes)
         or type(committed) is not CommittedManualCore
         or type(committed.cohort) is not int or committed.cohort != cohort
         or type(report_bytes) is not bytes
@@ -129,7 +173,8 @@ def attested_manual_scope(
     ):
         return None
     reference = sha256(canonical_json({
-        "version": "manual-workable-review-core-v1",
+        "version": "manual-workable-review-core-v2",
+        "plan_artifact": asdict(plan),
         "run": asdict(observed),
         "committed_core": asdict(committed),
         "cohort": cohort,
@@ -139,13 +184,13 @@ def attested_manual_scope(
 
 def collect_attested_manual_review(
     *, observed: ManualRun, expected: ManualRun, cohort: int, committed: CommittedManualCore,
-    report_bytes: bytes, approved_board: str, limits: ReviewLimits, route: ReservedRoute,
+    report_bytes: bytes, plan: VerifiedPlanArtifact, schedule_bytes: bytes, approved_board: str, limits: ReviewLimits, route: ReservedRoute,
     signature: bytes, authenticate: Callable, open_claimant: Callable, open_response: Callable,
     now: Callable[[], datetime],
 ) -> dict:
     scope = attested_manual_scope(
         observed=observed, expected=expected, cohort=cohort, committed=committed,
-        report_bytes=report_bytes, now=now(),
+        report_bytes=report_bytes, plan=plan, schedule_bytes=schedule_bytes, now=now(),
     )
     if scope is None:
         return {"status": "held_scope"}
