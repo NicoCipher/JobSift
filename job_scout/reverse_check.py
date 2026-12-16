@@ -97,6 +97,74 @@ def search_leads(budget, queries, search_once, leads):
             break
 
 
+INDEXES = (
+    "https://raw.githubusercontent.com/SimplifyJobs/New-Grad-Positions/dev/.github/scripts/listings.json",
+    "https://remoteok.com/api",
+    "https://himalayas.app/jobs/api?limit=20&offset=0",
+)
+
+
+def index_urls(client, endpoint):
+    """Public indexes supply URLs only. Never follow an index redirect or accept its date."""
+    import re
+
+    try:
+        response = client.get(endpoint)
+        if response.status_code in (502, 503, 504):
+            return None
+        response.raise_for_status()
+        data = response.json()
+    except (httpx.TimeoutException, httpx.NetworkError):
+        return None
+    except (httpx.HTTPError, ValueError):
+        return []
+    rows = data.get("jobs", []) if isinstance(data, dict) else data
+    if not isinstance(rows, list):
+        return []
+    urls = []
+    for row in rows:
+        if not isinstance(row, dict) or row.get("active") is False:
+            continue
+        title = str(row.get("title") or row.get("position") or "")
+        if not re.search(r"engineer|developer|full.?stack|backend|frontend", title, re.I):
+            continue
+        location = str(row.get("locations") or row.get("location") or "")
+        if endpoint == INDEXES[0] and "remote" not in location.lower():
+            continue
+        url = row.get("applicationLink") or row.get("apply_url") or row.get("url")
+        if isinstance(url, str) and url.startswith(
+            (
+                "https://job-boards.greenhouse.io/",
+                "https://apply.workable.com/",
+                "https://boards.greenhouse.io/",
+            )
+        ):
+            urls.append(
+                url.replace("https://boards.greenhouse.io/", "https://job-boards.greenhouse.io/")
+            )
+    return urls
+
+
+def automatic_leads(budget, leads, transport=None):
+    with httpx.Client(
+        transport=transport or httpx.HTTPTransport(retries=0),
+        trust_env=False,
+        follow_redirects=False,
+        timeout=20,
+    ) as client:
+
+        def search(endpoint):
+            urls = index_urls(client, endpoint)
+            print(
+                "index",
+                urlsplit(endpoint).hostname,
+                "transient failure" if urls is None else len(urls),
+            )
+            return urls
+
+        search_leads(budget, INDEXES, search, leads)
+
+
 def prompt_once(query):
     print(query, flush=True)
     return json.loads(input())
@@ -142,7 +210,9 @@ def main():
     parser = argparse.ArgumentParser(
         description="Use a clean directory per trial. Replay saved leads or answer each precharged query with one JSON array of public URLs. Enter null to retry once."
     )
-    parser.add_argument("--search", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--search", action="store_true")
+    mode.add_argument("--auto", action="store_true")
     args = parser.parse_args()
     if any(
         os.getenv(k)
@@ -160,6 +230,8 @@ def main():
     budget = TrialBudget("reverse.sqlite")
     budget.start()
     queries = Path("trial-searches.txt").read_text().splitlines()
+    if args.auto:
+        automatic_leads(budget, leads)
     if args.search:
         cutoff = (datetime.now(UTC) - timedelta(hours=72)).date().isoformat()
         search_leads(

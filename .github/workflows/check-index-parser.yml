@@ -1,0 +1,31 @@
+name: Public index parser check
+on:
+  pull_request:
+    types: [synchronize]
+    paths: ['.github/workflows/check-index-parser.yml']
+permissions:
+  contents: read
+jobs:
+  parser:
+    if: github.event.pull_request.number == 228 && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e .
+      - run: |
+          python - <<'PY'
+          import json
+          from job_scout.reverse_check import TrialBudget, automatic_leads
+          budget=TrialBudget("parser.sqlite")
+          budget.start()
+          leads={}
+          automatic_leads(budget,leads)
+          previous=json.load(open("trial-leads.json"))
+          print("Parser result",budget.counts(),len(leads),sum(map(len,leads.values())),len(leads.keys()-previous.keys()))
+          PY
