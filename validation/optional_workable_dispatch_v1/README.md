@@ -22,3 +22,14 @@ chosen before any read whose failure can hold the run.
 Only mocked transport and disposable loopback Postgres are used. No role,
 migration, issuer, configuration, workflow, pending publication, real
 provider, or Breezy connection is introduced.
+
+The manual review entry rejects a GitHub workflow_dispatch event unless
+the trusted host also verifies the exact original plan artifact. A timer
+backup can use workflow_dispatch but selects the scheduled workflow path.
+The host needs the GitHub-authenticated artifact ID, original run and
+attempt, verified archive hash and exact schedule.json bytes from that
+archive. A missing, ambiguous, expired or changed artifact holds the run.
+The manual schedule format is checked against the same cohort and bound to
+the signed review reference. This is not a runtime host or live rollout;
+the artifact lookup, authentication and read-only claim transport still
+have to be installed separately.
