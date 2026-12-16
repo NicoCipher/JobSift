@@ -1,0 +1,33 @@
+name: Public shortlist check
+on:
+  push:
+    branches: [trial/228-public-shortlist-5bbe751]
+    paths: [.github/workflows/public-shortlist-once.yml]
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.run_attempt == 1 && github.event.before == '5bbe7513b636ad8917256aa57b2789c83b46a382'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 5bbe7513b636ad8917256aa57b2789c83b46a382
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e .
+      - run: |
+          test "$(git rev-parse HEAD)" = "5bbe7513b636ad8917256aa57b2789c83b46a382"
+          cat > public-leads.json <<'JSON'
+          {"queries":["Remote US","United States Remote","Remote UK or Remote Germany","Europe Remote"],"urls":["https://job-boards.greenhouse.io/affirm/jobs/8196112003","https://job-boards.greenhouse.io/ondofinance/jobs/4290673009","https://job-boards.greenhouse.io/twilio/jobs/8131089","https://job-boards.greenhouse.io/ondofinance/jobs/4339926009","https://job-boards.greenhouse.io/twilio/jobs/8306760","https://job-boards.greenhouse.io/twilio/jobs/8476924","https://job-boards.greenhouse.io/censys/jobs/8527413002","https://job-boards.greenhouse.io/scaleops/jobs/4913601101","https://job-boards.greenhouse.io/canopyconnect/jobs/4076674004","https://job-boards.greenhouse.io/arive/jobs/5507365008","https://job-boards.greenhouse.io/reddit/jobs/8204924","https://job-boards.greenhouse.io/reddit/jobs/8263445","https://job-boards.greenhouse.io/gitlab/jobs/8952874002","https://job-boards.greenhouse.io/scopely/jobs/5372408008","https://job-boards.greenhouse.io/grafanalabs/jobs/6206556004","https://job-boards.greenhouse.io/affirm/jobs/8201566003","https://job-boards.greenhouse.io/prisma6/jobs/4390154002","https://job-boards.greenhouse.io/monzoreferrals/jobs/8059751","https://job-boards.greenhouse.io/mozilla/jobs/8315181","https://job-boards.greenhouse.io/monzoreferrals/jobs/6635665","https://job-boards.greenhouse.io/mozilla/jobs/8394830","https://job-boards.greenhouse.io/monzo/jobs/6635595","https://job-boards.greenhouse.io/mozilla/jobs/8142616","https://job-boards.greenhouse.io/nuitee/jobs/4998449101","https://job-boards.greenhouse.io/alemnafora/jobs/5059636101","https://job-boards.greenhouse.io/nuitee/jobs/5020333101","https://job-boards.greenhouse.io/nuitee/jobs/5024813101","https://job-boards.greenhouse.io/affle/jobs/8226356","https://job-boards.greenhouse.io/codepath/jobs/5212924007","https://job-boards.greenhouse.io/zencoder/jobs/5136449007","https://job-boards.greenhouse.io/saasgroup/jobs/4896274101"]}
+          JSON
+          env -i PATH="$PATH" HOME="$RUNNER_TEMP" python -m job_scout.targeted
+      - uses: actions/upload-artifact@v4
+        with:
+          name: compact-evidence
+          path: evidence.json
+          retention-days: 1
+          if-no-files-found: error
