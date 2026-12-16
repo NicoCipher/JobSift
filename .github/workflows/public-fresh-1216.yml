@@ -1,0 +1,60 @@
+name: Public sourcing only 1216
+on:
+  push:
+    branches: [trial/public-b7ee13b-fresh-1216]
+    paths: [.github/workflows/public-fresh-1216.yml]
+permissions:
+  contents: read
+jobs:
+  collect:
+    if: github.run_attempt == 1 && github.event.before == 'b7ee13b309a28d7d139403136de5c701294884d3'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: b7ee13b309a28d7d139403136de5c701294884d3
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          test "$(git rev-parse HEAD)" = "b7ee13b309a28d7d139403136de5c701294884d3"
+          python -m pip install -e .
+      - run: |
+          env -i PATH="$PATH" HOME="$RUNNER_TEMP" python - <<'PY'
+          from pathlib import Path
+          import json,sys
+          from job_scout import reverse_check as rc, cypher_trial as ledger
+          from job_scout.production_registry import load_production_registry
+          from job_scout.dated_trial import PREFERRED
+          from job_scout.fresh_window import fill_spare
+          ledger.MAX_REQUESTS -= 4
+          ledger.MAX_BOARDS -= 2
+          rc.MAX_BOARDS = ledger.MAX_BOARDS
+          discover=rc.automatic_leads
+          def expand(budget, leads):
+              found={}
+              discover(budget, found)
+              for key,ids in {"greenhouse:affirm":["8222697003","8181191003","8201459003"],"greenhouse:tailscale":["4733115005"],"greenhouse:karat":["8929563002"],"greenhouse:codepath":["5212924007","5212924007"],"greenhouse:codeforamerica":["8174930"],"greenhouse:northbeam":["4715159006"],"greenhouse:nuitee":["5020333101","5024813101"],"greenhouse:saasgroup":["5004969101","4997789101","4896274101"],"greenhouse:zencoder":["4976789007"]}.items():
+                  found.setdefault(key,[]).extend(ids)
+              before=dict(leads)
+              leads.clear()
+              for pool in (found,before):
+                  for key,ids in pool.items():
+                      if key in leads or len(leads)<ledger.MAX_BOARDS-ledger.MAX_HEALTH:
+                          leads[key]=sorted(set(leads.get(key,[])+ids))
+              registry=load_production_registry(Path("config/source_registries/production_active_v1.json"))
+              fill_spare(leads,registry.targets,PREFERRED,ledger.MAX_BOARDS-ledger.MAX_HEALTH-len(leads))
+              print('preferred additions',len(leads.keys()-before.keys()-found.keys()))
+          rc.automatic_leads=expand
+          sys.argv=['reverse_check','--auto']
+          rc.main()
+          PY
+          sha256sum reverse.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: public-evidence-${{ github.run_id }}
+          path: reverse.json
+          if-no-files-found: error
+          retention-days: 1
