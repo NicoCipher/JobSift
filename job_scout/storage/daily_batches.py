@@ -116,6 +116,27 @@ def posting_evidence(job: Job, match: JobMatch) -> str:
     return digest([payload, match_payload])
 
 
+def _targeted_recent_employers(c, client, destination, cutoff, wanted, *, postgres):
+    """Project identity only. Keep Unicode normalization in the existing Python key."""
+    payload = "CAST(j.payload_json AS JSON)" if postgres else "j.payload_json"
+    rows = c.execute(
+        f"SELECT DISTINCT {payload} ->> 'company' AS company, "
+        f"{payload} ->> 'employer_id' AS employer_id FROM group_deliveries d "
+        "JOIN jobs j ON j.id=d.job_id "
+        "WHERE d.client_id=? AND d.destination=? AND d.exported_at>=?",
+        (client, destination, cutoff),
+    )
+    found = set()
+    for company, employer_id in ((row[0], row[1]) for row in rows):
+        # Apply the same field validators as Job.model_validate_json.
+        identity = Job.model_construct(company=Job.non_blank(company),
+                                       employer_id=Job.stable_employer_id(employer_id))
+        key = employer_key(identity)
+        if key in wanted:
+            found.add(key)
+    return found
+
+
 class DailyBatchStore:
     def __init__(self, repository: SQLiteRepository, *, initialize: bool = True):
         self.repository = repository
@@ -718,15 +739,24 @@ class DailyBatchStore:
             recent_employers: set[str] = set()
             if request.employer_cooldown_days:
                 cutoff = (datetime.now(UTC) - timedelta(days=request.employer_cooldown_days)).isoformat()
-                delivered_jobs = c.execute(
-                    "SELECT j.payload_json FROM group_deliveries d "
-                    "JOIN jobs j ON j.id=d.job_id "
-                    "WHERE d.client_id=? AND d.destination=? AND d.exported_at>=?",
-                    (request.client_id, request.destination, cutoff),
-                ).fetchall()
-                recent_employers = {
-                    employer_key(Job.model_validate_json(row[0])) for row in delivered_jobs
-                }
+                if request.idempotency_key == "targeted-us-six-v1":
+                    from job_scout.storage.postgres import PostgresConnection
+
+                    recent_employers = _targeted_recent_employers(
+                        c, request.client_id, request.destination, cutoff,
+                        {v.employer_key for v in candidates},
+                        postgres=isinstance(c, PostgresConnection),
+                    )
+                else:
+                    delivered_jobs = c.execute(
+                        "SELECT j.payload_json FROM group_deliveries d "
+                        "JOIN jobs j ON j.id=d.job_id "
+                        "WHERE d.client_id=? AND d.destination=? AND d.exported_at>=?",
+                        (request.client_id, request.destination, cutoff),
+                    ).fetchall()
+                    recent_employers = {
+                        employer_key(Job.model_validate_json(row[0])) for row in delivered_jobs
+                    }
 
             delivered_groups = self._delivered_groups(
                 c,

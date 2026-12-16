@@ -1,0 +1,52 @@
+name: JobSift targeted US delivery
+on:
+  workflow_dispatch:
+    inputs:
+      approved_sha256:
+        description: SHA256 of the private reviewed US evidence
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: jobsift-live-inventory-refresh
+  queue: max
+jobs:
+  deliver:
+    if: github.ref == 'refs/heads/main' && github.run_attempt == 1
+    concurrency:
+      group: jobsift-client-delivery-mutation
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e '.[sheets,postgres]'
+      - name: Reserve shared Neon transfer
+        id: budget
+        timeout-minutes: 1
+        env:
+          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+        run: python -m job_scout.neon_budget delivery
+
+      - name: Confirm the single US journal scope
+        if: steps.budget.outputs.allowed == 'true'
+        env:
+          APPROVED_SHA256: ${{ inputs.approved_sha256 }}
+          TARGETED_EVIDENCE: ${{ secrets.TARGETED_US_EVIDENCE }}
+          TARGETED_CLIENT: ${{ secrets.TARGETED_US_CLIENT }}
+          TARGETED_DESTINATION: ${{ secrets.TARGETED_US_DESTINATION }}
+          JOBSIFT_CYPHER_EUROPE_TAB_ID: ${{ secrets.JOBSIFT_CYPHER_EUROPE_TAB_ID }}
+          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+        run: |
+          umask 077
+          export GOOGLE_APPLICATION_CREDENTIALS="$RUNNER_TEMP/targeted.json"
+          trap 'rm -f "$GOOGLE_APPLICATION_CREDENTIALS"' EXIT
+          printf '%s' "$GOOGLE_SERVICE_ACCOUNT_JSON" > "$GOOGLE_APPLICATION_CREDENTIALS"
+          python -c 'from job_scout.targeted_delivery import run_locked; print("Confirmed new US rows", run_locked())'
