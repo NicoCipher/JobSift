@@ -124,13 +124,23 @@ def assess(job, now, briefs):
     return None
 
 
-def verify(client, budget, targets):
+def verify(client, budget, targets, *, productive=(), origins=None, ceiling=MAX_REQUESTS):
+    from job_scout.manual_yield import detail_filter
     briefs = {"US": load_search_brief(US_BRIEF), "Europe": europe_brief()}
+    if origins is not None:
+        briefs.pop("Europe")
+    keep = detail_filter(briefs.values())
     collector = GreenhouseCollector(client)
     accepted, failed = [], []
+    reserve = 0
+    if origins is not None and set(targets) - set(productive):
+        reserve = min(max(2, ceiling // 4), max(0, ceiling - budget.counts()[1] - 2))
     for board, wanted in targets.items():
+        cap = ceiling - reserve if board in productive else ceiling
         boards, requests, _ = budget.counts()
-        if boards >= min(60, MAX_BOARDS) or requests + 1 + len(wanted) > MAX_REQUESTS:
+        if origins is not None and (boards >= 60 or requests + 2 > cap):
+            continue
+        if boards >= min(60, MAX_BOARDS) or (origins is None and requests + 1 + len(wanted) > MAX_REQUESTS):
             raise RuntimeError("partial search blocked")
         budget.debit(board=True)
         api = f"https://boards-api.greenhouse.io/v1/boards/{board}/jobs"
@@ -141,7 +151,22 @@ def verify(client, budget, targets):
         except (httpx.HTTPError, ValueError, TypeError, KeyError):
             failed.append(board)
             continue
-        for pid in sorted(wanted):
+        baseline = set()
+        if board in productive:
+            for row in listed:
+                try:
+                    age = datetime.now(UTC) - datetime.fromisoformat(row["first_published"])
+                    if timedelta() <= age <= timedelta(hours=72) and keep(row["title"]):
+                        baseline.add(str(row["id"]))
+                except (KeyError, ValueError, TypeError, AttributeError):
+                    continue
+        for pid in sorted(baseline) + sorted(wanted - baseline):
+            if origins is not None:
+                if budget.counts()[1] >= cap or len(origins) >= (96 if board in productive and reserve else 120):
+                    break
+                if (board, pid) in {("reddit", "8486463"), ("mercury", "6292158004")}:
+                    continue
+                origins[board, pid] = "board" if pid in baseline else "search"
             url = f"{ROOT}/{board}/jobs/{pid}"
             rows = [x for x in listed if str(x.get("id")) == pid]
             if len(rows) != 1 or rows[0].get("absolute_url") != url:
@@ -196,6 +221,79 @@ def main():
     })
     Path("evidence.json").write_text(out)
     print(hashlib.sha256(out.encode()).hexdigest(), budget.counts())
+
+
+
+
+
+def combined_us(budget, transport, productive, search_page, *, limit):
+    """One existing trial ledger. search_page performs one prepaid public query.
+    Productive boards arrive in priority order from the existing yield ranking.
+    """
+    if not 3 <= limit <= MAX_REQUESTS or budget.counts() != (0, 0, 0):
+        raise ValueError("require unused shared trial and existing request limit")
+    targets = {}
+    for board in productive:
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}", board):
+            raise ValueError("invalid board")
+        targets[board] = set()
+        if len(targets) == 48:
+            break
+    urls, failed = [], []
+    for query in list(searches(datetime.now(UTC)))[:min(2, limit-2)]:
+        budget.debit()
+        try:
+            urls.extend(search_page(query))
+        except (httpx.HTTPError, TimeoutError):
+            failed.append("search")
+    ranked = set(targets)
+    for board, ids in leads(urls).items():
+        ids -= {pid for b, pid in (("mercury", "6292158004"), ("reddit", "8486463")) if b == board}
+        if ids and (board in targets or len(targets) < 60):
+            targets.setdefault(board, set()).update(ids)
+    origins = {}
+    with httpx.Client(transport=MeteredTransport(budget, transport), trust_env=False,
+                      follow_redirects=False, timeout=15) as client:
+        evidence, errors = verify(client, budget, targets, productive=ranked,
+                                  origins=origins, ceiling=limit)
+    for item in evidence:
+        item["origin"] = origins[item["board"], item["posting"]]
+    return dict(evidence=evidence, failures=failed + errors, counts=budget.counts())
+
+
+def incremental_us(summary, approved, opening_urls, prior_roles, now):
+    """Credit board overlap first. Require reviewed URLs and opening history."""
+    from job_scout.cypher_guard import identity
+    from job_scout.fresh_window import LAGOS
+
+    requests = summary["counts"][1]
+    if not 0 < requests <= MAX_REQUESTS:
+        raise ValueError("missing request ledger")
+    seen = {identity(url) for url in opening_urls}
+    roles = {(b.casefold(), " ".join(t.casefold().split())) for b, t in prior_roles}
+    fresh = older = 0
+    selected = []
+    for row in sorted(summary["evidence"], key=lambda r: r["origin"] != "board"):
+        url = row["url"]
+        if url not in approved or row["region"] != "US" or row["decision"] != "strong_match":
+            continue
+        posted, checked = (datetime.fromisoformat(row[k]) for k in ("posted", "checked"))
+        if not posted <= checked <= now or now-posted > timedelta(hours=72):
+            continue
+        key = identity(url)
+        role = row["board"].casefold(), " ".join(row["title"].casefold().split())
+        if key in seen or role in roles:
+            continue
+        roles.add(role)
+        seen.add(key)
+        selected.append(url)
+        if row["origin"] == "search":
+            if posted.astimezone(LAGOS).date() == now.astimezone(LAGOS).date():
+                fresh += 1
+            else:
+                older += 1
+    return dict(urls=selected, requests=requests, new=fresh, older=older,
+                new_per_100=100*fresh/requests, older_per_100=100*older/requests)
 
 
 if __name__ == "__main__":
