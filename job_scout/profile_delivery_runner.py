@@ -240,6 +240,7 @@ def run_active_profiles(
                     max_profile_batch_size=50,
                     source_before_delivery=False,
                     degraded_refresh=degraded_refresh,
+                    include_delivered_selected_jobs=False,
                 ),
                 repository=repository,
                 recent_inventory_snapshot_loader=shared_inventory_snapshot,
