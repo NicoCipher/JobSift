@@ -192,3 +192,45 @@ class Targeted(TestCase):
         stats = report(start.date(), start+timedelta(days=1), runs, [], [], [], closed=True)
         self.assertEqual(stats["regions"]["US"], {"new":1, "older":1, "delivered":0})
 
+
+    def test_projected_cooldown_matches_full_jobs(self):
+        import sqlite3
+        from job_scout.domain.models import Job
+        from job_scout.normalization.company import employer_key
+        from job_scout.storage.daily_batches import _targeted_recent_employers
+
+        c = sqlite3.connect(":memory:")
+        self.addCleanup(c.close)
+        c.executescript("""
+            CREATE TABLE jobs(id TEXT, payload_json TEXT);
+            CREATE TABLE group_deliveries(job_id TEXT, client_id TEXT,
+                                          destination TEXT, exported_at TEXT);
+        """)
+        cases = [
+            ("  Ｍercury ", None, "us", "a", "10"),
+            ("Mercury", None, "us", "a", "11"),
+            ("Fleetio", " FLEETIO ", "us", "a", "11"),
+            ("Reddit", None, "us", "a", "09"),
+            ("Impiricus", None, "us", "b", "11"),
+            ("Postscript", None, "other", "a", "11"),
+            ("Other", None, "us", "a", "11"),
+        ]
+        for i, (company, eid, dest, client, date) in enumerate(cases):
+            url = f"https://example.org/{i}"
+            job = Job(id=str(i), company=company, employer_id=eid, source="greenhouse",
+                      source_job_id=str(i), source_board_id="example", title="Engineer",
+                      job_url=url, canonical_url=url, content_fingerprint="test",
+                      description_text="long description " * 5000)
+            c.execute("INSERT INTO jobs VALUES (?,?)", (job.id, job.model_dump_json()))
+            c.execute("INSERT INTO group_deliveries VALUES (?,?,?,?)",
+                      (job.id, client, dest, date))
+        wanted = {"name:" + name.casefold() for name in SIX.values()} | {"id:fleetio"}
+        for cutoff in ("09", "10", "11", "12"):
+            old = {employer_key(Job.model_validate_json(row[0])) for row in c.execute(
+                "SELECT j.payload_json FROM group_deliveries d JOIN jobs j ON j.id=d.job_id "
+                "WHERE d.client_id=? AND d.destination=? AND d.exported_at>=?",
+                ("a", "us", cutoff))}
+            projected = _targeted_recent_employers(c, "a", "us", cutoff, wanted, postgres=False)
+            self.assertEqual(projected, old & wanted)
+            if cutoff == "10":
+                self.assertEqual(projected, {"name:mercury", "id:fleetio"})
