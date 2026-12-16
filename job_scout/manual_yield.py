@@ -242,6 +242,19 @@ def _product_developer(job):
     ))
 
 
+def _explicit_staff_backend(job):
+    """Require the employer's own role designation and application duties."""
+    if not re.fullmatch(r"staff engineer(?: [a-z]+){1,6}", normalize_title(job.title)):
+        return False
+    body = " ".join((job.description_text or "").casefold().split())
+    return all(re.search(pattern, body) for pattern in (
+        r"\bwe['’]re looking for a staff backend engineer to\b",
+        r"\bbuild services that deliver\b[^.]{1,120}\bto (?:advertisers|customers|users)\b",
+        r"\bbuild\b[^.]{1,80}\bfeatures in\b",
+        r"\bshipping,? and operating backend services and apis\b",
+    ))
+
+
 def assess_manual_role(job, brief):
     from job_scout.domain.models import MatchDecision
     from job_scout.matching.matcher import match_job
@@ -250,8 +263,12 @@ def assess_manual_role(job, brief):
     if (
         original.decision == MatchDecision.REJECT
         and original.rejection_reasons == ["title does not match a configured target role"]
-        and "software engineer" in {normalize_title(role) for role in brief.target_roles}
-        and _product_developer(job)
+        and (
+            ("software engineer" in {normalize_title(role) for role in brief.target_roles}
+             and _product_developer(job))
+            or ("backend engineer" in {normalize_title(role) for role in brief.target_roles}
+                and _explicit_staff_backend(job))
+        )
     ):
         # Preserve the original title for exclusions and apply every other rule.
         return match_job(job, brief.model_copy(update={"target_roles": [job.title]}))

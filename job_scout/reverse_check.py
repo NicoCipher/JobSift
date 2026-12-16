@@ -117,6 +117,24 @@ def lagos_bucket(posted, day, observed):
     return "new" if posted < start + timedelta(days=1) else "later"
 
 
+def private_review(rows, tables):
+    """Call only on the private runner. Return candidates, never publish."""
+    from job_scout.cypher_trial import posting_key
+
+    if os.getenv("GITHUB_ACTIONS") or set(tables) != {"US", "Europe"} or not tables["US"]:
+        raise ValueError("both private snapshots required outside public CI")
+    seen = {posting_key(url) for urls in tables.values() for url in urls}
+    review = []
+    for row in rows:
+        if row[0] not in tables or row[9] != "strong_match" or row[14] == "outside":
+            continue
+        key = posting_key(row[3])
+        if key not in seen:
+            seen.add(key)
+            review.append(row)
+    return review
+
+
 def main():
     import argparse
     import re

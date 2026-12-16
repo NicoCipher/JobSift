@@ -588,3 +588,42 @@ def test_covergo_health_admission_is_separate_from_canary(tmp_path, monkeypatch)
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", respond)
     assert admit_covergo(budget, tmp_path / "admit.sqlite")
     assert budget.counts() == (1, 1, 1)
+
+
+def test_reddit_specialized_staff_role_needs_explicit_role_and_application_work():
+    from job_scout.search_brief import load_search_brief
+
+    brief = load_search_brief("config/search_briefs/taiwo_software_remote_us_v2.json")
+    row = posting(48, datetime.now(UTC))
+    row.update(
+        title="Staff Engineer, Ads Recommendations and Forecasting",
+        location={"name": "Remote - United States"},
+        content=(
+            "We’re looking for a Staff Backend Engineer to build services that deliver "
+            "alerts to advertisers. Build alert features in Ads Manager. "
+            "Experience shipping, and operating backend services and APIs."
+        ),
+    )
+    job = GreenhouseCollector()._normalize(
+        _GreenhouseJob.model_validate(row), SourceTarget(board_id="yield-9", company="Example")
+    )
+    assert manual_yield.assess_manual_role(job, brief).decision.value == "strong_match"
+    for evidence in ("Staff Backend Engineer", "alerts to advertisers", "features in"):
+        changed = job.model_copy(update={"description_text": row["content"].replace(evidence, "")})
+        assert manual_yield.assess_manual_role(changed, brief).decision.value == "reject"
+
+
+def test_private_reverse_excludes_both_tabs_and_cross_region_repeats(monkeypatch):
+    from job_scout.reverse_check import private_review
+
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    def link(i):
+        return f"https://job-boards.greenhouse.io/example/jobs/{i}"
+
+    tables = {"US":[link(1)],"Europe":[link(2)]}
+    rows = [
+        [region,"example","Developer",link(i),None,None,None,None,None,"strong_match",
+         None,None,None,None,"new"]
+        for region in ("US","Europe") for i in (1,2,3)
+    ]
+    assert private_review(rows,tables)==[rows[2]]
