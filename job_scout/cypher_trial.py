@@ -98,6 +98,10 @@ def posting_key(url):
         raise ValueError("untrusted apply link")
     if parts.hostname == "boards.greenhouse.io":
         url = parts._replace(netloc="job-boards.greenhouse.io").geturl()
+    if parts.hostname == "apply.workable.com":
+        path = parts.path.strip("/").split("/")
+        if len(path) >= 3 and path[1] == "j":
+            return "workable", (path[0].casefold(), path[2].casefold())
     source, board, posting = source_identity(url)
     if not source or not board or not posting:
         raise ValueError("unknown posting identity")
