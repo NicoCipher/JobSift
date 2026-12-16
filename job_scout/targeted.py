@@ -13,7 +13,12 @@ import httpx
 from job_scout.collectors.greenhouse import GreenhouseCollector, _GreenhouseJob
 from job_scout.cypher_trial import MAX_BOARDS, MAX_REQUESTS, MeteredTransport, TrialBudget
 from job_scout.domain.models import SourceTarget
-from job_scout.manual_yield import assess_manual_role, eligible, europe_brief, explicit_remote_market
+from job_scout.manual_yield import (
+    assess_manual_role,
+    eligible,
+    europe_brief,
+    explicit_remote_market,
+)
 from job_scout.search_brief import load_search_brief
 
 US_BRIEF = Path(__file__).resolve().parents[1] / "config/search_briefs/taiwo_software_remote_us_v2.json"
@@ -96,15 +101,26 @@ def assess(job, now, briefs):
         if match.decision.value != "strong_match":
             continue
         line = max(duties, key=lambda t: len(WORK.findall(t)))
-        return dict(region=market, board=job.source_board_id, posting=job.source_job_id,
-                    url=str(job.job_url), title=job.title[:200], company=job.company[:120],
-                    location=(job.location_text or "")[:180], posted=job.posted_at.isoformat(),
-                    checked=now.isoformat(), countries=sorted(job.eligible_countries | (
-                        {job.country} if job.country else set())), fingerprint=job.content_fingerprint,
-                    duties=excerpt(line, WORK), remote=excerpt(body, re.compile(r"remote", re.IGNORECASE)),
-                    decision=match.decision.value, matcher=match.matcher_version,
-                    attendance="no recurring attendance detected",
-                    open_evidence="listed and direct detail matched ID, title, link and first publication")
+        return {
+            "region": market,
+            "board": job.source_board_id,
+            "posting": job.source_job_id,
+            "url": str(job.job_url),
+            "title": job.title[:200],
+            "company": job.company[:120],
+            "location": (job.location_text or "")[:180],
+            "posted": job.posted_at.isoformat(),
+            "checked": now.isoformat(),
+            "countries": sorted(job.eligible_countries | (
+                        {job.country} if job.country else set())),
+            "fingerprint": job.content_fingerprint,
+            "duties": excerpt(line, WORK),
+            "remote": excerpt(body, re.compile(r"remote", re.IGNORECASE)),
+            "decision": match.decision.value,
+            "matcher": match.matcher_version,
+            "attendance": "no recurring attendance detected",
+            "open_evidence": "listed and direct detail matched ID, title, link and first publication",
+        }
     return None
 
 
@@ -171,8 +187,13 @@ def main():
     with httpx.Client(transport=MeteredTransport(budget, httpx.HTTPTransport(retries=0)),
                       trust_env=False, follow_redirects=False, timeout=15) as client:
         evidence, failed = verify(client, budget, targets)
-    out = json.dumps(dict(evidence=evidence, failures=failed, counts=budget.counts(),
-                          checked=datetime.now(UTC).isoformat(), leads=len(set(data["urls"]))))
+    out = json.dumps({
+        "evidence": evidence,
+        "failures": failed,
+        "counts": budget.counts(),
+        "checked": datetime.now(UTC).isoformat(),
+        "leads": len(set(data["urls"])),
+    })
     Path("evidence.json").write_text(out)
     print(hashlib.sha256(out.encode()).hexdigest(), budget.counts())
 

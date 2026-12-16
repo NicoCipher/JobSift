@@ -51,6 +51,11 @@ def report(day, now, runs, opening_urls, prior_roles, receipts, *, closed=False)
         if key not in delivered and start <= when < end and when <= now:
             counts[region]["delivered"] += 1
             delivered.add(key)
-    return dict(day=day.isoformat(), closed=closed, regions=counts, requests=attempts,
-                per_100={k: v["new"]*100/attempts for k,v in counts.items()},
-                milestone_met=closed and sum(v["new"] for v in counts.values()) >= 250)
+    return {
+        "day": day.isoformat(),
+        "closed": closed,
+        "regions": counts,
+        "requests": attempts,
+        "per_100": {k: v["new"]*100/attempts for k,v in counts.items()},
+        "milestone_met": closed and sum(v["new"] for v in counts.values()) >= 250,
+    }

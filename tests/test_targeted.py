@@ -49,11 +49,25 @@ class Targeted(TestCase):
         self.path = Path(folder.name)
         self.now = datetime.now(UTC)
         self.items = [
-            dict(region="US", board=b, posting=p, company=name, title="Software Engineer "+p,
-                 countries=["United States"], location="Remote US", url=f"{ROOT}/{b}/jobs/{p}",
-                 checked=self.now.isoformat(), posted=(self.now - timedelta(hours=1)).isoformat(),
-                 duties="Build APIs", remote="Remote US", attendance="no recurring attendance detected",
-                 fingerprint="a"*64, open_evidence="official", matcher="fixture", decision="strong_match")
+            {
+                "region": "US",
+                "board": b,
+                "posting": p,
+                "company": name,
+                "title": "Software Engineer "+p,
+                "countries": ["United States"],
+                "location": "Remote US",
+                "url": f"{ROOT}/{b}/jobs/{p}",
+                "checked": self.now.isoformat(),
+                "posted": (self.now - timedelta(hours=1)).isoformat(),
+                "duties": "Build APIs",
+                "remote": "Remote US",
+                "attendance": "no recurring attendance detected",
+                "fingerprint": "a"*64,
+                "open_evidence": "official",
+                "matcher": "fixture",
+                "decision": "strong_match",
+            }
             for (b,p),name in SIX.items()
         ]
         self.raw = json.dumps({"evidence": self.items}).encode()
@@ -75,8 +89,14 @@ class Targeted(TestCase):
             client_id="demo", destination_id="demo", sourcing_plan_id="demo", daily_quota=500,
             status="active", delivery_mode="auto", timezone="Africa/Lagos")
 
+        with self.assertRaises(BatchConflict):
+            rehearse(repo, gateway, "demo", "demo", self.raw, self.digest, self.approved,
+                     allowance=lambda: (5_000_000_000, 4_000_000_000, 1))
+        self.assertEqual(gateway.calls, 0)
+
         def send():
-            return rehearse(repo, gateway, "demo", "demo", self.raw, self.digest, self.approved)
+            return rehearse(repo, gateway, "demo", "demo", self.raw, self.digest, self.approved,
+                            allowance=lambda: (5_000_000_000, 3_900_000_000, 10_000_000))
 
         self.assertEqual(send().status, "failed")
         confirmed = confirmed_links(send(), gateway, dest, set(), repo)
@@ -104,15 +124,21 @@ class Targeted(TestCase):
         self.assertEqual(picked["valid"], {"1"})
         budget = TrialBudget(self.path / "test.sqlite")
         budget.start()
-        payload = dict(id=1, title="Senior Software Engineer", location={"name":"Remote US"},
-                       first_published=self.now.isoformat(), absolute_url=urls[1],
-                       content="Build application features and backend services for users. " * 20)
+        payload = {
+            "id": 1,
+            "title": "Senior Software Engineer",
+            "location": {"name":"Remote US"},
+            "first_published": self.now.isoformat(),
+            "absolute_url": urls[1],
+            "content": "Build application features and backend services for users. " * 20,
+        }
 
         def response(req):
             return httpx.Response(200, json=payload if req.url.path.endswith("/1") else {"jobs":[payload]})
 
         with httpx.Client(transport=httpx.MockTransport(response)) as client:
             items, failed = verify(client, budget, {"valid":{"1"}})
+            self.assertFalse(failed)
             self.assertEqual(len(items), 1)
             self.assertNotIn(payload["content"], json.dumps(items))
             payload["content"] += " You must work in our office three days per week."

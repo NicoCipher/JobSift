@@ -81,11 +81,13 @@ def _register_copy(repo, client, chosen, digest):
     return tuple(proofs)
 
 
-def rehearse(repo, gateway, client, destination_id, raw, digest, approved):
+def rehearse(repo, gateway, client, destination_id, raw, digest, approved, *, allowance):
     """Only a new local journal copy and in-memory Sheet model. No live switch."""
     if (type(repo) is not SQLiteRepository or repo.remote_url
             or isinstance(gateway, GoogleSheetsGateway)):
         raise BatchConflict("isolated copy required")
+    if not transfer_room(*allowance()):
+        raise BatchConflict("missing transfer bound or insufficient free transfer")
     now = datetime.now(UTC)
     profiles = ClientDeliveryProfileStore(repo)
     profile = profiles.get(client, destination_id)
@@ -133,6 +135,8 @@ def rehearse(repo, gateway, client, destination_id, raw, digest, approved):
     if not batch.selected_count:
         raise BatchConflict("no eligible rows")
     profiles.guard_batch_release(profile, batch.batch_id, gateway=gateway)
+    if not transfer_room(*allowance()):
+        raise BatchConflict("delivery and recovery reserve unavailable")
     return finalize_daily_batch(repository=repo, batch_id=batch.batch_id,
                                 expected_generation_id=batch.generation_id, sheets_gateway=gateway)
 
