@@ -68,3 +68,24 @@ change. Up to 62 of 388 checks in the fourth run could be examined for
 reallocation after three prior failures. The sample cannot establish that all
 would qualify or that replacement boards would produce any verified links.
 Keep periodic rechecks and measure recovered boards as well as lost coverage.
+
+## Six-request substitution, December 16
+
+See PR #223 for the independent historical selection test. Six of 62 repeat failures (9.7%) were eligible for temporary deferral in the model and returned zero jobs in the held-out run. The other 382 planned checks remain intact. No live checks were rescheduled.
+
+Separately, inspect four public Greenhouse board listings and two employer pages. Each listing or job page uses one logical request slot. The trial models 4 + 2 against six failed listing calls. Browser network traffic, redirects, research lookups and retries are not a wire-level cost measurement. This was a manual evidence review, not a live collector run. Only use this allocation with a hard six-call cap and all transport attempts charged in any future trial.
+
+The following roots came from the company backlog and were absent from the #181 parent registry. Use first_published and a fixed 72-hour window ending Dec 16 at 05:30 UTC. Title screening is only for triage.
+
+| Official listing | Listed | Fresh | Fresh engineer or developer titles |
+| --- | ---: | ---: | ---: |
+| [Coinbase](https://boards-api.greenhouse.io/v1/boards/coinbase/jobs) | 225 | 5 | 2 |
+| [Airbnb](https://boards-api.greenhouse.io/v1/boards/airbnb/jobs) | 172 | 11 | 0 |
+| [Elastic](https://boards-api.greenhouse.io/v1/boards/elastic/jobs) | 302 | 6 | 1 |
+| [Okta](https://boards-api.greenhouse.io/v1/boards/okta/jobs) | 341 | 19 | 9 |
+
+- [Coinbase 8401028](https://www.coinbase.com/careers/positions/8401028?gh_jid=8401028) was posted Dec 16 at 01:00:40 UTC. US remote backend work with an application button, but quarterly in-person sessions are expected. Exclude. The other engineering role was in Singapore.
+- [Elastic 8487295](https://jobs.elastic.co/jobs?gh_jid=8487295) was posted Dec 15 at 13:49:06 UTC. The page offered applications for core search infrastructure across ten European countries. Distributed team language and flexible locations for some roles do not confirm this position is fully remote. Hold for review.
+- Okta's engineering titles offered no explicit fully remote US or European placement in their location fields. Do not infer eligibility from a city or country. Airbnb had no qualifying engineering title in this window.
+
+**Zero additional verified jobs** in the inspected sample. No Sheet additions or incremental daily rate inferred. These are separate observations at different dates, not a matched historical replacement feed. Original provider responses can change. Recheck the official pages before relying on any role.
