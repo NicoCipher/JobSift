@@ -17,7 +17,7 @@ ProductionProvider = Literal[
     "greenhouse", "ashby", "workday", "lever", "smartrecruiters", "workable"
 ]
 PROVIDERS = ("greenhouse", "ashby", "workday", "lever", "smartrecruiters", "workable")
-WORKABLE_ALLOWED_BOARDS = frozenset({"flosum", "methods", "lawnstarter", "moneyfarm"})
+WORKABLE_ALLOWED_BOARDS = frozenset({"covergo", "flosum", "methods", "lawnstarter", "moneyfarm"})
 
 
 def canonical_json(value: Any) -> str:

@@ -19,7 +19,7 @@ from job_scout.collectors.workable import WorkableCollector
 from job_scout.cypher_trial import MAX_BOARDS, MeteredTransport, TrialBudget, posting_key
 from job_scout.domain.models import SourceTarget
 from job_scout.manual_yield import eligible, europe_brief
-from job_scout.matching.matcher import match_job
+from job_scout.manual_yield import explicit_remote_market, assess_manual_role
 from job_scout.production_registry import load_production_registry
 from job_scout.search_brief import load_search_brief
 
@@ -170,6 +170,7 @@ def main():
                     ):
                         continue
                     stats["recent"] += 1
+                    job = explicit_remote_market(job)
                     markets = [
                         r
                         for r, b in briefs.items()
@@ -181,7 +182,7 @@ def main():
                     regions = [
                         r
                         for r in markets
-                        if match_job(job, briefs[r]).decision.value == "strong_match"
+                        if assess_manual_role(job, briefs[r]).decision.value == "strong_match"
                     ]
                     if not regions:
                         continue
