@@ -213,7 +213,13 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--search", action="store_true")
     mode.add_argument("--auto", action="store_true")
+    parser.add_argument("--fresh-window", action="store_true")
     args = parser.parse_args()
+    if args.fresh_window:
+        from job_scout.fresh_window import END, fill_spare
+
+        if not args.auto or not END <= datetime.now(UTC) < END + timedelta(hours=48):
+            parser.error("use --auto after the cohort closes and within its freshness window")
     if any(
         os.getenv(k)
         for k in (
@@ -246,6 +252,12 @@ def main():
     admitted = admit_covergo(budget)
     if not admitted:
         leads.pop("workable:covergo", None)
+    if args.fresh_window:
+        from job_scout.dated_trial import PREFERRED
+        from job_scout.production_registry import load_production_registry
+
+        registry = load_production_registry(Path("config/source_registries/production_active_v1.json"))
+        fill_spare(leads, registry.targets, PREFERRED, MAX_BOARDS - budget.counts()[0] - len(leads))
     briefs = {
         "US": load_search_brief("config/search_briefs/taiwo_software_remote_us_v2.json"),
         "Europe": europe_brief(),
