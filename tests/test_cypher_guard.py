@@ -1,0 +1,89 @@
+from datetime import UTC, datetime
+from types import SimpleNamespace as Obj
+from unittest import TestCase, mock
+
+from job_scout.cypher_guard import Conflict, US
+from job_scout.export.batch_sheets import ClientSheetPublisher
+from job_scout.fresh_window import END, START, cohort, fill_spare
+
+
+class Gateway:
+    def __init__(self):
+        self.header = ["Job Title", "Company Name", "Job Link", "Job Description ", "Status", "Batch ID"]
+        self.tables = {k: [self.header] for k in ("a", "b")}
+        self.calls = 0
+
+    def sheet_metadata(self, book):
+        return [{"title": "a", "sheet_id": 1}, {"title": "b", "sheet_id": 2}]
+
+    def read_table_rows(self, book, name):
+        return self.tables[name]
+
+    def append_table_rows(self, book, name, rows):
+        self.calls += 1
+        self.tables[name].extend(rows)
+
+
+class Safety(TestCase):
+    def setUp(self):
+        patch = mock.patch("job_scout.cypher_guard.fingerprint",
+                           side_effect=lambda book, tab: {1: US, 2: "fixture"}[tab])
+        patch.start()
+        self.addCleanup(patch.stop)
+        g = self.g = Gateway()
+        dest = Obj(client_id="x", destination_id="d", config_sha256="c", sheet_id=1,
+                   spreadsheet_id="book", tab_name="a", header=tuple(g.header), header_sha256="h",
+                   column_mapping={k: k for k in g.header if k != "Job Description "})
+        req = Obj(client_id="x", destination_id="d", destination_config_sha256="c")
+        result = Obj(request=req, items=[Obj(representative_job_id="1")], batch_id="first",
+                     assembled_at=datetime.now(UTC))
+        self.p = ClientSheetPublisher(result, g, dest)
+        self.rows = [{"Job Title": "Developer", "Company Name": "Example",
+                      "Job Link": "https://job-boards.greenhouse.io/example/jobs/123"}]
+
+    def test_secondary_changes_after_plan(self):
+        pair = self.p.plan(self.rows)
+        self.g.tables["b"].append(["Other", "Example", "https://boards.greenhouse.io/example/jobs/123?x=y"])
+        with self.assertRaises(Conflict):
+            self.p.publish(self.rows, *pair)
+        self.assertEqual(self.g.calls, 0)
+
+    def test_reply_lost(self):
+        pair = self.p.plan(self.rows)
+        send = self.g.append_table_rows
+
+        def uncertain(*args):
+            send(*args)
+            raise TimeoutError
+
+        self.g.append_table_rows = uncertain
+        with self.assertRaises(TimeoutError):
+            self.p.publish(self.rows, *pair)
+        self.p.publish(self.rows, *pair)
+        self.assertEqual(self.g.calls, 1)
+        self.p.result.batch_id = "other"
+        with self.assertRaises(Conflict):
+            self.p.plan(self.rows)
+
+    def test_invalidated(self):
+        pair = self.p.plan(self.rows)
+        with self.assertRaises(Conflict):
+            self.p.publish(self.rows, *pair, before_append=mock.Mock(side_effect=Conflict("held")))
+        self.assertEqual(self.g.calls, 0)
+
+    def test_time(self):
+        row = [None] * 8
+        row[4] = START.isoformat()
+        self.assertTrue(cohort(row, END))
+        row[4] = END.isoformat()
+        self.assertFalse(cohort(row, END))
+        row[4] = "2026-12-17T00:00:00+00:00"
+        row[7] = "workable"
+        self.assertFalse(cohort(row, END))
+
+    def test_fill(self):
+        leads = {"greenhouse:one": ["a"]}
+        targets = [Obj(source="greenhouse", target_identity="greenhouse:" + k,
+                       health_current_postings=1) for k in ["ONE", "two", "three"]]
+        fill_spare(leads, targets, {"one", "two", "three"}, 1)
+        self.assertEqual(leads, {"greenhouse:one": ["a"], "greenhouse:two": []})
