@@ -72,7 +72,7 @@ class Targeted(TestCase):
         ]
         self.raw = json.dumps({"evidence": self.items}).encode()
         self.digest = hashlib.sha256(self.raw).hexdigest()
-        self.approved = {x["url"] for x in self.items if x["posting"] != "8486463"}
+        self.approved = {x["url"] for x in self.items if x["posting"] not in {"8486463", "6292158004"}}
 
     def test_manual_lock_and_budget(self):
         from job_scout.targeted_delivery import run_locked
@@ -95,11 +95,11 @@ class Targeted(TestCase):
 
     def test_us_scope(self):
         excluded = f"{ROOT}/reddit/jobs/8486463"
-        for urls in ({excluded}, self.approved | {excluded}):
+        for urls in ({f"{ROOT}/mercury/jobs/6292158004"}, {excluded}, self.approved | {excluded}):
             with self.assertRaises(BatchConflict):
                 selected(self.raw, self.digest, urls, self.now)
         chosen = selected(self.raw, self.digest, self.approved, self.now)
-        self.assertEqual(len(chosen), 5)
+        self.assertEqual(len(chosen), 4)
         self.assertNotIn(("reddit", "8486463"), chosen)
 
     def test_delivery_policy_and_lost_reply(self):
@@ -131,9 +131,16 @@ class Targeted(TestCase):
                 send()
         with repo.connect() as c:
             self.assertEqual(c.execute("SELECT COUNT(*) FROM jobs").fetchone()[0], 0)
+        from job_scout.targeted_delivery import _register_scope
+        fleet = next(x for x in self.items if x["board"] == "fleetio")
+        _register_scope(repo, "demo", {("fleetio", fleet["posting"]): fleet}, "prior")
+        with repo.connect() as c:
+            original = c.execute("SELECT payload_json FROM jobs").fetchone()[0]
         self.assertEqual(send().status, "failed")
+        with repo.connect() as c:
+            self.assertEqual(c.execute("SELECT payload_json FROM jobs WHERE source_board_id='fleetio'").fetchone()[0], original)
         confirmed = confirmed_links(send(), gateway, dest, set(), repo)
-        self.assertEqual(len(confirmed), 5)
+        self.assertEqual(len(confirmed), 4)
         self.assertEqual(send().status, "delivered")
         gateway.rows["A"][1][2] = gateway.rows["A"][2][2]
         with self.assertRaises(ValueError):
