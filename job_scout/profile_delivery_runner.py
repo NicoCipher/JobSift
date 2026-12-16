@@ -177,10 +177,11 @@ def run_active_profiles(
     # The retained job payloads are the largest recurring Neon read. Load them
     # only when a profile actually reaches matching, then reuse the same
     # immutable snapshot for every later client in this invocation.
+    europe_reviews = None
     recent_inventory_snapshot = None
 
     def shared_inventory_snapshot():
-        nonlocal recent_inventory_snapshot
+        nonlocal recent_inventory_snapshot, europe_reviews
         if recent_inventory_snapshot is None:
             recent_inventory_snapshot = load_recent_inventory_snapshot(
                 repository=repository,
@@ -201,6 +202,7 @@ def run_active_profiles(
                         ),
                     )
             if cypher_ranked:
+                europe_reviews = manual_yield.european_review(recent_inventory_snapshot, before)
                 recent_inventory_snapshot = replace(
                     recent_inventory_snapshot,
                     manual_duties=True,
@@ -288,6 +290,7 @@ def run_active_profiles(
     if cypher_ranked:
         if len(results) != 1:
             raise ValueError("Expected a single Cypher result")
+        results[0]["europe_review_only_before_us_delivery"] = europe_reviews
         results[0]["new_sheet_links"] = manual_yield.confirmed_count(
             repository, pinned, results[0], before, manual_yield.sheet_links(gateway, pinned)
         )

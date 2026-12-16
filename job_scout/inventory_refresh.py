@@ -221,7 +221,7 @@ class RefreshPlan(BaseModel):
     # without direct production-database access.
     incremental_target_state: list[IncrementalTargetState] | None = None
     manual_detail_triage: bool = False
-    manual_greenhouse_boards: list[str] = Field(default_factory=list, max_length=6)
+    manual_greenhouse_boards: list[str] = Field(default_factory=list, max_length=12)
     matrix: dict[str, list[dict[str, str]]]
 
 
@@ -1547,11 +1547,13 @@ def main() -> None:
                 pinned_static_registry = base_registry.model_copy(deep=True)
             args.database.parent.mkdir(parents=True, exist_ok=True)
             planning_repository = create_repository(args.database)
-            if args.cypher_ranked:
-                from job_scout.manual_yield import resolve
-
-                resolve(planning_repository)
             discovery_store = SourceDiscoveryStore(planning_repository)
+            if args.cypher_ranked:
+                from job_scout.manual_yield import renew_expired, resolve
+
+                _, dest = resolve(planning_repository)
+                attempts = renew_expired(discovery_store, dest, datetime.now(UTC))
+                print(json.dumps({"manual_health_requests": attempts}))
             admitted_targets, admission_health_evidence = (
                 discovery_store.admitted_snapshot(
                     now=datetime.now(UTC),
@@ -1600,10 +1602,15 @@ def main() -> None:
                     if pinned_static_registry is not None else None
                 ),
             )
+            ranking_briefs = loaded_workday_briefs
+            if args.cypher_ranked:
+                from job_scout.manual_yield import europe_brief
+
+                ranking_briefs = [*loaded_workday_briefs, europe_brief()]
             yield_state = load_target_yield_state(
                 planning_repository,
                 registry,
-                loaded_workday_briefs,
+                ranking_briefs,
             )
             refresh, subset, manifest = build_refresh_plan(
                 registry=registry,

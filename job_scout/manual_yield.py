@@ -106,7 +106,14 @@ def prioritize(repository, registry, subset, signals, selection, now=None):
         if k in selected and k in approved and k.casefold() not in protected:
             donors[approved[k].source].append(k)
     candidates = defaultdict(list)
-    for k, (days, count) in counts.items():
+    # Repeated fresh matches can establish a board before its first US delivery.
+    # This also makes European employers eligible for collection, never export.
+    evidence = dict(counts)
+    for k, signal in signals.items():
+        if k in approved and signal.eligible_observations >= 2 and signal.eligible_fresh_jobs >= 2:
+            days, count = counts.get(k, (0, 0))
+            evidence[k] = (days, max(count, signal.eligible_fresh_jobs))
+    for k, (days, count) in evidence.items():
         if k not in approved or k.casefold() in blocked or count < 2 or k not in selection:
             continue
         stamp = selection[k].get("last_observed_at")
@@ -119,7 +126,7 @@ def prioritize(repository, registry, subset, signals, selection, now=None):
     promoted = []
     swaps = {}
     for source in ("greenhouse", "ashby"):
-        available = donors[source][:6]
+        available = donors[source][:12]
         swaps[source] = 0
         for _, _, _, new in sorted(candidates[source]):
             if not available:
@@ -217,10 +224,10 @@ def detail_filter(briefs):
     return keep
 
 
-def eligible(job, now):
+def eligible(job, now, *, countries=frozenset({"United States"})):
     return (
         job.remote_status.value == "remote"
-        and ("United States" in job.eligible_countries or job.country == "United States")
+        and (bool(countries.intersection(job.eligible_countries)) or job.country in countries)
         and job.posted_at is not None
         and job.posted_at.utcoffset() is not None
         and timedelta(0) <= now - job.posted_at <= timedelta(hours=72)
@@ -256,3 +263,132 @@ def confirmed_count(repository, dest, result, before, after):
         return key if all(key) else url
 
     return len({identity(url) for url in frozen} - {identity(url) for url in before})
+
+
+def europe_brief():
+    """Review-only EU/EEA, UK and Switzerland. No delivery authority."""
+    from pathlib import Path
+
+    from job_scout.search_brief import load_search_brief
+
+    brief = load_search_brief(
+        Path(__file__).resolve().parents[1]
+        / "config/search_briefs/taiwo_software_remote_us_v2.json"
+    )
+    countries = {
+        "Austria",
+        "Belgium",
+        "Bulgaria",
+        "Croatia",
+        "Cyprus",
+        "Czechia",
+        "Denmark",
+        "Estonia",
+        "Finland",
+        "France",
+        "Germany",
+        "Greece",
+        "Hungary",
+        "Iceland",
+        "Ireland",
+        "Italy",
+        "Latvia",
+        "Liechtenstein",
+        "Lithuania",
+        "Luxembourg",
+        "Malta",
+        "Netherlands",
+        "Norway",
+        "Poland",
+        "Portugal",
+        "Romania",
+        "Slovakia",
+        "Slovenia",
+        "Spain",
+        "Sweden",
+        "Switzerland",
+    } | {"United Kingdom", "Czech Republic"}
+    return brief.model_copy(
+        update={
+            "client_id": "cypher-europe-review",
+            "target_market": brief.target_market.model_copy(update={"countries": countries}),
+            "notes": "European market review only. No automatic delivery.",
+        }
+    )
+
+
+def european_review(snapshot, existing):
+    from job_scout.domain.models import MatchDecision
+    from job_scout.matching.matcher import match_job
+
+    brief = europe_brief()
+    seen = {source_identity(url) for url in existing}
+    candidates = set()
+    for job in snapshot.jobs:
+        if not eligible(job, snapshot.evaluated_at, countries=brief.target_market.countries):
+            continue
+        key = source_identity(str(job.job_url))
+        if not all(key) or key in seen:
+            continue
+        if match_job(job, brief).decision == MatchDecision.STRONG_MATCH:
+            candidates.add(key)
+    return len(candidates)
+
+
+def renew_expired(store, dest, now):
+    """Retry only previously admitted, expired routes with actual sheet history."""
+    import httpx
+
+    from job_scout.source_discovery import (
+        HEALTH_USER_AGENT,
+        GreenhouseAttemptDenied,
+        SourceAdmissionProbe,
+    )
+    from job_scout.storage.source_discovery import _begin_write
+
+    with store.repository.connect() as c:
+        counts = history(c, dest, now)
+        keys = sorted(counts, key=lambda k: counts[k], reverse=True)[:200]
+        if not keys:
+            return 0
+        placeholders = ",".join("?" for _ in keys)
+        rows = c.execute(
+            "SELECT target_identity,source,coordinates_json,latest_health_checked_at "
+            "FROM source_discovery_targets WHERE admitted=1 AND latest_health_classification='active' "
+            "AND latest_health_checked_at<? AND next_health_check_at<=? "
+            f"AND target_identity IN ({placeholders})",
+            ((now - timedelta(hours=48)).isoformat(), now.isoformat(), *keys),
+        ).fetchall()
+    pending = []
+    stopped = set()
+    with httpx.Client(timeout=10, headers={"User-Agent": HEALTH_USER_AGENT}) as client:
+        probe = SourceAdmissionProbe(client, retries=0)
+        for row in sorted(rows, key=lambda r: keys.index(r["target_identity"]))[:8]:
+            source = row["source"]
+            if source in stopped:
+                continue
+            try:
+                result = probe.probe(
+                    {"source": source, "coordinates": json.loads(row["coordinates_json"])}
+                )
+            except GreenhouseAttemptDenied:
+                stopped.add(source)
+                continue
+            if result["classification"] == "rate_limited":
+                stopped.add(source)
+            pending.append((row, result))
+    if pending:
+        with store.repository.connect() as c:
+            _begin_write(c)
+            for row, result in pending:
+                key = row["target_identity"]
+                current = c.execute(
+                    "SELECT latest_health_checked_at FROM source_discovery_targets WHERE target_identity=? AND admitted=1",
+                    (key,),
+                ).fetchone()
+                if (
+                    current
+                    and current["latest_health_checked_at"] == row["latest_health_checked_at"]
+                ):
+                    store._record_health_one(c, target_identity=key, checked_at=now, result=result)
+    return len(pending)

@@ -426,3 +426,75 @@ def test_duties_recover_review_without_authorizing_delivery(setup):
         repository=repo, brief=brief, snapshot=snapshot, evaluated_at=now
     )
     assert not ids
+
+
+def test_europe_review_is_separate_fresh_and_deduplicated():
+    from types import SimpleNamespace
+
+    now = datetime.now(UTC)
+    job = GreenhouseCollector()._normalize(
+        _GreenhouseJob.model_validate(posting(3, now)),
+        SourceTarget(board_id="yield-9", company="Example"),
+    )
+    poland = job.model_copy(
+        update={
+            "country": "Poland",
+            "eligible_countries": {"Poland"},
+            "location_text": "Remote Poland",
+        }
+    )
+    assert not manual_yield.eligible(poland, now)
+
+    def review(*jobs, existing=()):
+        return manual_yield.european_review(SimpleNamespace(jobs=jobs, evaluated_at=now), existing)
+
+    assert review(job) == 0
+    assert review(poland, poland) == 1
+    assert review(poland, existing=[str(poland.job_url)]) == 0
+    assert review(poland.model_copy(update={"posted_at": now - timedelta(hours=73)})) == 0
+    assert (
+        review(
+            poland.model_copy(
+                update={"description_text": "You must attend quarterly in-person meetings."}
+            )
+        )
+        == 0
+    )
+
+
+def test_renew_expired_only_after_official_probe(setup, monkeypatch):
+    monkeypatch.delenv("ALL_PROXY", raising=False)
+    monkeypatch.delenv("all_proxy", raising=False)
+    from job_scout.source_discovery import candidate_from_url
+    from job_scout.storage.source_discovery import SourceDiscoveryStore
+
+    repo, _ = setup
+    store = SourceDiscoveryStore(repo)
+    now = datetime.now(UTC)
+    old = now - timedelta(days=4)
+    url = "https://job-boards.greenhouse.io/acme/jobs/12345"
+    candidate = candidate_from_url(url)
+    store.observe_candidate(
+        **candidate,
+        discovery_source="commoncrawl-cdx",
+        crawl_id="test",
+        query_id="test",
+        captured_at="20261003120000",
+        discovered_url=url,
+        observed_at=old,
+    )
+    key = candidate["target_identity"]
+    store.record_health(
+        target_identity=key, checked_at=old, result={"classification": "active", "request_count": 1}
+    )
+    assert not store.admitted_snapshot(now=now)[0]
+    monkeypatch.setattr(manual_yield, "history", lambda *_: {key: (2, 2)})
+
+    def send(client, request, **kwargs):
+        assert request.url.host == "boards-api.greenhouse.io"
+        return httpx.Response(200, request=request, json={"jobs": [{"id": 12345}]})
+
+    monkeypatch.setattr(httpx.Client, "send", send)
+    assert manual_yield.renew_expired(store, None, now) == 1
+    assert len(store.admitted_snapshot(now=now)[0]) == 1
+    assert manual_yield.renew_expired(store, None, now) == 0
