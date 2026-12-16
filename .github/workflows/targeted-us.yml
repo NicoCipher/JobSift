@@ -27,7 +27,15 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install -e '.[sheets,postgres]'
+      - name: Reserve shared Neon transfer
+        id: budget
+        timeout-minutes: 1
+        env:
+          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+        run: python -m job_scout.neon_budget delivery
+
       - name: Confirm the single US journal scope
+        if: steps.budget.outputs.allowed == 'true'
         env:
           APPROVED_SHA256: ${{ inputs.approved_sha256 }}
           TARGETED_EVIDENCE: ${{ secrets.TARGETED_US_EVIDENCE }}
