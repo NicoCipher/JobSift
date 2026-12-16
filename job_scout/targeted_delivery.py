@@ -21,6 +21,16 @@ from job_scout.targeted import ROOT, SIX, US_BRIEF
 SCOPE = "targeted-us-six-v1"
 
 
+EXCLUDED_URL = f"{ROOT}/reddit/jobs/8486463"
+
+
+def _approval_scope(approved):
+    urls = frozenset(approved)
+    if EXCLUDED_URL in urls or not 1 <= len(urls) <= 5:
+        raise BatchConflict("outside five-link US scope")
+    return urls
+
+
 def transfer_room(free_bytes, used_bytes, worst_case_bytes):
     """A missing end-to-end bound cannot be replaced with row sizes."""
     return (all(type(i) is int and i >= 0 for i in (free_bytes, used_bytes, worst_case_bytes))
@@ -29,6 +39,7 @@ def transfer_room(free_bytes, used_bytes, worst_case_bytes):
 
 
 def selected(raw, digest, approved, now):
+    approved = _approval_scope(approved)
     if hashlib.sha256(raw).hexdigest() != digest:
         raise BatchConflict("changed evidence")
     chosen = {}
@@ -86,6 +97,7 @@ def rehearse(repo, gateway, client, destination_id, raw, digest, approved, *, al
     if (type(repo) is not SQLiteRepository or repo.remote_url
             or isinstance(gateway, GoogleSheetsGateway)):
         raise BatchConflict("isolated copy required")
+    approved = _approval_scope(approved)
     if not transfer_room(*allowance()):
         raise BatchConflict("missing transfer bound or insufficient free transfer")
     now = datetime.now(UTC)
@@ -124,7 +136,7 @@ def rehearse(repo, gateway, client, destination_id, raw, digest, approved, *, al
     request = DailyBatchRequest(
         client_id=client, destination=dest.logical_uri, destination_id=dest.destination_id,
         destination_config_sha256=dest.config_sha256, idempotency_key=SCOPE,
-        requested_quota=min(6, remaining, len(ids)), max_posting_age_hours=72,
+        requested_quota=min(5, remaining, len(ids)), max_posting_age_hours=72,
         max_jobs_per_employer_per_batch=policy.max_jobs_per_employer_per_batch,
         employer_cooldown_days=policy.employer_cooldown_days, freshness_evaluated_at=now,
         match_scope_id=digest, evidence_scope_id=digest, evaluation_id=digest,
