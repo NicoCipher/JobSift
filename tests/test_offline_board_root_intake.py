@@ -167,3 +167,29 @@ def test_extended_ashby_holds_ambiguous_spelling():
         extended=True,
     )
     assert result.seeds[0].disposition == "hold_casing_conflict"
+
+
+def test_discover_roots_from_recurring_posting_exports():
+    from job_scout.offline_board_root_intake import discover_board_roots
+
+    result = discover_board_roots(
+        [
+            f"{GH}/fixture",
+            "https://boards.greenhouse.io/fixture/jobs/123",
+            "https://jobs.ashbyhq.com/Fixture/9cc1c31b-ced9-4e77-81f9-407c9cda44b4",
+            "https://jobs.smartrecruiters.com/Fixture/123-role",
+            "https://jobs.ashbyhq.com/Fixture/unknown",
+            "https://jobs.ashbyhq.com/Fixture",
+            f"{LV_EU}/",
+            f"{GH}/other/jobs/123?tracker=x",
+            f"{GH}/invalid/careers",
+        ],
+        static_identities={"greenhouse:fixture"},
+        admitted_identities=set(),
+    )
+    assert result.rejected == {"invalid_url": 1, "not_board_root": 3}
+    assert [(s.root.registry_identity, s.occurrences, s.disposition) for s in result.seeds] == [
+        ("ashby:Fixture", 2, "unverified_probe_only"),
+        ("greenhouse:fixture", 2, "already_listed"),
+        ("smartrecruiters:fixture", 1, "unverified_probe_only"),
+    ]

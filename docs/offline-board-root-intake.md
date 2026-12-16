@@ -4,7 +4,7 @@ The company/career board registry is potential seed material, not a job list.
 A board root cannot demonstrate employer ownership, an active provider feed,
 a current opening, a first publication date, remote scope, or permission to
 deliver. This offline helper does not fetch, probe, persist, enqueue, register,
-or publish anything. It is not wired into discovery or the posting parser.
+or publish anything. It does not modify live discovery or posting rules.
 
 Call `intake_board_roots(urls, static_identities=..., admitted_identities=...)`
 with plain URL strings and independently obtained sets of exact canonical
@@ -46,3 +46,9 @@ and direct provider health separately. Do not add probes on top of the
 discovery budget. The existing health selector protects expiring admissions
 first and shares the remaining multi-target capacity between first checks
 and rechecks. This helper never writes into that queue.
+
+For repeated intake from both exports and official hosted posting URLs, use
+`discover_board_roots(urls, static_identities=..., admitted_identities=...)`.
+It cross-checks the root against the existing historical posting parser and
+deduplicates the combined inputs. Parameters, fragments and unknown domains
+remain excluded. This is an offline review list only.

@@ -170,3 +170,40 @@ def intake_board_roots(
         seeds.append(BoardSeed(root, roots[root], registry_status, disposition))
 
     return BoardIntake(tuple(seeds), dict(sorted(rejected.items())))
+
+
+def discover_board_roots(
+    urls: Iterable[str],
+    *,
+    static_identities: AbstractSet[str],
+    admitted_identities: AbstractSet[str],
+) -> BoardIntake:
+    """Combine explicit roots and observed hosted postings for offline review.
+
+    Only promote a posting to a seed when the historical parser independently
+    derives exactly the identity of its literal first path segment.
+    """
+    from job_scout.target_universe import HistoricalLink, derive_link
+
+    def as_root(url: str) -> str:
+        _, reason = _parse_url(url, extended=True)
+        if reason != "not_board_root":
+            return url
+        parsed = urlsplit(url)
+        segment = parsed.path.removeprefix("/").partition("/")[0]
+        candidate = f"https://{parsed.netloc}/{segment}"
+        root, _ = _parse_url(candidate, extended=True)
+        if root is None:
+            return url
+        try:
+            parsed_job = derive_link(HistoricalLink(sheet="offline", row=1, order=0, url=url))
+        except ValueError:
+            return url
+        return candidate if parsed_job.identity == root.registry_identity else url
+
+    return intake_board_roots(
+        (as_root(url) for url in urls),
+        static_identities=static_identities,
+        admitted_identities=admitted_identities,
+        extended=True,
+    )
