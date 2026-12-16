@@ -57,3 +57,14 @@ from 1/4 to 4/4. Neither control was rejected in either version. These measure
 different gates and cannot be added or extrapolated to production. The six
 real Greenhouse witnesses in validation/verified_greenhouse_intake_v1 were
 already older than 72 hours on Dec 16. None can substantiate incremental yield.
+
+## Check budget opportunity
+
+The same 62 Ashby, Lever or Greenhouse targets returned invalid_target in
+all four observed runs. Collection starts were about 8, 18 and 15 hours apart.
+Without intervening evidence, earlier receipts lie outside the six-hour
+fairness hint. Replay a longer deferral against complete history before any
+change. Up to 62 of 388 checks in the fourth run could be examined for
+reallocation after three prior failures. The sample cannot establish that all
+would qualify or that replacement boards would produce any verified links.
+Keep periodic rechecks and measure recovered boards as well as lost coverage.
