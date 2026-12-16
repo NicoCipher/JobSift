@@ -126,7 +126,7 @@ def index_urls(client, endpoint):
         if not isinstance(row, dict) or row.get("active") is False:
             continue
         title = str(row.get("title") or row.get("position") or "")
-        if not re.search(r"engineer|developer|full.?stack|backend|frontend", title, re.I):
+        if not re.search(r"engineer|developer|full.?stack|backend|frontend", title, re.IGNORECASE):
             continue
         location = str(row.get("locations") or row.get("location") or "")
         if endpoint == INDEXES[0] and "remote" not in location.lower():
