@@ -25,13 +25,13 @@ SCOPE = "targeted-us-six-v1"
 EXCLUDED_URL = f"{ROOT}/reddit/jobs/8486463"
 
 
-FIVE = frozenset(f"{ROOT}/{b}/jobs/{pid}" for b, pid in SIX if pid != "8486463")
+FOUR = frozenset(f"{ROOT}/{b}/jobs/{pid}" for b, pid in SIX if pid not in {"8486463", "6292158004"})
 
 
 def _approval_scope(approved):
     urls = frozenset(approved)
-    if len(FIVE) != 5 or not urls or not urls <= FIVE:
-        raise BatchConflict("outside five-link US scope")
+    if len(FOUR) != 4 or not urls or not urls <= FOUR:
+        raise BatchConflict("outside four-link US scope")
     return urls
 
 
@@ -82,10 +82,23 @@ def _register_scope(repo, client, chosen, digest):
                 eligible_countries=set(item["countries"]), content_fingerprint=item["fingerprint"],
                 discovered_at=checked, last_seen_at=checked, posted_at=item["posted"],
             )
-            if c.execute("SELECT 1 FROM jobs WHERE id=? OR (source=? AND source_board_id=? AND source_job_id=?)",
-                         (job.id, job.source, board, pid)).fetchone():
-                raise BatchConflict("preserve existing inventory evidence")
-            repo._upsert_job_in_connection(c, job, checked.isoformat())
+            existing = c.execute(
+                "SELECT id,lifecycle,payload_json FROM jobs WHERE id=? OR "
+                "(source=? AND source_board_id=? AND source_job_id=?)",
+                (job.id, job.source, board, pid),
+            ).fetchall()
+            if existing:
+                if len(existing) != 1 or existing[0][1] not in ("new", "seen", "changed"):
+                    raise BatchConflict("ambiguous or inactive inventory")
+                saved = Job.model_validate_json(existing[0][2])
+                if (saved.id != existing[0][0] or saved.company.casefold() != job.company.casefold()
+                        or any(getattr(saved, field) != getattr(job, field) for field in (
+                            "source", "source_board_id", "source_job_id", "canonical_url",
+                            "job_url", "content_fingerprint", "posted_at", "title"))):
+                    raise BatchConflict("inventory differs from verified evidence")
+                job = saved
+            else:
+                repo._upsert_job_in_connection(c, job, checked.isoformat())
             match = JobMatch(job_id=job.id, client_id=client,
                                             decision=item["decision"], matcher_version=item["matcher"],
                                             evaluated_at=checked)
@@ -126,7 +139,7 @@ def _deliver(repo, gateway, client, destination_id, raw, digest, approved, allow
             "AND idempotency_key=?", (client, dest.logical_uri, SCOPE)
         ).fetchone()
         if c.execute("SELECT 1 FROM daily_batches WHERE destination=? AND status!='delivered' "
-                     "AND idempotency_key!=? AND (status='prepared' OR export_after_sha256 IS NOT NULL)",
+                     "AND idempotency_key!=? AND (status='prepared' OR export_before_sha256 IS NOT NULL OR export_after_sha256 IS NOT NULL)",
                      (dest.logical_uri, SCOPE)).fetchone():
             raise BatchConflict("pending journal")
     if previous:
@@ -148,7 +161,7 @@ def _deliver(repo, gateway, client, destination_id, raw, digest, approved, allow
     request = DailyBatchRequest(
         client_id=client, destination=dest.logical_uri, destination_id=dest.destination_id,
         destination_config_sha256=dest.config_sha256, idempotency_key=SCOPE,
-        requested_quota=min(5, remaining, len(ids)), max_posting_age_hours=72,
+        requested_quota=min(4, remaining, len(ids)), max_posting_age_hours=72,
         max_jobs_per_employer_per_batch=policy.max_jobs_per_employer_per_batch,
         employer_cooldown_days=policy.employer_cooldown_days, freshness_evaluated_at=now,
         match_scope_id=digest, evidence_scope_id=digest, evaluation_id=digest,
@@ -185,7 +198,7 @@ def confirmed_links(result, gateway, dest, before, repo):
         frozen = {json.loads(row[0])["Job Link"] for row in c.execute(
             "SELECT export_row_json FROM daily_batch_items WHERE batch_id=?", (result.batch_id,)
         ).fetchall()}
-    if set(urls) != frozen or not frozen <= FIVE:
+    if set(urls) != frozen or not frozen <= FOUR:
         raise BatchConflict("sheet markers differ from frozen selection")
     return frozen
 
@@ -219,7 +232,7 @@ def run_locked():
     if fingerprint(dest.spreadsheet_id, dest.sheet_id) != US:
         raise BatchConflict("US destination required")
     before = sheet_links(gateway, dest)
-    result = _deliver(repo, gateway, client, destination_id, raw, digest, FIVE, _live_allowance)
+    result = _deliver(repo, gateway, client, destination_id, raw, digest, FOUR, _live_allowance)
     if result.status == "failed":
         result = finalize_daily_batch(
             repository=repo, batch_id=result.batch_id, expected_generation_id=result.generation_id,
