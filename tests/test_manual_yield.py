@@ -238,3 +238,81 @@ def test_review_mode_cannot_be_converted_to_auto(setup):
     with pytest.raises(ValueError, match="auto permission"):
         manual_yield.resolve(repo)
     assert gateway.append_calls == 0
+
+
+def test_ashby_manual_swaps_keep_provider_budget_and_recheck(setup, monkeypatch):
+    repo, _ = setup
+    store = InventoryRunStore(repo)
+    now = datetime.now(UTC)
+    base = _small_greenhouse_registry(16)
+    targets = [
+        t.model_copy(
+            update={
+                "source": "ashby",
+                "target_identity": t.target_identity.replace("greenhouse:", "ashby:"),
+            }
+        )
+        for t in base.targets
+    ]
+    registry = base.model_copy(
+        update={"targets": targets, "target_counts_by_source": {"ashby": 16}}
+    )
+    for i in range(3):
+        at = now - timedelta(hours=8 - i)
+        store.create(run_id=str(i), plan_id="trial", started_at=at)
+        store.persist_jobs_and_finish(
+            run_id=str(i),
+            jobs=[],
+            memberships=[],
+            status="partial",
+            completed_at=at,
+            target_observations=[
+                (t.target_identity, "ashby", "invalid_target", at, at, 100, 0, 0, 0, 0)
+                for t in targets[:8]
+            ],
+        )
+    counts = {t.target_identity: 2 for t in targets[8:]}
+    counts["ashby:yield-0"] = 1
+    counts["ashby:yield-8"] = 1
+    counts["ashby:yield-15"] = 6
+    monkeypatch.setattr(manual_yield, "history", lambda *_: counts)
+    state = {
+        t.target_identity: {
+            "last_observed_at": (now - timedelta(days=4 if i < 8 else 2)).isoformat()
+        }
+        for i, t in enumerate(targets)
+    }
+    state["ashby:yield-9"]["last_observed_at"] = now.isoformat()
+    args = {
+        "registry": registry,
+        "cohort": 1,
+        "limits": {"ashby": 8},
+        "selection_state": state,
+        "yield_state": {},
+        "incremental_target_state": [],
+    }
+    _, baseline, _ = inventory_refresh.build_refresh_plan(**args)
+    plan, subset, manifest = inventory_refresh.build_refresh_plan(**args, manual_repository=repo)
+    assert plan.manual_greenhouse_boards == []
+    assert plan.total_targets == 8
+    assert {k for shard in manifest.shards for k in shard.target_identities} == {
+        f"ashby:yield-{i}" for i in [0, 7, 10, 11, 12, 13, 14, 15]
+    }
+    assert subset.target_counts_by_source == baseline.target_counts_by_source
+    assert manual_yield.prioritize(
+        repo, registry, baseline, {}, state, now + timedelta(days=1)
+    ) == (baseline, [])
+
+
+def test_ashby_history_counts_distinct_jobs_only():
+    import json
+    from types import SimpleNamespace
+
+    url = "https://jobs.ashbyhq.com/Example/06b71069-99ef-44d4-a890-b47584f35c0d"
+    rows = [
+        {"export_row_json": json.dumps({"Job Link": url + suffix})}
+        for suffix in ["", "/application", "-bad"]
+    ]
+    connection = SimpleNamespace(execute=lambda *_: SimpleNamespace(fetchall=lambda: rows))
+    dest = SimpleNamespace(client_id="test", logical_uri="test")
+    assert manual_yield.history(connection, dest, datetime.now(UTC)) == {"ashby:Example": 1}

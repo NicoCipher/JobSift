@@ -60,8 +60,8 @@ def history(connection, dest, now):
     ids = defaultdict(set)
     for row in rows:
         source, board, posting = source_identity(json.loads(row["export_row_json"])["Job Link"])
-        if source == "greenhouse" and board and posting:
-            ids[f"greenhouse:{board}"].add(posting)
+        if source in {"greenhouse", "ashby"} and board and posting:
+            ids[f"{source}:{board}"].add(posting.lower() if source == "ashby" else posting)
     return {key: len(posts) for key, posts in ids.items()}
 
 
@@ -69,7 +69,9 @@ def prioritize(repository, registry, subset, signals, selection, now=None):
     now = now or datetime.now(UTC)
     _, dest = resolve(repository)
     selected = {t.target_identity: t for t in subset.targets}
-    approved = {t.target_identity: t for t in registry.targets if t.source == "greenhouse"}
+    approved = {
+        t.target_identity: t for t in registry.targets if t.source in {"greenhouse", "ashby"}
+    }
     with repository.connect() as connection:
         counts = history(connection, dest, now)
         # Coverage state tracks successful or partial observations only. Do not
@@ -78,40 +80,62 @@ def prioritize(repository, registry, subset, signals, selection, now=None):
             row["target_identity"]
             for row in connection.execute(
                 "SELECT DISTINCT target_identity FROM inventory_target_observations "
-                "WHERE source='greenhouse' AND completed_at>=?",
+                "WHERE source IN ('greenhouse','ashby') AND completed_at>=?",
                 ((now - timedelta(hours=24)).isoformat(),),
             ).fetchall()
         }
         invalid = recently_persistent_invalid_targets(
             connection,
             now=now,
-            approved={k: "greenhouse" for k in approved},
+            approved={k: t.source for k, t in approved.items()},
             manual_day=True,
         )
-    donors = sorted(
-        k
-        for k in invalid
-        if k in selected
-        and k not in counts
-        and not (k in signals and signals[k].eligible_fresh_jobs)
-    )
-    candidates = []
+    # Keep exact approved routes for requests, but never spend a second
+    # slot on a casing variant or use it to bypass a recent observation.
+    blocked = {k.casefold() for k in selected.keys() | recent | invalid.keys()}
+    protected = {k.casefold() for k in counts}
+    protected.update(k.casefold() for k, signal in signals.items() if signal.eligible_fresh_jobs)
+    donors = defaultdict(list)
+    for k in sorted(invalid):
+        if k in selected and k in approved and k.casefold() not in protected:
+            donors[approved[k].source].append(k)
+    candidates = defaultdict(list)
     for k, count in counts.items():
-        if k not in approved or k in selected or k in recent or k in invalid or count < 2:
+        if k not in approved or k.casefold() in blocked or count < 2 or k not in selection:
             continue
         stamp = selection[k].get("last_observed_at")
         last = datetime.fromisoformat(stamp) if stamp else datetime.min.replace(tzinfo=UTC)
         if last.tzinfo is not None and last <= now - timedelta(hours=24):
-            candidates.append((-count, last, k))
+            candidates[approved[k].source].append((-count, last, k))
+
+    # Ashby already collects a single listing per board. Only Greenhouse
+    # needs the worker's list-only override to avoid extra detail requests.
     promoted = []
-    for old, (_, _, new) in zip(donors[:6], sorted(candidates)):
-        del selected[old]
-        selected[new] = approved[new]
-        promoted.append(approved[new].source_target().board_id)
+    swaps = {}
+    for source in ("greenhouse", "ashby"):
+        available = donors[source][:6]
+        swaps[source] = 0
+        for _, _, new in sorted(candidates[source]):
+            if not available:
+                break
+            if new.casefold() in blocked:
+                continue
+            del selected[available.pop(0)]
+            selected[new] = approved[new]
+            blocked.add(new.casefold())
+            swaps[source] += 1
+            if source == "greenhouse":
+                promoted.append(approved[new].source_target().board_id)
     print(
-        json.dumps({"manual_replacements": len(promoted), "eligible_repeat_failures": len(donors)})
+        json.dumps(
+            {
+                "manual_replacements": sum(swaps.values()),
+                "replacements_by_source": swaps,
+                "eligible_repeat_failures": sum(map(len, donors.values())),
+            }
+        )
     )
-    if not promoted:
+    if not any(swaps.values()):
         return subset, []
     targets = [selected[k] for k in sorted(selected)]
     digest = sha256_json([subset.registry_id, sorted(selected)])[:16]
