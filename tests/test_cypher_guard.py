@@ -65,9 +65,11 @@ class Safety(TestCase):
 
     def test_bad_europe_pin_fails_closed(self):
         for value in ("", "invalid", "1", "3"):
-            with mock.patch.dict(os.environ, {"JOBSIFT_CYPHER_EUROPE_TAB_ID": value}):
-                with self.assertRaises(Conflict):
-                    self.p.plan(self.rows)
+            with (
+                mock.patch.dict(os.environ, {"JOBSIFT_CYPHER_EUROPE_TAB_ID": value}),
+                self.assertRaises(Conflict),
+            ):
+                self.p.plan(self.rows)
         self.assertEqual(self.g.calls, 0)
 
     def test_secondary_changes_after_plan(self):
