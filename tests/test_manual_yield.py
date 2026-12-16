@@ -271,10 +271,10 @@ def test_ashby_manual_swaps_keep_provider_budget_and_recheck(setup, monkeypatch)
                 for t in targets[:8]
             ],
         )
-    counts = {t.target_identity: 2 for t in targets[8:]}
-    counts["ashby:yield-0"] = 1
-    counts["ashby:yield-8"] = 1
-    counts["ashby:yield-15"] = 6
+    counts = {t.target_identity: (2, 2) for t in targets[8:]}
+    counts["ashby:yield-0"] = (1, 1)
+    counts["ashby:yield-8"] = (1, 1)
+    counts["ashby:yield-15"] = (3, 6)
     monkeypatch.setattr(manual_yield, "history", lambda *_: counts)
     state = {
         t.target_identity: {
@@ -310,9 +310,119 @@ def test_ashby_history_counts_distinct_jobs_only():
 
     url = "https://jobs.ashbyhq.com/Example/06b71069-99ef-44d4-a890-b47584f35c0d"
     rows = [
-        {"export_row_json": json.dumps({"Job Link": url + suffix})}
+        {
+            "export_row_json": json.dumps({"Job Link": url + suffix}),
+            "delivered_at": "2026-12-14T23:01:00Z",
+        }
         for suffix in ["", "/application", "-bad"]
     ]
     connection = SimpleNamespace(execute=lambda *_: SimpleNamespace(fetchall=lambda: rows))
     dest = SimpleNamespace(client_id="test", logical_uri="test")
-    assert manual_yield.history(connection, dest, datetime.now(UTC)) == {"ashby:Example": 1}
+    assert manual_yield.history(connection, dest, datetime.now(UTC)) == {"ashby:Example": (1, 1)}
+    rows.append(
+        {
+            "export_row_json": json.dumps({"Job Link": url[:-1] + "a"}),
+            "delivered_at": "2026-12-15T01:00:00Z",
+        }
+    )
+    assert manual_yield.history(connection, dest, datetime.now(UTC)) == {"ashby:Example": (1, 2)}
+    rows.append(
+        {
+            "export_row_json": json.dumps({"Job Link": url[:-1] + "b"}),
+            "delivered_at": "2026-12-15T23:00:00Z",
+        }
+    )
+    assert manual_yield.history(connection, dest, datetime.now(UTC)) == {"ashby:Example": (2, 3)}
+
+
+def test_manual_detail_triage_preserves_known_and_audits_drift(monkeypatch):
+    from test_smartrecruiters import detail, posting, target
+
+    from job_scout.search_brief import load_search_brief
+
+    brief = load_search_brief("config/search_briefs/taiwo_software_remote_us_v2.json")
+    calls = []
+
+    def send(client, request, **kwargs):
+        identifier = request.url.path.split("/")[-1]
+        calls.append(identifier)
+        if identifier == "postings":
+            items = [
+                dict(posting(i), name=name, releasedDate=datetime.now(UTC).isoformat())
+                for i, name in [
+                    ("1", "Hotel Reception Manager"),
+                    ("2", "Hotel Reception Manager"),
+                    ("3", "Safety Engineer (Backend Leaning)"),
+                    ("18", "Front Desk Clerk"),
+                    ("4", "Front Desk Clerk"),
+                ]
+            ]
+            return httpx.Response(
+                200,
+                request=request,
+                json={"limit": 100, "offset": 0, "totalFound": 5, "content": items},
+            )
+        return httpx.Response(200, request=request, json=detail(identifier))
+
+    monkeypatch.setattr(httpx.Client, "send", send)
+    args = {
+        "registry": _small_greenhouse_registry(),
+        "workday_detail_concurrency": 1,
+        "workday_briefs": [brief],
+        "workday_retained_candidates": [],
+        "incremental_target_state": [
+            IncrementalTargetState(
+                source="smartrecruiters", board_id="acme", known_source_job_ids=["2"]
+            )
+        ],
+    }
+    normal = inventory_refresh._refresh_collector_factory("smartrecruiters", **args)
+    assert normal.title_filter is None
+    normal.client.close()
+    worker = inventory_refresh._refresh_collector_factory(
+        "smartrecruiters", manual_detail_triage=True, **args
+    )
+    with worker.client:
+        result = worker.collect(target())
+    assert calls == ["postings", "2", "3", "18", "4"]
+    assert len(result.jobs) == 4 and result.status.value == "partial"
+    assert worker.last_counts["negative_title_mismatches"] == 1
+    assert worker.last_counts["response_body_bytes"] > 0
+    assert worker.last_counts["prefilter_suppressed"] == 1
+
+
+def test_duties_recover_review_without_authorizing_delivery(setup):
+    from job_scout.matching.matcher import match_job
+    from job_scout.search_brief import load_search_brief
+    from job_scout.sourcing_plan import RecentInventorySnapshot, evaluate_recent_inventory
+
+    repo, _ = setup
+    now = datetime.now(UTC)
+    brief = load_search_brief("config/search_briefs/taiwo_software_remote_us_v2.json")
+    row = posting(33, now)
+    row.update(
+        title="Safety Engineer (Backend Leaning)",
+        content="Develop backend services, APIs and user-facing interfaces. Build internal safety services.",
+    )
+    job = GreenhouseCollector()._normalize(
+        _GreenhouseJob.model_validate(row), SourceTarget(board_id="yield-9", company="Example")
+    )
+    assert match_job(job, brief).decision.value == "reject"
+    assert manual_yield.assess_manual_role(job, brief).decision.value == "needs_review"
+    for changes in [
+        {"title": "Solutions Engineer (Backend Leaning)"},
+        {"description_text": "Support API customers."},
+    ]:
+        assert (
+            manual_yield.assess_manual_role(job.model_copy(update=changes), brief).decision.value
+            == "reject"
+        )
+    snapshot = RecentInventorySnapshot(
+        evaluated_at=now, retention_hours=72, jobs=(job,), manual_duties=True
+    )
+    InventoryRunStore(repo)
+    repo.upsert_job(job)
+    _, ids = evaluate_recent_inventory(
+        repository=repo, brief=brief, snapshot=snapshot, evaluated_at=now
+    )
+    assert not ids

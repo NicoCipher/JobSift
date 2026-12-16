@@ -203,6 +203,7 @@ def run_active_profiles(
             if cypher_ranked:
                 recent_inventory_snapshot = replace(
                     recent_inventory_snapshot,
+                    manual_duties=True,
                     jobs=tuple(
                         job for job in recent_inventory_snapshot.jobs
                         if manual_yield.eligible(job, recent_inventory_snapshot.evaluated_at)

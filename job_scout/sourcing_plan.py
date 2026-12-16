@@ -342,6 +342,7 @@ class RecentInventorySnapshot:
     evaluated_at: datetime
     retention_hours: int
     jobs: tuple[Job, ...]
+    manual_duties: bool = False
 
 
 class _ObservedCollector:
@@ -816,10 +817,14 @@ def evaluate_recent_inventory(
         else:
             jobs = snapshot.jobs
 
+        manual_duties = snapshot is not None and snapshot.manual_duties
+        assess = match_job
+        if manual_duties:
+            from job_scout.manual_yield import assess_manual_role
+
+            assess = assess_manual_role
         for job in jobs:
-            match = match_job(job, brief).model_copy(
-                update={"evaluated_at": evaluation_time}
-            )
+            match = assess(job, brief).model_copy(update={"evaluated_at": evaluation_time})
             funnel.observe(job, match)
             match_rows.append(repository._match_row(match))
             if match_scope_id is not None:
@@ -833,7 +838,8 @@ def evaluate_recent_inventory(
                 candidate_job_ids.append(job.id)
             elif match.decision is MatchDecision.NEEDS_REVIEW:
                 needs_review += 1
-                candidate_job_ids.append(job.id)
+                if not manual_duties:
+                    candidate_job_ids.append(job.id)
             else:
                 rejected += 1
         if match_rows:

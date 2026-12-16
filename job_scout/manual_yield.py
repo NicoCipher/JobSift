@@ -2,14 +2,16 @@
 
 import hashlib
 import json
+import re
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from job_scout.delivery_destinations import ClientSheetDestinationStore
 from job_scout.delivery_profiles import ClientDeliveryProfileStore, delivery_profile_control_id
 from job_scout.history import source_identity
 from job_scout.matching.attendance import has_recurring_physical_attendance
-from job_scout.normalization.core import canonicalize_url
+from job_scout.normalization.core import canonicalize_url, normalize_title
 from job_scout.production_registry import sha256_json
 from job_scout.storage.inventory_runs import recently_persistent_invalid_targets
 
@@ -50,19 +52,23 @@ def resolve(repository):
 
 def history(connection, dest, now):
     rows = connection.execute(
-        "SELECT i.export_row_json FROM daily_batches b JOIN daily_batch_items i "
+        "SELECT i.export_row_json,b.delivered_at FROM daily_batches b JOIN daily_batch_items i "
         "ON b.batch_id=i.batch_id WHERE b.client_id=? AND b.destination=? "
         "AND b.status='delivered' AND b.export_after_sha256 IS NOT NULL "
         "AND b.delivered_at>=? AND b.delivered_at<=? "
         "ORDER BY b.delivered_at DESC,b.batch_id,i.ordinal LIMIT 2000",
         (dest.client_id, dest.logical_uri, (now - timedelta(days=30)).isoformat(), now.isoformat()),
     ).fetchall()
-    ids = defaultdict(set)
+    ids = defaultdict(dict)
+    lagos = ZoneInfo("Africa/Lagos")
     for row in rows:
         source, board, posting = source_identity(json.loads(row["export_row_json"])["Job Link"])
         if source in {"greenhouse", "ashby"} and board and posting:
-            ids[f"{source}:{board}"].add(posting.lower() if source == "ashby" else posting)
-    return {key: len(posts) for key, posts in ids.items()}
+            delivered = datetime.fromisoformat(str(row["delivered_at"]))
+            day = delivered.astimezone(lagos).date() if delivered.tzinfo else None
+            key = posting.lower() if source == "ashby" else posting
+            ids[f"{source}:{board}"][key] = day
+    return {key: (len(set(posts.values()) - {None}), len(posts)) for key, posts in ids.items()}
 
 
 def prioritize(repository, registry, subset, signals, selection, now=None):
@@ -100,13 +106,13 @@ def prioritize(repository, registry, subset, signals, selection, now=None):
         if k in selected and k in approved and k.casefold() not in protected:
             donors[approved[k].source].append(k)
     candidates = defaultdict(list)
-    for k, count in counts.items():
+    for k, (days, count) in counts.items():
         if k not in approved or k.casefold() in blocked or count < 2 or k not in selection:
             continue
         stamp = selection[k].get("last_observed_at")
         last = datetime.fromisoformat(stamp) if stamp else datetime.min.replace(tzinfo=UTC)
         if last.tzinfo is not None and last <= now - timedelta(hours=24):
-            candidates[approved[k].source].append((-count, last, k))
+            candidates[approved[k].source].append((-days, -count, last, k))
 
     # Ashby already collects a single listing per board. Only Greenhouse
     # needs the worker's list-only override to avoid extra detail requests.
@@ -115,7 +121,7 @@ def prioritize(repository, registry, subset, signals, selection, now=None):
     for source in ("greenhouse", "ashby"):
         available = donors[source][:6]
         swaps[source] = 0
-        for _, _, new in sorted(candidates[source]):
+        for _, _, _, new in sorted(candidates[source]):
             if not available:
                 break
             if new.casefold() in blocked:
@@ -145,6 +151,70 @@ def prioritize(repository, registry, subset, signals, selection, now=None):
             "registry_id": subset.registry_id.rsplit("-", 1)[0] + "-" + digest,
         }
     ), promoted
+
+
+def _backend_duties(title: str, description: str) -> bool:
+    # A specialization alone cannot establish an application development role.
+    return bool(
+        re.fullmatch(r"(?:[a-z]+ ){1,4}engineer (?:backend|backend leaning|backend focused)", title)
+        and re.search(
+            r"\b(?:build|develop|implement) backend services,? (?:and )?apis\b"
+            r"[^.\n]{0,100}\buser[- ]facing interfaces\b",
+            description,
+            re.IGNORECASE,
+        )
+        and re.search(
+            r"\b(?:build|develop|maintain) .{0,60}(?:internal|production|safety) services\b",
+            description,
+            re.IGNORECASE,
+        )
+    )
+
+
+def assess_manual_role(job, brief):
+    from job_scout.domain.models import MatchDecision
+    from job_scout.matching.matcher import match_job
+
+    original = match_job(job, brief)
+    if (
+        original.decision != MatchDecision.REJECT
+        or "backend engineer" not in {normalize_title(role) for role in brief.target_roles}
+        or not _backend_duties(normalize_title(job.title), job.description_text or "")
+    ):
+        return original
+    # Only use the role equivalence to check the remaining constraints.
+    # Never persist a modified brief or release a duty-only match.
+    checked = match_job(job, brief.model_copy(update={"target_roles": [job.title]}))
+    if checked.decision == MatchDecision.REJECT:
+        return original
+    return checked.model_copy(
+        update={
+            "decision": MatchDecision.NEEDS_REVIEW,
+            "matched_reasons": [
+                "Backend application duties under a specialized title",
+                "needs review: verify original posting and recurring attendance before release",
+            ],
+        }
+    )
+
+
+def detail_filter(briefs):
+    """Keep all frozen roles, technical variants and ambiguous index titles."""
+    roles = {normalize_title(role) for brief in briefs for role in brief.target_roles}
+    technical = re.compile(
+        r"\b(?:software|engineer\w*|develop\w*|programmer|architect|technical|"
+        r"technology|digital|data|security|cloud|platform|application\w*|systems?|"
+        r"mobile|web|android|ios|api|devops|sre|ai|ml|it|backend|frontend|"
+        r"front end|back end|full ?stack|product|automation|computer|code)\b"
+    )
+
+    def keep(title):
+        normalized = normalize_title(title)
+        if not roles or not normalized or not title.isascii() or len(normalized.split()) < 2:
+            return True
+        return bool(technical.search(normalized)) or any(role in normalized for role in roles)
+
+    return keep
 
 
 def eligible(job, now):

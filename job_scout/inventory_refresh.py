@@ -220,6 +220,7 @@ class RefreshPlan(BaseModel):
     # provider identity/freshness memory so workers can crawl incrementally
     # without direct production-database access.
     incremental_target_state: list[IncrementalTargetState] | None = None
+    manual_detail_triage: bool = False
     manual_greenhouse_boards: list[str] = Field(default_factory=list, max_length=6)
     matrix: dict[str, list[dict[str, str]]]
 
@@ -1258,6 +1259,7 @@ def build_refresh_plan(
         workday_briefs=(None if workday_briefs is None else list(workday_briefs)),
         workday_retained_candidates=planned_retained_candidates,
         incremental_target_state=planned_incremental_state,
+        manual_detail_triage=manual_repository is not None,
         manual_greenhouse_boards=promoted,
         matrix=matrix,
     )
@@ -1273,6 +1275,7 @@ def _refresh_collector_factory(
     workday_retained_candidates,
     incremental_target_state,
     manual_greenhouse_boards=(),
+    manual_detail_triage=False,
 ):
     if source == "workday":
         if workday_briefs is None or workday_retained_candidates is None:
@@ -1287,6 +1290,14 @@ def _refresh_collector_factory(
         collector.list_only_boards = frozenset(manual_greenhouse_boards)
         return collector
     if incremental_target_state is not None and source == "smartrecruiters":
+        if manual_detail_triage and workday_briefs:
+            from job_scout.manual_yield import detail_filter
+
+            return SmartRecruitersCollector(
+                incremental_states=incremental_target_state,
+                title_filter=detail_filter(workday_briefs),
+                preserve_known_titles=True,
+            )
         return SmartRecruitersCollector(incremental_states=incremental_target_state)
     return default_collector_factory(source)
 
@@ -1327,6 +1338,7 @@ def collect_refresh_shard(
             workday_retained_candidates=plan.workday_retained_candidates,
             incremental_target_state=plan.incremental_target_state,
             manual_greenhouse_boards=plan.manual_greenhouse_boards,
+            manual_detail_triage=plan.manual_detail_triage,
         ),
     )
 
