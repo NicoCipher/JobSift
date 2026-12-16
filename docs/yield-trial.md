@@ -89,3 +89,11 @@ The following roots came from the company backlog and were absent from the #181 
 - Okta's engineering titles offered no explicit fully remote US or European placement in their location fields. Do not infer eligibility from a city or country. Airbnb had no qualifying engineering title in this window.
 
 **Zero additional verified jobs** in the inspected sample. No Sheet additions or incremental daily rate inferred. These are separate observations at different dates, not a matched historical replacement feed. Original provider responses can change. Recheck the official pages before relying on any role.
+
+## Repeat-employer test on December 16
+
+At 05:40 UTC, screen four public boards (Affirm, Doximity, Grafana Labs and Twilio) and inspect one application within the six-slot model. These are logical pages, not measured HTTP traffic. The independent history-based ranking in #223 also picked Affirm as its one returning board. The existing #181 parent listed it as active. It was absent from the attempted lists for #176–179 and #181. None of these runs postdates this job.
+
+[Affirm, Staff Software Engineer, Backend (AI Enablement)](https://job-boards.greenhouse.io/affirm/jobs/8223487003), JR104725. [Board](https://boards-api.greenhouse.io/v1/boards/affirm/jobs) first publication was Dec 15 at 23:08:38 UTC. The application form was open. The job is Remote US and builds internal software for code review and coding agents. The general policy mentions occasional office requirements for some positions and an onboarding invitation. No recurring attendance requirement appeared for this role. The strict US matcher returned strong_match on the board fields and relevant job text excerpts. The 72-hour check passed. Neither the posting ID nor the title at this employer appeared in the 112-row US snapshot.
+
+One additional verified sourcing candidate versus zero in the previous screen. Zero Sheet writes. No journal or full historical suppression check, no measured delivery gain and no evidence this would have been available during the historical run. The current screen and retrospective allocation are distinct. Revalidate before any later use.
