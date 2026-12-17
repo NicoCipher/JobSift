@@ -68,15 +68,15 @@ bounded and exclude hinted routes. If there are not enough alternatives, a
 hinted route can still be selected; this is a fairness hint, not a denylist.
 This does not introduce a new search provider or guarantee a new vacancy.
 
-The draft adds an **off-by-default** scheduled planner transport:
-`JOBSIFT_REPEAT_INVALID_STATIC_REGISTRY_SHA256`. Do not set this repository
-variable without separate authorization. If unset, ordinary planning does
-not open the history scan. If stale/malformed, ordinary planning continues
-with no repeat-invalid query. Only exact, unchanged and unambiguous static
-routes under the approved canonical registry pin can be hinted; any overlay
-route/alias/collision is excluded. The explicit static-only CLI trial retains
-its strict pin validation. No cron timings, cohort completion rules, 300-board
-renewal, provider concurrency, delivery, history or freshness rules change.
+The original draft's persistent scheduled pin has been superseded by the
+[one-use pilot transport](repeat-invalid-one-run-pilot.md). The old variable
+`JOBSIFT_REPEAT_INVALID_STATIC_REGISTRY_SHA256` is no longer read by the
+workflow. The new variable is off by default and binds an exact future regular
+run number, reviewed main SHA, and canonical registry pin. It never applies
+to a second run, manual backup, or retry. The explicit static-only CLI trial
+retains strict pin validation for offline tests. No cron timings, cohort
+completion rules, 300-board renewal, provider concurrency, delivery, history
+or freshness rules change.
 
 When a scheduled pin is supplied, the plan artifact
 `repeat-invalid-backoff.json` compares ordinary and hinted selection using

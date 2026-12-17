@@ -103,7 +103,7 @@ def test_workflow_keeps_mode_in_data_not_executable_inputs():
 @pytest.mark.parametrize(("mode", "pin", "expected"), [
     ("scheduled", "", ["--defer-recent-hpe-failure"]),
     ("scheduled", "test-pin", [
-        "--defer-recent-hpe-failure", "--scheduled-repeat-invalid-static-registry-sha256", "test-pin",
+        "--defer-recent-hpe-failure", "--repeat-invalid-pilot-spec", "test-pin",
     ]),
     ("manual", "test-pin", []),
 ])
@@ -116,7 +116,7 @@ def test_static_backoff_workflow_transport_default_off(mode, pin, expected):
     )[0]
     result = subprocess.run(
         ["/bin/bash", "-eu", "-c", shell + '\nfor arg in "${defer_args[@]}"; do echo "$arg"; done'],
-        env={"REFRESH_MODE": mode, "REPEAT_INVALID_STATIC_PIN": pin, "CYPHER_RANKED": "false"},
+        env={"REFRESH_MODE": mode, "REPEAT_INVALID_ONCE": pin, "CYPHER_RANKED": "false"},
         check=True, text=True, capture_output=True,
     )
     assert result.stdout.splitlines() == expected

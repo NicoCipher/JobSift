@@ -207,3 +207,61 @@ def test_static_trial_cli_keeps_overlay_in_planner_but_out_of_deferral(tmp_path,
     monkeypatch.setattr(refresh, "overlay_admitted_targets", mutating_overlay)
     run("mutating-overlay", *flags)
     assert len(reads) == reads_before
+
+
+def test_one_run_planner_swaps_only_invalid_route_then_returns_to_ordinary(tmp_path, monkeypatch):
+    from job_scout import repeat_invalid_pilot
+
+    repository = SQLiteRepository(tmp_path / "fixture.sqlite")
+    store = InventoryRunStore(repository)
+    now = datetime.now(UTC)
+    bad = _target("bad")
+    others = [_target(f"healthy-{i:02}") for i in range(60)]
+    registry = _registry(bad, *others)
+    path = tmp_path / "base.json"
+    path.write_text(registry.model_dump_json())
+    for i in range(3):
+        completed = now - timedelta(hours=5-i)
+        started = completed - timedelta(seconds=1)
+        run = f"invalid-{i}"
+        store.create(run_id=run, plan_id="fixture", started_at=started)
+        store.persist_jobs_and_finish(
+            run_id=run, jobs=[], memberships=[],
+            target_observations=[
+                (bad.target_identity, bad.source, "invalid_target", started, completed,
+                 1, 0, 0, 0, 0)
+            ],
+            status="partial", completed_at=completed,
+        )
+    completed = now - timedelta(minutes=5)
+    started = completed - timedelta(seconds=1)
+    store.create(run_id="healthy", plan_id="fixture", started_at=started)
+    store.persist_jobs_and_finish(
+        run_id="healthy", jobs=[], memberships=[],
+        target_observations=[
+            (t.target_identity, t.source, "success", started, completed, 1, 0, 0, 0, 0)
+            for t in others
+        ],
+        status="success", completed_at=completed,
+    )
+    pin = sha256_json(registry.model_dump(mode="json"))
+    args = ("--repeat-invalid-pilot-spec", f"777:{'b' * 40}:{pin}", "--yield-extra-budget", "0")
+    for key, value in {
+        "GITHUB_EVENT_NAME": "schedule", "GITHUB_REF": "refs/heads/main",
+        "GITHUB_RUN_NUMBER": "777", "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_RUN_ID": "999", "GITHUB_SHA": "b"*40,
+    }.items():
+        monkeypatch.setenv(key, value)
+    _run_cli(monkeypatch, path, repository.path, tmp_path / "ordinary", "--yield-extra-budget", "0")
+    _run_cli(monkeypatch, path, repository.path, tmp_path / "pilot", *args)
+    proof = json.loads((tmp_path / "pilot" / "repeat-invalid-pilot.json").read_text())
+    assert proof["displaced_routes"] == [bad.target_identity]
+    assert len(proof["replacement_routes"]) == 1
+    assert sum(proof["allocations"].values()) == repeat_invalid_pilot.MAX_REQUESTS
+    monkeypatch.setenv("GITHUB_RUN_NUMBER", "778")
+    _run_cli(monkeypatch, path, repository.path, tmp_path / "following", *args)
+    assert not (tmp_path / "following" / "repeat-invalid-pilot.json").exists()
+    for artifact in ("registry.json", "manifest.json", "plan.json"):
+        assert (tmp_path / "ordinary" / artifact).read_bytes() == (
+            tmp_path / "following" / artifact
+        ).read_bytes()
