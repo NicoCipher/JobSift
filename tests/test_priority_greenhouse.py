@@ -4,7 +4,8 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from job_scout import inventory_refresh, priority_greenhouse as priority
+from job_scout import inventory_refresh
+from job_scout import priority_greenhouse as priority
 from job_scout.incremental_collection import IncrementalTargetState
 from job_scout.production_registry import ProductionTarget
 from job_scout.yield_scheduling import TargetYieldSignal
@@ -114,6 +115,19 @@ def test_history_cap_unavailable(setup, monkeypatch):
     assert swap(setup)[1] == {}
 
 
+def test_history_read_error_preserves_ordinary_plan(setup, monkeypatch, capsys):
+    def unavailable(*args):
+        raise RuntimeError("private backend error")
+
+    monkeypatch.setattr(priority, "_read_history", unavailable)
+    result, swaps = swap(setup)
+    assert result is setup[1]
+    assert swaps == {}
+    output = capsys.readouterr().out
+    assert "RuntimeError" in output
+    assert "private backend error" not in output
+
+
 def test_planner_manifest_and_list_only(setup, monkeypatch):
     parent, _, selection, _ = setup
     for board in ["reddit", "impiricus", "rapidsos", "kalepa"]:
@@ -121,9 +135,11 @@ def test_planner_manifest_and_list_only(setup, monkeypatch):
     # Never-checked new admissions are due; the ordinary fairness order selects older donors.
     states = [IncrementalTargetState(source="greenhouse", board_id=t.coordinates["board"])
               for t in parent.targets]
-    kwargs = dict(registry=parent, cohort=0, limits={"greenhouse": 5},
-                  selection_state=selection, yield_state={}, yield_extra_budget=0,
-                  incremental_target_state=states)
+    kwargs = {
+        "registry": parent, "cohort": 0, "limits": {"greenhouse": 5},
+        "selection_state": selection, "yield_state": {}, "yield_extra_budget": 0,
+        "incremental_target_state": states,
+    }
     original = priority.prioritize
     monkeypatch.setattr(priority, "prioritize", lambda *a: original(*a, now=NOW))
     base, _, bm = inventory_refresh.build_refresh_plan(**kwargs)
@@ -194,6 +210,7 @@ def test_attribution_excludes_known_missing_expired_edited_and_replayed(fan_stat
 @pytest.mark.parametrize("code", [200, 206, 302, 404, 429, 503])
 def test_replacement_listing_attempt_limit(monkeypatch, code):
     import httpx
+
     from job_scout.collectors.greenhouse import GreenhouseCollector
     from job_scout.domain.models import SourceTarget
 
@@ -238,6 +255,7 @@ def test_postgres_history_cap():
         pytest.skip("disposable local CI PostgreSQL only")
     import psycopg
     from psycopg.rows import dict_row
+
     from job_scout.storage.postgres import PostgresConnection
 
     with psycopg.connect(url, row_factory=dict_row) as raw:

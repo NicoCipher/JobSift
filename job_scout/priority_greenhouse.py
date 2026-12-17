@@ -118,7 +118,7 @@ def prioritize(repository, registry, subset, signals, selection, *, now=None):
     try:
         with repository.connect() as connection:
             rows = _read_history(connection, tuple(candidates + donors))
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001 - optional evidence adapters must fail closed.
         print(json.dumps({"priority_greenhouse_evidence_unavailable": type(error).__name__}))
         return subset, {}
     if rows is None:

@@ -1174,7 +1174,8 @@ def build_refresh_plan(
     if priority_repository is not None:
         if manual_repository is not None or selection_state is None or yield_state is None or incremental_target_state is None:
             raise ValueError("scheduled priority needs ordinary planning evidence")
-        from job_scout.priority_greenhouse import PRIORITY, prioritize as prioritize_greenhouse
+        from job_scout.priority_greenhouse import PRIORITY
+        from job_scout.priority_greenhouse import prioritize as prioritize_greenhouse
         subset, priority_swaps = prioritize_greenhouse(
             priority_repository, registry, subset, yield_state, selection_state,
         )
