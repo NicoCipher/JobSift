@@ -19,6 +19,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from job_scout.dedupe.resolver import delivery_keys
 from job_scout.domain.models import Job, JobLifecycle
+from job_scout.greenhouse_identity import record_greenhouse_vacancy_history
 from job_scout.incremental_collection import INCREMENTAL_SOURCES
 from job_scout.storage.sqlite import SQLiteRepository
 
@@ -736,6 +737,7 @@ class PostgresRepository(SQLiteRepository):
             )
 
         self._assign_groups_bulk_in_connection(connection, values)
+        record_greenhouse_vacancy_history(connection, values, datetime.fromisoformat(now))
         return states
 
     def prune_stale_inventory(

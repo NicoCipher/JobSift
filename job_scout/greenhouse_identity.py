@@ -1,0 +1,86 @@
+"""Compact first-party identity for aliases of one Greenhouse vacancy."""
+
+import json
+import re
+from datetime import UTC, datetime
+from urllib.parse import urlsplit
+
+from job_scout.domain.models import Job
+
+_HOSTS = {"boards.greenhouse.io", "job-boards.greenhouse.io", "job-boards.eu.greenhouse.io"}
+_BOARD = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}")
+_REQ = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ -]{0,127}")
+_POST = re.compile(r"[1-9][0-9]{0,18}")
+
+
+def greenhouse_vacancy_key(
+    board: str, post_id: str, url: str, internal_id: object, requisition: object,
+) -> tuple[str, str] | None:
+    # Both identifiers are required. A requisition on its own is not globally
+    # unique and an invalid or contradictory record adds no evidence.
+    if (
+        type(internal_id) is not int or not 0 < internal_id < 10**19
+        or not isinstance(requisition, str) or not _REQ.fullmatch(requisition.strip())
+        or not _BOARD.fullmatch(board) or not _POST.fullmatch(post_id)
+    ):
+        return None
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return None
+    if (
+        parsed.scheme != "https" or parsed.netloc not in _HOSTS
+        or parsed.path.rstrip("/") != f"/{board}/jobs/{post_id}"
+    ):
+        return None
+    return ("greenhouse-vacancy-v1", json.dumps(
+        [board, internal_id, requisition.strip()], separators=(",", ":"),
+    ))
+
+
+def vacancy_key_for_job(job: Job) -> tuple[str, str] | None:
+    if job.source != "greenhouse":
+        return None
+    metadata = getattr(job, "raw_metadata", None)
+    if not isinstance(metadata, dict):
+        return None
+    return greenhouse_vacancy_key(
+        job.source_board_id, job.source_job_id, str(job.job_url),
+        metadata.get("greenhouse_internal_job_id"),
+        metadata.get("greenhouse_requisition_id"),
+    )
+
+
+def verified_posting_time(job: Job, observed_at: datetime) -> str | None:
+    raw = job.raw_metadata.get("first_published")
+    if not isinstance(raw, str):
+        return None
+    try:
+        stamp = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if stamp.utcoffset() is None or stamp > observed_at:
+        return None
+    return stamp.astimezone(UTC).isoformat(timespec="microseconds")
+
+
+def record_greenhouse_vacancy_history(connection, jobs, observed_at: datetime) -> None:
+    earliest: dict[str, str] = {}
+    for job in jobs:
+        key = vacancy_key_for_job(job)
+        if key is None:
+            continue
+        stamp = verified_posting_time(job, observed_at)
+        if stamp and (key[1] not in earliest or stamp < earliest[key[1]]):
+            earliest[key[1]] = stamp
+    rows = sorted(earliest.items())
+    for start in range(0, len(rows), 400):
+        chunk = rows[start:start + 400]
+        placeholders = ",".join("(?,?)" for _ in chunk)
+        connection.execute(
+            "INSERT INTO greenhouse_vacancy_history (vacancy_key,first_published_at) "
+            f"VALUES {placeholders} ON CONFLICT(vacancy_key) DO UPDATE SET "
+            "first_published_at=excluded.first_published_at "
+            "WHERE excluded.first_published_at < greenhouse_vacancy_history.first_published_at",
+            [item for pair in chunk for item in pair],
+        )

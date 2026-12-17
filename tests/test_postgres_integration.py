@@ -463,6 +463,29 @@ def migration_database():
             connection.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
 
 
+@pytest.mark.parametrize("case", ["prior_delivery", "pruned_history"])
+def test_postgres_greenhouse_vacancy_history(migration_database, tmp_path, case):
+    import test_daily_batch as acceptance
+
+    repository = PostgresRepository(migration_database)
+    replay = {
+        "prior_delivery": acceptance.test_greenhouse_alias_inherits_an_exact_requisitions_prior_delivery,
+        "pruned_history": acceptance.test_greenhouse_old_vacancy_age_survives_pruning_and_candidate_scope,
+    }[case]
+    replay(repository, tmp_path)
+    # Reopen the repository to show the table is durable, not process state.
+    reopened = PostgresRepository(migration_database, initialized_only=True)
+    with reopened.connect() as connection:
+        rows = connection.execute(
+            "SELECT first_published_at FROM greenhouse_vacancy_history ORDER BY first_published_at"
+        ).fetchall()
+    assert len(rows) == (3 if case == "prior_delivery" else 2)
+    if case == "pruned_history":
+        from test_daily_batch import NOW
+
+        assert datetime.fromisoformat(rows[0][0]) == NOW - timedelta(days=49)
+
+
 def test_postgres_run_matching_projects_only_unused_payload_fields(migration_database, tmp_path):
     now = datetime(2026, 12, 14, tzinfo=UTC)
     old = now - timedelta(hours=73)

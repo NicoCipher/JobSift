@@ -11,6 +11,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from job_scout.dedupe.resolver import delivery_keys, representative_key
 from job_scout.domain.models import Job, JobLifecycle, JobMatch
+from job_scout.greenhouse_identity import record_greenhouse_vacancy_history
 from job_scout.incremental_collection import INCREMENTAL_SOURCES
 from job_scout.retention import retention_basis
 
@@ -119,6 +120,10 @@ CREATE TABLE IF NOT EXISTS job_identity_ledger (
   pruned_at TEXT NOT NULL,
   was_delivered INTEGER NOT NULL CHECK(was_delivered IN (0,1)),
   PRIMARY KEY(source, source_board_id, source_job_id)
+);
+CREATE TABLE IF NOT EXISTS greenhouse_vacancy_history (
+  vacancy_key TEXT PRIMARY KEY,
+  first_published_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS job_retention_evidence (
   job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
@@ -249,6 +254,7 @@ class SQLiteRepository:
     def _upsert_job_in_connection(
         self, connection: sqlite3.Connection, job: Job, now: str
     ) -> JobLifecycle:
+        record_greenhouse_vacancy_history(connection, (job,), datetime.fromisoformat(now))
         row = connection.execute(
             "SELECT id, content_fingerprint FROM jobs "
             "WHERE source=? AND source_board_id=? AND source_job_id=?",

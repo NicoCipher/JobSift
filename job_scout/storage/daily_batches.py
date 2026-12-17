@@ -24,6 +24,7 @@ from job_scout.domain.daily_batch import (
     RetryableDestinationConflict,
 )
 from job_scout.domain.models import Job, JobMatch, MatchDecision
+from job_scout.greenhouse_identity import vacancy_key_for_job
 from job_scout.normalization.company import employer_key
 from job_scout.posting_freshness import delivery_posting_freshness_disposition
 from job_scout.provider_delivery_policy import source_publish_allowed
@@ -97,6 +98,7 @@ class BatchCandidate:
     historical: bool
     delivered: bool
     employer_recently_delivered: bool = False
+    vacancy_original_at: datetime | None = None
 
 
 def posting_evidence(job: Job, match: JobMatch) -> str:
@@ -257,10 +259,28 @@ class DailyBatchStore:
             client_id,
             destination,
         )
+        jobs = {
+            job_id: Job.model_validate_json(rows_by_job[job_id]["payload_json"])
+            for job_id in ordered_ids
+        }
+        vacancy_keys = {job_id: vacancy_key_for_job(job) for job_id, job in jobs.items()}
+        history_keys = sorted({key[1] for key in vacancy_keys.values() if key is not None})
+        original_by_key = {}
+        for chunk in _chunks(history_keys):
+            placeholders = ",".join("?" for _ in chunk)
+            for record in c.execute(
+                "SELECT vacancy_key,first_published_at FROM greenhouse_vacancy_history "
+                f"WHERE vacancy_key IN ({placeholders})", chunk,
+            ).fetchall():
+                original_by_key[record["vacancy_key"]] = datetime.fromisoformat(
+                    record["first_published_at"]
+                )
         candidates = []
         for job_id in ordered_ids:
             row = rows_by_job[job_id]
-            job = Job.model_validate_json(row["payload_json"])
+            job = jobs[job_id]
+            key = vacancy_keys[job_id]
+            vacancy_original_at = original_by_key.get(key[1]) if key else None
             match = JobMatch(
                 job_id=job_id,
                 client_id=client_id,
@@ -272,15 +292,19 @@ class DailyBatchStore:
                 matcher_version=row["matcher_version"],
             )
             group = row["group_id"]
+            evidence = posting_evidence(job, match)
+            if vacancy_original_at is not None:
+                evidence = digest([evidence, vacancy_original_at.isoformat()])
             candidates.append(
                 BatchCandidate(
                     job=job,
                     match=match,
                     group_id=group,
-                    evidence_sha256=posting_evidence(job, match),
+                    evidence_sha256=evidence,
                     employer_key=employer_key(job),
                     historical=group in historical_groups,
                     delivered=False,
+                    vacancy_original_at=vacancy_original_at,
                 )
             )
         return candidates
@@ -744,6 +768,7 @@ class DailyBatchStore:
                     historical=v.historical,
                     delivered=v.group_id in delivered_groups,
                     employer_recently_delivered=v.employer_key in recent_employers,
+                    vacancy_original_at=v.vacancy_original_at,
                 )
                 for v in candidates
             ]
@@ -821,12 +846,13 @@ class DailyBatchStore:
             )
 
     @staticmethod
-    def _verify_posting_freshness(request, job, evaluated_at):
+    def _verify_posting_freshness(request, job, evaluated_at, vacancy_original_at=None):
         strict = request.original_publication_proofs is not None
         value = delivery_posting_freshness_disposition(
             job=job, proof=request.original_publication_proof_for(job.id),
             require_original_proof=strict, max_age_hours=request.max_posting_age_hours,
             unknown_policy=request.unknown_posting_age_policy, evaluated_at=evaluated_at,
+            prior_vacancy_at=vacancy_original_at,
         )
         if value is not None:
             error_type = _OriginalPublicationHeld if strict else BatchConflict
@@ -860,7 +886,9 @@ class DailyBatchStore:
                     "prepared posting is no longer fresh at delivery: HPE refresh incomplete"
                 )
         for v in candidates:
-            self._verify_posting_freshness(result.request, v.job, datetime.now(UTC))
+            self._verify_posting_freshness(
+                result.request, v.job, datetime.now(UTC), v.vacancy_original_at,
+            )
             if (
                 v.evidence_sha256 != expected[v.job.id]
                 or v.historical

@@ -65,6 +65,7 @@ def _freshness_disposition(request, candidate) -> str | None:
         max_age_hours=request.max_posting_age_hours,
         unknown_policy=request.unknown_posting_age_policy,
         evaluated_at=request.freshness_evaluated_at,
+        prior_vacancy_at=getattr(candidate, "vacancy_original_at", None),
     )
 
 def _assemble(request, candidates):

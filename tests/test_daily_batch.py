@@ -1290,3 +1290,72 @@ def test_historical_replay_separates_journal_time_and_destination(repo, tmp_path
         )
         assert previous["same_scope_delivery"] == 1 and previous["delivery_after_assembly"] == 0
         assert previous["direct_import"] == late["direct_import"] == 1
+
+
+def test_greenhouse_alias_inherits_an_exact_requisitions_prior_delivery(repo, tmp_path):
+    from job_scout.collectors.greenhouse import GreenhouseCollector, _GreenhouseJob
+    from job_scout.domain.models import SourceTarget
+
+    collector = GreenhouseCollector()
+    def from_board(board, post, internal, req):
+        return collector._normalize(
+            _GreenhouseJob.model_validate({
+                "id": post, "internal_job_id": internal, "requisition_id": req, "title": f"Title {post}",
+                "absolute_url": f"https://job-boards.greenhouse.io/{board}/jobs/{post}",
+                "content": f"Different wording for posting {post}",
+            }),
+            SourceTarget(source="greenhouse", board_id=board, company=board),
+        )
+
+    sent = from_board("sample", 101, 201, "137")
+    alias = from_board("sample", 102, 201, "137")
+    distinct = from_board("sample", 103, 202, "150")
+    other_board = from_board("unrelated", 104, 201, "137")
+    incomplete = from_board("sample", 105, None, "137")
+    assert alias.raw_metadata["greenhouse_requisition_id"] == "137"
+    assert "greenhouse_internal_job_id" not in incomplete.raw_metadata
+    seed(repo, [sent])
+    path = tmp_path / "batch.csv"
+    repo.mark_exported(sent.id, CLIENT, str(path))
+    newcomers = [alias, distinct, other_board]
+    repo.upsert_jobs(newcomers)
+    seed(repo, newcomers)
+    assert repo.delivery_group_id(alias.id) == repo.delivery_group_id(sent.id)
+    assert repo.delivery_group_id(distinct.id) != repo.delivery_group_id(sent.id)
+    assert repo.delivery_group_id(other_board.id) != repo.delivery_group_id(sent.id)
+    selected = prepare(repo, request(repo, path, newcomers, max_jobs_per_employer_per_batch=3))
+    assert selected.selected_count == 2
+    assert selected.counts.previously_delivered_groups == 1
+    assert {item.representative_job_id for item in selected.items} == {distinct.id, other_board.id}
+
+
+def test_greenhouse_old_vacancy_age_survives_pruning_and_candidate_scope(repo, tmp_path):
+    from job_scout.collectors.greenhouse import GreenhouseCollector, _GreenhouseJob
+    from job_scout.domain.models import SourceTarget
+
+    collector = GreenhouseCollector()
+    def vacancy(post_id, requisition, internal_id, whenever):
+        return collector._normalize(
+            _GreenhouseJob.model_validate({
+                "id": post_id, "internal_job_id": internal_id, "requisition_id": requisition,
+                "title": f"Backend Engineer ({post_id})", "first_published": whenever,
+                "absolute_url": f"https://job-boards.greenhouse.io/sample/jobs/{post_id}",
+            }),
+            SourceTarget(board_id="sample", company="Sample"),
+        ).model_copy(update={"discovered_at": whenever, "last_seen_at": whenever})
+
+    old = vacancy(101, "150", 201, NOW - timedelta(days=49))
+    new = vacancy(102, "150", 201, NOW - timedelta(hours=18))
+    distinct = vacancy(103, "151", 202, NOW - timedelta(hours=18))
+    repo.upsert_jobs([old])
+    pruned = repo.prune_stale_inventory(now=NOW)
+    assert pruned["deleted_jobs"] == 1
+    repo.upsert_jobs([new, distinct])
+    seed(repo, [new, distinct])
+    result = prepare(repo, request(
+        repo, tmp_path / "batch.csv", [new, distinct], max_jobs_per_employer_per_batch=3,
+        max_posting_age_hours=72, freshness_evaluated_at=NOW,
+        unknown_posting_age_policy="reject",
+    ))
+    assert result.counts.stale_posting_suppressed_groups == 1
+    assert {item.representative_job_id for item in result.items} == {distinct.id}

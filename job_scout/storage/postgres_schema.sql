@@ -102,6 +102,10 @@ CREATE TABLE IF NOT EXISTS job_identity_ledger (
   PRIMARY KEY(source, source_board_id, source_job_id)
 );
 
+CREATE TABLE IF NOT EXISTS greenhouse_vacancy_history (
+  vacancy_key TEXT PRIMARY KEY,
+  first_published_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS job_retention_evidence (
   job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
   posted_at TEXT NOT NULL

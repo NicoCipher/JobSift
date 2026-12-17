@@ -85,8 +85,21 @@ def delivery_posting_freshness_disposition(
     max_age_hours: int | None,
     unknown_policy: UnknownEligibilityPolicy,
     evaluated_at: datetime | None,
+    prior_vacancy_at: datetime | None = None,
 ) -> str | None:
     """Preserve the legacy path; the opted-in path trusts only bound original proof."""
+    if prior_vacancy_at is not None and evaluated_at is not None:
+        prior = posting_freshness_disposition(
+            posted_at=prior_vacancy_at,
+            max_age_hours=(
+                min(max_age_hours if max_age_hours is not None else 72, 72)
+                if require_original_proof else max_age_hours
+            ),
+            unknown_policy=unknown_policy,
+            evaluated_at=evaluated_at,
+        )
+        if prior == "stale_posting":
+            return prior
     if not require_original_proof:
         return posting_freshness_disposition(
             posted_at=job.posted_at,

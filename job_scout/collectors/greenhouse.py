@@ -15,6 +15,7 @@ from job_scout.domain.models import (
     Job,
     SourceTarget,
 )
+from job_scout.greenhouse_identity import greenhouse_vacancy_key
 from job_scout.greenhouse_request import greenhouse_request
 from job_scout.incremental_collection import IncrementalTargetState
 from job_scout.normalization.core import (
@@ -391,6 +392,13 @@ class GreenhouseCollector:
             "absolute_url": str(item.absolute_url),
             "employment_type_evidence": employment_evidence,
         }
+        extra = item.model_extra or {}
+        internal_id, requisition = extra.get("internal_job_id"), extra.get("requisition_id")
+        if greenhouse_vacancy_key(
+            target.board_id, str(item.id), str(item.absolute_url), internal_id, requisition,
+        ):
+            raw_metadata["greenhouse_internal_job_id"] = internal_id
+            raw_metadata["greenhouse_requisition_id"] = requisition.strip()
         return Job(
             id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"greenhouse:{target.board_id}:{item.id}")),
             source=self.source,
