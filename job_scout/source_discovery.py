@@ -77,6 +77,16 @@ def _company_hint(source: str, coordinates: dict[str, str]) -> str:
 
 def candidate_from_url(url: str) -> dict[str, Any] | None:
     """Extract only coordinates already supported by JobSift's canonical URL parser."""
+    if url.startswith("https://apply.workable.com/covergo/j/"):
+        import re
+
+        if not re.fullmatch(r"https://apply\.workable\.com/covergo/j/[A-Za-z0-9]+/?", url):
+            return None
+        target = ProductionTarget(
+            source="workable", target_identity="workable:covergo",
+            coordinates={"board": "covergo"}, company_hint="CoverGo",
+        )
+        return target.model_dump(include={"source", "target_identity", "coordinates", "company_hint"})
     link = HistoricalLink(
         sheet="live-source-discovery",
         row=1,
@@ -524,7 +534,11 @@ class SourceAdmissionProbe:
     def probe(self, target: dict[str, Any]) -> dict[str, Any]:
         source = target["source"]
         coordinates = target["coordinates"]
-        if source == "greenhouse":
+        if source == "workable" and coordinates == {"board": "covergo"}:
+            method = "GET"
+            url = "https://apply.workable.com/api/v1/widget/accounts/covergo"
+            kwargs = {}
+        elif source == "greenhouse":
             method = "GET"
             url = (
                 "https://boards-api.greenhouse.io/v1/boards/"
@@ -580,7 +594,17 @@ class SourceAdmissionProbe:
         assert response is not None
         try:
             body = response.json()
-            if source in {"greenhouse", "ashby"}:
+            if source == "workable":
+                jobs = body.get("jobs") if isinstance(body, dict) else None
+                if not isinstance(jobs, list) or any(
+                    not isinstance(row, dict) or not row.get("title")
+                    or not isinstance(row.get("shortcode"), str) or not row["shortcode"]
+                    for row in jobs
+                ):
+                    raise ValueError("invalid Workable board")
+                current = len({row["shortcode"] for row in jobs})
+                exact = True
+            elif source in {"greenhouse", "ashby"}:
                 jobs = body.get("jobs") if isinstance(body, dict) else None
                 if not isinstance(jobs, list):
                     raise ValueError("jobs list missing")

@@ -17,6 +17,7 @@ ProductionProvider = Literal[
     "greenhouse", "ashby", "workday", "lever", "smartrecruiters", "workable"
 ]
 PROVIDERS = ("greenhouse", "ashby", "workday", "lever", "smartrecruiters", "workable")
+WORKABLE_DISCOVERY_BOARDS = frozenset({"covergo"})
 WORKABLE_ALLOWED_BOARDS = frozenset({"flosum", "methods", "lawnstarter", "moneyfarm"})
 
 
@@ -49,7 +50,7 @@ class ProductionTarget(BaseModel):
             ):
                 raise ValueError("invalid SmartRecruiters company identifier")
             board = self.coordinates["board"]
-            if self.source == "workable" and board not in WORKABLE_ALLOWED_BOARDS:
+            if self.source == "workable" and board not in (WORKABLE_ALLOWED_BOARDS | WORKABLE_DISCOVERY_BOARDS):
                 raise ValueError("Workable board is not in the approved rollout")
             if self.source == "smartrecruiters":
                 board = board.casefold()

@@ -220,7 +220,8 @@ class RefreshPlan(BaseModel):
     # provider identity/freshness memory so workers can crawl incrementally
     # without direct production-database access.
     incremental_target_state: list[IncrementalTargetState] | None = None
-    manual_greenhouse_boards: list[str] = Field(default_factory=list, max_length=6)
+    manual_detail_triage: bool = False
+    manual_greenhouse_boards: list[str] = Field(default_factory=list, max_length=12)
     matrix: dict[str, list[dict[str, str]]]
 
 
@@ -1134,9 +1135,17 @@ def build_refresh_plan(
 
         if selection_state is None or yield_state is None or incremental_target_state is None:
             raise ValueError("manual ranking needs full planning evidence")
+        from job_scout.cypher_trial import MAX_BOARDS, MAX_HEALTH
+
         subset, promoted = prioritize(
             manual_repository, registry, subset, yield_state, selection_state,
         )
+        if len(subset.targets) + MAX_HEALTH > MAX_BOARDS:
+            raise ValueError("manual trial requires space for health checks")
+        fairness_limits = {
+            source: min(limit, subset.target_counts_by_source[source])
+            for source, limit in fairness_limits.items()
+        }
     effective_limits = dict(subset.target_counts_by_source)
     if shards is None:
         shards = {
@@ -1258,6 +1267,7 @@ def build_refresh_plan(
         workday_briefs=(None if workday_briefs is None else list(workday_briefs)),
         workday_retained_candidates=planned_retained_candidates,
         incremental_target_state=planned_incremental_state,
+        manual_detail_triage=manual_repository is not None,
         manual_greenhouse_boards=promoted,
         matrix=matrix,
     )
@@ -1273,6 +1283,7 @@ def _refresh_collector_factory(
     workday_retained_candidates,
     incremental_target_state,
     manual_greenhouse_boards=(),
+    manual_detail_triage=False,
 ):
     if source == "workday":
         if workday_briefs is None or workday_retained_candidates is None:
@@ -1287,6 +1298,14 @@ def _refresh_collector_factory(
         collector.list_only_boards = frozenset(manual_greenhouse_boards)
         return collector
     if incremental_target_state is not None and source == "smartrecruiters":
+        if manual_detail_triage and workday_briefs:
+            from job_scout.manual_yield import detail_filter
+
+            return SmartRecruitersCollector(
+                incremental_states=incremental_target_state,
+                title_filter=detail_filter(workday_briefs),
+                preserve_known_titles=True,
+            )
         return SmartRecruitersCollector(incremental_states=incremental_target_state)
     return default_collector_factory(source)
 
@@ -1327,6 +1346,7 @@ def collect_refresh_shard(
             workday_retained_candidates=plan.workday_retained_candidates,
             incremental_target_state=plan.incremental_target_state,
             manual_greenhouse_boards=plan.manual_greenhouse_boards,
+            manual_detail_triage=plan.manual_detail_triage,
         ),
     )
 
@@ -1522,6 +1542,10 @@ def main() -> None:
             return
 
         if args.command == "plan":
+            if args.cypher_ranked:
+                from job_scout.cypher_trial import require_transfer_guard
+
+                require_transfer_guard()
             pin = args.repeat_invalid_static_registry_sha256
             static_trial = args.defer_repeated_invalid_static_only
             if static_trial != (pin is not None):
@@ -1535,11 +1559,13 @@ def main() -> None:
                 pinned_static_registry = base_registry.model_copy(deep=True)
             args.database.parent.mkdir(parents=True, exist_ok=True)
             planning_repository = create_repository(args.database)
-            if args.cypher_ranked:
-                from job_scout.manual_yield import resolve
-
-                resolve(planning_repository)
             discovery_store = SourceDiscoveryStore(planning_repository)
+            if args.cypher_ranked:
+                from job_scout.manual_yield import renew_expired, resolve
+
+                _, dest = resolve(planning_repository)
+                attempts = renew_expired(discovery_store, dest, datetime.now(UTC))
+                print(json.dumps({"manual_health_requests": attempts}))
             admitted_targets, admission_health_evidence = (
                 discovery_store.admitted_snapshot(
                     now=datetime.now(UTC),
@@ -1588,10 +1614,15 @@ def main() -> None:
                     if pinned_static_registry is not None else None
                 ),
             )
+            ranking_briefs = loaded_workday_briefs
+            if args.cypher_ranked:
+                from job_scout.manual_yield import europe_brief
+
+                ranking_briefs = [*loaded_workday_briefs, europe_brief()]
             yield_state = load_target_yield_state(
                 planning_repository,
                 registry,
-                loaded_workday_briefs,
+                ranking_briefs,
             )
             refresh, subset, manifest = build_refresh_plan(
                 registry=registry,

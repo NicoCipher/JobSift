@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import re
 import uuid
 from collections.abc import Callable
@@ -122,6 +123,10 @@ def _normalized_label(value: str | None) -> str:
     return re.sub(r"[-_]+", " ", value or "").casefold().strip()
 
 
+def audit_index_negative(posting_id: str) -> bool:
+    return int(hashlib.sha256(posting_id.encode()).hexdigest(), 16) % 10 == 0
+
+
 class SmartRecruitersCollector:
     """Collect public SmartRecruiters postings and hydrate canonical job details."""
 
@@ -137,6 +142,7 @@ class SmartRecruitersCollector:
         max_pages: int = 50,
         max_postings: int = 5000,
         title_filter: Callable[[str], bool] | None = None,
+        preserve_known_titles: bool = False,
         incremental_states: list[IncrementalTargetState] | None = None,
     ) -> None:
         if max_pages < 1:
@@ -152,6 +158,7 @@ class SmartRecruitersCollector:
             transport=httpx.HTTPTransport(retries=2),
         )
         self.title_filter = title_filter
+        self.preserve_known_titles = preserve_known_titles
         self.max_pages = max_pages
         self.max_postings = max_postings
         self.incremental_states = {
@@ -165,6 +172,9 @@ class SmartRecruitersCollector:
     def collect(self, target: SourceTarget) -> CollectionResult:
         self.last_counts = {
             "list_requests": 0,
+            "response_body_bytes": 0,
+            "negative_title_audits": 0,
+            "negative_title_mismatches": 0,
             "raw_received": 0,
             "provider_reported_total": 0,
             "detail_requests": 0,
@@ -213,6 +223,7 @@ class SmartRecruitersCollector:
                         "offset": offset,
                     },
                 )
+                self.last_counts["response_body_bytes"] += len(response.content)
                 failure = self._http_failure(target, response)
                 if failure is not None:
                     if indexed:
@@ -285,6 +296,7 @@ class SmartRecruitersCollector:
         self.last_counts["indexed"] = len(indexed)
         jobs: list[Job] = []
         seen_postings: set[str] = set()
+        bypass_filter = False
         for item in indexed:
             if item.id in seen_postings:
                 continue
@@ -308,13 +320,25 @@ class SmartRecruitersCollector:
                 if effective_posted_at is None and item.id in known_ids:
                     self.last_counts["incremental_known_unknown_age_suppressed"] += 1
                     continue
-            if self.title_filter is not None and not self.title_filter(item.name):
-                self.last_counts["prefilter_suppressed"] += 1
-                continue
+            audit_negative = False
+            if (
+                not bypass_filter
+                and self.title_filter is not None
+                and not (self.preserve_known_titles and (state is None or item.id in known_ids))
+                and not self.title_filter(item.name)
+            ):
+                # Keep a stable sample of index negatives to check title drift.
+                if self.preserve_known_titles and audit_index_negative(item.id):
+                    self.last_counts["negative_title_audits"] += 1
+                    audit_negative = True
+                else:
+                    self.last_counts["prefilter_suppressed"] += 1
+                    continue
             self.last_counts["plausible_index_matches"] += 1
             try:
                 self.last_counts["detail_requests"] += 1
                 response = self.client.get(f"{self.base_url}/{board}/postings/{item.id}")
+                self.last_counts["response_body_bytes"] += len(response.content)
                 if response.status_code in {404, 410}:
                     # Public indexes and detail reads are not atomic. A posting
                     # that closes between the two calls is no longer eligible,
@@ -337,6 +361,10 @@ class SmartRecruitersCollector:
                     continue
                 detail = self._merge_index_evidence(detail, item)
                 self._validate_detail_identity(detail, item, board)
+                if audit_negative and self.title_filter and self.title_filter(detail.name):
+                    self.last_counts["negative_title_mismatches"] += 1
+                    bypass_filter = True
+                    errors.append("index title mismatch during audit, coverage incomplete")
                 jobs.append(self._normalize(detail, target, board=board))
             except httpx.RequestError as exc:
                 errors.append(f"detail[{item.id}] failed: {type(exc).__name__}")
