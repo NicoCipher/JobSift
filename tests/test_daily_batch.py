@@ -1290,3 +1290,20 @@ def test_historical_replay_separates_journal_time_and_destination(repo, tmp_path
         )
         assert previous["same_scope_delivery"] == 1 and previous["delivery_after_assembly"] == 0
         assert previous["direct_import"] == late["direct_import"] == 1
+
+
+def test_three_slot_policy_cannot_bypass_history_upgrade(repo, tmp_path):
+    jobs = [posting(n, company="Alpha", employer_id="alpha") for n in range(1, 5)]
+    seed(repo, jobs)
+    req = request(repo, tmp_path / "out.csv", jobs, quota=6,
+                  max_jobs_per_employer_per_batch=3)
+    try:
+        batches._require_three_slot_history_guard(req)
+    except BatchConflict:
+        with pytest.raises(BatchConflict, match="vacancy-history upgrade"):
+            prepare(repo, req)
+    else:
+        # When #240 is present, missing exact official evidence retains cap one.
+        result = prepare(repo, req)
+        assert result.selected_count == 1
+        assert result.counts.company_cap_suppressed_groups == 3
