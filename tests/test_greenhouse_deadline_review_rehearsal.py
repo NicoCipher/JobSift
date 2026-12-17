@@ -77,8 +77,8 @@ def test_real_review_final_read_and_existing_receipt(tmp_path, monkeypatch, past
     gateway.uncertain = not past_boundary
     original_check = store.DailyBatchStore._verify_posting_freshness
 
-    def synthetic_review_check(req, selected, evaluated_at):
-        original_check(req, selected, evaluated_at)
+    def synthetic_review_check(req, selected, evaluated_at, vacancy_original_at=None):
+        original_check(req, selected, evaluated_at, vacancy_original_at)
         reason = deadline_hold(selected, reviewed, evaluated_at)
         if reason:
             raise store._OriginalPublicationHeld(reason)

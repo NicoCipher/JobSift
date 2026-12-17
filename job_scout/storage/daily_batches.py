@@ -904,7 +904,7 @@ class DailyBatchStore:
                 or v.group_id in delivered_groups
             ):
                 raise BatchConflict("prepared evidence or delivery state changed")
-        return tuple(v.job for v in candidates)
+        return tuple(candidates)
 
     @staticmethod
     def _require_generation(
@@ -1102,7 +1102,7 @@ class DailyBatchStore:
                 rows = self._frozen_rows(c, result)
                 provider_paused = not self._providers_allowed(result, rows)
                 require_original_proof = result.request.original_publication_proofs is not None
-                selected_jobs = ()
+                selected_candidates = ()
                 if current != after:
                     if provider_paused:
                         raise RetryableDestinationConflict(
@@ -1129,7 +1129,7 @@ class DailyBatchStore:
                         )
                         raise RetryableDestinationConflict(message)
                     try:
-                        selected_jobs = self._verify_selected(c, result)
+                        selected_candidates = self._verify_selected(c, result)
                         self._verify_observation_window(result)
                     except (_ScopedObservationExpired, _OriginalPublicationHeld) as error:
                         # The scoped journal is new and publish was never called.
@@ -1175,8 +1175,10 @@ class DailyBatchStore:
                                         "confirmed export changed; reconcile before retry"
                                     )
                                 now = datetime.now(UTC)
-                                for job in selected_jobs:
-                                    self._verify_posting_freshness(result.request, job, now)
+                                for candidate in selected_candidates:
+                                    self._verify_posting_freshness(
+                                        result.request, candidate.job, now, candidate.vacancy_original_at,
+                                    )
 
                         try:
                             publish_checked(rows, before, after, before_append=verify_before_append)

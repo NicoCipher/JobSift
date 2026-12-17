@@ -1303,6 +1303,7 @@ def test_greenhouse_alias_inherits_an_exact_requisitions_prior_delivery(repo, tm
                 "id": post, "internal_job_id": internal, "requisition_id": req, "title": f"Title {post}",
                 "absolute_url": f"https://job-boards.greenhouse.io/{board}/jobs/{post}",
                 "content": f"Different wording for posting {post}",
+                "first_published": NOW - timedelta(hours=1),
             }),
             SourceTarget(source="greenhouse", board_id=board, company=board),
         )

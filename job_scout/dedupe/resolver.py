@@ -6,7 +6,6 @@ from datetime import UTC, datetime
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from job_scout.domain.models import Job, RemoteStatus
-from job_scout.greenhouse_identity import vacancy_key_for_job
 from job_scout.normalization.core import canonicalize_url
 from job_scout.normalization.location import COUNTRY_PATTERNS
 
@@ -21,9 +20,6 @@ def _text(value: str | None) -> str:
 
 def delivery_keys(job: Job) -> set[tuple[str, str]]:
     keys = set()
-    vacancy = vacancy_key_for_job(job)
-    if vacancy is not None:
-        keys.add(vacancy)
     for url in (job.canonical_url, job.job_url, job.apply_url):
         if url is None:
             continue

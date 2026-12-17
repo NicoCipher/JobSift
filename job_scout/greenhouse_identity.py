@@ -5,6 +5,7 @@ import re
 from datetime import UTC, datetime
 from urllib.parse import urlsplit
 
+from job_scout.dedupe.resolver import delivery_keys
 from job_scout.domain.models import Job
 
 _HOSTS = {"boards.greenhouse.io", "job-boards.greenhouse.io", "job-boards.eu.greenhouse.io"}
@@ -49,6 +50,14 @@ def vacancy_key_for_job(job: Job) -> tuple[str, str] | None:
         metadata.get("greenhouse_internal_job_id"),
         metadata.get("greenhouse_requisition_id"),
     )
+
+
+def persisted_delivery_keys(job: Job) -> set[tuple[str, str]]:
+    keys = delivery_keys(job)
+    vacancy = vacancy_key_for_job(job)
+    if vacancy is not None:
+        keys.add(vacancy)
+    return keys
 
 
 def verified_posting_time(job: Job, observed_at: datetime) -> str | None:

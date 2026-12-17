@@ -9,9 +9,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
-from job_scout.dedupe.resolver import delivery_keys, representative_key
+from job_scout.dedupe.resolver import representative_key
 from job_scout.domain.models import Job, JobLifecycle, JobMatch
-from job_scout.greenhouse_identity import record_greenhouse_vacancy_history
+from job_scout.greenhouse_identity import persisted_delivery_keys, record_greenhouse_vacancy_history
 from job_scout.incremental_collection import INCREMENTAL_SOURCES
 from job_scout.retention import retention_basis
 
@@ -688,7 +688,7 @@ class SQLiteRepository:
         return counts
 
     def _assign_group(self, connection: sqlite3.Connection, job: Job) -> None:
-        keys = delivery_keys(job)
+        keys = persisted_delivery_keys(job)
         existing = connection.execute(
             "SELECT group_id FROM posting_delivery_groups WHERE job_id=?", (job.id,)
         ).fetchone()
