@@ -34,21 +34,26 @@ _FULL_YIELD_PAYLOAD_SQL = "SELECT j.id,j.payload_json " + _YIELD_PAYLOAD_FROM + 
 # Only omit text when no retained observation can use it. A repost may have
 # been fresh on the first observation even if stale at the latest one.
 # Keep unfamiliar timestamps intact for Python's authoritative parsing.
+# Materialize timestamp validation before joining repeated memberships; collapse
+# to one row per job before decoding the payload or choosing description text.
 _UTC_STAMP = (
     "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
     "([.][0-9]{1,6}){0,1}(Z|[+]00:00)$"
 )
 _POSTGRES_YIELD_PAYLOAD_SQL = f"""
-WITH retained AS (
-    SELECT r.job_id, min(CASE
+WITH validated_observations AS MATERIALIZED (
+    SELECT o.run_id, o.target_identity, CASE
         WHEN o.completed_at ~ '{_UTC_STAMP}'
           AND pg_input_is_valid(o.completed_at,'timestamptz')
         THEN o.completed_at::timestamptz
-        ELSE '-infinity'::timestamptz END) AS earliest
+        ELSE '-infinity'::timestamptz END AS observed_at
     FROM inventory_target_observations o
+    WHERE o.status IN ('success','partial') AND o.completed_at>=?
+), retained AS MATERIALIZED (
+    SELECT r.job_id, min(o.observed_at) AS earliest
+    FROM validated_observations o
     JOIN inventory_run_jobs r
         ON r.run_id=o.run_id AND r.target_identity=o.target_identity
-    WHERE o.status IN ('success','partial') AND o.completed_at>=?
     GROUP BY r.job_id
 )
 SELECT j.id, CASE
@@ -68,6 +73,7 @@ END AS payload_json
 FROM jobs j JOIN retained ON retained.job_id=j.id
 CROSS JOIN LATERAL (
     SELECT CASE WHEN pg_input_is_valid(j.payload_json,'jsonb') THEN j.payload_json::jsonb END AS payload
+    OFFSET 0
 ) decoded
 CROSS JOIN LATERAL (SELECT decoded.payload->>'posted_at' AS stamp) posted
 ORDER BY j.id
