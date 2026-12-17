@@ -1,29 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
-import { isOwner, ownerAuthConfigured, ownerAuthRequired } from "./lib/owner-auth";
+import { ownerApiGuard } from "./lib/owner-auth";
 
 export function proxy(request: NextRequest) {
-  if (!ownerAuthRequired()) return NextResponse.next();
-
   const path = request.nextUrl.pathname;
-  // Only the owner login form and its own POST endpoint are unauthenticated.
-  if (path === "/owner-login" || path === "/api/owner/session") {
-    return NextResponse.next();
+  // Retired web pages are not a login surface. No redirect to a removed page.
+  if (!path.startsWith("/api/")) {
+    return new NextResponse(null, { status: 404, headers: { "Cache-Control": "no-store" } });
   }
-
-  if (ownerAuthConfigured() && isOwner(request)) return NextResponse.next();
-  if (path.startsWith("/api/")) {
-    return NextResponse.json(
-      { error: { code: ownerAuthConfigured() ? "OWNER_AUTH_REQUIRED" : "OWNER_AUTH_NOT_CONFIGURED",
-        message: "Owner sign-in is required." } },
-      { status: ownerAuthConfigured() ? 401 : 503, headers: { "Cache-Control": "no-store" } },
-    );
-  }
-
-  const destination = new URL("/owner-login", request.url);
-  if (!ownerAuthConfigured()) destination.searchParams.set("error", "setup");
-  const response = NextResponse.redirect(destination);
-  response.headers.set("Cache-Control", "no-store");
-  return response;
+  if (path === "/api/owner/session") return NextResponse.next();
+  return ownerApiGuard(request) ?? NextResponse.next();
 }
 
 export const config = {

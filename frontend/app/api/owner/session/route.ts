@@ -8,6 +8,11 @@ import {
 } from "../../../../lib/owner-auth";
 
 export const dynamic = "force-dynamic";
+const noStore = { "Cache-Control": "no-store" };
+
+function error(status: number, code: string, message: string) {
+  return NextResponse.json({ error: { code, message } }, { status, headers: noStore });
+}
 
 export async function POST(request: NextRequest) {
   const origin = request.headers.get("origin");
@@ -18,13 +23,13 @@ export async function POST(request: NextRequest) {
     );
   }
   if (!ownerAuthConfigured()) {
-    return NextResponse.redirect(new URL("/owner-login?error=setup", origin), 303);
+    return error(503, "OWNER_AUTH_NOT_CONFIGURED", "Owner authentication is not configured.");
   }
   const type = request.headers.get("content-type") ?? "";
   if (!type.startsWith("application/x-www-form-urlencoded") &&
       !type.startsWith("multipart/form-data")) {
     return NextResponse.json(
-      { error: { code: "VALIDATION_ERROR", message: "Use the owner sign-in form." } },
+      { error: { code: "VALIDATION_ERROR", message: "Submit the owner access key as form data." } },
       { status: 400, headers: { "Cache-Control": "no-store" } },
     );
   }
@@ -36,14 +41,13 @@ export async function POST(request: NextRequest) {
     key = null;
   }
   if (typeof key !== "string" || !validOwnerAccessKey(key)) {
-    return NextResponse.redirect(new URL("/owner-login?error=invalid", origin), 303);
+    return error(401, "OWNER_AUTH_REQUIRED", "Invalid owner access key.");
   }
   const session = newOwnerSession();
   if (!session) {
-    return NextResponse.redirect(new URL("/owner-login?error=setup", origin), 303);
+    return error(503, "OWNER_AUTH_NOT_CONFIGURED", "Owner authentication is not configured.");
   }
-  const response = NextResponse.redirect(new URL("/operations", origin), 303);
-  response.headers.set("Cache-Control", "no-store");
+  const response = NextResponse.json({ authenticated: true }, { headers: noStore });
   response.cookies.set(OWNER_COOKIE, session, {
     httpOnly: true,
     secure: new URL(origin).protocol === "https:",
