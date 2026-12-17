@@ -27,3 +27,23 @@ def test_two_per_employer_candidate_preserves_all_other_policy_and_sources():
     assert old_brief.model_dump(exclude={"delivery_policy"}) == new_brief.model_dump(
         exclude={"delivery_policy"}
     )
+
+
+def test_three_per_employer_candidate_changes_only_the_batch_cap():
+    root = Path(__file__).resolve().parents[1] / "config"
+    plans = [
+        load_sourcing_plan(root / "sourcing_plans" / f"taiwo_software_remote_us_v{n}.json")
+        for n in (2, 4)
+    ]
+    assert plans[1].plan_id == "taiwo-software-remote-us-v4"
+    assert plans[0].model_dump(exclude={"plan_id", "search_brief"}) == plans[1].model_dump(
+        exclude={"plan_id", "search_brief"}
+    )
+    old, new = [load_search_brief(root / "sourcing_plans" / p.search_brief) for p in plans]
+    assert new.delivery_policy.max_jobs_per_employer_per_batch == 3
+    assert new.delivery_policy.model_copy(
+        update={"max_jobs_per_employer_per_batch": 1}
+    ) == old.delivery_policy
+    assert old.model_dump(exclude={"delivery_policy", "notes"}) == new.model_dump(
+        exclude={"delivery_policy", "notes"}
+    )
