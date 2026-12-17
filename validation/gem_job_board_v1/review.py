@@ -15,7 +15,13 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from job_scout.domain.models import CollectionResult, CollectionStatus, Job, RemoteStatus, SourceTarget
+from job_scout.domain.models import (
+    CollectionResult,
+    CollectionStatus,
+    Job,
+    RemoteStatus,
+    SourceTarget,
+)
 from job_scout.normalization.core import html_to_text
 
 _SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
@@ -87,8 +93,8 @@ class GemReviewCollector:
         try:
             rows = self._get(base + "/")
             if not isinstance(rows, list):
-                raise ValueError("Gem list must be a complete array")
-        except (httpx.HTTPError, ValueError):
+                raise TypeError("Gem list must be a complete array")
+        except (httpx.HTTPError, TypeError, ValueError):
             return result(CollectionStatus.PROVIDER_ERROR, errors=("Gem list unavailable",))
         jobs, seen, incomplete = [], set(), False
         earliest = dict(prior)
@@ -130,7 +136,7 @@ class GemReviewCollector:
                                and listed_location.get("name") == name)
                 description = detail.get("content")
                 if not isinstance(description, str):
-                    raise ValueError("Gem description unavailable")
+                    raise TypeError("Gem description unavailable")
                 url = detail["absolute_url"]
                 jobs.append(Job(
                     id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"gem:{board}:{post}")),
@@ -151,7 +157,7 @@ class GemReviewCollector:
                         "review_only": True,
                     },
                 ))
-            except (httpx.HTTPError, ValueError):
+            except (httpx.HTTPError, TypeError, ValueError):
                 incomplete = True
                 # No retry or fallback after uncertain detail.
                 break
