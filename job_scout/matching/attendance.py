@@ -9,7 +9,9 @@ _PHYSICAL = re.compile(
     r"(?:(?!(?:home|remote|virtual)\b)[\w-]+ ){1,3})office(?!\s+hours\b))\b"
 )
 _RECURRENCE = re.compile(
-    r"\b(?:daily|weekly|monthly|quarterly|annually|yearly|"
+    r"\b(?:daily|(?:bi[- ]?)?weekly|fortnightly|monthly|quarterly|annually|yearly|"
+    r"every (?:other )?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|"
+    r"annual (?=in[- ]person (?:meetings?|retreats?|gatherings?|off[- ]?sites?)\b)|"
     r"(?:each|every|once (?:a|per)|twice (?:a|per))\s+(?:week|month|quarter|year)|"
     r"(?:[1-9][0-9]*|one|two|three|four|five)\s+(?:days?|times?)\s+"
     r"(?:a|per|each|every)\s+(?:week|month|quarter|year)|"
