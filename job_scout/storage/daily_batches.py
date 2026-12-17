@@ -261,6 +261,10 @@ class DailyBatchStore:
             client_id,
             destination,
         )
+        direct_delivered_groups = (
+            self._delivered_groups(c, group_ids, client_id, destination)
+            if destination is not None else set()
+        )
         jobs = {
             job_id: Job.model_validate_json(rows_by_job[job_id]["payload_json"])
             for job_id in ordered_ids
@@ -386,7 +390,9 @@ class DailyBatchStore:
                     group_id=group,
                     evidence_sha256=evidence,
                     employer_key=employer_key(job),
-                    historical=group in historical_groups or bool(key and key[1] in prior_delivered),
+                    historical=group in historical_groups or bool(
+                        key and key[1] in prior_delivered and group not in direct_delivered_groups
+                    ),
                     delivered=False,
                     vacancy_original_at=vacancy_original_at,
                     vacancy_identity_held=held,
@@ -983,7 +989,9 @@ class DailyBatchStore:
                 raise _OriginalPublicationHeld("unresolved vacancy history requires employer cap one")
         for v in candidates:
             if v.vacancy_identity_held:
-                raise _OriginalPublicationHeld("unresolved Greenhouse vacancy history")
+                raise _OriginalPublicationHeld(
+                    "prepared evidence or delivery state changed: unresolved Greenhouse vacancy history"
+                )
             self._verify_posting_freshness(
                 result.request, v.job, datetime.now(UTC), v.vacancy_original_at,
             )
