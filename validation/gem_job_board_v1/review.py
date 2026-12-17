@@ -10,7 +10,7 @@ import hashlib
 import json
 import re
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
 
 import httpx
@@ -28,6 +28,20 @@ _SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 _ID = re.compile(r"[A-Za-z0-9_-]{1,200}")
 _ORIGIN = "https://api.gem.com/job_board/v0"
 _MAX_BYTES = 2_000_000
+_US_REMOTE_LABELS = {"United States", "United States - Remote"}
+_SOFTWARE_TITLE = re.compile(
+    r"\b(?:software|backend|back[ -]end|frontend|front[ -]end|full[ -]stack|"
+    r"mobile|ios|android|web)\s+(?:software\s+)?(?:engineer|developer)\b",
+    re.IGNORECASE,
+)
+
+
+def _us_remote_label(row):
+    location = row.get("location")
+    name = location.get("name") if isinstance(location, dict) else None
+    return name if (row.get("location_type") == "remote" and
+                    isinstance(name, str) and name in _US_REMOTE_LABELS) else None
+
 
 
 def _timestamp(value, now):
@@ -117,7 +131,22 @@ class GemReviewCollector:
             validated.append((row, identity, key, stamp))
         if len(validated) > self.details:
             incomplete = True
-        for row, (post, internal, req), key, stamp in validated[:self.details]:
+        cutoff = now - timedelta(hours=72)
+
+        def priority(candidate):
+            row, _, key, stamp = candidate
+            title = row.get("title")
+            # Prioritize only; this is not a substitute for the delivery match
+            # rules. Check the earliest known parent date from the *full* list.
+            likely = (_us_remote_label(row) and isinstance(title, str)
+                      and _SOFTWARE_TITLE.search(title))
+            return not (likely and stamp is not None and earliest[key] >= cutoff)
+
+        selected = (
+            sorted(validated, key=priority)[:self.details]
+            if len(validated) > self.details else validated
+        )
+        for row, (post, internal, req), key, stamp in selected:
             try:
                 detail = self._get(f"{base}/{post}")
                 if not isinstance(detail, dict) or _identity(detail, board) != (post, internal, req):
@@ -129,11 +158,10 @@ class GemReviewCollector:
                 location = detail.get("location")
                 name = location.get("name") if isinstance(location, dict) else None
                 remote = detail.get("location_type") == row.get("location_type") == "remote"
-                # Do not infer remote eligibility from an office or worldwide label.
-                listed_location = row.get("location")
-                country = bool(remote and name == "United States"
-                               and isinstance(listed_location, dict)
-                               and listed_location.get("name") == name)
+                # Exact, matching list/detail evidence only; no office or
+                # worldwide label inference.
+                region = _us_remote_label(row)
+                country = region is not None and region == _us_remote_label(detail)
                 description = detail.get("content")
                 if not isinstance(description, str):
                     raise TypeError("Gem description unavailable")
