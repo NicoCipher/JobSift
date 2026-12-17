@@ -1401,6 +1401,10 @@ def main() -> None:
         action="store_true",
         help="Plan-only trial: defer only unchanged, unambiguous routes from a pinned registry",
     )
+    repeat_invalid_options.add_argument(
+        "--scheduled-repeat-invalid-static-registry-sha256",
+        help="Optional scheduled static-only trial; a stale pin leaves ordinary planning in place",
+    )
     plan.add_argument(
         "--repeat-invalid-static-registry-sha256",
         help="Required canonical registry SHA-256 for the static-only trial",
@@ -1528,6 +1532,17 @@ def main() -> None:
                 raise ValueError("static-only repeat-invalid trial needs both mode and registry pin")
             base_registry = load_production_registry(args.registry)
             pinned_static_registry = None
+            scheduled_pin = args.scheduled_repeat_invalid_static_registry_sha256
+            backoff_status = "off"
+            if scheduled_pin and args.cypher_ranked:
+                raise ValueError("scheduled backoff cannot be combined with manual ranking")
+            if scheduled_pin:
+                # A stale optional activation must never strand a scheduled cohort.
+                if scheduled_pin == sha256_json(base_registry.model_dump(mode="json")):
+                    pinned_static_registry = base_registry.model_copy(deep=True)
+                    backoff_status = "pinned-static"
+                else:
+                    backoff_status = "registry-pin-mismatch"
             if static_trial:
                 if pin != sha256_json(base_registry.model_dump(mode="json")):
                     raise ValueError("static-only repeat-invalid registry pin does not match")
@@ -1580,7 +1595,9 @@ def main() -> None:
                 planning_repository,
                 registry,
                 defer_recent_hpe_failure=args.defer_recent_hpe_failure,
-                defer_repeated_invalid_targets=args.defer_repeated_invalid_targets or static_trial,
+                defer_repeated_invalid_targets=(
+                    args.defer_repeated_invalid_targets or pinned_static_registry is not None
+                ),
                 repeat_invalid_static_scope=(
                     _pinned_static_repeat_invalid_scope(
                         pinned_static_registry, registry, admitted_targets
@@ -1606,6 +1623,40 @@ def main() -> None:
                 yield_extra_budget=args.yield_extra_budget,
                 manual_repository=planning_repository if args.cypher_ranked else None,
             )
+            # Compare the optional scheduled hint to the same planning inputs,
+            # without a second DB read, collector call or budget change.
+            if scheduled_pin:
+                hinted = {
+                    identity for identity, state in selection_state.items()
+                    if state.get("repeat_invalid_deferred") == "yes"
+                }
+                ordinary_state = {
+                    identity: {k: v for k, v in state.items() if k != "repeat_invalid_deferred"}
+                    for identity, state in selection_state.items()
+                }
+                ordinary, _ = yield_aware_registry(
+                    registry, cohort=args.cohort, fairness_limits=limits,
+                    selection_state=ordinary_state, yield_state=yield_state,
+                    extra_budget=args.yield_extra_budget,
+                )
+                selected_ids = {target.target_identity for target in subset.targets}
+                ordinary_ids = {target.target_identity for target in ordinary.targets}
+                displaced = ordinary_ids - selected_ids
+                replacements = selected_ids - ordinary_ids
+                _write_json(
+                    args.output_dir / "repeat-invalid-backoff.json",
+                    {
+                        "status": backoff_status,
+                        "cooldown_hours": 12,
+                        "hinted_routes": len(hinted),
+                        "hinted_routes_still_selected": len(hinted & selected_ids),
+                        "displaced_invalid_routes": len(displaced & hinted),
+                        "displaced_other_routes": len(displaced - hinted),
+                        "replacement_routes": len(replacements),
+                        "ordinary_targets": len(ordinary_ids),
+                        "selected_targets": len(selected_ids),
+                    },
+                )
             _write_json(args.output_dir / "parent-registry.json", registry)
             _write_json(args.output_dir / "registry.json", subset)
             _write_json(args.output_dir / "manifest.json", manifest)

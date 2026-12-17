@@ -1,3 +1,4 @@
+import json
 import sys
 from collections import Counter
 from datetime import UTC, datetime, timedelta
@@ -61,6 +62,8 @@ def _run_cli(monkeypatch, registry_file, database, output, *flags):
     ("--repeat-invalid-static-registry-sha256", "wrong"),
     ("--defer-repeated-invalid-static-only", "--repeat-invalid-static-registry-sha256", "wrong"),
     ("--defer-repeated-invalid-static-only", "--defer-repeated-invalid-targets"),
+    ("--scheduled-repeat-invalid-static-registry-sha256", "wrong", "--cypher-ranked"),
+    ("--scheduled-repeat-invalid-static-registry-sha256", "wrong", "--defer-repeated-invalid-targets"),
 ])
 def test_static_trial_fails_before_opening_storage_on_wrong_pin_or_flags(tmp_path, monkeypatch,
                                                                       flags):
@@ -157,7 +160,31 @@ def test_static_trial_cli_keeps_overlay_in_planner_but_out_of_deferral(tmp_path,
             tmp_path / "static-trial" / artifact
         ).read_bytes()
 
-    Clock.current = recent + timedelta(hours=6)
+    scheduled = ("--scheduled-repeat-invalid-static-registry-sha256", pin)
+    # At a time where the old 6h cooldown was already expired.
+    Clock.current = recent + timedelta(hours=8)
+    run("scheduled", *scheduled)
+    assert reads[-1] == (exact, exact)
+    report = json.loads((tmp_path / "scheduled" / "repeat-invalid-backoff.json").read_text())
+    assert report["status"] == "pinned-static"
+    assert report["cooldown_hours"] == 12
+    assert report["hinted_routes"] == 1
+    assert report["displaced_other_routes"] == 0
+    assert report["ordinary_targets"] == report["selected_targets"]
+    prior_reads = len(reads)
+    run("stale-pin", "--scheduled-repeat-invalid-static-registry-sha256", "wrong")
+    run("no-pin")
+    assert len(reads) == prior_reads
+    assert not (tmp_path / "no-pin" / "repeat-invalid-backoff.json").exists()
+    stale = json.loads((tmp_path / "stale-pin" / "repeat-invalid-backoff.json").read_text())
+    assert stale["status"] == "registry-pin-mismatch"
+    assert stale["hinted_routes"] == stale["displaced_invalid_routes"] == 0
+    for artifact in ("plan.json", "registry.json", "manifest.json", "admission.json"):
+        assert (tmp_path / "stale-pin" / artifact).read_bytes() == (
+            tmp_path / "no-pin" / artifact
+        ).read_bytes()
+
+    Clock.current = recent + timedelta(hours=12)
     run("expired", *flags)
     assert reads[-1] == (exact, set())
     Clock.current = initial_now

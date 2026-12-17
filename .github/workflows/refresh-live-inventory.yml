@@ -187,10 +187,16 @@ jobs:
           LOGICAL_COHORT: ${{ steps.schedule.outputs.cohort }}
           REFRESH_MODE: ${{ steps.trigger.outputs.mode }}
           CYPHER_RANKED: ${{ inputs.cypher_ranked || false }}
+          # Unset by default. A reviewed exact static-registry pin is the only
+          # activation transport; an outdated pin keeps normal fairness.
+          REPEAT_INVALID_STATIC_PIN: ${{ vars.JOBSIFT_REPEAT_INVALID_STATIC_REGISTRY_SHA256 }}
         run: |
           defer_args=()
           if [ "$REFRESH_MODE" = scheduled ]; then
             defer_args+=(--defer-recent-hpe-failure)
+            if [ -n "$REPEAT_INVALID_STATIC_PIN" ]; then
+              defer_args+=(--scheduled-repeat-invalid-static-registry-sha256 "$REPEAT_INVALID_STATIC_PIN")
+            fi
           elif [ "$REFRESH_MODE" = manual ] && [ "$CYPHER_RANKED" = true ]; then
             test "$GITHUB_REF" = refs/heads/main
             defer_args+=(--cypher-ranked)
