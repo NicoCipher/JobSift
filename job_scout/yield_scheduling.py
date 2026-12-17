@@ -36,6 +36,9 @@ _FULL_YIELD_PAYLOAD_SQL = "SELECT j.id,j.payload_json " + _YIELD_PAYLOAD_FROM + 
 # Keep unfamiliar timestamps intact for Python's authoritative parsing.
 # Materialize timestamp validation before joining repeated memberships; collapse
 # to one row per job before decoding the payload or choosing description text.
+# Yield matching never consumes raw provider metadata. Omit valid objects only;
+# preserve invalid values so Job validation still fails closed. Delete all
+# omitted keys in a single pass over the decoded payload.
 _UTC_STAMP = (
     "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
     "([.][0-9]{1,6}){0,1}(Z|[+]00:00)$"
@@ -66,8 +69,15 @@ SELECT j.id, CASE
               WHEN posted.stamp ~ '{_UTC_STAMP}' AND pg_input_is_valid(posted.stamp,'timestamptz')
               THEN posted.stamp::timestamptz < retained.earliest - interval '24 hours'
               ELSE false END
-        THEN decoded.payload - 'description_html' - 'description_text'
-        ELSE decoded.payload - 'description_html' END)::text
+        THEN decoded.payload - CASE
+            WHEN jsonb_typeof(decoded.payload->'raw_metadata')='object'
+            THEN ARRAY['description_html','description_text','raw_metadata']
+            ELSE ARRAY['description_html','description_text'] END
+        ELSE decoded.payload - CASE
+            WHEN jsonb_typeof(decoded.payload->'raw_metadata')='object'
+            THEN ARRAY['description_html','raw_metadata']
+            ELSE ARRAY['description_html'] END
+        END)::text
     ELSE j.payload_json
 END AS payload_json
 FROM jobs j JOIN retained ON retained.job_id=j.id
