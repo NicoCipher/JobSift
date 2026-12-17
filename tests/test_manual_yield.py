@@ -44,6 +44,8 @@ def setup(tmp_path, monkeypatch):
 def posting(n, now):
     return {
         "id": n,
+        "internal_job_id": 1000 + n,
+        "requisition_id": f"yield-{n}",
         "title": "Backend Software Engineer",
         "location": {"name": "Remote US"},
         "first_published": now.isoformat(),

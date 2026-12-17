@@ -17,8 +17,8 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
-from job_scout.dedupe.resolver import delivery_keys
 from job_scout.domain.models import Job, JobLifecycle
+from job_scout.greenhouse_identity import persisted_delivery_keys, record_greenhouse_vacancy_history
 from job_scout.incremental_collection import INCREMENTAL_SOURCES
 from job_scout.storage.sqlite import SQLiteRepository
 
@@ -481,7 +481,7 @@ class PostgresRepository(SQLiteRepository):
         ordered_jobs = list(jobs)
         job_ids = sorted({job.id for job in ordered_jobs})
         incoming_keys = [
-            (job, sorted(delivery_keys(job)))
+            (job, sorted(persisted_delivery_keys(job)))
             for job in ordered_jobs
         ]
 
@@ -735,6 +735,7 @@ class PostgresRepository(SQLiteRepository):
                 chunk,
             )
 
+        record_greenhouse_vacancy_history(connection, values, datetime.fromisoformat(now))
         self._assign_groups_bulk_in_connection(connection, values)
         return states
 

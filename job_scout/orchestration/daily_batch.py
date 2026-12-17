@@ -56,6 +56,8 @@ def _delivery_priority_key(candidate):
 
 
 def _freshness_disposition(request, candidate) -> str | None:
+    if getattr(candidate, "vacancy_identity_held", False):
+        return "vacancy_identity_unresolved"
     if not source_publish_allowed(candidate.job.source, request):
         return "provider_publication_paused"
     return delivery_posting_freshness_disposition(
@@ -65,6 +67,7 @@ def _freshness_disposition(request, candidate) -> str | None:
         max_age_hours=request.max_posting_age_hours,
         unknown_policy=request.unknown_posting_age_policy,
         evaluated_at=request.freshness_evaluated_at,
+        prior_vacancy_at=getattr(candidate, "vacancy_original_at", None),
     )
 
 def _assemble(request, candidates):
@@ -106,6 +109,8 @@ def _assemble(request, candidates):
         suppressed_reason[group] = (
             "provider_publication_paused"
             if reasons == {"provider_publication_paused"}
+            else "vacancy_identity_unresolved"
+            if "vacancy_identity_unresolved" in reasons
             else "posting_time_invalid"
             if "posting_time_invalid" in reasons
             else "posting_age_unknown"
@@ -149,9 +154,12 @@ def _assemble(request, candidates):
 
         cap = request.max_jobs_per_employer_per_batch
         retained_by_employer = {}
+        guarded_employers = {v.employer_key for v in eligible
+                             if getattr(v, "employer_cap_one", False)}
         for employer, members in by_employer.items():
-            retained_by_employer[employer] = members[:cap]
-            company_cap_groups.update(group for group, _ in members[cap:])
+            employer_cap = min(cap, 1) if cap >= 3 and employer in guarded_employers else cap
+            retained_by_employer[employer] = members[:employer_cap]
+            company_cap_groups.update(group for group, _ in members[employer_cap:])
 
         employer_order = sorted(
             retained_by_employer,
@@ -221,6 +229,9 @@ def _assemble(request, candidates):
         provider_paused_suppressed_groups=sum(
             reason == "provider_publication_paused" for reason in suppressed_reason.values()
         ),
+        vacancy_identity_suppressed_groups=sum(
+            reason == "vacancy_identity_unresolved" for reason in suppressed_reason.values()
+        ),
         company_cap_suppressed_groups=len(company_cap_groups),
         selected_groups=len(selected),
     )
@@ -283,7 +294,6 @@ def finalize_daily_batch(
     )
     if result.status == "delivered":
         return result
-    require_original_proof = result.request.original_publication_proofs is not None
     if reconcile_only and not result.request.destination.startswith("client-sheet:"):
         raise ValueError("reconcile-only is supported for registered client Sheets")
     if result.request.destination.startswith("gsheet:"):
@@ -295,7 +305,7 @@ def finalize_daily_batch(
                 publisher.inspect,
                 publisher.publish,
                 expected_generation_id=generation_id,
-                **({"publish_checked": publisher.publish} if require_original_proof else {}),
+                publish_checked=publisher.publish,
             )
         except BatchConflict as error:
             if str(error).startswith("prepared posting is no longer fresh at delivery:"):
@@ -331,10 +341,7 @@ def finalize_daily_batch(
                 publisher.publish,
                 expected_generation_id=generation_id,
                 reconcile_only=reconcile_only,
-                **(
-                    {"publish_checked": publisher.publish}
-                    if binding is not None or require_original_proof else {}
-                ),
+                publish_checked=publisher.publish,
                 **({"confirmed_existing_only": True} if confirmed_existing_only else {}),
             )
         except RetryableDestinationConflict:
@@ -358,7 +365,7 @@ def finalize_daily_batch(
                 lambda: file_digest(path),
                 lambda rows, before, after: publish_csv(path, rows, before, after),
                 expected_generation_id=generation_id,
-                **({"publish_checked": publish_checked} if require_original_proof else {}),
+                publish_checked=publish_checked,
             )
     except OSError as error:
         return store.fail(

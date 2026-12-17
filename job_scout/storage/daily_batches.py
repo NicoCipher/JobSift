@@ -24,6 +24,7 @@ from job_scout.domain.daily_batch import (
     RetryableDestinationConflict,
 )
 from job_scout.domain.models import Job, JobMatch, MatchDecision
+from job_scout.greenhouse_identity import greenhouse_vacancy_key, vacancy_key_for_job
 from job_scout.normalization.company import employer_key
 from job_scout.posting_freshness import delivery_posting_freshness_disposition
 from job_scout.provider_delivery_policy import source_publish_allowed
@@ -97,6 +98,9 @@ class BatchCandidate:
     historical: bool
     delivered: bool
     employer_recently_delivered: bool = False
+    vacancy_original_at: datetime | None = None
+    vacancy_identity_held: bool = False
+    employer_cap_one: bool = False
 
 
 def posting_evidence(job: Job, match: JobMatch) -> str:
@@ -257,10 +261,130 @@ class DailyBatchStore:
             client_id,
             destination,
         )
+        direct_delivered_groups = (
+            self._delivered_groups(c, group_ids, client_id, destination)
+            if destination is not None else set()
+        )
+        jobs = {
+            job_id: Job.model_validate_json(rows_by_job[job_id]["payload_json"])
+            for job_id in ordered_ids
+        }
+        vacancy_keys = {job_id: vacancy_key_for_job(job) for job_id, job in jobs.items()}
+        history_keys = sorted({key[1] for key in vacancy_keys.values() if key is not None})
+        original_by_key = {}
+        for chunk in _chunks(history_keys):
+            placeholders = ",".join("?" for _ in chunk)
+            for record in c.execute(
+                "SELECT vacancy_key,first_published_at FROM greenhouse_vacancy_history "
+                f"WHERE vacancy_key IN ({placeholders})", chunk,
+            ).fetchall():
+                original_by_key[record["vacancy_key"]] = datetime.fromisoformat(
+                    record["first_published_at"]
+                )
+        # Board-scoped compact evidence. Positive prior deliveries are never
+        # inferred from titles, and an unmapped delivered posting makes new
+        # aliases on that board ambiguous. The gate is evaluated again under
+        # the ordinary release lock; no provider calls or history rewrites.
+        boards = sorted({job.source_board_id for job in jobs.values()
+                         if job.source == "greenhouse"})
+        known = {}
+        unresolved = set()
+        unresolved_boards = set()
+        prior_delivered = set()
+        unresolved_delivery = set()
+        routes = sorted({(job.source_board_id, job.source_job_id) for job in jobs.values()
+                         if job.source == "greenhouse"})
+        for chunk in _chunks(routes):
+            ph = ",".join("(?,?)" for _ in chunk)
+            args = [value for route in chunk for value in route]
+            for row in c.execute(
+                "SELECT board,posting_id,vacancy_key FROM greenhouse_vacancy_postings "
+                f"WHERE (board,posting_id) IN ({ph})", args,
+            ).fetchall():
+                known[(row["board"], row["posting_id"])] = row["vacancy_key"]
+            for row in c.execute(
+                "SELECT board,posting_id FROM greenhouse_unresolved_postings "
+                f"WHERE (board,posting_id) IN ({ph})", args,
+            ).fetchall():
+                unresolved.add((row["board"], row["posting_id"]))
+        for chunk in _chunks(boards):
+            ph = ",".join("?" for _ in chunk)
+            unresolved_boards.update(row["board"] for row in c.execute(
+                "SELECT DISTINCT board FROM greenhouse_unresolved_postings "
+                f"WHERE board IN ({ph})", chunk,
+            ).fetchall())
+            # Server-side joins return only impacted boards and matching
+            # candidate vacancy keys, not the entire historical inventory.
+            histories = (
+                "SELECT j.source_board_id AS board,j.source_job_id AS posting_id,e.client_id "
+                "FROM exports e JOIN jobs j ON j.id=e.job_id WHERE j.source='greenhouse' "
+                f"AND j.source_board_id IN ({ph}) UNION ALL "
+                "SELECT j.source_board_id,j.source_job_id,d.client_id FROM group_deliveries d "
+                "JOIN jobs j ON j.id=d.job_id WHERE j.source='greenhouse' "
+                f"AND j.source_board_id IN ({ph}) UNION ALL "
+                "SELECT source_board_id,source_job_id,client_id FROM historical_job_links "
+                f"WHERE source='greenhouse' AND source_board_id IN ({ph}) UNION ALL "
+                "SELECT source_board_id,source_job_id,client_id FROM destination_observed_links "
+                f"WHERE source='greenhouse' AND source_board_id IN ({ph}) UNION ALL "
+                "SELECT source_board_id,source_job_id,NULL FROM job_identity_ledger "
+                f"WHERE source='greenhouse' AND was_delivered=1 AND source_board_id IN ({ph})"
+            )
+            params = chunk * 5
+            rows = c.execute(
+                f"WITH prior AS ({histories}) SELECT DISTINCT h.board FROM prior h "
+                "LEFT JOIN greenhouse_vacancy_postings p "
+                "ON p.board=h.board AND p.posting_id=h.posting_id "
+                "WHERE p.vacancy_key IS NULL", params,
+            ).fetchall()
+            unresolved_delivery.update(row["board"] for row in rows)
+            # Old imports may have an exact official URL but missing parsed
+            # identity columns (notably the legacy boards.greenhouse.io host).
+            # Treat a board URL with incomplete parsing as unresolved instead
+            # of letting a new alias through. No title/URL-only identity merge.
+            board_values = ",".join("(?)" for _ in chunk)
+            for table in ("historical_job_links", "destination_observed_links"):
+                for row in c.execute(
+                    f"WITH wanted(board) AS (VALUES {board_values}) "
+                    f"SELECT DISTINCT w.board FROM wanted w JOIN {table} h ON ("
+                    "h.normalized_url LIKE 'https://boards.greenhouse.io/' || w.board || '/jobs/%' "
+                    "OR h.normalized_url LIKE 'https://job-boards.greenhouse.io/' || w.board || '/jobs/%' "
+                    "OR h.normalized_url LIKE 'https://job-boards.eu.greenhouse.io/' || w.board || '/jobs/%') "
+                    "WHERE h.source IS NULL OR h.source_board_id IS NULL OR h.source_job_id IS NULL",
+                    chunk,
+                ).fetchall():
+                    unresolved_delivery.add(row["board"])
+            candidate_keys = sorted({key for route, key in known.items() if route[0] in chunk})
+            for keys in _chunks(candidate_keys):
+                key_ph = ",".join("?" for _ in keys)
+                for row in c.execute(
+                    f"WITH prior AS ({histories}) SELECT DISTINCT p.vacancy_key FROM prior h "
+                    "JOIN greenhouse_vacancy_postings p "
+                    "ON p.board=h.board AND p.posting_id=h.posting_id "
+                    f"WHERE p.vacancy_key IN ({key_ph}) AND (h.client_id=? OR h.client_id IS NULL)",
+                    [*params, *keys, client_id],
+                ).fetchall():
+                    prior_delivered.add(row["vacancy_key"])
+        unresolved_boards.update(unresolved_delivery)
         candidates = []
         for job_id in ordered_ids:
             row = rows_by_job[job_id]
-            job = Job.model_validate_json(row["payload_json"])
+            job = jobs[job_id]
+            key = vacancy_keys[job_id]
+            vacancy_original_at = original_by_key.get(key[1]) if key else None
+            gh = job.source == "greenhouse" and greenhouse_vacancy_key(
+                job.source_board_id, job.source_job_id, str(job.job_url), 1, "route-check",
+            ) is not None
+            route = (job.source_board_id, job.source_job_id)
+            proven = bool(gh and key and known.get(route) == key[1] and vacancy_original_at)
+            # Legacy cap-one delivery still works on clean boards. An elevated
+            # cap requires an exact, age-bound vacancy and resolved board history.
+            held = gh and (
+                job.source_board_id in unresolved_delivery
+                or route in unresolved
+                or (job.source_board_id in unresolved_boards and not proven)
+                or (route in known and not proven)
+            )
+            cap_one = job.source_board_id in unresolved_boards or not proven
             match = JobMatch(
                 job_id=job_id,
                 client_id=client_id,
@@ -272,15 +396,23 @@ class DailyBatchStore:
                 matcher_version=row["matcher_version"],
             )
             group = row["group_id"]
+            evidence = posting_evidence(job, match)
+            if vacancy_original_at is not None:
+                evidence = digest([evidence, vacancy_original_at.isoformat()])
             candidates.append(
                 BatchCandidate(
                     job=job,
                     match=match,
                     group_id=group,
-                    evidence_sha256=posting_evidence(job, match),
+                    evidence_sha256=evidence,
                     employer_key=employer_key(job),
-                    historical=group in historical_groups,
+                    historical=group in historical_groups or bool(
+                        key and key[1] in prior_delivered and group not in direct_delivered_groups
+                    ),
                     delivered=False,
+                    vacancy_original_at=vacancy_original_at,
+                    vacancy_identity_held=held,
+                    employer_cap_one=cap_one,
                 )
             )
         return candidates
@@ -744,6 +876,9 @@ class DailyBatchStore:
                     historical=v.historical,
                     delivered=v.group_id in delivered_groups,
                     employer_recently_delivered=v.employer_key in recent_employers,
+                    vacancy_original_at=v.vacancy_original_at,
+                    vacancy_identity_held=v.vacancy_identity_held,
+                    employer_cap_one=v.employer_cap_one,
                 )
                 for v in candidates
             ]
@@ -821,12 +956,13 @@ class DailyBatchStore:
             )
 
     @staticmethod
-    def _verify_posting_freshness(request, job, evaluated_at):
+    def _verify_posting_freshness(request, job, evaluated_at, vacancy_original_at=None):
         strict = request.original_publication_proofs is not None
         value = delivery_posting_freshness_disposition(
             job=job, proof=request.original_publication_proof_for(job.id),
             require_original_proof=strict, max_age_hours=request.max_posting_age_hours,
             unknown_policy=request.unknown_posting_age_policy, evaluated_at=evaluated_at,
+            prior_vacancy_at=vacancy_original_at,
         )
         if value is not None:
             error_type = _OriginalPublicationHeld if strict else BatchConflict
@@ -859,8 +995,22 @@ class DailyBatchStore:
                 raise BatchConflict(
                     "prepared posting is no longer fresh at delivery: HPE refresh incomplete"
                 )
+        if (result.request.max_jobs_per_employer_per_batch is not None
+                and result.request.max_jobs_per_employer_per_batch >= 3):
+            by_employer = {}
+            for v in candidates:
+                by_employer.setdefault(v.employer_key, []).append(v)
+            if any(len(members) > 1 and any(v.employer_cap_one for v in members)
+                   for members in by_employer.values()):
+                raise _OriginalPublicationHeld("unresolved vacancy history requires employer cap one")
         for v in candidates:
-            self._verify_posting_freshness(result.request, v.job, datetime.now(UTC))
+            if v.vacancy_identity_held:
+                raise _OriginalPublicationHeld(
+                    "prepared evidence or delivery state changed: unresolved Greenhouse vacancy history"
+                )
+            self._verify_posting_freshness(
+                result.request, v.job, datetime.now(UTC), v.vacancy_original_at,
+            )
             if (
                 v.evidence_sha256 != expected[v.job.id]
                 or v.historical
@@ -876,7 +1026,7 @@ class DailyBatchStore:
                 or v.group_id in delivered_groups
             ):
                 raise BatchConflict("prepared evidence or delivery state changed")
-        return tuple(v.job for v in candidates)
+        return tuple(candidates)
 
     @staticmethod
     def _require_generation(
@@ -1074,7 +1224,7 @@ class DailyBatchStore:
                 rows = self._frozen_rows(c, result)
                 provider_paused = not self._providers_allowed(result, rows)
                 require_original_proof = result.request.original_publication_proofs is not None
-                selected_jobs = ()
+                selected_candidates = ()
                 if current != after:
                     if provider_paused:
                         raise RetryableDestinationConflict(
@@ -1101,7 +1251,7 @@ class DailyBatchStore:
                         )
                         raise RetryableDestinationConflict(message)
                     try:
-                        selected_jobs = self._verify_selected(c, result)
+                        selected_candidates = self._verify_selected(c, result)
                         self._verify_observation_window(result)
                     except (_ScopedObservationExpired, _OriginalPublicationHeld) as error:
                         # The scoped journal is new and publish was never called.
@@ -1123,7 +1273,10 @@ class DailyBatchStore:
                     and not provider_paused
                     and (current != after or result.request.observation_expires_at is None)
                 ):
-                    if strict_binding is None and not require_original_proof:
+                    require_vacancy_check = any(
+                        vacancy_key_for_job(v.job) is not None for v in selected_candidates
+                    )
+                    if strict_binding is None and not require_original_proof and not require_vacancy_check:
                         publish(rows, before, after)
                     else:
                         if publish_checked is None:
@@ -1141,14 +1294,20 @@ class DailyBatchStore:
                                 except RetryableDestinationConflict as error:
                                     # The publisher invokes this before its write.
                                     raise _StrictPreSendHold(str(error)) from None
-                            if require_original_proof:
+                            if require_original_proof or require_vacancy_check:
                                 if current == after:
                                     raise RetryableDestinationConflict(
                                         "confirmed export changed; reconcile before retry"
                                     )
+                                try:
+                                    self._verify_selected(c, result)
+                                except BatchConflict as error:
+                                    raise _OriginalPublicationHeld(str(error)) from error
                                 now = datetime.now(UTC)
-                                for job in selected_jobs:
-                                    self._verify_posting_freshness(result.request, job, now)
+                                for candidate in selected_candidates:
+                                    self._verify_posting_freshness(
+                                        result.request, candidate.job, now, candidate.vacancy_original_at,
+                                    )
 
                         try:
                             publish_checked(rows, before, after, before_append=verify_before_append)
