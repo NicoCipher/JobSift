@@ -1,0 +1,25 @@
+name: One-shot public Greenhouse comparison
+on:
+  push:
+    branches: [trial/greenhouse-88-20-20-20261217]
+    paths: [.github/workflows/greenhouse-pilot-once.yml]
+permissions:
+  contents: read
+jobs:
+  one-shot:
+    if: github.run_attempt == 1 && github.event.before == '5009c176da86b3f1af0b1633e53b7b74a62a043c' && github.event.repository.visibility == 'public'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Collect public data only, hard cap 128
+        run: |
+          env -i PATH="$PATH" HOME="$RUNNER_TEMP" python3 trial/greenhouse-pilot/pilot.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: greenhouse-pilot-public-evidence
+          path: pilot-evidence.json
+          retention-days: 1
+          if-no-files-found: error
