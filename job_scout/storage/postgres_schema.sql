@@ -106,6 +106,21 @@ CREATE TABLE IF NOT EXISTS greenhouse_vacancy_history (
   vacancy_key TEXT PRIMARY KEY,
   first_published_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS greenhouse_vacancy_postings (
+  board TEXT NOT NULL,
+  posting_id TEXT NOT NULL,
+  vacancy_key TEXT NOT NULL,
+  PRIMARY KEY(board, posting_id)
+);
+CREATE INDEX IF NOT EXISTS ix_greenhouse_vacancy_postings_key
+  ON greenhouse_vacancy_postings(board, vacancy_key);
+CREATE TABLE IF NOT EXISTS greenhouse_unresolved_postings (
+  board TEXT NOT NULL,
+  posting_id TEXT NOT NULL,
+  PRIMARY KEY(board, posting_id)
+);
+
 CREATE TABLE IF NOT EXISTS job_retention_evidence (
   job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
   posted_at TEXT NOT NULL

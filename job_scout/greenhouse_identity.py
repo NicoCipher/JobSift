@@ -75,13 +75,52 @@ def verified_posting_time(job: Job, observed_at: datetime) -> str | None:
 
 def record_greenhouse_vacancy_history(connection, jobs, observed_at: datetime) -> None:
     earliest: dict[str, str] = {}
+    pairs: dict[tuple[str, str], str] = {}
+    dated = set()
     for job in jobs:
         key = vacancy_key_for_job(job)
         if key is None:
             continue
+        route = (job.source_board_id, job.source_job_id)
+        if route in pairs and pairs[route] != key[1]:
+            raise ValueError("conflicting official Greenhouse posting identity")
+        pairs[route] = key[1]
         stamp = verified_posting_time(job, observed_at)
-        if stamp and (key[1] not in earliest or stamp < earliest[key[1]]):
+        if not stamp:
+            continue
+        dated.add(route)
+        if key[1] not in earliest or stamp < earliest[key[1]]:
             earliest[key[1]] = stamp
+    # Bounded set-oriented writes and reads; avoid a database round trip
+    # for every Greenhouse listing. The enclosing writer lock is authoritative.
+    routes = sorted(pairs)
+    for start in range(0, len(routes), 400):
+        chunk = routes[start:start + 400]
+        values = ",".join("(?,?,?)" for _ in chunk)
+        connection.execute(
+            "INSERT INTO greenhouse_vacancy_postings(board,posting_id,vacancy_key) "
+            f"VALUES {values} ON CONFLICT(board,posting_id) DO NOTHING",
+            [v for route in chunk for v in (*route, pairs[route])],
+        )
+        keys_sql = ",".join("(?,?)" for _ in chunk)
+        actual = {
+            (r["board"], r["posting_id"]): r["vacancy_key"]
+            for r in connection.execute(
+                "SELECT board,posting_id,vacancy_key FROM greenhouse_vacancy_postings "
+                f"WHERE (board,posting_id) IN ({keys_sql})",
+                [v for route in chunk for v in route],
+            ).fetchall()
+        }
+        if actual != {route: pairs[route] for route in chunk}:
+            raise ValueError("conflicting official Greenhouse posting identity")
+        clear = [route for route in chunk if route in dated]
+        if clear:
+            placeholders = ",".join("(?,?)" for _ in clear)
+            connection.execute(
+                "DELETE FROM greenhouse_unresolved_postings "
+                f"WHERE (board,posting_id) IN ({placeholders})",
+                [v for route in clear for v in route],
+            )
     rows = sorted(earliest.items())
     for start in range(0, len(rows), 400):
         chunk = rows[start:start + 400]
@@ -93,3 +132,21 @@ def record_greenhouse_vacancy_history(connection, jobs, observed_at: datetime) -
             "WHERE excluded.first_published_at < greenhouse_vacancy_history.first_published_at",
             [item for pair in chunk for item in pair],
         )
+
+
+def bind_greenhouse_posting(connection, board: str, posting_id: str, key: str) -> None:
+    connection.execute(
+        "INSERT INTO greenhouse_vacancy_postings (board,posting_id,vacancy_key) "
+        "VALUES (?,?,?) ON CONFLICT(board,posting_id) DO NOTHING",
+        (board, posting_id, key),
+    )
+    row = connection.execute(
+        "SELECT vacancy_key FROM greenhouse_vacancy_postings WHERE board=? AND posting_id=?",
+        (board, posting_id),
+    ).fetchone()
+    if row is None or row["vacancy_key"] != key:
+        raise ValueError("conflicting official Greenhouse posting identity")
+    connection.execute(
+        "DELETE FROM greenhouse_unresolved_postings WHERE board=? AND posting_id=?",
+        (board, posting_id),
+    )

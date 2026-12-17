@@ -735,8 +735,8 @@ class PostgresRepository(SQLiteRepository):
                 chunk,
             )
 
-        self._assign_groups_bulk_in_connection(connection, values)
         record_greenhouse_vacancy_history(connection, values, datetime.fromisoformat(now))
+        self._assign_groups_bulk_in_connection(connection, values)
         return states
 
     def prune_stale_inventory(
