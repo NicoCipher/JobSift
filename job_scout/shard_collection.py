@@ -250,6 +250,7 @@ def collect_shard(
     manifest: CollectionShardManifest,
     shard_id: str,
     collector_factory: Callable[[str], JobCollector] = default_collector_factory,
+    target_collector_factory: Callable[[ProductionTarget], JobCollector] | None = None,
     now: Callable[[], datetime] = utc_now,
     monotonic: Callable[[], float] = time.perf_counter,
 ) -> ShardCollectionArtifact:
@@ -276,7 +277,8 @@ def collect_shard(
             raise ValueError("shard target provider does not match shard provider")
         started_at = now()
         timer_start = monotonic()
-        collector = collector_factory(shard.source)
+        collector = (target_collector_factory(target) if target_collector_factory is not None
+                     else collector_factory(shard.source))
         try:
             try:
                 result = collector.collect(target.source_target())

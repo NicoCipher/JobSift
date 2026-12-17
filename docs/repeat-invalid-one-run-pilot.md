@@ -1,133 +1,148 @@
-# Repeat-invalid one-regular-run pilot (draft, disabled)
+# One regular Ashby request-credit pilot — draft/off
 
 ## Approval boundary
 
-This is a proposal, not activation. Do not dispatch inventory, retry a run,
-change its cron/normal limits, alter the 300-board renewal investigation, or
-reopen/recheck the four held US links. Do not change any delivery, Europe,
-Gemini, release-guard, duplicate, or journal controls. Existing profile
-delivery is the only normal delivery path; confirm its held-link protections
-before arming. If they cannot be established, leave the pilot off.
+Only prepare the draft and CI. Do not dispatch, retry, change cron/normal
+provider limits, alter the 300-board renewal investigation, or reopen/recheck
+the four held links. Do not modify delivery, Europe, Gemini, release guards,
+duplicates, or journal controls. Verify existing held-link protections before
+arming; if they cannot be established, leave the pilot off. The live switch
+must never be set during draft review.
 
-After exact revised-head CI passes and approval is obtained, merge ONLY the
-reviewed draft with the switch unset. Verify main is the reviewed tree, registry
-pin matches, no old broad switch can activate, optional Workable canary is
-disabled, and the prior 453-board/1,200-HTTP-request ceilings remain authorized.
-Choose the next not-yet-created run number of **Refresh Live Job Inventory** from
-the workflow's current run list. Arm repository variable
-`JOBSIFT_REPEAT_INVALID_ONCE=<number>:<reviewed main commit SHA>:<canonical static registry SHA256>`.
-Never choose a historical run, a logical cohort number or a wildcard. A race,
-manual/backup trigger, no due cohort, changed registry, insufficient safe
-replacements or excessive ordinary board count consumes the opportunity;
-do not retarget or dispatch a make-up run.
+## One use
 
-### Automatic expiry
+After an explicit release decision and exact-head CI, merge only the reviewed
+draft with the switch unset. Confirm main and canonical static registry pin.
+Bind repository variable `JOBSIFT_REPEAT_INVALID_ONCE` to the next
+not-yet-created native scheduled **Refresh Live Job Inventory** workflow run:
 
-Only native `schedule`, `refs/heads/main`, exact workflow run number, reviewed main commit SHA and
-attempt 1 qualify. The selected run stores a proof of its run ID, SHA, attempt,
-manifest hash, ordered shard quotas and exact displaced/replacement identities.
-Workers and persistence check the same proof. Attempt 2 cannot reuse attempt
-1's trial artifacts or authorize trial HTTP/persistence. Any later run number
-uses the ordinary planner even if the variable was never deleted. Remove the
-inert variable after the terminal outcome as housekeeping, not as the protection.
+`<workflow run number>:<reviewed main commit SHA>:<canonical static registry SHA256>`
 
-### Budget and selection
+The proof records the exact GitHub run ID, run number, attempt, main SHA,
+manifest hash, displaced and replacement board IDs, and exact per-shard route
+credits. Only native schedule, main, exact number/SHA, attempt 1 qualify.
+Neither a manual nor backup trigger nor a retry can use the pilot. A retry
+cannot reuse trial collection/fan-in artifacts; a later number uses the
+ordinary plan even if the variable is still present. If the designated run
+does not plan or doesn't qualify, the opportunity expires; never retarget.
+The optional Workable canary must be off before arming.
 
-Produce ordinary and proposed plans using the same in-memory planner snapshot.
-Preserve every ordinary unhinted route, exactly equal total **and per-provider**
-target counts, and the existing coverage/approval constraints. Swap off only
-unchanged, unambiguous approved static Ashby/Greenhouse/Lever routes with the
-existing three consecutive invalid-target rule and 12-hour expiry. Rate limits,
-timeouts, server failures, recovery/success, stale pins and admitted/renewed
-dynamic routes never qualify as hard-invalid cooldown evidence. Skip pilot if
-there would be no swaps or the ordinary count exceeds 453.
+## Credit-neutral selection and collection
 
-The earlier targeted trial's 1,200 HTTPX request ceiling is a hard aggregate
-maximum for this pilot; it is not a claim about the unknown HTTP count of a
-historical regular run. Allocate that ceiling deterministically across shards
-before any collection; no borrowing or retries above allocation. Meter native
-HTTPX sends (including redirects/pagination/details) before transport, including
-both Workday index and hydration clients. This counts HTTP requests, not
-underlying TCP connection attempts. No additional provider/request path.
-If a shard exhausts its allocation, fail closed, retain diagnostic receipts,
-do not persist an incomplete pilot or mark the cohort complete. A subsequent
-normal due run follows normal policy, NOT a second pilot. This risk is why the
-test must remain opt-in. There is no guarantee the cap is sufficient for the
-live workload; the previous archive did not contain exact HTTP request counts.
-Do not increase the ceiling to rescue the pilot.
+First construct the ordinary plan with original limits. Read pilot history
+only for ordinary-selected, unchanged, unambiguous approved static Ashby
+routes after the budget gate passes. Apply the same three distinct committed
+zero-output invalid-target receipts, 12-hour cooldown, no recent success or
+temporary failure, and timestamp validation. Only exact currently approved active Ashby routes in the existing effective
+registry may be replacements (including already health-admitted overlay routes).
+No pilot admissions, ambiguous aliases, other providers, or new discovery.
+The stricter unchanged static scope applies to displaced invalid routes. Preserve every ordinary route
+except the confirmed invalid Ashby routes swapped and exactly equal total and
+provider counts; if that cannot be proven, run the ordinary plan. Neither 453
+nor 1,200 is applied to the regular run; the latter was an unrelated targeted
+trial ceiling. No regular limit, concurrency, or retry policy changes.
 
-## Evidence and one report (no extra ATS or Sheet calls)
+One skipped board earns exactly one replacement HTTP request credit, bound to
+that replacement route and shard. Install a separate Ashby HTTPX client only
+for that route (same timeout and User-Agent, explicit retries=0,
+follow_redirects=False, no inherited proxy transport). Debit BEFORE the
+transport including failed connections/timeouts and HTTP error responses.
+Repeated sends are refused before transport; redirects and connection retries
+cannot bypass the debit. Ordinary Ashby and every other provider keep their
+original client. A failed replacement still spends the credit; no borrowing,
+retry or reassignment. Complete receipts must name all exact charged routes;
+an exhausted/missing receipt stops trial persistence. All ordinary workers also
+validate the run/attempt proof, but need no credit receipt.
 
-Archive before two-day artifact retention: refresh plan/manifest,
-repeat-invalid-pilot.json, repeat-invalid-backoff.json, per-shard request
-receipts, replacement and ordinary shard outputs, fan-in report, and existing
-profile delivery log summaries. Verify hashes and run/attempt binding.
+## Neon reserve — fail closed
 
-1. **Replaced checks**: count exact displaced/replacement identities from proof;
-   confirm one-for-one provider and total counts and every displaced identity
-   was eligible under the rule. Count replacement routes actually attempted and
-   successful separately from planned swaps. Report the actual aggregate charged
-   HTTP requests and per-shard caps (max 1,200). Do not infer requests saved from
-   board counts.
-2. **Replacement-only links**: derive successful replacement memberships from
-   the normal shard artifacts; dedupe by job identity, canonical ATS URL and
-   existing posting delivery group. Exclude any group or identity also observed
-   on an ordinary board in this same run. Fan-in report's **inventory run_id**,
-   not GitHub run_id, binds inventory_run_jobs and inventory_target_observations.
-3. **Genuinely new**: candidate must be first seen during this collection,
-   not previously known by source identity, canonical URL or delivery group.
-   Read the exact small candidate set's metadata from jobs (first_seen_at,
-   lifecycle, canonical_url, source identity), job_identity_ledger (including
-   pruned identities), posting_delivery_groups, group_deliveries, historical_job_links
-   and destination_observed_links. Check pre-collection history across both
-   Cypher destinations; reject previously observed/delivered/historical/reposted
-   or ambiguous identity. Separately exclude the existing four held candidates
-   and their equivalent identities/groups using the existing held manifest;
-   never fetch their employer pages. If the held manifest isn't available,
-   do not claim a final attribution figure.
-4. **Verified**: employer payload from this successful regular collection must
-   prove open status, direct approved ATS application link, qualifying software
-   role, fully remote regional eligibility and original posting time within
-   72 hours at normal verification; unknown dates/reposts cannot count. For
-   Greenhouse require first_published; for Lever require reliable original
-   createdAt with no contrary/repost evidence. Ashby publishedAt alone is not
-   sufficient if original publication is uncertain. Use the archived normalized
-   evidence and exact current strict profile rules, not title/region guesses.
-   Require strong_match and normal selectable disposition (selected_representative
-   or outside_quota) in daily_batch_candidates for a batch newly assembled by
-   this run's logged profile result, never a resumed pre-run batch.
-   Missing matching/identity/age evidence => exclude; if a profile did not
-   evaluate a fresh batch, report unmeasured for that profile rather than zero.
-5. **Delivered** (separate): intersect the verified group set with newly created
-   daily_batch_items and daily_batches for this run, only status delivered and
-   non-null export_after_sha256 (existing readback journal). No extra writes or
-   Sheet readback. Keep US and Europe distinct, count overlapping groups once.
-   If geographic evidence admits both, report overlap rather than double-count.
-   Only claim a confirmed zero if the relevant evidence is complete. For
-   unavailable/held/failed profiles report unmeasured, not zero.
+Read-only management metadata for project `withered-sound-28731894` and org
+`org-bold-cake-51406437` must confirm actual transfer freshness, current-period
+5,000,000,000-byte allowance, and at least 1,000,000,000 bytes remaining
+**after** a separately supported ordinary-run and concurrent-traffic allowance
+and upper estimates for both extra reads. No SQL to obtain management usage.
+The draft does not change production usage settings or plan. The metadata
+update timestamp alone does NOT establish telemetry freshness.
 
-Use existing artifacts first. Any supplementary production metadata query is
-read-only, bounded to exact replacement candidate IDs and exact batch IDs;
-retrieve no descriptions, full inventory, or unrelated history. Check transfer
-headroom (>=1 GB remains free, including a safe bound for the metadata query);
-if unavailable, stop reporting at verified artifact evidence and mark the final
-history/delivery metric unmeasured. No extra live inventory or four-link recheck.
+Arming also requires `JOBSIFT_REPEAT_INVALID_BUDGET` JSON with the exact same
+spec; fields: `project_id`, `org_id`, `limit_bytes`,
+`data_transfer_bytes`, `period_start`, `period_end`, `captured_at`,
+`metadata_updated_at`, `telemetry_confirmed` (true only with real evidence),
+`ordinary_allowance_bytes` (positive evidence-backed remaining ordinary and
+concurrent traffic allowance). All timestamps UTC-aware ISO format. The code
+rejects missing, stale (capture >15 min or metadata >30 min), wrong project,
+wrong spec, invalid period, reserve breach or unknown telemetry. If the query
+fails, exceeds the result limit or no safe swap exists, do ordinary planning.
+No separate production run or checking the same failed board again.
 
-Report: normal run number and attempt, ordinary/trial board totals, displaced
-by provider, attempted/successful replacement boards, temporary failures left
-eligible, request cap/charged requests, genuinely new verified US/EU links,
-overlap, confirmed newly delivered, unverified/duplicate/history exclusions,
-expiry outcome. Historical replay #184: 0 swaps, 382 checks. #185: 63 swaps,
-434 checks (25 Ashby, 28 Greenhouse, 10 Lever), no normalized jobs removed.
-The replay did not query replacements so it cannot measure live yield.
+Additional planning history: one server-side JSON result <=1,000,000 bytes
+(257 rows maximum per exact route, no full job payloads). Inputs <=100,000
+bytes, reserve 2,000,000 bytes for response, query parameters, transmission and
+protocol overhead. The bounded reporting query below has the same independent
+allowance. Total extra read allowance 4,000,000 bytes; 1 MB SQL response cap
+per query is enforced, 2 MB each is a conservative wire estimate, not a measured
+Neon meter or guarantee against concurrent traffic. No additional ordinary
+reads, full payload transfer or quota upgrade.
 
-## Local regression
+Latest read-only snapshot observed during preparation: 3,993,565,368 bytes
+used, 2026-12-01 to 2027-01-01, metadata updated 2026-12-17 00:47:16 UTC.
+Only 6,434,632 bytes above reserved 1 GB on a 5 GB decimal allowance, before
+ordinary/concurrent traffic; minus the extra-read allowance leaves 2,434,632.
+This stale counter is NOT sufficient to arm. No activation until fresh reliable
+usage and adequate ordinary-work allowance are available.
 
-`tests/test_repeat_invalid_pilot.py` exercises binding, stale/reused proof,
-mock HTTP redirect, concurrent request debit, aggregate board/request caps,
-complete receipts and exhausted/missing receipts.
-`tests/test_repeat_invalid_static_scope.py` verifies actual SQLite planning on
-a synthetic invalid route, ordinary healthy selections, and byte-identical
-ordinary plan/registry/manifest on the following run. Existing historical
-static-scope tests cover dynamic overlays, temporary and invalid outcomes.
-All tests are isolated; no production database, ATS or sheet access.
+## Reporting once, from existing run outputs
+
+The persistence gate logs exact swaps, charged credit total, each replacement
+board's status and normalized job count, and replacement-only candidate totals;
+verified-new is deliberately null until proof exists. Archive the plan,
+manifest, receipts, shard outputs, fan-in report and normal profile log before
+artifact expiration. No additional ATS requests or Sheets actions.
+
+After the run, use `python -m job_scout.pilot_attribution --plan-dir refresh-plan
+--shards shard-artifacts --receipts pilot-budget --fan-in refresh-result/report.json
+--evidence-input pilot-report-input.json` once with the existing artifacts.
+Input JSON must identify `github_run_id`, `batches` (US and/or Europe -> exact
+normal profile's newly evaluated batch ID from the run log), and `held` (all
+four existing held identities, each job_id, canonical_url, and group_id where
+known). Use existing held evidence only, never recheck. Do not identify a
+region by guessing a job's location. A skipped/paused profile or recovered old
+batch is unmeasured, not zero. The program first validates receipt, collection
+and fan-in artifact hashes and excludes exact ordinary-board duplicates. Only
+freshly captured post-run management metadata in
+`JOBSIFT_REPEAT_INVALID_REPORT_BUDGET` permits the supplementary read (same
+spec, fresh timestamp, same reserve; still include a positive supported
+remaining ordinary/concurrent allowance). Otherwise report artifact counts
+only with verified-new unmeasured.
+
+The single bounded read-only SQL transaction uses <=500 exact replacement job
+IDs from the successful replacement artifacts, exact logged new batch IDs,
+and no descriptions/full inventory. Reject held IDs/URLs before querying,
+held group aliases (require the four existing group IDs; if unavailable, leave verified-new unmeasured without looking up held links), historical or earlier-known identities, group duplicates,
+ordinary-board group overlaps, non-strong matches, nonselectable dispositions,
+closed/unverified postings, and candidates without matching employer original
+publication proof inside the 72-hour window. A recent Ashby publishedAt alone
+is not original proof. Require a new ordinary batch and existing strict
+matching and proof; exclude uncertain evidence. Report confirmed counts per
+US/Europe and unique groups across both, separately confirmed delivered via
+existing status and readback journal (no additional reads of Sheets).
+A partial or missing evidence set yields a conservative confirmed lower bound,
+not a claim that all fresh jobs have been counted; if no qualifying batch
+evidence is available, leave the number unmeasured. Do not relax freshness,
+ATS, region or matching criteria to improve the count.
+
+Historical replay #184: 0 swaps, 382 checks. #185: 63 invalid swaps across all
+prior tested providers, including **25 Ashby**, 434 checks; no qualifying input
+jobs removed. The first pilot is Ashby only. Actual credit count depends on
+the live ordinary plan, fresh evidence and approved alternatives, not a
+guarantee of 25. The reconstructed #185 planner retained 434 total checks, 172 Ashby, selected 25 approved unambiguous replacements (13 pinned static, 12 already health-admitted), removed zero raw or normalized postings, and retained 52 shards. #184 retained 49 shards. Scheduling state was reconstructed to match the archived selected identities and provider counts; this was not a byte-identical full live-state replay. The replay did not fetch replacements.
+
+## Regression
+
+Local mock transports verify retries=0, no redirect follow, charged failure,
+no duplicate send and ordinary clients untouched. Planner fixtures verify
+exact Ashby swap, temporary failure eligible, same ordinary limits and
+byte-identical next ordinary plan. PostgreSQL disposable tests exercise
+bounded history and report SQL. Attribution fixtures exercise the original
+72-hour cutoff, old/held/ordinary/duplicate suppression and unavailable
+profiles. No live ATS, Neon SQL, Sheet or scheduler work in testing.

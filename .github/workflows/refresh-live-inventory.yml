@@ -189,6 +189,7 @@ jobs:
           CYPHER_RANKED: ${{ inputs.cypher_ranked || false }}
           # Exact run number + main commit + registry pin; no wildcard or persistent activation.
           REPEAT_INVALID_ONCE: ${{ vars.JOBSIFT_REPEAT_INVALID_ONCE }}
+          JOBSIFT_REPEAT_INVALID_BUDGET: ${{ vars.JOBSIFT_REPEAT_INVALID_BUDGET }}
           JOBSIFT_PILOT_WORKABLE_ENABLED: ${{ vars.JOBSIFT_WORKABLE_CANARY_ENABLED }}
         run: |
           defer_args=()
@@ -335,7 +336,7 @@ jobs:
 
       - name: Validate single-run request receipts
         if: ${{ hashFiles('refresh-plan/repeat-invalid-pilot.json') != '' }}
-        run: python -m job_scout.repeat_invalid_pilot --plan-dir refresh-plan --receipts pilot-budget
+        run: python -m job_scout.repeat_invalid_pilot --plan-dir refresh-plan --receipts pilot-budget --shards shard-artifacts
 
       - name: Validate persistent runtime
         run: |

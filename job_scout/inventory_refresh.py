@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import os
+import sqlite3
 import time
 from collections import Counter
 from datetime import UTC, datetime, timedelta
@@ -45,6 +46,7 @@ from job_scout.storage.factory import create_repository
 from job_scout.storage.inventory_runs import (
     HPE_TARGET_ID,
     InventoryRunStore,
+    bounded_ashby_pilot_hints,
     latest_hpe_observation,
     recently_persistent_invalid_targets,
 )
@@ -707,6 +709,26 @@ def load_target_selection_state(
     return state
 
 
+def ashby_pilot_replacement_routes(registry: ProductionSourceRegistry) -> set[str]:
+    """Only exact, unambiguous, health-approved routes in this ordinary registry."""
+    counts = Counter(t.target_identity.casefold() for t in registry.targets)
+    return {
+        t.target_identity for t in registry.targets
+        if t.source == "ashby" and t.health_classification == "active"
+        and t.coordinates["board"].strip() and counts[t.target_identity.casefold()] == 1
+    }
+
+
+def mark_ashby_pilot_replacement_ineligible(registry, ordinary_subset, selection_state):
+    """Keep alias routes in ordinary selection, but do not add them as replacements."""
+    original = {t.target_identity for t in ordinary_subset.targets}
+    eligible = ashby_pilot_replacement_routes(registry)
+    for t in registry.targets:
+        identity = t.target_identity
+        if t.source == "ashby" and identity not in original and identity not in eligible:
+            selection_state[identity]["pilot_replacement_ineligible"] = "yes"
+
+
 def _selection_due_key(
     target,
     selection_state: dict[str, dict[str, str | None]],
@@ -719,7 +741,8 @@ def _selection_due_key(
     else:
         due = datetime.min.replace(tzinfo=UTC)
     return (
-        value.get("retry_deferred") == "yes" or value.get("repeat_invalid_deferred") == "yes",
+        value.get("retry_deferred") == "yes" or value.get("repeat_invalid_deferred") == "yes"
+        or value.get("pilot_replacement_ineligible") == "yes",
         due,
         hashlib.sha256(target.target_identity.encode()).hexdigest(),
         target.target_identity,
@@ -811,6 +834,7 @@ def yield_aware_registry(
         already_selected=selected_ids | {
             identity for identity, state in selection_state.items()
             if state.get("repeat_invalid_deferred") == "yes"
+            or state.get("pilot_replacement_ineligible") == "yes"
         },
         yield_state=yield_state,
         budget=bonus_budget,
@@ -1300,7 +1324,7 @@ def collect_refresh_shard(
     plan: RefreshPlan,
     shard_id: str,
     repo_root: Path = Path("."),
-    pilot_meter: repeat_invalid_pilot.RequestMeter | None = None,
+    pilot_meter: repeat_invalid_pilot.ReplacementCredits | None = None,
 ) -> ShardCollectionArtifact:
     """Collect one production refresh shard after validating refresh provenance."""
     registry_sha = sha256_json(registry.model_dump(mode="json"))
@@ -1328,30 +1352,19 @@ def collect_refresh_shard(
         manual_greenhouse_boards=plan.manual_greenhouse_boards,
     )
 
-    def metered_factory(source):
-        collector = factory(source)
-        if pilot_meter is None:
-            return collector
-        if plan.manual_greenhouse_boards:
-            raise ValueError("manual board collection is outside the scheduled pilot")
-        if isinstance(collector, IndexFirstWorkdayCollector):
-            scanner, hydrator = collector.scanner_factory, collector.hydration_factory
-
-            def attach(instance):
-                pilot_meter.attach(instance.client)
-                return instance
-
-            collector.scanner_factory = lambda: attach(scanner())
-            collector.hydration_factory = lambda concurrency: attach(hydrator(concurrency))
-        else:
-            pilot_meter.attach(collector.client)
-        return collector
+    def target_factory(target):
+        if pilot_meter is not None and target.target_identity in pilot_meter.routes:
+            if target.source != "ashby" or plan.manual_greenhouse_boards:
+                raise ValueError("non-Ashby or manual board in pilot credit set")
+            return pilot_meter.collector(target)
+        return factory(target.source)
 
     return collect_shard(
         registry=registry,
         manifest=manifest,
         shard_id=shard_id,
-        collector_factory=metered_factory if pilot_meter is not None else factory,
+        collector_factory=factory,
+        **({"target_collector_factory": target_factory} if pilot_meter is not None else {}),
     )
 
 
@@ -1564,6 +1577,7 @@ def main() -> None:
                 else args.scheduled_repeat_invalid_static_registry_sha256
             )
             backoff_status = "off"
+            pilot_read_stats = {}
             if scheduled_pin and args.cypher_ranked:
                 raise ValueError("scheduled backoff cannot be combined with manual ranking")
             if scheduled_pin:
@@ -1626,7 +1640,8 @@ def main() -> None:
                 registry,
                 defer_recent_hpe_failure=args.defer_recent_hpe_failure,
                 defer_repeated_invalid_targets=(
-                    args.defer_repeated_invalid_targets or pinned_static_registry is not None
+                    args.defer_repeated_invalid_targets
+                    or (pinned_static_registry is not None and pilot_binding is None)
                 ),
                 repeat_invalid_static_scope=(
                     _pinned_static_repeat_invalid_scope(
@@ -1653,6 +1668,39 @@ def main() -> None:
                 yield_extra_budget=args.yield_extra_budget,
                 manual_repository=planning_repository if args.cypher_ranked else None,
             )
+            # Read ordinary state once. The armed Ashby pilot may add only bounded
+            # history evidence for ordinary-selected, unchanged static routes.
+            if pilot_binding and backoff_status == "pinned-static":
+                _, ordinary_subset, _ = plan_for(selection_state=selection_state)
+                if repeat_invalid_pilot.budget_ok(
+                    os.getenv("JOBSIFT_REPEAT_INVALID_BUDGET"), args.repeat_invalid_pilot_spec
+                ):
+                    scope = _pinned_static_repeat_invalid_scope(
+                        pinned_static_registry, registry, admitted_targets
+                    )
+                    approved = {
+                        t.target_identity: t.source for t in ordinary_subset.targets
+                        if t.source == "ashby" and t.target_identity in scope
+                    }
+                    if approved:
+                        try:
+                            with planning_repository.connect() as connection:
+                                hints = bounded_ashby_pilot_hints(
+                                    connection, approved=approved, now=datetime.now(UTC),
+                                    stats=pilot_read_stats,
+                                )
+                        except (sqlite3.Error, OSError, ValueError, TypeError, RuntimeError) as error:
+                            # Optional trial cannot prevent ordinary inventory. Avoid
+                            # printing credentials or connection error text.
+                            print(f"Pilot history unavailable: {type(error).__name__}")
+                            hints = {}
+                            backoff_status = "pilot-history-unavailable"
+                        for identity in hints:
+                            selection_state[identity]["repeat_invalid_deferred"] = "yes"
+                        if hints:
+                            mark_ashby_pilot_replacement_ineligible(registry, ordinary_subset, selection_state)
+                else:
+                    backoff_status = "pilot-budget-unverified"
             refresh, subset, manifest = plan_for(selection_state=selection_state)
             # Compare the optional scheduled hint to the same planning inputs,
             # without a second DB read, collector call or budget change.
@@ -1662,7 +1710,7 @@ def main() -> None:
                     if state.get("repeat_invalid_deferred") == "yes"
                 }
                 ordinary_state = {
-                    identity: {k: v for k, v in state.items() if k != "repeat_invalid_deferred"}
+                    identity: {k: v for k, v in state.items() if k not in {"repeat_invalid_deferred", "pilot_replacement_ineligible"}}
                     for identity, state in selection_state.items()
                 }
                 ordinary, _ = yield_aware_registry(
@@ -1679,11 +1727,13 @@ def main() -> None:
                         backoff_status != "pinned-static" or not displaced
                         or displaced - hinted or len(displaced) != len(replacements)
                         or ordinary.target_counts_by_source != subset.target_counts_by_source
-                        or len(ordinary_ids) > repeat_invalid_pilot.MAX_BOARDS
+                        or any(not route.startswith("ashby:") for route in displaced | replacements)
+                        or not replacements <= ashby_pilot_replacement_routes(registry)
                     ):
                         # No trial if it would change fairness, budget, or healthy selections.
                         refresh, subset, manifest = plan_for(selection_state=ordinary_state)
-                        backoff_status = "pilot-ineligible-normal-plan"
+                        if backoff_status == "pinned-static":
+                            backoff_status = "pilot-ineligible-normal-plan"
                         selected_ids = ordinary_ids
                         displaced, replacements = set(), set()
                     else:
@@ -1692,7 +1742,8 @@ def main() -> None:
                             {
                                 "binding": pilot_binding,
                                 "manifest_sha256": manifest.manifest_sha256,
-                                "allocations": repeat_invalid_pilot.allocations(manifest),
+                                "allocations": repeat_invalid_pilot.allocations(manifest, sorted(replacements)),
+                                "ordinary_targets": len(ordinary_ids),
                                 "displaced_routes": sorted(displaced),
                                 "replacement_routes": sorted(replacements),
                             },
@@ -1711,6 +1762,7 @@ def main() -> None:
                         "replacement_route_ids": sorted(replacements),
                         "ordinary_targets": len(ordinary_ids),
                         "selected_targets": len(selected_ids),
+                        **pilot_read_stats,
                     },
                 )
             _write_json(args.output_dir / "parent-registry.json", registry)
@@ -1836,10 +1888,10 @@ def main() -> None:
                 args.refresh_plan.parent / "repeat-invalid-pilot.json", manifest
             )
             meter = None
-            if proof is not None:
+            if proof is not None and args.shard_id in proof["allocations"]:
                 if args.pilot_budget_output is None:
                     raise ValueError("pilot request receipt path is required")
-                meter = repeat_invalid_pilot.RequestMeter(proof["allocations"][args.shard_id])
+                meter = repeat_invalid_pilot.ReplacementCredits(proof["allocations"][args.shard_id])
             completed = False
             try:
                 artifact = collect_refresh_shard(
