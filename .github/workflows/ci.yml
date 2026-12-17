@@ -157,4 +157,4 @@ jobs:
           export JOBSIFT_OWNER_ACCESS_KEY_SHA256="$owner_hash"
           export JOBSIFT_OWNER_SESSION_SECRET="$owner_session_secret"
           export JOBSIFT_REQUIRE_OWNER_AUTH="1"
-          npx playwright test tests/operator-home.spec.ts tests/owner-auth.spec.ts
+          npx playwright test tests/operator-home.spec.ts tests/owner-auth.spec.ts tests/owner-console.mobile.spec.ts

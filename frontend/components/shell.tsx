@@ -56,6 +56,7 @@ export function Shell({
   const pathname = usePathname();
   const dialog = useRef<HTMLDialogElement>(null);
   const menu = useRef<HTMLButtonElement>(null);
+  if (pathname === "/owner") return <>{children}</>;
 
   const close = () => {
     dialog.current?.close();
