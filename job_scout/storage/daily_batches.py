@@ -26,7 +26,10 @@ from job_scout.domain.daily_batch import (
 from job_scout.domain.models import Job, JobMatch, MatchDecision
 from job_scout.normalization.company import employer_key
 from job_scout.posting_freshness import delivery_posting_freshness_disposition
-from job_scout.provider_delivery_policy import source_publish_allowed
+from job_scout.provider_delivery_policy import (
+    known_duplicate_or_stale_export_link,
+    source_publish_allowed,
+)
 from job_scout.storage.factory import postgres_database_url
 from job_scout.storage.inventory_runs import latest_hpe_observation
 
@@ -909,7 +912,11 @@ class DailyBatchStore:
 
     @staticmethod
     def _providers_allowed(result, rows):
-        return all(source_publish_allowed(row.get("Job Platform", ""), result.request) for row in rows)
+        return all(
+            source_publish_allowed(row.get("Job Platform", ""), result.request)
+            and not known_duplicate_or_stale_export_link(row.get("Job Link", ""))
+            for row in rows
+        )
 
     @staticmethod
     def _clear_unattempted_journal(

@@ -1290,3 +1290,70 @@ def test_historical_replay_separates_journal_time_and_destination(repo, tmp_path
         )
         assert previous["same_scope_delivery"] == 1 and previous["delivery_after_assembly"] == 0
         assert previous["direct_import"] == late["direct_import"] == 1
+
+
+def _known_kalepa_posting(number="6296297004", board="kalepa"):
+    link = f"https://job-boards.greenhouse.io/{board}/jobs/{number}"
+    return posting(
+        number + board, source_job_id=number, source_board_id=board,
+        company=board, canonical_url=link, job_url=link, posted_at=NOW,
+    )
+
+
+def test_known_kalepa_repost_is_not_selected_and_other_boards_are_unchanged(repo, tmp_path):
+    stale = _known_kalepa_posting()
+    previously_delivered_alias = _known_kalepa_posting(number="6296091004")
+    unrelated = _known_kalepa_posting(board="other")
+    new_kalepa = _known_kalepa_posting(number="9991234")
+    jobs = [stale, previously_delivered_alias, unrelated, new_kalepa]
+    seed(repo, jobs)
+    path = tmp_path / "selected.csv"
+    result = prepare(repo, request(repo, path, jobs))
+    assert result.selected_count == 2
+    finalize(repo, result)
+    assert {row["Job Link"] for row in rows(path)} == {str(j.job_url) for j in [unrelated, new_kalepa]}
+
+
+def test_prepared_kalepa_repost_is_blocked_before_first_append(repo, tmp_path, monkeypatch):
+    stale = _known_kalepa_posting()
+    fresh = posting(120, posted_at=NOW)
+    jobs = [stale, fresh]
+    seed(repo, jobs)
+    path = tmp_path / "before-fence.csv"
+    with monkeypatch.context() as old:
+        old.setattr(batches, "known_duplicate_or_stale_posting", lambda *_: False)
+        result = prepare(repo, request(repo, path, jobs))
+        assert result.selected_count == 2
+
+    held = finalize(repo, result)
+    assert held.status == "failed"
+    assert "provider publication paused" in held.error
+    assert DailyBatchStore(repo).export_journal(result.batch_id) == (None, None)
+    assert not path.exists()
+
+
+def test_previously_sent_kalepa_repost_can_be_reconciled_but_not_resent(repo, tmp_path, monkeypatch):
+    job = _known_kalepa_posting()
+    path = tmp_path / "after-lost-reply.csv"
+    seed(repo, [job])
+    real = batches.publish_csv
+
+    def send_then_lose_reply(*args):
+        real(*args)
+        raise OSError("lost after commit")
+
+    with monkeypatch.context() as old:
+        old.setattr(batches, "known_duplicate_or_stale_posting", lambda *_: False)
+        old.setattr("job_scout.storage.daily_batches.known_duplicate_or_stale_export_link", lambda *_: False)
+        old.setattr(batches, "publish_csv", send_then_lose_reply)
+        prepared = prepare(repo, request(repo, path, [job]))
+        assert finalize(repo, prepared).status == "failed"
+    assert len(rows(path)) == 1
+
+    def must_not_send(*args):
+        pytest.fail("A committed entry must never be sent again")
+
+    monkeypatch.setattr(batches, "publish_csv", must_not_send)
+    recovered = finalize(repo, prepared)
+    assert recovered.status == "delivered"
+    assert len(rows(path)) == 1
