@@ -1,0 +1,159 @@
+"""Gem public Job Board API review collector; never registers or exports jobs.
+
+Provider docs distinguish first publication of a post from record creation
+and updates. Multiple post IDs may belong to one internal requisition. An
+unseen requisition is not proof of its age; keep these results review-only.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import uuid
+from datetime import UTC, datetime
+from urllib.parse import urlsplit
+
+import httpx
+
+from job_scout.domain.models import CollectionResult, CollectionStatus, Job, RemoteStatus, SourceTarget
+from job_scout.normalization.core import html_to_text
+
+_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+_ID = re.compile(r"[A-Za-z0-9_-]{1,200}")
+_ORIGIN = "https://api.gem.com/job_board/v0"
+_MAX_BYTES = 2_000_000
+
+
+def _timestamp(value, now):
+    try:
+        stamp = datetime.fromisoformat(value)
+        return stamp.astimezone(UTC) if stamp.utcoffset() is not None and stamp <= now else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _identity(row, board):
+    post, internal, req = (row.get(k) for k in ("id", "internal_job_id", "requisition_id"))
+    if not isinstance(post, str) or not _ID.fullmatch(post):
+        return None
+    if not isinstance(internal, str) or not _ID.fullmatch(internal):
+        return None
+    if not isinstance(req, str) or not req.strip():
+        return None
+    url = row.get("absolute_url")
+    if not isinstance(url, str):
+        return None
+    try:
+        u = urlsplit(url)
+    except ValueError:
+        return None
+    if (u.scheme, u.netloc, u.path.rstrip("/"), u.query, u.fragment) != (
+            "https", "jobs.gem.com", f"/{board}/{post}", "", ""):
+        return None
+    return post, internal, req.strip()
+
+
+class GemReviewCollector:
+    source = "gem"
+
+    def __init__(self, client, *, clock=lambda: datetime.now(UTC), details=8):
+        if not 0 <= details <= 8:
+            raise ValueError("Gem detail cap is 0 to 8")
+        self.client, self.clock, self.details = client, clock, details
+
+    def _get(self, url):
+        with self.client.stream("GET", url, follow_redirects=False) as r:
+            if r.status_code != 200 or str(r.url) != url:
+                raise ValueError("Gem response is not an exact active read")
+            buf = bytearray()
+            for chunk in r.iter_bytes():
+                buf.extend(chunk)
+                if len(buf) > _MAX_BYTES:
+                    raise ValueError("Gem response limit")
+            return json.loads(buf)
+
+    def collect(self, target: SourceTarget, *, prior=None):
+        board = target.board_id
+        prior = prior or {}  # explicit saved map: (board, internal ID, requisition) -> earliest
+        now = self.clock()
+
+        def result(status, jobs=(), errors=()):
+            return CollectionResult(source=self.source, target=target, status=status,
+                                    jobs=list(jobs), errors=list(errors))
+
+        if not _SLUG.fullmatch(board):
+            return result(CollectionStatus.INVALID_TARGET, errors=("invalid Gem board",))
+        base = f"{_ORIGIN}/{board}/job_posts"
+        try:
+            rows = self._get(base + "/")
+            if not isinstance(rows, list):
+                raise ValueError("Gem list must be a complete array")
+        except (httpx.HTTPError, ValueError):
+            return result(CollectionStatus.PROVIDER_ERROR, errors=("Gem list unavailable",))
+        jobs, seen, incomplete = [], set(), False
+        earliest = dict(prior)
+        validated = []
+        # Review exact parent identity and timestamps for every list member
+        # before using any current listing as a freshness signal.
+        for row in rows:
+            if not isinstance(row, dict) or not (identity := _identity(row, board)):
+                incomplete = True
+                continue
+            post, internal, req = identity
+            if post in seen:
+                incomplete = True
+                continue
+            seen.add(post)
+            key = (board, internal, req)
+            stamp = _timestamp(row.get("first_published_at"), now)
+            if stamp is not None:
+                earliest[key] = min(earliest.get(key, stamp), stamp)
+            validated.append((row, identity, key, stamp))
+        if len(validated) > self.details:
+            incomplete = True
+        for row, (post, internal, req), key, stamp in validated[:self.details]:
+            try:
+                detail = self._get(f"{base}/{post}")
+                if not isinstance(detail, dict) or _identity(detail, board) != (post, internal, req):
+                    raise ValueError("different Gem detail identity")
+                if stamp is None or _timestamp(detail.get("first_published_at"), now) != stamp:
+                    raise ValueError("unverified first publication")
+                if detail.get("title") != row.get("title") or not isinstance(detail.get("title"), str):
+                    raise ValueError("Gem title mismatch")
+                location = detail.get("location")
+                name = location.get("name") if isinstance(location, dict) else None
+                remote = detail.get("location_type") == row.get("location_type") == "remote"
+                # Do not infer remote eligibility from an office or worldwide label.
+                listed_location = row.get("location")
+                country = bool(remote and name == "United States"
+                               and isinstance(listed_location, dict)
+                               and listed_location.get("name") == name)
+                description = detail.get("content")
+                if not isinstance(description, str):
+                    raise ValueError("Gem description unavailable")
+                url = detail["absolute_url"]
+                jobs.append(Job(
+                    id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"gem:{board}:{post}")),
+                    source=self.source, source_job_id=post, source_board_id=board,
+                    title=detail["title"], company=target.company, employer_id=target.employer_id,
+                    job_url=url, canonical_url=url, apply_url=url, posted_at=None,
+                    remote_status=RemoteStatus.REMOTE if remote else RemoteStatus.UNKNOWN,
+                    eligible_countries={"United States"} if country else set(),
+                    description_html=description, description_text=html_to_text(description),
+                    content_fingerprint=hashlib.sha256(json.dumps(
+                        [detail["title"], description, name, remote],
+                        separators=(",", ":"),
+                    ).encode()).hexdigest(),
+                    raw_metadata={
+                        "first_post_published_at": stamp.isoformat(),
+                        "earliest_known_vacancy_at": earliest[key].isoformat(),
+                        "internal_job_id": internal, "requisition_id": req,
+                        "review_only": True,
+                    },
+                ))
+            except (httpx.HTTPError, ValueError):
+                incomplete = True
+                # No retry or fallback after uncertain detail.
+                break
+        return result(CollectionStatus.PARTIAL if incomplete else CollectionStatus.SUCCESS,
+                      jobs, ("incomplete evidence",) if incomplete else ())
