@@ -1,0 +1,24 @@
+name: One-shot public search calibration
+on:
+  push:
+    branches: [trial/greenhouse-search-calibration-20261217]
+    paths: [.github/workflows/greenhouse-search-calibration-once.yml]
+permissions:
+  contents: read
+jobs:
+  search-calibration:
+    if: github.run_attempt == 1 && github.event.before == '5009c176da86b3f1af0b1633e53b7b74a62a043c' && github.event.repository.visibility == 'public'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Three public search requests only
+        run: env -i PATH="$PATH" HOME="$RUNNER_TEMP" python3 trial/search-calibration/calibrate.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: search-calibration-public-evidence
+          path: calibration-evidence/
+          retention-days: 1
+          if-no-files-found: error
