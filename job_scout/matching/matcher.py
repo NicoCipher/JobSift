@@ -73,8 +73,12 @@ MANAGEMENT_TITLE_PATTERNS = (
 )
 
 
+def _contains_folded(needle: str, folded_haystack: str) -> bool:
+    return bool(re.search(rf"(?<!\w){re.escape(needle.casefold())}(?!\w)", folded_haystack))
+
+
 def _contains(needle: str, haystack: str) -> bool:
-    return bool(re.search(rf"(?<!\w){re.escape(needle.casefold())}(?!\w)", haystack.casefold()))
+    return _contains_folded(needle, haystack.casefold())
 
 
 def title_seniorities(job: Job) -> tuple[Seniority, ...]:
@@ -221,7 +225,6 @@ def match_job(job: Job, profile: SearchBrief | CandidateProfile) -> JobMatch:
     reasons: list[str] = []
     preference_hits = 0
     title = normalize_title(job.title)
-    body = f"{job.title}\n{job.description_text or ''}"
 
     role_hits = [role for role in brief.target_roles if normalize_title(role) in title]
     if not role_hits:
@@ -347,17 +350,26 @@ def match_job(job: Job, profile: SearchBrief | CandidateProfile) -> JobMatch:
                 f"{brief.max_required_experience_years} years"
             )
 
+    folded_body: str | None = None
+
+    def matches_term(word: str) -> bool:
+        nonlocal folded_body
+        if folded_body is None:
+            folded_body = f"{job.title}\n{job.description_text or ''}".casefold()
+        return _contains_folded(word, folded_body)
+
     for word in brief.avoid_terms:
-        if _contains(word, body):
+        if matches_term(word):
             rejects.append(f"excluded keyword present: {word}")
 
-    missing_must_terms = [word for word in brief.must_have_terms if not _contains(word, body)]
+    must_term_results = [(word, matches_term(word)) for word in brief.must_have_terms]
+    missing_must_terms = [word for word, matched in must_term_results if not matched]
     if missing_must_terms and job.description_text is None:
         reviews.extend(f"must-have term cannot be verified: {word}" for word in missing_must_terms)
     else:
         rejects.extend(f"must-have term missing: {word}" for word in missing_must_terms)
     reasons.extend(
-        f"must-have term matched: {word}" for word in brief.must_have_terms if _contains(word, body)
+        f"must-have term matched: {word}" for word, matched in must_term_results if matched
     )
 
     if rejects:
@@ -369,7 +381,7 @@ def match_job(job: Job, profile: SearchBrief | CandidateProfile) -> JobMatch:
             matcher_version=MATCHER_VERSION,
         )
 
-    skill_hits = [skill for skill in brief.preferred_terms if _contains(skill, body)]
+    skill_hits = [skill for skill in brief.preferred_terms if matches_term(skill)]
     reasons.extend(f"preferred skill matched: {skill}" for skill in skill_hits)
     preference_hits += len(skill_hits)
     score = 3 + min(preference_hits, 3)

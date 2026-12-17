@@ -10,6 +10,7 @@ from job_scout.domain.models import (
     MatchDecision,
     RemoteStatus,
     RoleTargets,
+    SearchBrief,
     Seniority,
     Skills,
     UnknownEligibilityPolicy,
@@ -58,6 +59,35 @@ def test_transparent_strong_match_and_boundary_skill() -> None:
     assert result.decision is MatchDecision.STRONG_MATCH
     assert "preferred skill matched: Python" in result.matched_reasons
     assert "preferred skill matched: R" not in result.matched_reasons
+
+
+def test_unicode_keywords_keep_order_and_repeated_reasons() -> None:
+    brief = SearchBrief(
+        client_id="c1",
+        target_roles=["Backend Engineer"],
+        must_have_terms=["STRASSE", "Python", "STRASSE"],
+        preferred_terms=["Go", "Straße", "Go"],
+    )
+    matching = match_job(make_job(description_text="Straße. Python and Go."), brief)
+
+    assert matching.decision is MatchDecision.STRONG_MATCH
+    assert matching.score == 6
+    assert matching.matched_reasons == [
+        "target role matched: Backend Engineer",
+        "must-have term matched: STRASSE",
+        "must-have term matched: Python",
+        "must-have term matched: STRASSE",
+        "preferred skill matched: Go",
+        "preferred skill matched: Straße",
+        "preferred skill matched: Go",
+    ]
+
+    embedded = match_job(make_job(description_text="Nebenstraße. Python and Go."), brief)
+    assert embedded.decision is MatchDecision.REJECT
+    assert embedded.rejection_reasons == [
+        "must-have term missing: STRASSE",
+        "must-have term missing: STRASSE",
+    ]
 
 
 def test_explicit_exclusion_rejects() -> None:
