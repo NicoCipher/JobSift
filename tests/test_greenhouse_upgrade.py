@@ -2,16 +2,16 @@
 import hashlib
 import json
 import os
+from datetime import UTC, datetime, timedelta
 
 import pytest
-from datetime import UTC, datetime, timedelta
+from test_daily_batch import CLIENT, finalize, prepare, request, seed
+from test_postgres_integration import migration_database  # noqa: F401
 
 from job_scout.collectors.greenhouse import GreenhouseCollector, _GreenhouseJob
 from job_scout.domain.models import SourceTarget
 from job_scout.storage.postgres import PostgresRepository
 from job_scout.storage.upgrade_greenhouse_vacancies import upgrade
-from test_daily_batch import CLIENT, finalize, prepare, request, seed
-from test_postgres_integration import migration_database  # noqa: F401
 
 pytestmark = pytest.mark.skipif(
     not os.getenv("JOBSIFT_TEST_POSTGRES_URL"), reason="disposable PostgreSQL required",

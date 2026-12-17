@@ -9,7 +9,9 @@ from pathlib import Path
 
 from job_scout.domain.models import Job
 from job_scout.greenhouse_identity import (
-    bind_greenhouse_posting, greenhouse_vacancy_key, record_greenhouse_vacancy_history,
+    bind_greenhouse_posting,
+    greenhouse_vacancy_key,
+    record_greenhouse_vacancy_history,
     vacancy_key_for_job,
 )
 from job_scout.storage.postgres import PostgresConnection, PostgresRepository
