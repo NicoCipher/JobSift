@@ -1524,7 +1524,11 @@ def test_postgres_repeat_invalid_is_a_bounded_read_only_planner_hint(migration_d
     before = evidence()
     assert select(now) == invalid
     assert select(now, opt_in=True) == healthy
-    assert select(now + timedelta(hours=5), opt_in=True) == invalid
+    assert select(now + timedelta(hours=5), opt_in=True) == healthy
+    assert select(
+        now + timedelta(hours=11) - timedelta(microseconds=1), opt_in=True
+    ) == healthy
+    assert select(now + timedelta(hours=11), opt_in=True) == invalid
     assert evidence() == before
 
     with repo.connect() as connection:

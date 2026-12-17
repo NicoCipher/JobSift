@@ -98,3 +98,25 @@ def test_workflow_keeps_mode_in_data_not_executable_inputs():
     assert workflow.index("id: trigger") < workflow.index("actions/setup-python@v5")
     assert workflow.count("group: jobsift-live-inventory-refresh") == 1
     assert "REFRESH_MODE: ${{ needs.plan.outputs.mode }}" in workflow
+
+
+@pytest.mark.parametrize(("mode", "pin", "expected"), [
+    ("scheduled", "", ["--defer-recent-hpe-failure"]),
+    ("scheduled", "test-pin", [
+        "--defer-recent-hpe-failure", "--repeat-invalid-pilot-spec", "test-pin",
+    ]),
+    ("manual", "test-pin", []),
+])
+def test_static_backoff_workflow_transport_default_off(mode, pin, expected):
+    workflow = (ROOT / ".github/workflows/refresh-live-inventory.yml").read_text()
+    step = workflow.split("      - name: Build rotating refresh cohort", 1)[1]
+    step = step.split("      - name: Export worker matrix", 1)[0]
+    shell = step.split("        run: |\n", 1)[1].split(
+        '          python -m job_scout.inventory_refresh plan', 1
+    )[0]
+    result = subprocess.run(
+        ["/bin/bash", "-eu", "-c", shell + '\nfor arg in "${defer_args[@]}"; do echo "$arg"; done'],
+        env={"REFRESH_MODE": mode, "REPEAT_INVALID_ONCE": pin, "CYPHER_RANKED": "false"},
+        check=True, text=True, capture_output=True,
+    )
+    assert result.stdout.splitlines() == expected

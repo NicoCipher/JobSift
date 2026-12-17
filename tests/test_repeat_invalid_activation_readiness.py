@@ -160,3 +160,32 @@ def test_default_does_not_open_trial_scan_and_state_bytes_match_explicit_off(sto
     monkeypatch.setattr(inventory_refresh, "recently_persistent_invalid_targets", forbidden)
     default = inventory_refresh.load_target_selection_state(store.repository, baseline)
     assert canonical_json(default) == canonical_json(states(store, baseline, trial=False))
+
+
+@pytest.mark.parametrize("status", [
+    "success", "partial", "rate_limited", "forbidden", "parse_failure",
+    "network_failure", "provider_error", "authentication_failure",
+])
+def test_newer_noninvalid_receipt_ends_three_strike_cooldown(store, status):
+    target = "greenhouse:a"
+    repeated(store, [target])
+    assert HINT in states(store, _registry())[target]
+    newest = NOW - timedelta(minutes=1)
+    record(store, "newer-observation", [target], newest, newest, status)
+    assert HINT not in states(store, _registry())[target]
+
+
+def test_twelve_hour_boundary_keeps_manual_day_unchanged(store):
+    target = "greenhouse:a"
+    for n, age in enumerate((timedelta(days=2), timedelta(days=1), timedelta(hours=1))):
+        started = NOW - age
+        record(store, f"boundary-{n}", [target], started, started + timedelta(seconds=1))
+    latest = NOW - timedelta(hours=1) + timedelta(seconds=1)
+    expiry = latest + timedelta(hours=12)
+    with store.repository.connect() as c:
+        hints = inventory_runs.recently_persistent_invalid_targets
+        assert hints(c, now=latest + timedelta(hours=6)) == {target: "greenhouse"}
+        assert hints(c, now=expiry - timedelta(microseconds=1)) == {target: "greenhouse"}
+        assert hints(c, now=expiry) == {}
+        assert hints(c, now=expiry, manual_day=True) == {target: "greenhouse"}
+        assert hints(c, now=latest + timedelta(hours=24), manual_day=True) == {}
