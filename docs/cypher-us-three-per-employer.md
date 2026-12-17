@@ -16,3 +16,26 @@ does not change a stored production profile. Preserve in-flight batches and
 do not republish them with new rules. Verify on a subsequent allowed inventory
 scope, without a separately launched full refresh, that four distinct jobs
 from a single employer cannot produce a fourth delivery in one batch.
+
+## Dec 17 saved-evidence review — remain inactive
+
+Dependency: #240's explicit PostgreSQL upgrade and vacancy admission/release
+guard. The three-slot path fails closed on an older application installation.
+A board/employer without sufficient exact official history remains at cap
+one, and an ambiguous delivered alias is held. Neither this draft nor a
+merge by itself activates the US v4 brief. Europe and existing briefs remain
+unchanged; the four separately held links are outside this replay.
+
+For saved inventory run #187 (50067962820), the reported old-cap result was
+five delivered and eight held. The saved refresh plan, result, and one
+normalized Greenhouse shard do not contain the complete frozen 13-candidate
+batch, ordered dispositions, exact original-publication proof, delivered
+identity state or employer distribution. They cannot establish an exact
+incremental delivery gain. At most eight additional candidates could come
+from those eight held; zero is possible under the stronger identity check.
+Do not treat the upper bound as a delivery prediction.
+
+The #240 disposable upgrade rehearsal exercised the actual candidate assembly
+and finalize/retry using four independently identified synthetic fresh jobs
+on a clean board: three selected and appended once to a disposable CSV;
+fourth held. This is a test, not production yield.

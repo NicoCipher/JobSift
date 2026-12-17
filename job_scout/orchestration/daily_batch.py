@@ -227,11 +227,29 @@ def _assemble(request, candidates):
     return counts, selected, dispositions, [export_row(v.job) for v in selected]
 
 
+def _require_three_slot_history_guard(request: DailyBatchRequest) -> None:
+    """The opt-in policy cannot run against pre-vacancy-history code."""
+    cap = request.max_jobs_per_employer_per_batch
+    if cap is None or cap < 3:
+        return
+    from job_scout.storage.daily_batches import BatchCandidate
+
+    try:
+        from job_scout.greenhouse_identity import bind_greenhouse_posting
+    except ImportError as error:
+        raise BatchConflict("three-slot policy requires the vacancy-history upgrade") from error
+    if not callable(bind_greenhouse_posting) or not {
+        "vacancy_identity_held", "employer_cap_one",
+    }.issubset(BatchCandidate.__dataclass_fields__):
+        raise BatchConflict("three-slot policy requires the vacancy-history upgrade")
+
+
 def prepare_daily_batch(
     *,
     repository: SQLiteRepository,
     request: DailyBatchRequest,
 ) -> DailyBatchResult:
+    _require_three_slot_history_guard(request)
     # CSV paths resolve as in run_pipeline; Sheets destinations have stable URI identity.
     destination = request.destination
     if destination.startswith("gsheet:"):
@@ -283,6 +301,8 @@ def finalize_daily_batch(
     )
     if result.status == "delivered":
         return result
+    if not reconcile_only:
+        _require_three_slot_history_guard(result.request)
     require_original_proof = result.request.original_publication_proofs is not None
     if reconcile_only and not result.request.destination.startswith("client-sheet:"):
         raise ValueError("reconcile-only is supported for registered client Sheets")

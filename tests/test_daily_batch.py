@@ -1292,22 +1292,18 @@ def test_historical_replay_separates_journal_time_and_destination(repo, tmp_path
         assert previous["direct_import"] == late["direct_import"] == 1
 
 
-def test_three_distinct_jobs_per_employer_keep_round_robin_and_collapse_aliases(repo, tmp_path):
-    jobs = [
-        posting(n, company="Alpha", employer_id="alpha") for n in range(1, 5)
-    ] + [
-        posting(5, company="Alpha", employer_id="alpha", canonical_url=str(posting(1).canonical_url)),
-        posting(6, company="Beta", employer_id="beta"),
-    ]
+def test_three_slot_policy_cannot_bypass_history_upgrade(repo, tmp_path):
+    jobs = [posting(n, company="Alpha", employer_id="alpha") for n in range(1, 5)]
     seed(repo, jobs)
-    result = prepare(
-        repo, request(repo, tmp_path / "out.csv", jobs, quota=6, max_jobs_per_employer_per_batch=3)
-    )
-    store = DailyBatchStore(repo)
-    selected = store.export_rows(result.batch_id)
-    companies = [row["Company Name"] for row in selected]
-    assert companies[:2] == ["Alpha", "Beta"]
-    assert companies.count("Alpha") == 3
-    assert len({row["Job Link"] for row in selected}) == result.selected_count == 4
-    assert result.counts.duplicate_postings_collapsed == 1
-    assert result.counts.company_cap_suppressed_groups == 1
+    req = request(repo, tmp_path / "out.csv", jobs, quota=6,
+                  max_jobs_per_employer_per_batch=3)
+    try:
+        batches._require_three_slot_history_guard(req)
+    except BatchConflict:
+        with pytest.raises(BatchConflict, match="vacancy-history upgrade"):
+            prepare(repo, req)
+    else:
+        # When #240 is present, missing exact official evidence retains cap one.
+        result = prepare(repo, req)
+        assert result.selected_count == 1
+        assert result.counts.company_cap_suppressed_groups == 3
