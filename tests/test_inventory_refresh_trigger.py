@@ -101,7 +101,7 @@ def test_workflow_keeps_mode_in_data_not_executable_inputs():
 
 
 @pytest.mark.parametrize(("mode", "pin", "expected"), [
-    ("scheduled", "", ["--defer-recent-hpe-failure"]),
+    ("scheduled", "", ["--defer-recent-hpe-failure", "--scheduled-priority-greenhouse"]),
     ("scheduled", "test-pin", [
         "--defer-recent-hpe-failure", "--repeat-invalid-pilot-spec", "test-pin",
     ]),

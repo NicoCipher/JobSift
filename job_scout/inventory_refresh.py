@@ -225,6 +225,8 @@ class RefreshPlan(BaseModel):
     # without direct production-database access.
     incremental_target_state: list[IncrementalTargetState] | None = None
     manual_greenhouse_boards: list[str] = Field(default_factory=list, max_length=6)
+    priority_greenhouse_swaps: dict[str, str] = Field(default_factory=dict, max_length=2)
+    priority_greenhouse_tracked: list[str] | None = None
     matrix: dict[str, list[dict[str, str]]]
 
 
@@ -913,7 +915,10 @@ def build_history_coverage_capacity(
             "and exploitation cannot reset or displace due targets"
             if selection_strategy == "yield-aware-oldest-due-v1"
             else (
-                "targets are ordered by durable due timestamp; new admissions do not "
+                "up to two selected, repeatedly invalid zero-yield Greenhouse slots "
+                "may be replaced by due approved priority boards; other selections remain unchanged"
+                if selection_strategy == "yield-aware-oldest-due-priority-greenhouse-v1"
+                else "targets are ordered by durable due timestamp; new admissions do not "
                 "recompute or reset existing targets' progress"
             )
         ),
@@ -1123,6 +1128,7 @@ def build_refresh_plan(
     yield_state: dict[str, TargetYieldSignal] | None = None,
     yield_extra_budget: int = YIELD_PRIORITY_EXTRA_BUDGET,
     manual_repository=None,
+    priority_repository=None,
 ):
     providers = tuple(source for source in PROVIDERS if source in registry.target_counts_by_source)
     fairness_limits = _refresh_limits(registry, limits, cohort=cohort)
@@ -1163,6 +1169,19 @@ def build_refresh_plan(
         subset, promoted = prioritize(
             manual_repository, registry, subset, yield_state, selection_state,
         )
+    priority_swaps = {}
+    priority_tracked = None
+    if priority_repository is not None:
+        if manual_repository is not None or selection_state is None or yield_state is None or incremental_target_state is None:
+            raise ValueError("scheduled priority needs ordinary planning evidence")
+        from job_scout.priority_greenhouse import PRIORITY, prioritize as prioritize_greenhouse
+        subset, priority_swaps = prioritize_greenhouse(
+            priority_repository, registry, subset, yield_state, selection_state,
+        )
+        selected_ids = {t.target_identity for t in subset.targets}
+        priority_tracked = [b for b in PRIORITY if f"greenhouse:{b}" in selected_ids]
+        if priority_swaps:
+            selection_strategy = "yield-aware-oldest-due-priority-greenhouse-v1"
     effective_limits = dict(subset.target_counts_by_source)
     if shards is None:
         shards = {
@@ -1285,6 +1304,8 @@ def build_refresh_plan(
         workday_retained_candidates=planned_retained_candidates,
         incremental_target_state=planned_incremental_state,
         manual_greenhouse_boards=promoted,
+        priority_greenhouse_swaps=priority_swaps,
+        priority_greenhouse_tracked=priority_tracked,
         matrix=matrix,
     )
     return plan, subset, manifest
@@ -1342,6 +1363,25 @@ def collect_refresh_shard(
             repo_root=repo_root,
         )
     )
+    if plan.priority_greenhouse_swaps:
+        from job_scout.priority_greenhouse import DONORS, PRIORITY
+
+        selected = {t.target_identity for t in registry.targets}
+        swaps = plan.priority_greenhouse_swaps
+        if (
+            plan.manual_greenhouse_boards or pilot_meter is not None
+            or not set(swaps) <= set(PRIORITY)
+            or not set(swaps.values()) <= set(DONORS)
+            or len(set(swaps.values())) != len(swaps)
+            or any(f"greenhouse:{b}" not in selected for b in swaps)
+            or any(f"greenhouse:{b}" in selected for b in swaps.values())
+            or plan.incremental_target_state is None
+            or not set(swaps) <= {
+                state.board_id for state in plan.incremental_target_state
+                if state.source == "greenhouse"
+            }
+        ):
+            raise ValueError("invalid scheduled priority Greenhouse swap")
     factory = partial(
         _refresh_collector_factory,
         workday_detail_concurrency=plan.workday_detail_concurrency,
@@ -1349,7 +1389,7 @@ def collect_refresh_shard(
         workday_briefs=workday_briefs,
         workday_retained_candidates=plan.workday_retained_candidates,
         incremental_target_state=plan.incremental_target_state,
-        manual_greenhouse_boards=plan.manual_greenhouse_boards,
+        manual_greenhouse_boards=[*plan.manual_greenhouse_boards, *plan.priority_greenhouse_swaps],
     )
 
     def target_factory(target):
@@ -1426,6 +1466,7 @@ def main() -> None:
 
     plan.add_argument("--defer-recent-hpe-failure", action="store_true")
     plan.add_argument("--cypher-ranked", action="store_true")
+    plan.add_argument("--scheduled-priority-greenhouse", action="store_true")
     repeat_invalid_options = plan.add_mutually_exclusive_group()
     repeat_invalid_options.add_argument(
         "--defer-repeated-invalid-targets",
@@ -1667,6 +1708,11 @@ def main() -> None:
                 yield_state=yield_state,
                 yield_extra_budget=args.yield_extra_budget,
                 manual_repository=planning_repository if args.cypher_ranked else None,
+                priority_repository=(
+                    planning_repository if args.scheduled_priority_greenhouse
+                    and not args.cypher_ranked and not pilot_binding and not scheduled_pin
+                    and not static_trial and not args.defer_repeated_invalid_targets else None
+                ),
             )
             # Read ordinary state once. The armed Ashby pilot may add only bounded
             # history evidence for ordinary-selected, unchanged static routes.
@@ -1790,6 +1836,7 @@ def main() -> None:
                     ),
                     "selected_registry_id": subset.registry_id,
                     "selected_targets": len(subset.targets),
+                    "priority_greenhouse_swaps": refresh.priority_greenhouse_swaps,
                     "selection_strategy": refresh.selection_strategy,
                     "fairness_floor_by_source": refresh.fairness_floor_by_source,
                     "yield_priority_targets_by_source": (
@@ -2069,8 +2116,20 @@ def main() -> None:
                 "retention_seconds": round(retention_seconds, 3),
             },
         }
+        if refresh_plan is not None and refresh_plan.priority_greenhouse_tracked is not None:
+            from job_scout.priority_greenhouse import observation_evidence
+
+            payload["priority_greenhouse"] = observation_evidence(refresh_plan, report, artifacts)
         _write_json(args.output, payload)
-        print(json.dumps(payload, sort_keys=True))
+        # Public logs contain counts, not the sourcing proof identifiers.
+        logged = dict(payload)
+        if "priority_greenhouse" in logged:
+            proof = logged["priority_greenhouse"]
+            logged["priority_greenhouse"] = {
+                "swaps": proof["swaps"], "tracked": proof["tracked"],
+                "new_fresh_observed": len(proof["jobs"]),
+            }
+        print(json.dumps(logged, sort_keys=True))
         if report.local_authorization_holds:
             # Completed unrelated work is already durable. Stop the workflow
             # before cohort completion, optional collection or delivery.

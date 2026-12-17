@@ -197,6 +197,8 @@ jobs:
             defer_args+=(--defer-recent-hpe-failure)
             if [ -n "$REPEAT_INVALID_ONCE" ]; then
               defer_args+=(--repeat-invalid-pilot-spec "$REPEAT_INVALID_ONCE")
+            else
+              defer_args+=(--scheduled-priority-greenhouse)
             fi
           elif [ "$REFRESH_MODE" = manual ] && [ "$CYPHER_RANKED" = true ]; then
             test "$GITHUB_REF" = refs/heads/main
