@@ -61,6 +61,8 @@ def _public_result(profile, result: dict[str, object]) -> dict[str, object]:
         "retention",
         "sheet_reconciliation",
         "client_funnel",
+        "priority_greenhouse_confirmed_new",
+        "priority_greenhouse_confirmed_employers",
     )
     public = {
         "profile_id": delivery_profile_control_id(
@@ -94,6 +96,7 @@ def run_active_profiles(
     control_id: str | None = None,
     degraded_refresh: FanInReport | None = None,
     cypher_ranked: bool = False,
+    priority_greenhouse_evidence: tuple[FanInReport, dict] | None = None,
 ) -> list[dict[str, object]]:
     from job_scout.strict_release_guard import (
         active_binding,
@@ -262,11 +265,19 @@ def run_active_profiles(
                     source_before_delivery=False,
                     degraded_refresh=degraded_refresh,
                     include_delivered_selected_jobs=False,
+                    priority_greenhouse_evidence=priority_greenhouse_evidence,
                 ),
                 repository=repository,
                 recent_inventory_snapshot_loader=shared_inventory_snapshot,
                 **runtime_kwargs,
             )
+            if priority_greenhouse_evidence is not None:
+                result.setdefault("priority_greenhouse_confirmed_new", dict.fromkeys(
+                    priority_greenhouse_evidence[1]["tracked"], 0,
+                ))
+                result["priority_greenhouse_confirmed_employers"] = sum(
+                    count > 0 for count in result["priority_greenhouse_confirmed_new"].values()
+                )
             result["sheet_reconciliation"] = reconciliation
             results.append(_public_result(profile, result))
         except (OSError, RuntimeError, TypeError, ValueError) as error:
@@ -320,6 +331,9 @@ def main() -> None:
         control_id=control_id,
         **({"cypher_ranked": True} if ranked else {}),
         degraded_refresh=report if report is not None and report.hpe_deferred else None,
+        **({"priority_greenhouse_evidence": (report, raw["priority_greenhouse"])}
+           if report is not None and isinstance(raw.get("priority_greenhouse"), dict)
+           and not ranked else {}),
     )
     print(json.dumps({"profiles": results}, sort_keys=True))
     failed_actions = {
