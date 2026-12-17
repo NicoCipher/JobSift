@@ -10,7 +10,7 @@ from job_scout.collectors.greenhouse import GreenhouseCollector, _GreenhouseJob
 from job_scout.domain.models import SourceTarget
 from job_scout.storage.postgres import PostgresRepository
 from job_scout.storage.upgrade_greenhouse_vacancies import upgrade
-from test_daily_batch import CLIENT, prepare, request, seed
+from test_daily_batch import CLIENT, finalize, prepare, request, seed
 from test_postgres_integration import migration_database  # noqa: F401
 
 pytestmark = pytest.mark.skipif(
@@ -86,4 +86,14 @@ def test_old_schema_upgrade_is_idempotent(migration_database, tmp_path):  # noqa
     ))
     assert result.selected_count == 1
     assert result.items[0].representative_job_id == jobs[4].id
+    assert not path.exists()
+    # A late, unparsed legacy delivery URL for an unresolved posting
+    # must invalidate selection while leaving the destination untouched.
+    with repo.connect() as c:
+        c.execute("INSERT INTO destination_observed_links VALUES (?,?,?,?,?,?,?)", (
+            CLIENT, str(path), f"https://boards.greenhouse.io/{board}/jobs/106",
+            None, None, None, now.isoformat(),
+        ))
+    held = finalize(repo, result)
+    assert held.status == "failed" and "unresolved Greenhouse vacancy history" in held.error
     assert not path.exists()

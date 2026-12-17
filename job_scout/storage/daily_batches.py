@@ -337,6 +337,22 @@ class DailyBatchStore:
                 "WHERE p.vacancy_key IS NULL", params,
             ).fetchall()
             unresolved_delivery.update(row["board"] for row in rows)
+            # Old imports may have an exact official URL but missing parsed
+            # identity columns (notably the legacy boards.greenhouse.io host).
+            # Treat a board URL with incomplete parsing as unresolved instead
+            # of letting a new alias through. No title/URL-only identity merge.
+            board_values = ",".join("(?)" for _ in chunk)
+            for table in ("historical_job_links", "destination_observed_links"):
+                for row in c.execute(
+                    f"WITH wanted(board) AS (VALUES {board_values}) "
+                    f"SELECT DISTINCT w.board FROM wanted w JOIN {table} h ON ("
+                    "h.normalized_url LIKE 'https://boards.greenhouse.io/' || w.board || '/jobs/%' "
+                    "OR h.normalized_url LIKE 'https://job-boards.greenhouse.io/' || w.board || '/jobs/%' "
+                    "OR h.normalized_url LIKE 'https://job-boards.eu.greenhouse.io/' || w.board || '/jobs/%') "
+                    "WHERE h.source IS NULL OR h.source_board_id IS NULL OR h.source_job_id IS NULL",
+                    chunk,
+                ).fetchall():
+                    unresolved_delivery.add(row["board"])
             candidate_keys = sorted({key for route, key in known.items() if route[0] in chunk})
             for keys in _chunks(candidate_keys):
                 key_ph = ",".join("?" for _ in keys)
