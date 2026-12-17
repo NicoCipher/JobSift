@@ -157,7 +157,13 @@ def observation_evidence(plan, report, artifacts):
     swaps = plan.priority_greenhouse_swaps
     tracked = [b for b in PRIORITY if b in (plan.priority_greenhouse_tracked or [])]
     evidence = {"swaps": swaps, "tracked": tracked, "jobs": {}}
-    if not tracked or report.replayed or report.status != "success":
+    # Normal cohorts may be globally partial because unrelated boards failed.
+    # A validated successful target is still authoritative sourcing evidence.
+    # This report does not authorize delivery or override a local hold.
+    if (
+        not tracked or report.replayed or report.local_authorization_holds
+        or report.status not in {"success", "partial"}
+    ):
         return evidence
     known = {
         state.board_id: set(state.known_source_job_ids)
@@ -198,7 +204,8 @@ def confirmed_new(evidence, report, batch, action, snapshot):
     counts = dict.fromkeys(evidence["tracked"], 0)
     if (
         action != "released" or batch.status != "delivered"
-        or report.replayed or report.status != "success" or snapshot is None
+        or report.replayed or report.local_authorization_holds
+        or report.status not in {"success", "partial"} or snapshot is None
         or batch.delivered_at is None
         or not report.persisted_at <= snapshot.evaluated_at <= batch.assembled_at <= batch.delivered_at
     ):

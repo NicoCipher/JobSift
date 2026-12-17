@@ -148,7 +148,8 @@ def job(id, *, first=NOW-timedelta(hours=12), source_id="123", board="reddit",
               content_fingerprint=fingerprint)
 
 
-def test_attribution_excludes_known_missing_expired_edited_and_replayed():
+@pytest.mark.parametrize("fan_status", ["success", "partial"])
+def test_attribution_excludes_known_missing_expired_edited_and_replayed(fan_status):
     plan = NS(priority_greenhouse_swaps={"reddit": "cocoon"},
               priority_greenhouse_tracked=["reddit", "impiricus"],
               incremental_target_state=[IncrementalTargetState(
@@ -159,7 +160,8 @@ def test_attribution_excludes_known_missing_expired_edited_and_replayed():
     missing = job("missing", first=None)
     stale = job("stale", first=NOW-timedelta(hours=73))
     edited = job("edited", source_id="124")
-    status = NS(persisted_at=NOW, replayed=False, status="success")
+    status = NS(persisted_at=NOW, replayed=False, status=fan_status,
+                local_authorization_holds=0)
     artifacts = [NS(targets=[NS(target_identity="greenhouse:reddit", source="greenhouse",
                                 status="success", jobs=[good, old, missing, stale, edited])])]
     evidence = priority.observation_evidence(plan, status, artifacts)
@@ -177,6 +179,14 @@ def test_attribution_excludes_known_missing_expired_edited_and_replayed():
     }
     batch.delivered_at = NOW+timedelta(hours=61)
     assert priority.confirmed_new(evidence, status, batch, "released", snapshot)["reddit"] == 0
+    # An incomplete priority board or authorization hold must not supply proof.
+    artifacts[0].targets[0].status = "partial"
+    assert priority.observation_evidence(plan, status, artifacts)["jobs"] == {}
+    artifacts[0].targets[0].status = "success"
+    status.local_authorization_holds = 1
+    assert priority.observation_evidence(plan, status, artifacts)["jobs"] == {}
+    assert priority.confirmed_new(evidence, status, batch, "released", snapshot)["reddit"] == 0
+    status.local_authorization_holds = 0
     status.replayed = True
     assert priority.observation_evidence(plan, status, artifacts)["jobs"] == {}
 
