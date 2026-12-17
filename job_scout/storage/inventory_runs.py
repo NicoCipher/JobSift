@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -97,8 +98,9 @@ def _route_invalid_periods(rows, *, source: str, now: datetime, oldest: datetime
 
 def recently_persistent_invalid_targets(
     connection, *, now: datetime, approved: dict[str, str] | None = None,
+    manual_day: bool = False,
 ) -> dict[str, str]:
-    """Return a conservative six-hour fairness hint, never invalidation evidence.
+    """Return a conservative twelve-hour (manual trial: 24h) fairness hint, never invalidation evidence.
 
     The source/date index only finds promising routes. It does not select or
     order the receipts used as proof: parse and validate exact committed
@@ -107,7 +109,7 @@ def recently_persistent_invalid_targets(
     if now.utcoffset() is None:
         return {}
     now = now.astimezone(UTC)
-    cooldown = timedelta(hours=6)
+    cooldown = timedelta(hours=24 if manual_day else 12)
     oldest = now - timedelta(days=7)
     anchors = connection.execute(
         "SELECT DISTINCT o.source,o.target_identity "
@@ -128,6 +130,10 @@ def recently_persistent_invalid_targets(
     for row in _invalid_route_evidence(connection, tuple(sorted(routes))):
         by_target.setdefault(row["target_identity"], []).append(row)
 
+    return _invalid_hints(routes, by_target, now=now, oldest=oldest, cooldown=cooldown)
+
+
+def _invalid_hints(routes, by_target, *, now, oldest, cooldown):
     deferred = {}
     for identity, sources in routes.items():
         if len(sources) != 1:
@@ -150,6 +156,67 @@ def recently_persistent_invalid_targets(
             continue
         deferred[identity] = source
     return deferred
+
+
+def bounded_ashby_pilot_hints(connection, *, approved, now, stats=None):
+    """Exact ordinary Ashby routes only; cap server-side JSON before transfer.
+
+    The same time/order/overflow evaluator is used as the reviewed cooldown.
+    No anchors from other providers and no payload/description columns.
+    """
+    from job_scout.repeat_invalid_pilot import RESULT_CAP
+
+    if not approved or any(source != "ashby" or not key.startswith("ashby:")
+                           for key, source in approved.items()):
+        return {}
+    if sum(len(key.encode()) + 32 for key in approved) > 100_000:
+        return {}
+    if not getattr(connection, "is_postgres", False):
+        return recently_persistent_invalid_targets(connection, now=now, approved=approved)
+    now = now.astimezone(UTC)
+    cooldown, oldest = timedelta(hours=12), now - timedelta(days=7)
+    placeholders = ",".join("(?)" for _ in approved)
+    connection.execute("SET LOCAL statement_timeout = '10s'")
+    row = connection.execute(
+        f"""
+        WITH wanted(identity) AS (VALUES {placeholders}),
+        anchored AS MATERIALIZED (
+            SELECT w.identity FROM wanted w WHERE EXISTS (
+                SELECT 1 FROM inventory_target_observations o
+                JOIN inventory_runs r ON r.run_id=o.run_id
+                WHERE o.target_identity=w.identity AND o.source='ashby'
+                AND o.status='invalid_target' AND r.status!='running'
+                AND o.completed_at>=? AND o.completed_at<=?
+            )
+        ), evidence AS (
+            SELECT o.target_identity,o.source,o.started_at,o.completed_at,o.status,
+                   o.raw_postings_received,o.normalized_jobs,r.status AS run_status,
+                   r.started_at AS run_started_at,r.completed_at AS run_completed_at
+            FROM anchored w
+            CROSS JOIN LATERAL (
+                SELECT * FROM inventory_target_observations
+                WHERE target_identity=w.identity LIMIT ?
+            ) o JOIN inventory_runs r ON r.run_id=o.run_id
+        ), payload AS MATERIALIZED (
+            SELECT COALESCE(jsonb_agg(to_jsonb(evidence)), '[]'::jsonb)::text AS body
+            FROM evidence
+        )
+        SELECT CASE WHEN octet_length(body)<=? THEN body ELSE NULL END AS body
+        FROM payload
+        """,
+        (*sorted(approved), (now - cooldown - timedelta(days=1)).isoformat(),
+         (now + timedelta(days=1)).isoformat(), _REPEAT_INVALID_ROUTE_LIMIT+1, RESULT_CAP),
+    ).fetchone()
+    if not row or row["body"] is None:
+        return {}
+    if stats is not None:
+        stats["history_response_bytes"] = len(row["body"].encode())
+    rows = json.loads(row["body"])
+    by_target = {}
+    for item in rows:
+        by_target.setdefault(item["target_identity"], []).append(item)
+    routes = {key: {"ashby"} for key in by_target if key in approved}
+    return _invalid_hints(routes, by_target, now=now, oldest=oldest, cooldown=cooldown)
 
 
 INVENTORY_RUN_SCHEMA = """

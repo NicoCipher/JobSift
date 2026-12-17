@@ -93,6 +93,7 @@ class LiveRunnerConfig:
     manual_export: bool = False
     degraded_refresh: FanInReport | None = None
     include_delivered_selected_jobs: bool = True
+    priority_greenhouse_evidence: tuple[FanInReport, dict] | None = None
 
     def __post_init__(self) -> None:
         if self.degraded_refresh is not None and (
@@ -1213,6 +1214,13 @@ def run_once(
             "delivered_today": delivered_after,
             "remaining_today": max(0, profile.daily_quota - delivered_after),
         }
+    if config.priority_greenhouse_evidence is not None:
+        from job_scout.priority_greenhouse import confirmed_new
+
+        priority_report, proof = config.priority_greenhouse_evidence
+        payload["priority_greenhouse_confirmed_new"] = confirmed_new(
+            proof, priority_report, batch, action, recent_inventory_snapshot,
+        )
     return payload
 
 

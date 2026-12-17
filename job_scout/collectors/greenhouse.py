@@ -85,6 +85,7 @@ class GreenhouseCollector:
             headers={"User-Agent": "JobSift/0.1 (+https://github.com/NicoCipher/JobSift)"},
             transport=httpx.HTTPTransport(retries=2),
         )
+        self.list_only_boards: frozenset[str] = frozenset()
         self.incremental_detail_limit = incremental_detail_limit
         self.capture_detail_deadline = capture_detail_deadline
         self.incremental_states = {
@@ -123,7 +124,19 @@ class GreenhouseCollector:
             "quarantined": 0,
         }
         try:
-            response = self._get(url, params={"content": "true"})
+            if board in self.list_only_boards:
+                # A reclaimed invalid board cost one GET. No retries, redirects or detail calls.
+                with httpx.Client(
+                    timeout=15, headers=self.client.headers, transport=httpx.HTTPTransport(retries=0)
+                ) as client:
+                    response = greenhouse_request(
+                        "GET", url, {"params": {"content": "true"}},
+                        lambda: client.get(url, params={"content": "true"}), greenhouse_only=True,
+                    )
+            else:
+                response = self._get(url, params={"content": "true"})
+            if board in self.list_only_boards and response.status_code == 206:
+                return self._failure(target, CollectionStatus.PROVIDER_ERROR, "incomplete index")
             if response.status_code == 404:
                 return self._failure(target, CollectionStatus.INVALID_TARGET, "board not found")
             if response.status_code == 429:
@@ -178,7 +191,10 @@ class GreenhouseCollector:
                         continue
 
                     self.last_counts["incremental_new_ids"] += 1
-                    if self.last_counts["detail_budget_used"] >= self.incremental_detail_limit:
+                    if (
+                        board in self.list_only_boards
+                        or self.last_counts["detail_budget_used"] >= self.incremental_detail_limit
+                    ):
                         self.last_counts["detail_deferred"] += 1
                         continue
 
