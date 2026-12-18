@@ -1,6 +1,7 @@
 """Independent release controls for newly staged ATS inventory."""
 
 import os
+from urllib.parse import urlsplit
 
 from job_scout.history import source_identity
 
@@ -40,6 +41,15 @@ def known_duplicate_or_stale_posting(source: str, board: str | None, posting_id:
 
 def known_duplicate_or_stale_export_link(url: str) -> bool:
     try:
+        parsed = urlsplit(url)
+        aliases = {
+            "boards.greenhouse.io": "job-boards.greenhouse.io",
+            "boards.eu.greenhouse.io": "job-boards.eu.greenhouse.io",
+        }
+        if parsed.hostname in aliases:
+            if parsed.scheme not in {"http", "https"} or parsed.username or parsed.password or parsed.port:
+                return False
+            url = parsed._replace(netloc=aliases[parsed.hostname]).geturl()
         source, board, posting_id = source_identity(url)
     except ValueError:
         return False
