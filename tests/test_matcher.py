@@ -324,3 +324,30 @@ def test_strict_employer_event_rule_does_not_supply_missing_location_or_country(
     result = match_job(europe, brief)
     assert result.decision is MatchDecision.REJECT
     assert "target market countries [Germany] do not match the brief" in result.rejection_reasons
+
+@pytest.mark.parametrize("description", [
+    "Occasional travel may be required.",
+    "- Limited business travel might be required.",
+    "Travel could be required occasionally.",
+])
+def test_ambiguous_travel_goes_to_review_only_under_strict_attendance(description):
+    job = make_job(eligible_countries=["United States"], description_text=description)
+    brief = load_search_brief(STRICT_US_PATH)
+    assert match_job(job, brief).decision in {MatchDecision.STRONG_MATCH, MatchDecision.POSSIBLE_MATCH}
+    brief.work_mode.reject_recurring_in_person_attendance = True
+    actual = match_job(job, brief)
+    assert actual.decision is MatchDecision.NEEDS_REVIEW
+    assert "needs review: travel may be required; whether it recurs is unclear" in actual.matched_reasons
+    assert not actual.rejection_reasons
+
+@pytest.mark.parametrize("description", [
+    "Occasional travel is optional.",
+    "Occasional travel may be required for interviews.",
+    "Occasional travel may be required for a one-time onboarding visit.",
+    "Our product estimates travel costs for occasional clients.",
+])
+def test_optional_or_bounded_travel_is_not_held_for_ambiguous_travel(description):
+    brief = load_search_brief(STRICT_US_PATH)
+    brief.work_mode.reject_recurring_in_person_attendance = True
+    result = match_job(make_job(eligible_countries=["United States"], description_text=description), brief)
+    assert result.decision in {MatchDecision.STRONG_MATCH, MatchDecision.POSSIBLE_MATCH}
