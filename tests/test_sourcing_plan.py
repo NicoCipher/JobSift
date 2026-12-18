@@ -733,3 +733,29 @@ def test_collector_remote_evidence_flows_into_strict_selection(
 
     assert report.total_matched == expected_matches
     assert report.total_rejected == 1 - expected_matches
+
+def test_delivery_inventory_sends_unclear_travel_to_review(tmp_path: Path) -> None:
+    class TravelCollector(FixtureCollector):
+        def collect(self, target: SourceTarget) -> CollectionResult:
+            result = super().collect(target)
+            if self.source == "ashby":
+                result.jobs[0].description_text += "\nOccasional travel may be required."
+            return result
+
+    repo = SQLiteRepository(tmp_path / "saved.sqlite3")
+    inventory = collect_inventory_plan(
+        plan(tmp_path), repository=repo, reports_dir=tmp_path / "runs",
+        collector_factory=lambda source: TravelCollector(source, []),
+    )
+    brief = SearchBrief(
+        client_id="strict-client", target_roles=["Support Engineer"],
+        work_mode={
+            "modes": ["remote"], "intent": "must",
+            "reject_recurring_in_person_attendance": True,
+        },
+    )
+    run = evaluate_inventory_run(
+        repository=repo, run_id=inventory.run_id, brief=brief,
+        retention_hours=72, evaluated_at=inventory.completed_at,
+    )
+    assert (run.total_evaluated, run.total_matched, run.total_needs_review, run.total_rejected) == (4, 3, 1, 0)

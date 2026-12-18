@@ -205,3 +205,19 @@ def has_recurring_physical_attendance(description: str) -> bool:
                 return True
         previous = clean if not excluded else ""
     return _scoped_employer_events(normal)
+
+
+# Keep ambiguous travel separate from the stronger recurring-attendance
+# finding. Exact requirement clauses prevent benefits, product prose and
+# optional events from being mistaken for employment conditions.
+_AMBIGUOUS_TRAVEL = re.compile(
+    r"(?:(?:occasional|limited) (?:business )?travel (?:may|might|could) be required"
+    r"|travel (?:may|might|could) be required occasionally)"
+)
+
+def has_ambiguous_travel_requirement(description: str) -> bool:
+    """Recognize bounded, unresolved travel clauses for human review."""
+    return any(
+        _AMBIGUOUS_TRAVEL.fullmatch(" ".join(clause.strip(" \t-•:").lower().split()))
+        for clause in _CLAUSES.split(description)
+    )
