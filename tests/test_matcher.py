@@ -15,6 +15,7 @@ from job_scout.domain.models import (
     UnknownEligibilityPolicy,
 )
 from job_scout.matching import matcher
+from job_scout.matching.delivery_review import match_job_for_inventory
 from job_scout.matching.matcher import match_job
 from job_scout.normalization.core import content_fingerprint
 from job_scout.search_brief import load_search_brief
@@ -334,8 +335,10 @@ def test_ambiguous_travel_goes_to_review_only_under_strict_attendance(descriptio
     job = make_job(eligible_countries=["United States"], description_text=description)
     brief = load_search_brief(STRICT_US_PATH)
     assert match_job(job, brief).decision in {MatchDecision.STRONG_MATCH, MatchDecision.POSSIBLE_MATCH}
+    assert match_job_for_inventory(job, brief).decision == match_job(job, brief).decision
     brief.work_mode.reject_recurring_in_person_attendance = True
-    actual = match_job(job, brief)
+    assert match_job(job, brief).decision in {MatchDecision.STRONG_MATCH, MatchDecision.POSSIBLE_MATCH}
+    actual = match_job_for_inventory(job, brief)
     assert actual.decision is MatchDecision.NEEDS_REVIEW
     assert "needs review: travel may be required; whether it recurs is unclear" in actual.matched_reasons
     assert not actual.rejection_reasons
@@ -349,5 +352,5 @@ def test_ambiguous_travel_goes_to_review_only_under_strict_attendance(descriptio
 def test_optional_or_bounded_travel_is_not_held_for_ambiguous_travel(description):
     brief = load_search_brief(STRICT_US_PATH)
     brief.work_mode.reject_recurring_in_person_attendance = True
-    result = match_job(make_job(eligible_countries=["United States"], description_text=description), brief)
+    result = match_job_for_inventory(make_job(eligible_countries=["United States"], description_text=description), brief)
     assert result.decision in {MatchDecision.STRONG_MATCH, MatchDecision.POSSIBLE_MATCH}

@@ -19,7 +19,7 @@ from job_scout.domain.models import (
 )
 from job_scout.normalization.core import normalize_title
 
-from .attendance import has_ambiguous_travel_requirement, has_recurring_physical_attendance
+from .attendance import has_recurring_physical_attendance
 from .experience import extract_required_experience_years
 
 MATCHER_VERSION = "deterministic-v5"
@@ -280,12 +280,11 @@ def match_job(job: Job, profile: SearchBrief | CandidateProfile) -> JobMatch:
             rejects.append(f"work mode {job.remote_status.value!r} does not match the brief")
         else:
             reasons.append(f"work mode matched: {job.remote_status.value}")
-            if brief.work_mode.reject_recurring_in_person_attendance:
-                description = job.description_text or ""
-                if has_recurring_physical_attendance(description):
-                    rejects.append("recurring in-person attendance is required or expected")
-                elif has_ambiguous_travel_requirement(description):
-                    reviews.append("travel may be required; whether it recurs is unclear")
+            if (
+                brief.work_mode.reject_recurring_in_person_attendance
+                and has_recurring_physical_attendance(job.description_text or "")
+            ):
+                rejects.append("recurring in-person attendance is required or expected")
     elif brief.work_mode.intent is RuleIntent.AVOID and job.remote_status in brief.work_mode.modes:
         rejects.append(f"work mode {job.remote_status.value!r} is avoided")
     elif brief.work_mode.intent is RuleIntent.PREFER and job.remote_status in brief.work_mode.modes:

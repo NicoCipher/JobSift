@@ -31,7 +31,7 @@ from job_scout.domain.models import (
     WorkdayTargetConfig,
 )
 from job_scout.funnel_diagnostics import ClientFunnelAccumulator, ClientFunnelDiagnostics
-from job_scout.matching.matcher import match_job
+from job_scout.matching.delivery_review import match_job_for_inventory
 from job_scout.orchestration.pipeline import PipelineSummary, run_pipeline
 from job_scout.retention import retention_basis
 from job_scout.search_brief import load_search_brief
@@ -598,7 +598,7 @@ def evaluate_inventory_run(
             )
             if basis < cutoff:
                 continue
-            match = match_job(job, brief).model_copy(
+            match = match_job_for_inventory(job, brief).model_copy(
                 update={"evaluated_at": evaluation_time}
             )
             funnel.observe(job, match)
@@ -817,7 +817,7 @@ def evaluate_recent_inventory(
             jobs = snapshot.jobs
 
         for job in jobs:
-            match = match_job(job, brief).model_copy(
+            match = match_job_for_inventory(job, brief).model_copy(
                 update={"evaluated_at": evaluation_time}
             )
             funnel.observe(job, match)
