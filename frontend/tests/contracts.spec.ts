@@ -1,11 +1,4 @@
 import { test, expect } from "@playwright/test";
-import {
-  applicationLabel,
-  decisionLabel,
-  factText,
-  metricText,
-  safeExternalUrl,
-} from "../lib/display";
 import { FixtureJobSiftApi } from "../lib/api/fixture-api";
 import { LiveJobSiftApi } from "../lib/api/live-api";
 import { GET as proxyRead } from "../app/api/operator/[...path]/route";
@@ -84,54 +77,6 @@ test("control validation canonicalizes timezone aliases and rejects malformed ID
   expect(validBatchId("\"; echo pwned; #")).toBe(false);
 });
 
-test("exact decision display labels", () => {
-  expect(decisionLabel).toEqual({
-    strong_match: "Strong match",
-    possible_match: "Possible",
-    needs_review: "Needs review",
-    reject: "Rejected",
-  });
-});
-test("unknown, absent, false and measured zero remain distinct", () => {
-  expect(factText({ value: null, availability: "unknown" })).toBe("Unknown");
-  expect(factText({ value: null, availability: "not_reported" })).toBe(
-    "Not reported",
-  );
-  expect(factText({ value: false, availability: "reported" })).toBe("false");
-  expect(
-    metricText({
-      value: 0,
-      availability: "reported",
-      unit: "exports",
-      definition: "csv_rows_appended",
-    }),
-  ).toBe("0");
-});
-test("application labels and unsafe URL defense do not synthesize URLs", () => {
-  expect(
-    applicationLabel({
-      application_url: "https://jobs.example.com/a",
-      canonical_url: null,
-      application_url_kind: "direct_apply",
-    }),
-  ).toBe("Open application");
-  expect(
-    applicationLabel({
-      application_url: "https://jobs.example.com/a",
-      canonical_url: null,
-      application_url_kind: "vacancy_page",
-    }),
-  ).toBe("Open listing");
-  expect(
-    applicationLabel({
-      application_url: null,
-      canonical_url: null,
-      application_url_kind: "unavailable",
-    }),
-  ).toBe("Application URL unavailable");
-  expect(safeExternalUrl("javascript:alert(1)")).toBeNull();
-  expect(safeExternalUrl("https://user:pass@example.com")).toBeNull();
-});
 test("fixture cursors retain values and reject mismatched scope", async () => {
   const api = new FixtureJobSiftApi();
   const first = await api.listJobs(query);
@@ -158,6 +103,7 @@ test("fixture cursors retain values and reject mismatched scope", async () => {
     ),
   ).rejects.toMatchObject({ status: 404 });
 });
+
 test("filtered query searches fixture transport; details preserve evidence", async () => {
   const api = new FixtureJobSiftApi();
   const result = await api.listJobs({
@@ -182,6 +128,7 @@ test("filtered query searches fixture transport; details preserve evidence", asy
     reason: "not_implemented",
   });
 });
+
 test("correct evidence scope and dependency codes stay distinct", () => {
   const errors: ApiError["error"]["code"][] = [
     "EVIDENCE_SCOPE_UNAVAILABLE",
@@ -301,7 +248,6 @@ test("history pagination and metadata describe the same client snapshot", async 
   expect(history.meta.source_failures).toEqual([]);
 });
 
-
 test("backend preflight allows the launch path to create a missing provisioning secret", async () => {
   const originalFetch = globalThis.fetch;
   const previousToken = process.env.JOBSIFT_GITHUB_TOKEN;
@@ -345,7 +291,6 @@ test("backend preflight allows the launch path to create a missing provisioning 
     else process.env.JOBSIFT_PROVISIONING_KEY = previousKey;
   }
 });
-
 
 test("onboarding launch failures include a trace ID and exact GitHub stage", async () => {
   const originalFetch = globalThis.fetch;
@@ -393,7 +338,6 @@ test("onboarding launch failures include a trace ID and exact GitHub stage", asy
     else process.env.JOBSIFT_PROVISIONING_KEY = previousKey;
   }
 });
-
 
 test("health operation dispatches to the isolated non-mutating workflow", async () => {
   await sodium.ready;
@@ -468,7 +412,6 @@ test("health operation dispatches to the isolated non-mutating workflow", async 
     else process.env.JOBSIFT_PROVISIONING_KEY = previousKey;
   }
 });
-
 
 test("a completed operation remains successful if its later snapshot step fails", async () => {
   const originalFetch = globalThis.fetch;

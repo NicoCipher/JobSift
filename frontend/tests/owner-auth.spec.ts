@@ -14,25 +14,31 @@ test("owner session signatures cannot be forged or used after expiration", () =>
   expect(verifyOwnerSession(session.slice(0, -1) + (session.endsWith("A") ? "B" : "A"), secret, issuedAt + 1000)).toBe(false);
 });
 
-test("owner-only API rejects unauthenticated commands and accepts a signed session", async ({ page }) => {
-  test.skip(
-    process.env.JOBSIFT_REQUIRE_OWNER_AUTH !== "1" ||
-      !process.env.JOBSIFT_OWNER_TEST_KEY,
-    "Run this integration test with the owner gate enabled and a private test key configured.",
-  );
-  const key = process.env.JOBSIFT_OWNER_TEST_KEY ?? "";
-  const digest = createHash("sha256").update(key).digest("hex");
-  expect(digest).toBe(process.env.JOBSIFT_OWNER_ACCESS_KEY_SHA256);
-  await page.goto("/operations");
-  await expect(page).toHaveURL(/\/owner-login/);
-  await page.getByLabel("Owner access key").fill(key);
-  await page.getByRole("button", { name: "Unlock JobSift" }).click();
-  await expect(page).toHaveURL(/\/operations/);
-  const response = await page.request.post("/api/control/dispatch", {
+test("owner-only API rejects unauthenticated commands and accepts a signed session", async ({ request }) => {
+  const key = process.env.JOBSIFT_OWNER_TEST_KEY;
+  test.skip(process.env.JOBSIFT_REQUIRE_OWNER_AUTH !== "1" || !key,
+    "Run this integration test with isolated owner authentication configured.");
+  if (!key) throw new Error("This test requires isolated owner credentials.");
+  expect(createHash("sha256").update(key).digest("hex")).toBe(process.env.JOBSIFT_OWNER_ACCESS_KEY_SHA256);
+  expect((await request.get("/operations")).status()).toBe(404);
+  expect((await request.get("/owner-login")).status()).toBe(404);
+  expect((await request.get("/api/control/status")).status()).toBe(401);
+  const origin = "http://127.0.0.1:3000";
+  const session = await request.post("/api/owner/session", {
+    headers: { Origin: origin },
+    form: { access_key: key },
+  });
+  expect(session.status()).toBe(200);
+  expect(await session.json()).toEqual({ authenticated: true });
+  const response = await request.post("/api/control/dispatch", {
     data: { command: "invalid-command" },
   });
-  // Authorized requests reach existing input validation rather than GitHub.
+  // Reach existing input validation without contacting GitHub.
   expect(response.status()).toBe(400);
+  expect((await request.post("/api/control/dispatch", {
+    headers: { Origin: "https://example.invalid" },
+    data: { command: "invalid-command" },
+  })).status()).toBe(403);
 });
 
 test("owner login checks real request Host and Origin without trusting a reconstructed URL", () => {
@@ -54,7 +60,7 @@ test("owner login checks real request Host and Origin without trusting a reconst
   expect(validOwnerLoginOrigin(request("jobsift.example"))).toBe(false);
 });
 
-test("owner login redirects use the validated browser origin, not the normalized request URL", async () => {
+test("owner session returns JSON and uses the validated cookie security", async () => {
   const key = randomBytes(32).toString("base64url");
   const oldDigest = process.env.JOBSIFT_OWNER_ACCESS_KEY_SHA256;
   const oldSecret = process.env.JOBSIFT_OWNER_SESSION_SECRET;
@@ -76,20 +82,21 @@ test("owner login redirects use the validated browser origin, not the normalized
   try {
     // NextRequest's internal URL can be localhost even for a 127.0.0.1 browser.
     const allowed = await signIn("http://127.0.0.1:3100", "127.0.0.1:3100", key);
-    expect(allowed.status).toBe(303);
-    expect(allowed.headers.get("location")).toBe("http://127.0.0.1:3100/operations");
+    expect(allowed.status).toBe(200);
+    expect(await allowed.json()).toEqual({ authenticated: true });
+    expect(allowed.headers.get("location")).toBeNull();
     expect(allowed.cookies.get(OWNER_COOKIE)?.value).toBeTruthy();
     expect(allowed.cookies.get(OWNER_COOKIE)?.secure).toBe(false);
 
     const denied = await signIn("http://127.0.0.1:3100", "127.0.0.1:3100", "wrong-key");
-    expect(denied.status).toBe(303);
-    expect(denied.headers.get("location")).toBe("http://127.0.0.1:3100/owner-login?error=invalid");
+    expect(denied.status).toBe(401);
+    expect(denied.headers.get("location")).toBeNull();
     expect(denied.cookies.get(OWNER_COOKIE)).toBeUndefined();
 
     // A validated HTTPS origin must also produce a Secure session cookie.
     const https = await signIn("https://jobsift.example", "jobsift.example", key);
-    expect(https.status).toBe(303);
-    expect(https.headers.get("location")).toBe("https://jobsift.example/operations");
+    expect(https.status).toBe(200);
+    expect(https.headers.get("location")).toBeNull();
     expect(https.cookies.get(OWNER_COOKIE)?.secure).toBe(true);
   } finally {
     if (oldDigest === undefined) delete process.env.JOBSIFT_OWNER_ACCESS_KEY_SHA256;
