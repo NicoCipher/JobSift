@@ -19,6 +19,11 @@ dev = ["pytest>=8,<9", "ruff>=0.6,<1"]
 [project.scripts]
 job-scout = "job_scout.cli:main"
 
+[tool.hatch.build.targets.wheel.force-include]
+"validation/reviewed_greenhouse_manifest_v1/automatic.py" = "validation/reviewed_greenhouse_manifest_v1/automatic.py"
+"validation/reviewed_greenhouse_manifest_v1/application.py" = "validation/reviewed_greenhouse_manifest_v1/application.py"
+"validation/reviewed_greenhouse_manifest_v1/manifest.py" = "validation/reviewed_greenhouse_manifest_v1/manifest.py"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
