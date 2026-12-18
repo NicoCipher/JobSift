@@ -47,6 +47,10 @@ from job_scout.workday_index import (
 HPE_POST_SCAN_DETAIL_COOLDOWN_SECONDS = 20.0
 MGB_BOARD_ID = "massgeneralbrigham.wd1.myworkdayjobs.com:massgeneralbrigham:mgbexternal"
 MGB_PILOT_MAX_DETAILS = 4
+_FIRST_PAGE_FAILURE_TELEMETRY_BOARDS = frozenset({
+    "alto.wd1.myworkdayjobs.com:alto:Alto_External_Career_Site",
+    "alto.wd1.myworkdayjobs.com:alto:FuzeHealthCareerSite",
+})
 
 
 class WorkdayBriefBinding(BaseModel):
@@ -349,6 +353,8 @@ class IndexFirstWorkdayCollector:
             ]
             index_counts["index_http_429_errors"] = http_codes.count(429)
             index_counts["index_http_5xx_errors"] = sum(code >= 500 for code in http_codes)
+            if target.board_id in _FIRST_PAGE_FAILURE_TELEMETRY_BOARDS and index.first_page_failure_class:
+                index_counts["index_first_page_failure_class"] = index.first_page_failure_class
 
         if is_hpe:
             index_counts["index_scans"] = scans
