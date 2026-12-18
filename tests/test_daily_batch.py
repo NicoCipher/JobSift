@@ -1357,3 +1357,24 @@ def test_previously_sent_kalepa_repost_can_be_reconciled_but_not_resent(repo, tm
     recovered = finalize(repo, prepared)
     assert recovered.status == "delivered"
     assert len(rows(path)) == 1
+
+
+@pytest.mark.parametrize("host", [
+    "job-boards.greenhouse.io", "job-boards.eu.greenhouse.io",
+    "boards.greenhouse.io", "boards.eu.greenhouse.io",
+])
+def test_kalepa_frozen_link_fence_accepts_official_greenhouse_hosts(repo, tmp_path, monkeypatch, host):
+    raw = _known_kalepa_posting().model_dump()
+    link = f"https://{host}/kalepa/jobs/6296297004"
+    job = Job.model_validate({**raw, "job_url": link, "canonical_url": link})
+    path = tmp_path / "held.csv"
+    seed(repo, [job])
+    with monkeypatch.context() as old:
+        old.setattr(batches, "known_duplicate_or_stale_posting", lambda *_: False)
+        batch = prepare(repo, request(repo, path, [job]))
+    assert batch.selected_count == 1
+    held=finalize(repo, batch)
+    assert held.status == "failed"
+    assert "provider publication paused" in held.error
+    assert DailyBatchStore(repo).export_journal(batch.batch_id) == (None, None)
+    assert not path.exists()
