@@ -1,5 +1,7 @@
 """Review-only checks when matching saved inventory for delivery."""
 
+from collections.abc import Callable
+
 from job_scout.domain.models import (
     Job,
     JobMatch,
@@ -12,11 +14,17 @@ from job_scout.matching.attendance import has_ambiguous_travel_requirement
 from job_scout.matching.matcher import match_job
 
 
-def match_job_for_inventory(job: Job, brief: SearchBrief) -> JobMatch:
+def match_job_for_inventory(
+    job: Job,
+    brief: SearchBrief,
+    *,
+    baseline_match: Callable[[Job, SearchBrief], JobMatch] = match_job,
+) -> JobMatch:
     """Hold unclear travel without changing the frozen source matcher."""
-    match = match_job(job, brief)
+    match = baseline_match(job, brief)
     if (
-        brief.work_mode.intent is RuleIntent.MUST
+        isinstance(brief, SearchBrief)
+        and brief.work_mode.intent is RuleIntent.MUST
         and brief.work_mode.reject_recurring_in_person_attendance
         and job.remote_status is RemoteStatus.REMOTE
         and match.decision in {MatchDecision.STRONG_MATCH, MatchDecision.POSSIBLE_MATCH}
