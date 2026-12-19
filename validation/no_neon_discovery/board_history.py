@@ -57,13 +57,18 @@ class BoardHistory:
         return db
 
     def stage_board(self, source, identity, *, first_due):
-        key = identity.casefold()
-        if source not in PROVIDERS or not key.startswith(source + ":") or len(key) > 250:
-            raise ValueError("board is outside this review cohort")
+        self.stage_boards(((source, identity),), first_due=first_due)
+
+    def stage_boards(self, entries, *, first_due):
+        due = _unix(first_due)
+        rows = []
+        for source, identity in entries:
+            key = identity.casefold()
+            if source not in PROVIDERS or not key.startswith(source + ":") or len(key) > 250:
+                raise ValueError("board is outside this review cohort")
+            rows.append((key, source, due))
         with closing(self._connect()) as db, db:
-            db.execute(
-                "INSERT OR IGNORE INTO boards VALUES (?, ?, ?)", (key, source, _unix(first_due)),
-            )
+            db.executemany("INSERT OR IGNORE INTO boards VALUES (?, ?, ?)", rows)
 
     def record_check(self, identity, run, *, observed, next_due, requests, status, verified=()):
         key = identity.casefold()
