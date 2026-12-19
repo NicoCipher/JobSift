@@ -24,7 +24,7 @@ class DiscoveryRead:
 
 def run_source_cycle(
     history, *, run, now, discover, sources, readers, per_board_request_cost,
-    provider_caps, total_requests, discovery_requests,
+    provider_caps, total_requests, discovery_requests, on_verified=None,
 ):
     """Stage independently verified catalog identities, read due boards, save evidence.
 
@@ -81,6 +81,9 @@ def run_source_cycle(
             board.identity, run, observed=now, next_due=due,
             requests=result.requests, status=result.status, verified=result.verified,
         )
+        if on_verified is not None:
+            for evidence in result.verified:
+                on_verified(board.identity, evidence.identity)
         results.append({
             "board": board.identity, "status": result.status, "requests": result.requests,
             "verified_observed": len(result.verified),
