@@ -3,11 +3,12 @@ from datetime import UTC, datetime, timedelta
 import httpx
 import pytest
 
-from job_scout.domain.models import SourceTarget
+from job_scout.domain.models import Job, SourceTarget
+from job_scout.posting_freshness import OriginalPublicationProof
 from job_scout.production_registry import ProductionTarget
 from job_scout.search_brief import load_search_brief
 from validation.no_neon_discovery.board_handoff import export_history, restore_history
-from validation.no_neon_discovery.board_history import BoardHistory, VerifiedJobEvidence
+from validation.no_neon_discovery.board_history import BoardHistory
 from validation.no_neon_discovery.europe import EUROPE_BOARD_URLS
 from validation.no_neon_discovery.search import BRIEF, collect_review
 from validation.no_neon_discovery.source_cycle import DiscoveryRead, run_source_cycle
@@ -46,13 +47,32 @@ def test_discover_collect_with_existing_greenhouse_and_rank_on_fresh_runner(tmp_
 
         return collect_review(route, brief, now, lambda: httpx.MockTransport(serve))
 
-    # Fixture represents one observation already validated by the strict verifier.
-    def verify(identity, report):
-        assert report["normalized"] == 1
-        return (VerifiedJobEvidence("posting-101", NOW),) if identity == z.target_identity else ()
+    # Independent fixture proof, not copied from the board feed's advertised date.
+    url = "https://job-boards.greenhouse.io/z-productive/jobs/101"
+    verified = Job(
+        id="verified-101", source="greenhouse", source_job_id="101", source_board_id="z-productive",
+        title="Software Engineer", company="Fixture", description_text="Build backend software.",
+        job_url=url, apply_url=url, canonical_url=url, location_text="Remote, United States",
+        country="United States", eligible_countries={"United States"}, remote_status="remote",
+        content_fingerprint="fixture-v1",
+    )
+    proof = OriginalPublicationProof(
+        job_id=verified.id, source=verified.source, board=verified.source_board_id,
+        provider_posting_id=verified.source_job_id, canonical_url=url,
+        content_fingerprint=verified.content_fingerprint, authority="greenhouse_direct_first_published",
+        evidence_ref="synthetic:exact-first-publication", original_at=NOW, verified_at=NOW,
+    )
+
+    def verified_inputs(identity):
+        return (
+            ([verified], {verified.id: proof}, {verified.id})
+            if identity == z.target_identity else ([], {}, set())
+        )
 
     def cycle(history, now, run, *, discover_boards, cap):
-        readers, cost = existing_readers(catalog, BRIEF_VALUE, now, core=core, verify=verify)
+        readers, cost = existing_readers(
+            catalog, BRIEF_VALUE, now, core=core, verified_inputs=verified_inputs,
+        )
         return run_source_cycle(
             history, run=run, now=now, discover=discover_boards,
             sources={key: value[0] for key, value in catalog.items()},
