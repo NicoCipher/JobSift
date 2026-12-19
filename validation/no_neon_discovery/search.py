@@ -23,10 +23,16 @@ from job_scout.collectors.workday import WorkdayCollector
 from job_scout.matching.matcher import match_job
 from job_scout.production_registry import ProductionTarget, load_production_registry
 from job_scout.search_brief import load_search_brief
+from validation.no_neon_discovery.europe import (
+    EUROPE_BOARD_URLS,
+    EUROPE_PROVIDERS,
+    MAX_BODY_BYTES,
+    collect_europe_review,
+)
+from validation.no_neon_discovery.optional import OPTIONAL_PROVIDERS, collect_optional
 from validation.no_neon_discovery.run import DEFAULT_REGISTRY, run_isolated
 
 PROVIDERS = ("greenhouse", "ashby", "lever", "workday", "smartrecruiters", "workable")
-PENDING = ("pinpoint", "breezy", "personio", "teamtailor", "recruitee", "gem")
 BRIEF = Path("config/search_briefs/taiwo_software_remote_us_v2.json")
 CAPS = dict(zip(PROVIDERS, (1, 1, 1, 3, 2, 4), strict=True))
 HOSTS = {
@@ -90,6 +96,13 @@ def select_targets(registry, now):
         boards = [target for target in registry.targets if target.source == source]
         if boards:
             selected[source] = boards[now.date().toordinal() % len(boards)]
+    if "smartrecruiters" not in selected:
+        # Public benchmark control from docs/smartrecruiters-provider.md.
+        # This transient target never enters the production registry.
+        selected["smartrecruiters"] = ProductionTarget(
+            target_identity="smartrecruiters:servicenow", source="smartrecruiters",
+            coordinates={"board": "ServiceNow"}, company_hint="ServiceNow",
+        )
     if "workable" not in selected:
         boards = (("flosum", "Flosum"), ("lawnstarter", "LawnStarter"),
                   ("methods", "Methods"), ("moneyfarm", "Moneyfarm"))
@@ -101,12 +114,15 @@ def select_targets(registry, now):
     return selected
 
 
+def _https_transport(host):
+    proxies = getproxies()
+    proxy = None if proxy_bypass(host) else (proxies.get("https") or proxies.get("all"))
+    return httpx.HTTPTransport(retries=0, proxy=proxy, verify=ssl.create_default_context())
+
+
 def collect_review(target, brief, now, make_transport=None):
     if make_transport is None:
-        host = Meter(target, None).host
-        proxies = getproxies()
-        proxy = None if proxy_bypass(host) else (proxies.get("https") or proxies.get("all"))
-        inner = httpx.HTTPTransport(retries=0, proxy=proxy, verify=ssl.create_default_context())
+        inner = _https_transport(Meter(target, None).host)
     else:
         inner = make_transport()
     meter = Meter(target, inner)
@@ -129,6 +145,8 @@ def collect_review(target, brief, now, make_transport=None):
     return {
         "status": "partial_budget" if meter.capped else result.status.value,
         "board": target.target_identity, "requests": meter.sent,
+        "board_scope": ("isolated_public_control" if target.target_identity ==
+                        "smartrecruiters:servicenow" else "pinned_or_allowlisted"),
         "raw_rows": result.raw_postings_received, "normalized": len(result.jobs),
         "review_only": sorted(candidates, key=lambda row: row["url"])[:25],
     }
@@ -141,14 +159,44 @@ def _job_result(future):
         return {"status": "failed", "error_type": type(exc).__name__}
 
 
+def _europe_get(url):
+    if url not in EUROPE_BOARD_URLS.values():
+        raise ValueError("Unregistered European control board.")
+    with (
+        httpx.Client(
+            transport=_https_transport(httpx.URL(url).host), trust_env=False,
+            follow_redirects=False, timeout=10,
+        ) as client,
+        client.stream("GET", url, headers={"Accept-Encoding": "identity"}) as response,
+    ):
+        if response.status_code != 200:
+            return httpx.Response(response.status_code, request=response.request)
+        if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+            raise httpx.ReadError("Unexpected feed encoding.", request=response.request)
+        content = bytearray()
+        for chunk in response.iter_raw(chunk_size=65_536):
+            content.extend(chunk)
+            if len(content) > MAX_BODY_BYTES:
+                raise httpx.ReadError("Feed exceeds fixed byte cap.", request=response.request)
+        return httpx.Response(
+            response.status_code, headers=response.headers, content=bytes(content),
+            request=response.request,
+        )
+
+
 def search(registry_path, brief_path, *, skip_discovery=False, now=None,
-           company_search=run_isolated, job_search=collect_review):
+           company_search=run_isolated, job_search=collect_review, europe_get=_europe_get,
+           optional_search=collect_optional):
     now = now or datetime.now(UTC)
     targets = select_targets(load_production_registry(registry_path), now)
     brief = load_search_brief(brief_path)
     with ThreadPoolExecutor(max_workers=4) as pool:
         jobs = {source: pool.submit(job_search, target, brief, now)
                 for source, target in targets.items()}
+        europe = {source: pool.submit(collect_europe_review, source, now, get=europe_get)
+                  for source in EUROPE_PROVIDERS}
+        optional = {source: pool.submit(optional_search, source, brief, now)
+                    for source in OPTIONAL_PROVIDERS}
         try:
             companies = company_search(registry=registry_path, max_health_checks=3,
                                        skip_discovery=skip_discovery)
@@ -157,8 +205,8 @@ def search(registry_path, brief_path, *, skip_discovery=False, now=None,
         results = {source: (_job_result(jobs[source]) if source in jobs
                             else {"status": "no_approved_board", "requests": 0})
                    for source in PROVIDERS}
-    results.update({source: {"status": "not_wired_in_this_lane", "requests": 0}
-                    for source in PENDING})
+        results.update({source: _job_result(task) for source, task in europe.items()})
+        results.update({source: _job_result(task) for source, task in optional.items()})
     return {"as_of": now.isoformat(), "mode": "no_neon_review", "companies": companies,
             "providers": results, "links_published": 0, "delivery_history_checked": False}
 
