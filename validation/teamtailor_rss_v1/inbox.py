@@ -27,7 +27,7 @@ def build_snapshot(raw: str, *, now: datetime) -> dict:
     items = {}
     for capture in captures:
         if not isinstance(capture, dict):
-            raise ValueError("Invalid capture")
+            raise TypeError("Invalid capture")
         url = capture.get("canonical_url")
         posting = capture.get("posting")
         source = capture.get("candidate_url")
@@ -64,7 +64,7 @@ def build_snapshot(raw: str, *, now: datetime) -> dict:
 def main() -> None:
     try:
         snapshot = build_snapshot(os.environ.get("TEAMTAILOR_CAPTURES", ""), now=datetime.now(UTC))
-    except ValueError:
+    except (TypeError, ValueError):
         raise SystemExit("Expected 1–25 valid public Teamtailor captures") from None
     print("JOBSIFT_TEAMTAILOR_REVIEW=" + json.dumps(snapshot, ensure_ascii=True))
 

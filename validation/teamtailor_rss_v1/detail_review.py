@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
+
 from validation.teamtailor_rss_v1.review import _HOST, _JOB_PATH
 
 

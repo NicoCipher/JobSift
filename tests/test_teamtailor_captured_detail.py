@@ -1,5 +1,6 @@
 from datetime import UTC, datetime
 from unittest import TestCase
+
 from validation.teamtailor_rss_v1.detail_review import review_captured_detail
 
 BASE = "https://harperjames.teamtailor.com/jobs/"
