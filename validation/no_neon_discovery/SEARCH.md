@@ -39,3 +39,7 @@ a separate public search with repeated `--board-url` (or the manual workflow
 input, one per line). JobSift checks previously unseen supported boards with
 the real collectors; known boards cost no requests. This is assisted
 verification, not automated employer discovery or approval to add a source.
+
+The supplemental review also accepts direct Greenhouse (global), Ashby and
+Lever (global/EU) company board URLs. A board and one of its posting URLs
+consume at most one board check. This is review evidence, not admission.
