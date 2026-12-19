@@ -2,10 +2,11 @@
 
 import re
 from dataclasses import dataclass
+from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from validation.teamtailor_rss_v1.review import FeedLead, _MAX_FEED_BYTES, parse_feed
+from validation.teamtailor_rss_v1.review import _MAX_FEED_BYTES, FeedLead, parse_feed
 
 BOARD_SLUG = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 TIMEOUT_SECONDS = 8
@@ -53,7 +54,7 @@ def collect_board(board: str, *, opener=None) -> BoardCapture:
         status = error.code
         error.close()
         return BoardCapture(board, "rate_limited" if status == 429 else "upstream_http_error")
-    except (URLError, OSError):
+    except (HTTPException, OSError, URLError):
         return BoardCapture(board, "network_failure")
     leads = parse_feed(host=host, response_url=url, status=200, redirected=False,
                        complete_body=True, body=body)

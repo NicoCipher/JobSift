@@ -62,7 +62,7 @@ def run_isolated(
             raise ValueError("Discovery report missing or exceeds evidence size limit.")
         report = json.loads(output.read_text(encoding="utf-8"))
         if not isinstance(report, dict) or not isinstance(report.get("discovery"), dict):
-            raise ValueError("Invalid discovery evidence.")
+            raise TypeError("Invalid discovery evidence.")
     return {
         "mode": "isolated_discovery",
         "production_admission": False,
@@ -83,7 +83,7 @@ def main() -> None:
             max_health_checks=args.max_health_checks,
             skip_discovery=args.skip_discovery,
         )
-    except (ValueError, subprocess.SubprocessError) as error:
+    except (TypeError, ValueError, subprocess.SubprocessError) as error:
         parser.error(str(error))
     print(json.dumps(report, indent=2, sort_keys=True))
     if report["report"]["discovery"].get("status") == "failed":

@@ -21,7 +21,7 @@ class ConflictingProviderIdsTest(TestCase):
         for pair in ((bad, alternate), (alternate, bad)):
             calls = []
 
-            def serve(request: httpx.Request) -> httpx.Response:
+            def serve(request: httpx.Request, calls=calls, pair=pair) -> httpx.Response:
                 calls.append(request.url.path)
                 if request.url.path == "/json":
                     return httpx.Response(200, json=[*pair, good])
@@ -51,7 +51,7 @@ class ConflictingProviderIdsTest(TestCase):
         for pair in ((bad, alternate), (alternate, bad)):
             calls = []
 
-            def serve(request: httpx.Request) -> httpx.Response:
+            def serve(request: httpx.Request, calls=calls, pair=pair) -> httpx.Response:
                 calls.append(request.url.path)
                 if request.url.path == "/postings.json":
                     return httpx.Response(200, json={"data": [*pair, good]})
