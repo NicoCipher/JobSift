@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 DEFAULT_REGISTRY = Path("config/source_registries/production_active_v1.json")
 MAX_HEALTH_CHECKS = 12
 MAX_REPORT_BYTES = 2_000_000
+DISCOVERY_DEADLINE_SECONDS = 45
 ENV_KEYS = frozenset({
     "PATH", "SYSTEMROOT", "TEMP", "TMP", "TMPDIR",
     "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
@@ -45,7 +46,7 @@ def run_isolated(
         scratch = Path(temp)
         output = scratch / "evidence.json"
         command = [
-            sys.executable, "-m", "job_scout.source_discovery", "run",
+            sys.executable, "-m", "validation.no_neon_discovery.worker",
             "--database", str(scratch / "discovery.sqlite3"),
             "--base-registry", str(registry.resolve()),
             "--output", str(output),
@@ -54,10 +55,20 @@ def run_isolated(
         ]
         if skip_discovery:
             command.append("--skip-discovery")
-        launch(
-            command, env=discovery_environment(os.environ), check=True, timeout=420,
-            stdout=subprocess.DEVNULL,
-        )
+        try:
+            launch(
+                command, env=discovery_environment(os.environ), check=True,
+                timeout=DISCOVERY_DEADLINE_SECONDS, stdout=subprocess.DEVNULL,
+            )
+        except subprocess.TimeoutExpired:
+            return {
+                "mode": "isolated_discovery", "production_admission": False, "links_published": 0,
+                "report": {
+                    "discovery": {"status": "timed_out", "reason": "discovery_deadline",
+                                  "deadline_seconds": DISCOVERY_DEADLINE_SECONDS},
+                    "health": {"checked": 0, "checked_known": False},
+                },
+            }
         if not output.is_file() or output.stat().st_size > MAX_REPORT_BYTES:
             raise ValueError("Discovery report missing or exceeds evidence size limit.")
         report = json.loads(output.read_text(encoding="utf-8"))
@@ -86,7 +97,7 @@ def main() -> None:
     except (TypeError, ValueError, subprocess.SubprocessError) as error:
         parser.error(str(error))
     print(json.dumps(report, indent=2, sort_keys=True))
-    if report["report"]["discovery"].get("status") == "failed":
+    if report["report"]["discovery"].get("status") in {"failed", "timed_out"}:
         raise SystemExit(1)
 
 

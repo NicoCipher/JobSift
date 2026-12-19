@@ -107,3 +107,79 @@ def test_transport_denies_bad_paths_hosts_methods_and_auth():
     with pytest.raises(httpx.ConnectError):
         meter.handle_request(httpx.Request("GET", valid))
     assert meter.sent == len(reached) == 1
+
+
+def _gem_report(*, n=4, invalid_list=False, failure=None):
+    rows = [
+        {
+            "id": f"post-{i}", "absolute_url": f"https://jobs.gem.com/fixture/post-{i}",
+            "internal_job_id": f"internal-{i}", "requisition_id": f"R-{i}", "title": TITLE,
+            "first_published_at": STAMP, "location": {"name": "United States"},
+            "location_type": "remote", "content": "<p>Fully remote in United States</p>",
+        }
+        for i in range(n)
+    ]
+    if invalid_list:
+        rows.append(rows[0])
+    details = {r["id"]: r for r in rows}
+
+    class InterruptedBody(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b'{"id":'
+            raise httpx.ReadError("fixture response body interrupted")
+
+    def serve(request):
+        if request.url.path.endswith("/"):
+            if failure == "list_network":
+                raise httpx.ReadTimeout("fixture timed out", request=request)
+            return httpx.Response(200, json=rows)
+        record = details[request.url.path.rsplit("/", 1)[-1]]
+        if failure == "network":
+            raise httpx.ReadTimeout("fixture timed out", request=request)
+        if failure == "body_network":
+            return httpx.Response(200, stream=InterruptedBody())
+        if failure == "identity":
+            record = record | {"internal_job_id": "different-id"}
+        if failure == "date":
+            record = record | {"first_published_at": "2026-12-20T11:00:00Z"}
+        return httpx.Response(200, json=record)
+
+    return collect_optional("gem", BRIEF, NOW, approved_boards={"gem": TARGET},
+                            make_transport=lambda: httpx.MockTransport(serve))
+
+
+def test_gem_budget_only_is_not_a_provider_fault():
+    report = _gem_report()
+    assert report["status"] == "partial_budget"
+    assert report["requests"] == 4
+    assert report["raw_rows"] == 4
+    assert report["review_gap_counts"] == {"outside_detail_budget": 1}
+
+
+@pytest.mark.parametrize("fault", ["identity", "date", "network", "body_network"])
+def test_gem_partial_attribution_counts_detail_stop_and_budget_separately(fault):
+    report = _gem_report(failure=fault)
+    is_network = fault.endswith("network")
+    assert report["status"] == ("partial_network" if is_network else "partial_evidence")
+    assert report["requests"] == 2
+    assert report["review_gap_counts"] == {
+        "outside_detail_budget": 1,
+        "within_budget_not_attempted_after_stop": 2,
+        "detail_network" if is_network else "detail_identity_or_proof_mismatch": 1,
+    }
+    assert report["review_only"] == []
+
+
+def test_gem_duplicate_list_identity_is_counted_before_budgeting():
+    report = _gem_report(n=3, invalid_list=True)
+    assert report["status"] == "partial_evidence"
+    assert report["raw_rows"] == 4
+    assert report["requests"] == 3
+    assert report["review_gap_counts"] == {"invalid_or_conflicting_list_identity": 2}
+
+
+def test_gem_list_network_has_no_invented_list_or_budget_counts():
+    report = _gem_report(failure="list_network")
+    assert report["status"] == "network_failure"
+    assert report["raw_rows"] is None
+    assert report["review_gap_counts"] == {"list_network": 1}

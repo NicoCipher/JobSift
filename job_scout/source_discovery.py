@@ -8,6 +8,7 @@ import json
 import math
 import time
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -703,6 +704,7 @@ def run_once(
     include_reviewed_greenhouse_v1: bool = False,
     now: datetime | None = None,
     renewal_budget: RenewalBudgetEvidence | None = None,
+    discovery_factory: Callable[..., CommonCrawlDiscovery] | None = None,
 ) -> dict[str, Any]:
     if include_reviewed_greenhouse_v1 is True and (
         not 1 <= max_health_checks <= 300 or not 1 <= admission_max_age_hours <= 48
@@ -723,7 +725,7 @@ def run_once(
             discovery = {"status": "skipped"}
         else:
             try:
-                discovery = CommonCrawlDiscovery(
+                discovery = (discovery_factory or CommonCrawlDiscovery)(
                     client,
                     store,
                     delay_seconds=discovery_delay_seconds,

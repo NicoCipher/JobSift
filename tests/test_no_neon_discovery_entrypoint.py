@@ -48,3 +48,30 @@ class LocalDiscoveryTests(TestCase):
     def test_invalid_budget_prevents_launch(self):
         with self.assertRaises(ValueError):
             run_isolated(max_health_checks=13, launch=lambda *_a, **_k: self.fail("unexpected run"))
+
+    def test_company_discovery_deadline_is_visible_and_offline(self):
+        import subprocess
+
+        def launch(args, **kwargs):
+            self.assertEqual(kwargs["timeout"], 45)
+            self.assertEqual(args[2], "validation.no_neon_discovery.worker")
+            raise subprocess.TimeoutExpired(args, 45)
+
+        report = run_isolated(launch=launch)
+        self.assertEqual(report["report"]["discovery"]["status"], "timed_out")
+        self.assertFalse(report["report"]["health"]["checked_known"])
+        self.assertFalse(report["production_admission"])
+
+
+def test_manual_index_applies_one_query_and_no_retries():
+    from datetime import date
+
+    import httpx
+
+    from validation.no_neon_discovery.worker import build_index_sample
+
+    with httpx.Client(trust_env=False) as client:
+        collector = build_index_sample(client, object(), delay_seconds=0.25, today=date(2026, 12, 19))
+        assert len(collector.queries) == 1
+        assert collector.retries == 0
+        assert collector.client.timeout.connect == 5
