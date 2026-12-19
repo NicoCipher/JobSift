@@ -1,0 +1,32 @@
+.console{max-width:68rem;margin:auto;padding:1.4rem clamp(1rem,5vw,3rem) 3rem;color:#182926;background:#f8faf9;font:16px/1.5 system-ui,sans-serif}
+.console *{box-sizing:border-box}
+.console h1,.console h2,.console h3,.console p{margin:0}
+.console h1{font-size:clamp(2rem,5vw,3.25rem);line-height:1.08;letter-spacing:-.045em;margin:.3rem 0 .65rem}
+.console h2{font-size:1.6rem;letter-spacing:-.025em}
+.console h3{font-size:1rem;overflow-wrap:anywhere}
+.console p:not(.eyebrow){color:#455b55}
+.header,.sectionHead,.clientHeader{display:flex;justify-content:space-between;align-items:flex-start;gap:1rem;flex-wrap:wrap}
+.eyebrow{color:#286251;font-size:.75rem;letter-spacing:.105em;font-weight:750}
+.eyebrow span{display:inline-block;width:.52rem;height:.52rem;border-radius:50%;background:#23896a;margin-right:.25rem}
+.refresh,.link,.tabs a{min-height:44px;display:inline-flex;align-items:center;justify-content:center;font:inherit;font-weight:650;border-radius:.55rem;padding:.5rem .85rem}
+.refresh{border:1px solid #b8cbc3;color:#143a30;background:white;cursor:pointer}
+.refresh:disabled{color:#4a5d57;cursor:wait}
+.link{background:#eaf4ee;color:#165240!important;text-decoration:none}
+.tabs{display:flex;flex-wrap:wrap;gap:.4rem;border-bottom:1px solid #dce8e2;margin:1.3rem 0}
+.tabs a{color:#21483d!important;text-decoration:none}
+.console a:focus-visible,.refresh:focus-visible{outline:2px solid #186d55;outline-offset:3px}
+.section{margin:1.8rem 0 2rem;scroll-margin-top:1rem}
+.asOf{font-size:.86rem;margin:.5rem 0!important}
+.notice,.empty{margin:.6rem 0!important;padding:.8rem 1rem;border-radius:.65rem;background:#f0f6f2}
+.notice{background:#fff4de;color:#573a10!important}
+.clients,.stages{list-style:none;display:grid;gap:.75rem;padding:0;margin:.8rem 0}
+.clients{grid-template-columns:repeat(auto-fit,minmax(min(100%,16rem),1fr))}
+.client,.stages>li{background:#fff;border:1px solid #dce8e2;border-radius:.8rem;padding:.9rem}
+.figures{display:grid;grid-template-columns:1.3fr 1fr 1fr;gap:.5rem;margin:.9rem 0 0}
+.figures dt,.client p,.stages p{font-size:.83rem;color:#425d55}
+.figures dd{font-weight:700;margin:0;overflow-wrap:anywhere}
+.chip{display:inline-block;border-radius:1rem;padding:.2rem .6rem;background:#ebf2ef;color:#2e544b;font-size:.75rem;white-space:nowrap}
+.chip[data-state="failure"],.chip[data-state="timed_out"]{background:#ffebdc;color:#8a3c21}
+.stages>li{display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:.45rem}
+.footer{font-size:.9rem;color:#455b55;border-top:1px solid #dce8e2;padding-top:1rem}
+.footer a{color:#165240!important}
