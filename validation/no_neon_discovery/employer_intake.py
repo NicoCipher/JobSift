@@ -1,8 +1,9 @@
 """Bounded discovery from an explicitly vetted employer careers page."""
 
+import re
 from dataclasses import dataclass
 from html.parser import HTMLParser
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
@@ -38,9 +39,10 @@ class _Links(HTMLParser):
         self.hrefs = []
 
     def handle_starttag(self, tag, attrs):
-        if tag == "a":
+        attribute = {"a": "href", "iframe": "src"}.get(tag)
+        if attribute:
             for key, value in attrs:
-                if key == "href" and value:
+                if key == attribute and value:
                     if len(self.hrefs) >= MAX_LINKS:
                         raise ValueError("careers page has too many links")
                     self.hrefs.append(value)
@@ -58,6 +60,23 @@ class Intake:
     status: str
     requests: int
     route: ProductionTarget | None = None
+    reason: str | None = None
+
+
+def _official_iframe_root(parsed):
+    if (
+        parsed.netloc not in {"boards.greenhouse.io", "job-boards.greenhouse.io"}
+        or parsed.path != "/embed/job_board"
+    ):
+        return None
+    query = parse_qs(parsed.query, strict_parsing=True, max_num_fields=2)
+    boards = query.get("for", [])
+    if set(query) != {"for"} or len(boards) != 1:
+        return None
+    token = boards[0]
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", token):
+        return None
+    return _board_root_target(urlsplit(f"https://job-boards.greenhouse.io/{token}"))
 
 
 def inspect_employer_page(page: EmployerPage, *, client: httpx.Client) -> Intake:
@@ -70,27 +89,31 @@ def inspect_employer_page(page: EmployerPage, *, client: httpx.Client) -> Intake
     headers = {"Accept": "text/html", "Accept-Encoding": "identity"}
     try:
         with client.stream("GET", page.careers_url, follow_redirects=False, headers=headers) as r:
-            if (
-                r.status_code != 200 or str(r.url) != page.careers_url or r.history
-                or r.headers.get("Content-Encoding", "identity").casefold() != "identity"
-                or r.headers.get("Content-Type", "").split(";", 1)[0].strip() != "text/html"
-            ):
-                return Intake("failed", 1)
+            if str(r.url) != page.careers_url or r.history or r.is_redirect:
+                return Intake("failed", 1, reason="redirect_or_wrong_page")
+            if r.status_code != 200:
+                return Intake("failed", 1, reason="unexpected_http_status")
+            if r.headers.get("Content-Encoding", "identity").casefold() != "identity":
+                return Intake("failed", 1, reason="unexpected_response_encoding")
+            if r.headers.get("Content-Type", "").split(";", 1)[0].strip().casefold() != "text/html":
+                return Intake("failed", 1, reason="unexpected_content_type")
             buf = bytearray()
             for block in r.iter_bytes(chunk_size=32_768):
                 if len(buf) + len(block) > MAX_PAGE:
-                    return Intake("failed", 1)
+                    return Intake("failed", 1, reason="response_size_cap")
                 buf.extend(block)
         parser = _Links()
         parser.feed(buf.decode("utf-8"))
         parser.close()
-    except (httpx.HTTPError, UnicodeError, ValueError):
-        return Intake("failed", 1)
+    except httpx.HTTPError:
+        return Intake("failed", 1, reason="network_error")
+    except (UnicodeError, ValueError):
+        return Intake("failed", 1, reason="unreadable_or_link_limit")
     found = {}
     for href in parser.hrefs:
         try:
             parsed = _public_https(href)
-            root = _board_root_target(parsed)
+            root = _board_root_target(parsed) or _official_iframe_root(parsed)
             current = root.model_dump() if root else candidate_from_url(href)
         except ValueError:
             continue
@@ -103,10 +126,13 @@ def inspect_employer_page(page: EmployerPage, *, client: httpx.Client) -> Intake
             continue
         key = route.target_identity.casefold()
         if key in found and found[key].coordinates != route.coordinates:
-            return Intake("partial", 1)
+            return Intake("partial", 1, reason="conflicting_board_links")
         found[key] = route
     if len(found) != 1:
-        return Intake("partial" if found else "success", 1)
+        return Intake(
+            "partial" if found else "success", 1,
+            reason="multiple_boards" if found else "no_supported_direct_link",
+        )
     return Intake("success", 1, next(iter(found.values())))
 
 
@@ -149,4 +175,4 @@ def run_with_employer_intake(
         per_board_request_cost=costs, provider_caps=active_caps,
         total_requests=budget, discovery_requests=1,
     )
-    return result, routes
+    return result | {"discovery_reason": intake.reason}, routes
