@@ -164,3 +164,35 @@ def test_board_roots_share_budget_with_posting_urls_and_reject_invalid_batch():
         with pytest.raises(ValueError):
             review_board_urls([first, bad], DEFAULT_REGISTRY, BRIEF, job_search=inspect)
         assert not seen
+
+
+def test_automatic_review_only_calls_the_ten_approved_provider_samples():
+    called = []
+
+    def job(target, brief, now):
+        assert target.source != "workday"
+        called.append(target.source)
+        return {"status": "success", "requests": 1}
+
+    def optional(source, brief, now):
+        assert source != "gem"
+        called.append(source)
+        return {"status": "success", "requests": 1}
+
+    def europe(url):
+        return httpx.Response(429, request=httpx.Request("GET", url))
+
+    def discovery(**kwargs):
+        pytest.fail("automatic review must not run company discovery")
+
+    report = search(
+        DEFAULT_REGISTRY, BRIEF, now=NOW, automatic_review=True,
+        company_search=discovery, job_search=job, europe_get=europe, optional_search=optional,
+    )
+    assert set(called) == {
+        "greenhouse", "ashby", "lever", "smartrecruiters", "workable", "pinpoint", "breezy",
+    }
+    assert set(report["providers"]) == set(called) | {"personio", "teamtailor", "recruitee"}
+    assert report["mode"] == "automatic_known_board_review"
+    assert report["companies"]["reason"] == "automatic_known_boards_only"
+    assert report["links_published"] == 0 and not report["delivery_history_checked"]
