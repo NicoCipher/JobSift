@@ -1,0 +1,52 @@
+name: Review source search
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jobsift-review-source-search
+  cancel-in-progress: false
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install JobSift without delivery extras
+        run: python -m pip install -e .
+      - name: Search public sources and show only aggregate evidence
+        run: |
+          set -euo pipefail
+          report="$(mktemp)"
+          trap 'rm -f "$report"' EXIT
+          python -m validation.no_neon_discovery.search > "$report"
+          python - "$report" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as handle:
+              report = json.load(handle)
+          companies = report["companies"]
+          discovery = companies.get("report", {}).get("discovery", {})
+          health = companies.get("report", {}).get("health", {})
+          print("### No-Neon source search (not delivery)")
+          print(f"Company discovery: {discovery.get('status', companies.get('status', 'unknown'))}.")
+          print(f"Company boards checked: {health.get('checked', 0)}.")
+          print()
+          print("| Provider | Status | Requests | Normalized | Review rows |")
+          print("|---|---|---:|---:|---:|")
+          for source, result in report["providers"].items():
+              print(f"| {source} | {result['status']} | {result.get('requests', '—')} | "
+                    f"{result.get('normalized', '—')} | {len(result.get('review_only', []))} |")
+          print()
+          print("No production admission, client delivery, delivery-history check, or uploads.")
+          PY

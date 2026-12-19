@@ -23,7 +23,7 @@ def _read_archive(path: Path):
     return json.loads(raw)
 
 
-def replay(archive, *, details=8):
+def replay(archive, *, details=8, include_parent_identity=False):
     """Return redacted review counts; never publish or make network requests."""
     if not isinstance(archive, dict):
         raise TypeError("Expected a Gem archive object")
@@ -91,6 +91,10 @@ def replay(archive, *, details=8):
         "observations": [
             {
                 "posting_id": job.source_job_id,
+                **({
+                    "internal_job_id": job.raw_metadata["internal_job_id"],
+                    "requisition_id": job.raw_metadata["requisition_id"],
+                } if include_parent_identity else {}),
                 "first_post_published_at": job.raw_metadata["first_post_published_at"],
                 "earliest_known_vacancy_at": job.raw_metadata["earliest_known_vacancy_at"],
                 "structured_us_remote": "United States" in job.eligible_countries,
@@ -116,3 +120,4 @@ def main(argv=None):
 
 if __name__ == "__main__":
     sys.exit(main())
+
