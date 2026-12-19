@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import ssl
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
@@ -217,30 +218,61 @@ def search(registry_path, brief_path, *, skip_discovery=False, now=None,
             "providers": results, "links_published": 0, "delivery_history_checked": False}
 
 
+_BOARD_ROOT_HOSTS = {
+    "boards.greenhouse.io": ("greenhouse", None),
+    "job-boards.greenhouse.io": ("greenhouse", None),
+    "jobs.ashbyhq.com": ("ashby", None),
+    "jobs.lever.co": ("lever", "global"),
+    "jobs.eu.lever.co": ("lever", "eu"),
+}
+
+
+def _board_root_target(parsed):
+    # EU Greenhouse roots are deliberately not routed to the global API.
+    selection = _BOARD_ROOT_HOSTS.get(parsed.netloc.lower())
+    path = re.fullmatch(r"/([A-Za-z0-9][A-Za-z0-9_-]{0,127})/?", parsed.path)
+    if selection is None or path is None or parsed.query or parsed.fragment:
+        return None
+    source, instance = selection
+    token = path[1]
+    coordinates = {"board": token} if instance is None else {"instance": instance, "site": token}
+    identity = f"{source}:{token}" if instance is None else f"{source}:{instance}:{token}"
+    return ProductionTarget(
+        source=source, target_identity=identity, coordinates=coordinates, company_hint=token,
+    )
+
+
 def review_board_urls(urls, registry_path, brief_path, *, now=None, job_search=collect_review):
     """Verify up to three externally found ATS boards, without admitting them."""
     if not 1 <= len(urls) <= 3:
         raise ValueError("Supply one to three public board URLs.")
-    known = {target.target_identity for target in load_production_registry(registry_path).targets}
+    known = {target.target_identity.casefold()
+             for target in load_production_registry(registry_path).targets}
     brief, now = load_search_brief(brief_path), now or datetime.now(UTC)
     targets = []
     for url in urls:
-        if len(url) > 512:
-            raise ValueError("Board URL too long.")
+        if (len(url) > 512 or not url.isascii()
+                or any(ord(ch) <= 32 or ord(ch) in {92, 127} for ch in url)):
+            raise ValueError("Invalid board URL.")
         parsed = urlsplit(url)
         if parsed.scheme != "https" or parsed.username or parsed.password or parsed.port not in {None, 443}:
             raise ValueError("Public HTTPS ATS URLs only.")
+        root = _board_root_target(parsed)
+        if root is not None:
+            targets.append(root)
+            continue
         candidate = candidate_from_url(url)
         if candidate is None or candidate["source"] not in {"greenhouse", "ashby", "lever"}:
-            raise ValueError("Board URL must point to a supported public ATS posting.")
+            raise ValueError("Use a supported public ATS board or posting URL.")
         targets.append(ProductionTarget.model_validate(candidate))
     results, seen = [], set()
     for target in targets:
         identity = target.target_identity
-        if identity in known or identity in seen:
+        key = identity.casefold()
+        if key in known or key in seen:
             results.append({"board": identity, "status": "already_known", "requests": 0})
             continue
-        seen.add(identity)
+        seen.add(key)
         report = job_search(target, brief, now)
         results.append(report | {"board_scope": "unadmitted_candidate"})
     return {"mode": "supplemental_board_review", "boards": results, "links_published": 0}

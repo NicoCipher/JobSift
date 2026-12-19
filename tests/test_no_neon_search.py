@@ -115,3 +115,52 @@ def test_supplemental_review_rejects_impostor_and_unbounded_batch():
     ):
         with pytest.raises(ValueError):
             review_board_urls(urls, DEFAULT_REGISTRY, BRIEF, job_search=forbidden)
+
+
+def test_supplemental_board_roots_support_company_lists_without_admission():
+    checked = []
+
+    def inspect(target, brief, now):
+        checked.append((target.target_identity, target.coordinates))
+        return {"status": "success", "requests": 1}
+
+    report = review_board_urls([
+        "https://job-boards.greenhouse.io/example-test",
+        "https://jobs.ashbyhq.com/example-test/",
+        "https://jobs.eu.lever.co/example-test",
+    ], DEFAULT_REGISTRY, BRIEF, job_search=inspect)
+    assert checked == [
+        ("greenhouse:example-test", {"board": "example-test"}),
+        ("ashby:example-test", {"board": "example-test"}),
+        ("lever:eu:example-test", {"instance": "eu", "site": "example-test"}),
+    ]
+    assert report["links_published"] == 0
+    assert all(board["board_scope"] == "unadmitted_candidate" for board in report["boards"])
+
+
+def test_board_roots_share_budget_with_posting_urls_and_reject_invalid_batch():
+    seen = []
+
+    def inspect(target, brief, now):
+        seen.append(target.target_identity)
+        return {"status": "success", "requests": 1}
+
+    first = "https://job-boards.greenhouse.io/example-test"
+    report = review_board_urls([
+        first, first.upper().replace("HTTPS", "https") + "/jobs/123",
+        "https://boards.greenhouse.io/SMARTSHEET",
+    ], DEFAULT_REGISTRY, BRIEF, job_search=inspect)
+    assert seen == ["greenhouse:example-test"]
+    assert [row["status"] for row in report["boards"]] == [
+        "success", "already_known", "already_known",
+    ]
+    seen.clear()
+    for bad in (
+        "https://job-boards.eu.greenhouse.io/example-test",
+        "https://jobs.ashbyhq.com.example.invalid/example-test",
+        "https://jobs.lever.co/example-test?unexpected=1",
+        "https://jobs.lever.co/example-test%2Fextra",
+    ):
+        with pytest.raises(ValueError):
+            review_board_urls([first, bad], DEFAULT_REGISTRY, BRIEF, job_search=inspect)
+        assert not seen

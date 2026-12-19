@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       board_urls:
-        description: Optional review of up to three candidate ATS posting URLs, one per line
+        description: Optional review of up to three candidate ATS board or posting URLs, one per line
         required: false
         type: string
 
@@ -56,7 +56,8 @@ jobs:
               print(f"Candidates: {len(rows)}. Boards with listings: {verified}.")
               print(f"Provider requests: {sum(row.get('requests', 0) for row in rows)}.")
               for row in rows:
-                  print(f"- {row['status']}: {row.get('normalized', 0)} observed listings.")
+                  print(f"- {row['status']}: {row.get('normalized', 0)} observed listings; "
+                        f"{len(row.get('review_only', []))} held for review.")
               raise SystemExit(0)
           companies = report["companies"]
           discovery = companies.get("report", {}).get("discovery", {})
