@@ -3,6 +3,11 @@ name: Review source search
 on:
   workflow_dispatch:
     inputs:
+      known_board_review:
+        description: Run ranked known-board checks only (ten ATSs, no delivery)
+        required: false
+        type: boolean
+        default: false
       board_urls:
         description: Optional review of up to three candidate ATS board or posting URLs, one per line
         required: false
@@ -31,6 +36,7 @@ jobs:
       - name: Search public sources and show only aggregate evidence
         env:
           BOARD_URLS: ${{ inputs.board_urls }}
+          KNOWN_BOARD_REVIEW: ${{ inputs.known_board_review }}
         run: |
           set -euo pipefail
           report="$(mktemp)"
@@ -42,13 +48,34 @@ jobs:
               args+=(--board-url "$url")
             fi
           done <<< "$BOARD_URLS"
-          python -m validation.no_neon_discovery.search "${args[@]}" > "$report"
+          if [[ "$KNOWN_BOARD_REVIEW" == "true" ]]; then
+            if (( ${#args[@]} != 0 )); then
+              echo "Choose known-board review or supply board links, not both." >&2
+              exit 2
+            fi
+            python -m validation.no_neon_discovery.known_board_review > "$report"
+          elif [[ -z "$KNOWN_BOARD_REVIEW" || "$KNOWN_BOARD_REVIEW" == "false" ]]; then
+            python -m validation.no_neon_discovery.search "${args[@]}" > "$report"
+          else
+            exit 2
+          fi
           python - "$report" <<'PY' >> "$GITHUB_STEP_SUMMARY"
           import json
           import sys
 
           with open(sys.argv[1], encoding="utf-8") as handle:
               report = json.load(handle)
+          if report["mode"] == "isolated_known_board_review":
+              print("### Known-board review (no discovery or delivery)")
+              print(f"Requests: {report['requests']}; ambiguous aliases held: "
+                    f"{report['held_ambiguous_board_count']}.")
+              print("| Board | Result | Requests | Verified observations |")
+              print("|---|---|---:|---:|")
+              for row in report["boards"]:
+                  print(f"| {row['board']} | {row['status']} | "
+                        f"{row['requests']} | {row['verified_observed']} |")
+              print("No production admission, delivery, or data upload.")
+              raise SystemExit(0)
           if report["mode"] == "supplemental_board_review":
               rows = report["boards"]
               verified = sum(row["status"] == "success" and row.get("normalized", 0) > 0 for row in rows)
