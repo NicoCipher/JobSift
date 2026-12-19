@@ -50,3 +50,25 @@ def test_provider_budget_preserves_exploration_and_never_steals_other_slots():
     assert [r.identity for r in plan["ashby"]] == ["ashby:steady", "ashby:new"]
     with pytest.raises(ValueError, match="provider budgets"):
         plan_by_provider(rows, NOW, provider_caps={"greenhouse": 3, "ashby": 2}, global_cap=4)
+
+
+def test_request_budget_reserves_discovery_and_accounts_for_expensive_boards():
+    from validation.no_neon_discovery.board_plan import plan_with_request_budget
+
+    rows = [
+        board("greenhouse:proven", 3, 2), board("greenhouse:new", unseen=True),
+        board("workable:proven", 3, 8), board("workable:new", unseen=True),
+    ]
+    cfg = {
+        "provider_caps": {"greenhouse": 2, "workable": 2},
+        "request_cost": {"greenhouse": 1, "workable": 4},
+        "discovery_requests": 2,
+    }
+    plan = plan_with_request_budget(rows, NOW, total_requests=8, **cfg)
+    assert {x.identity for x in plan.boards} == {
+        "greenhouse:proven", "greenhouse:new", "workable:proven",
+    }
+    assert (plan.board_requests, plan.discovery_requests, plan.available_requests) == (6, 2, 0)
+    assert not plan_with_request_budget(rows, NOW, total_requests=2, **cfg).boards
+    with pytest.raises(ValueError, match="request budget"):
+        plan_with_request_budget(rows, NOW, total_requests=1, **cfg)
