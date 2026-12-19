@@ -6,6 +6,7 @@ import type { ManagedProfile } from "@/components/operations-control";
 import { UiIcon } from "@/components/ui-icon";
 import { readOperatorJson } from "@/lib/operator-response";
 import { OperatorFeedback, OperatorNotice } from "@/components/operator-notice";
+import { TeamtailorReview } from "@/components/teamtailor-review";
 import { ExternalLink } from "@/components/external-link";
 import { useOperatorConfirmation } from "@/components/operator-confirmation";
 
@@ -785,6 +786,8 @@ export function ClientWorkspace({
           Review actions are locked until JobSift verifies the latest client state.
         </div>
       ) : null}
+
+      <TeamtailorReview />
 
       {pending.length ? (
         <div className="review-batches">
