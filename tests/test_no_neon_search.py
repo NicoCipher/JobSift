@@ -9,6 +9,7 @@ from validation.no_neon_discovery.search import (
     DEFAULT_REGISTRY,
     Meter,
     collect_review,
+    review_board_urls,
     search,
 )
 
@@ -86,3 +87,31 @@ def test_real_collector_and_policy_report_with_mock_public_feed():
     assert (report["status"], report["requests"], report["normalized"]) == ("success", 1, 1)
     assert len(report["review_only"]) == 1
     assert report["review_only"][0]["delivery_disposition"] == "unverified_review_only"
+
+def test_supplemental_review_skips_known_and_duplicate_boards():
+    first = "https://job-boards.greenhouse.io/example-test/jobs/123"
+    known = "https://job-boards.greenhouse.io/smartsheet/jobs/8347710"
+    called = []
+
+    def inspect(target, brief, now):
+        called.append(target.target_identity)
+        return {"board": target.target_identity, "status": "success", "requests": 1}
+
+    report = review_board_urls([first, known, first], DEFAULT_REGISTRY, BRIEF, job_search=inspect)
+    assert called == ["greenhouse:example-test"]
+    assert [row["status"] for row in report["boards"]] == ["success", "already_known", "already_known"]
+    assert report["boards"][0]["board_scope"] == "unadmitted_candidate"
+    assert report["links_published"] == 0
+
+
+def test_supplemental_review_rejects_impostor_and_unbounded_batch():
+    def forbidden(*args):
+        pytest.fail("unexpected request")
+
+    for urls in (
+        ["https://job-boards.greenhouse.io.example.test/example/jobs/123"],
+        ["https://job-boards.greenhouse.io/example-test/jobs/123", "http://example.invalid"],
+        ["abc"] * 4,
+    ):
+        with pytest.raises(ValueError):
+            review_board_urls(urls, DEFAULT_REGISTRY, BRIEF, job_search=forbidden)
