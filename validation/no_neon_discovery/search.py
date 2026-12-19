@@ -10,6 +10,7 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 from urllib.request import getproxies, proxy_bypass
 
 import httpx
@@ -19,10 +20,10 @@ from job_scout.collectors.greenhouse import GreenhouseCollector
 from job_scout.collectors.lever import LeverCollector
 from job_scout.collectors.smartrecruiters import SmartRecruitersCollector
 from job_scout.collectors.workable import WorkableCollector
-from job_scout.collectors.workday import WorkdayCollector
 from job_scout.matching.matcher import match_job
 from job_scout.production_registry import ProductionTarget, load_production_registry
 from job_scout.search_brief import load_search_brief
+from job_scout.source_discovery import candidate_from_url
 from validation.no_neon_discovery.europe import (
     EUROPE_BOARD_URLS,
     EUROPE_PROVIDERS,
@@ -31,10 +32,11 @@ from validation.no_neon_discovery.europe import (
 )
 from validation.no_neon_discovery.optional import OPTIONAL_PROVIDERS, collect_optional
 from validation.no_neon_discovery.run import DEFAULT_REGISTRY, run_isolated
+from validation.no_neon_discovery.workday_policy import collect_workday_list_only
 
 PROVIDERS = ("greenhouse", "ashby", "lever", "workday", "smartrecruiters", "workable")
 BRIEF = Path("config/search_briefs/taiwo_software_remote_us_v2.json")
-CAPS = dict(zip(PROVIDERS, (1, 1, 1, 3, 2, 4), strict=True))
+CAPS = dict(zip(PROVIDERS, (1, 1, 1, 1, 2, 4), strict=True))
 HOSTS = {
     "greenhouse": "boards-api.greenhouse.io", "ashby": "api.ashbyhq.com",
     "smartrecruiters": "api.smartrecruiters.com", "workable": "apply.workable.com",
@@ -83,7 +85,6 @@ def _collector(source, client, now):
         "greenhouse": lambda: GreenhouseCollector(client),
         "ashby": lambda: AshbyCollector(client),
         "lever": lambda: LeverCollector(client, delay=0),
-        "workday": lambda: WorkdayCollector(client, delay=0, detail_concurrency=1),
         "smartrecruiters": lambda: SmartRecruitersCollector(client, max_pages=1),
         "workable": lambda: WorkableCollector(client, detail_budget=3, clock=lambda: now),
     }
@@ -130,7 +131,11 @@ def collect_review(target, brief, now, make_transport=None):
         transport=meter, follow_redirects=False, trust_env=False, timeout=10,
         headers={"User-Agent": "JobSift/0.1 (+https://github.com/NicoCipher/JobSift)"},
     ) as client:
-        result = _collector(target.source, client, now).collect(target.source_target())
+        source_target = target.source_target()
+        if target.source == "workday":
+            result = collect_workday_list_only(source_target, client, observed_at=now)
+        else:
+            result = _collector(target.source, client, now).collect(source_target)
     candidates = []
     for job in result.jobs:
         match = match_job(job, brief)
@@ -144,6 +149,7 @@ def collect_review(target, brief, now, make_transport=None):
                            "match_signal": match.decision.value})
     return {
         "status": "partial_budget" if meter.capped else result.status.value,
+        "detail": ("workday_first_page_no_retry" if target.source == "workday" else None),
         "board": target.target_identity, "requests": meter.sent,
         "board_scope": ("isolated_public_control" if target.target_identity ==
                         "smartrecruiters:servicenow" else "pinned_or_allowlisted"),
@@ -211,15 +217,51 @@ def search(registry_path, brief_path, *, skip_discovery=False, now=None,
             "providers": results, "links_published": 0, "delivery_history_checked": False}
 
 
+def review_board_urls(urls, registry_path, brief_path, *, now=None, job_search=collect_review):
+    """Verify up to three externally found ATS boards, without admitting them."""
+    if not 1 <= len(urls) <= 3:
+        raise ValueError("Supply one to three public board URLs.")
+    known = {target.target_identity for target in load_production_registry(registry_path).targets}
+    brief, now = load_search_brief(brief_path), now or datetime.now(UTC)
+    targets = []
+    for url in urls:
+        if len(url) > 512:
+            raise ValueError("Board URL too long.")
+        parsed = urlsplit(url)
+        if parsed.scheme != "https" or parsed.username or parsed.password or parsed.port not in {None, 443}:
+            raise ValueError("Public HTTPS ATS URLs only.")
+        candidate = candidate_from_url(url)
+        if candidate is None or candidate["source"] not in {"greenhouse", "ashby", "lever"}:
+            raise ValueError("Board URL must point to a supported public ATS posting.")
+        targets.append(ProductionTarget.model_validate(candidate))
+    results, seen = [], set()
+    for target in targets:
+        identity = target.target_identity
+        if identity in known or identity in seen:
+            results.append({"board": identity, "status": "already_known", "requests": 0})
+            continue
+        seen.add(identity)
+        report = job_search(target, brief, now)
+        results.append(report | {"board_scope": "unadmitted_candidate"})
+    return {"mode": "supplemental_board_review", "boards": results, "links_published": 0}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--registry", type=Path, default=DEFAULT_REGISTRY)
     parser.add_argument("--brief", type=Path, default=BRIEF)
     parser.add_argument("--skip-discovery", action="store_true")
+    parser.add_argument("--board-url", action="append", default=[])
     args = parser.parse_args()
     os.umask(0o077)
-    print(json.dumps(search(args.registry, args.brief, skip_discovery=args.skip_discovery),
-                     indent=2, sort_keys=True))
+    try:
+        if args.board_url:
+            report = review_board_urls(args.board_url, args.registry, args.brief)
+        else:
+            report = search(args.registry, args.brief, skip_discovery=args.skip_discovery)
+    except ValueError as error:
+        parser.error(str(error))
+    print(json.dumps(report, indent=2, sort_keys=True))
 
 
 if __name__ == "__main__":
