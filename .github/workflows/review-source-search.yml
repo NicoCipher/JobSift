@@ -1,112 +1,49 @@
-name: Review source search
-
+name: Capture public review URLs
 on:
-  workflow_dispatch:
-    inputs:
-      known_board_review:
-        description: Run ranked known-board checks only (ten ATSs, no delivery)
-        required: false
-        type: boolean
-        default: false
-      board_urls:
-        description: Optional review of up to three candidate ATS board or posting URLs, one per line
-        required: false
-        type: string
-
+  push:
+    branches: [validation/retain-public-review-20261219]
+    paths: ['.github/workflows/review-source-search.yml']
 permissions:
   contents: read
-
-concurrency:
-  group: jobsift-review-source-search
-  cancel-in-progress: false
-
 jobs:
-  review:
+  capture:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 3
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-      - name: Install JobSift without delivery extras
-        run: python -m pip install -e .
-      - name: Search public sources and show only aggregate evidence
-        env:
-          BOARD_URLS: ${{ inputs.board_urls }}
-          KNOWN_BOARD_REVIEW: ${{ inputs.known_board_review }}
+          python-version: '3.12'
+      - run: python -m pip install -e .
+      - name: Capture Personio and Teamtailor review URLs only
         run: |
-          set -euo pipefail
-          report="$(mktemp)"
-          trap 'rm -f "$report"' EXIT
-          args=()
-          while IFS= read -r url; do
-            url="${url%$'\r'}"
-            if [[ -n "$url" ]]; then
-              args+=(--board-url "$url")
-            fi
-          done <<< "$BOARD_URLS"
-          if [[ "$KNOWN_BOARD_REVIEW" == "true" ]]; then
-            if (( ${#args[@]} != 0 )); then
-              echo "Choose known-board review or supply board links, not both." >&2
-              exit 2
-            fi
-            python -m validation.no_neon_discovery.known_board_review > "$report"
-          elif [[ -z "$KNOWN_BOARD_REVIEW" || "$KNOWN_BOARD_REVIEW" == "false" ]]; then
-            python -m validation.no_neon_discovery.search "${args[@]}" > "$report"
-          else
-            exit 2
-          fi
-          python - "$report" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          python - <<'PY'
+          from concurrent.futures import ThreadPoolExecutor
+          from datetime import UTC, datetime
           import json
-          import sys
-
-          with open(sys.argv[1], encoding="utf-8") as handle:
-              report = json.load(handle)
-          if report["mode"] == "isolated_known_board_review":
-              print("### Known-board review (no discovery or delivery)")
-              print(f"Requests: {report['requests']}; ambiguous aliases held: "
-                    f"{report['held_ambiguous_board_count']}.")
-              print("| Board | Result | Requests | Verified observations |")
-              print("|---|---|---:|---:|")
-              for row in report["boards"]:
-                  print(f"| {row['board']} | {row['status']} | "
-                        f"{row['requests']} | {row['verified_observed']} |")
-              print("No production admission, delivery, or data upload.")
-              raise SystemExit(0)
-          if report["mode"] == "supplemental_board_review":
-              rows = report["boards"]
-              verified = sum(row["status"] == "success" and row.get("normalized", 0) > 0 for row in rows)
-              print("### Supplemental board verification (no admission)")
-              print(f"Candidates: {len(rows)}. Boards with listings: {verified}.")
-              print(f"Provider requests: {sum(row.get('requests', 0) for row in rows)}.")
-              for row in rows:
-                  print(f"- {row['status']}: {row.get('normalized', 0)} observed listings; "
-                        f"{len(row.get('review_only', []))} held for review.")
-              raise SystemExit(0)
-          companies = report["companies"]
-          discovery = companies.get("report", {}).get("discovery", {})
-          health = companies.get("report", {}).get("health", {})
-          print("### No-Neon source search (not delivery)")
-          print(f"Company discovery: {discovery.get('status', companies.get('status', 'unknown'))}.")
-          checked = "unconfirmed" if health.get("checked_known") is False else health.get("checked", 0)
-          print(f"Company boards checked: {checked}.")
-          if discovery.get("deadline_seconds"):
-              print(f"Company discovery deadline: {discovery['deadline_seconds']} seconds.")
-          print()
-          print("| Provider | Status | Requests | Normalized | Review rows |")
-          print("|---|---|---:|---:|---:|")
-          for source, result in report["providers"].items():
-              print(f"| {source} | {result['status']} | {result.get('requests', '—')} | "
-                    f"{result.get('normalized', '—')} | {len(result.get('review_only', []))} |")
-          print()
-          for source, result in report["providers"].items():
-              gaps = result.get("review_gap_counts", {})
-              if gaps:
-                  print(f"- {source} review gaps: " + ", ".join(
-                      f"{name}={count}" for name, count in sorted(gaps.items()) if count
-                  ))
-          print("No production admission, client delivery, delivery-history check, or uploads.")
+          import re
+          from urllib.parse import urlsplit
+          from validation.no_neon_discovery.europe import collect_europe_review
+          from validation.no_neon_discovery.search import _europe_get, _job_result
+          sources = {'personio': 'personio.jobs.personio.de', 'teamtailor': 'career.teamtailor.com'}
+          now = datetime.now(UTC)
+          with ThreadPoolExecutor(max_workers=2) as pool:
+              futures = {provider: pool.submit(collect_europe_review, provider, now, get=_europe_get)
+                         for provider in sources}
+              for provider, task in futures.items():
+                  result = _job_result(task)
+                  links = []
+                  for row in result.get('review_only', []):
+                      url = row['url']
+                      if not re.fullmatch(r'https://[A-Za-z0-9./_@%+-]+', url):
+                          continue
+                      parsed = urlsplit(url)
+                      if parsed.netloc == sources[provider] and parsed.path not in {'', '/'}:
+                          links.append(url)
+                  print('JOBSIFT_REVIEW_RESULT ' + json.dumps({
+                      'provider': provider, 'status': result['status'], 'urls': sorted(set(links)),
+                      'requested': result.get('requests'), 'reported_rows': len(result.get('review_only', [])),
+                  }))
           PY
