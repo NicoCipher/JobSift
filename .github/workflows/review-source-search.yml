@@ -1,6 +1,8 @@
 name: Review source search
 
 on:
+  schedule:
+    - cron: "23 6 * * *"
   workflow_dispatch:
     inputs:
       board_urls:
@@ -31,6 +33,7 @@ jobs:
       - name: Search public sources and show only aggregate evidence
         env:
           BOARD_URLS: ${{ inputs.board_urls }}
+          REVIEW_EVENT: ${{ github.event_name }}
         run: |
           set -euo pipefail
           report="$(mktemp)"
@@ -42,6 +45,11 @@ jobs:
               args+=(--board-url "$url")
             fi
           done <<< "$BOARD_URLS"
+          case "$REVIEW_EVENT" in
+            schedule) args=(--automatic-review) ;;
+            workflow_dispatch) ;;
+            *) exit 2 ;;
+          esac
           python -m validation.no_neon_discovery.search "${args[@]}" > "$report"
           python - "$report" <<'PY' >> "$GITHUB_STEP_SUMMARY"
           import json
@@ -62,7 +70,11 @@ jobs:
           companies = report["companies"]
           discovery = companies.get("report", {}).get("discovery", {})
           health = companies.get("report", {}).get("health", {})
-          print("### No-Neon source search (not delivery)")
+          if report["mode"] == "automatic_known_board_review":
+              print("### Automatic review of 10 known-board provider samples (not delivery)")
+              print("Gem and Workday are manual only. New-company discovery is not attempted.")
+          else:
+              print("### No-Neon source search (not delivery)")
           print(f"Company discovery: {discovery.get('status', companies.get('status', 'unknown'))}.")
           checked = "unconfirmed" if health.get("checked_known") is False else health.get("checked", 0)
           print(f"Company boards checked: {checked}.")
