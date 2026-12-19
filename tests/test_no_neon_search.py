@@ -25,11 +25,17 @@ def test_search_continues_when_discovery_unavailable():
         assert brief.target_roles
         return {"status": "success", "requests": 1, "board": target.target_identity}
 
-    report = search(DEFAULT_REGISTRY, BRIEF, now=NOW, company_search=companies, job_search=jobs)
+    def get(url):
+        return httpx.Response(429, request=httpx.Request("GET", url))
+    report = search(
+        DEFAULT_REGISTRY, BRIEF, now=NOW, company_search=companies, job_search=jobs, europe_get=get,
+        optional_search=lambda source, brief, now: {"status": "mock_optional", "requests": 0}
+    )
     assert report["companies"]["status"] == "failed"
     assert report["providers"]["workable"]["status"] == "success"
-    assert report["providers"]["smartrecruiters"]["status"] == "no_approved_board"
-    assert report["providers"]["teamtailor"]["status"] == "not_wired_in_this_lane"
+    assert report["providers"]["smartrecruiters"]["board"] == "smartrecruiters:servicenow"
+    assert report["providers"]["teamtailor"]["status"] == "rate_limited"
+    assert report["providers"]["gem"]["status"] == "mock_optional"
     assert set(report["providers"]) == {
         "greenhouse", "ashby", "lever", "workday", "smartrecruiters", "workable",
         "pinpoint", "breezy", "personio", "teamtailor", "recruitee", "gem",
