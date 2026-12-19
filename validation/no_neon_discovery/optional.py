@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import ssl
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 from urllib.request import getproxies, proxy_bypass
 
@@ -12,7 +13,7 @@ from job_scout.collectors.breezy import BreezyCollector
 from job_scout.collectors.pinpoint import PinpointCollector
 from job_scout.domain.models import RemoteStatus, SourceTarget
 from job_scout.matching.matcher import match_job
-from validation.gem_job_board_v1.review import GemReviewCollector
+from validation.gem_job_board_v1.review import GemReviewCollector, _identity
 
 OPTIONAL_PROVIDERS = ("pinpoint", "breezy", "gem")
 # Vendor-hosted public controls confirmed by the project; Fetch was verified
@@ -48,8 +49,10 @@ class _Meter(httpx.BaseTransport):
         self.sent = 0
         self.blocked = False
         self.throttle = None
+        self.last_http_status = None
 
     def handle_request(self, request):
+        self.last_http_status = None
         url = request.url
         valid_path = (
             url.path == self.list_path if self.sent == 0
@@ -65,6 +68,7 @@ class _Meter(httpx.BaseTransport):
             raise httpx.ConnectError("blocked optional ATS request", request=request)
         self.sent += 1
         original = self.inner.handle_request(request)
+        self.last_http_status = original.status_code
         try:
             if original.status_code in {401, 403, 429} or "retry-after" in original.headers:
                 self.throttle = original.status_code
@@ -86,6 +90,75 @@ class _Meter(httpx.BaseTransport):
 
     def close(self):
         self.inner.close()
+
+
+class _MeasuredGem(GemReviewCollector):
+    """Attribute review gaps using aggregate observations of this collector."""
+
+    def __init__(self, client, meter, board, *, clock):
+        super().__init__(client, clock=clock, details=_DETAIL_BUDGET)
+        self.meter = meter
+        self.board = board
+        self.raw_rows = None
+        self.eligible_list_rows = 0
+        self.detail_attempts = 0
+        self.detail_payloads = 0
+        self.reasons = Counter()
+
+    def _get(self, url):
+        is_list = url.endswith("/job_posts/")
+        phase = "list" if is_list else "detail"
+        if not is_list:
+            self.detail_attempts += 1
+        try:
+            payload = super()._get(url)
+        except (httpx.HTTPError, ValueError) as exc:
+            status = self.meter.last_http_status
+            if self.meter.blocked:
+                category = "transport_policy"
+            elif isinstance(exc, httpx.RequestError):
+                category = "network"
+            elif status is not None and status != 200:
+                category = "http"
+            else:
+                category = "unreadable_response"
+            self.reasons[f"{phase}_{category}"] += 1
+            raise
+        if not is_list:
+            self.detail_payloads += 1
+        elif not isinstance(payload, list):
+            self.reasons["invalid_list_shape"] += 1
+        else:
+            self.raw_rows = len(payload)
+            # Match the collector's existing list identity and collision gates
+            # without logging URLs, IDs, titles, or any raw provider data.
+            identities = [
+                identity for row in payload if isinstance(row, dict)
+                and (identity := _identity(row, self.board)) is not None
+            ]
+            posts = Counter()
+            internals = defaultdict(set)
+            requisitions = defaultdict(set)
+            for post, internal, req in identities:
+                posts[post] += 1
+                internals[internal].add(req)
+                requisitions[req].add(internal)
+            self.eligible_list_rows = sum(
+                posts[post] == len(internals[internal]) == len(requisitions[req]) == 1
+                for post, internal, req in identities
+            )
+            self.reasons["invalid_or_conflicting_list_identity"] = (
+                self.raw_rows - self.eligible_list_rows
+            )
+        return payload
+
+    def summary(self, normalized):
+        self.reasons["detail_identity_or_proof_mismatch"] = self.detail_payloads - normalized
+        self.reasons["outside_detail_budget"] = max(0, self.eligible_list_rows - self.details)
+        self.reasons["within_budget_not_attempted_after_stop"] = (
+            min(self.eligible_list_rows, self.details) - self.detail_attempts
+        )
+        return {reason: count for reason, count in sorted(self.reasons.items()) if count > 0}
 
 
 def collect_optional(source, brief, now, *, make_transport=None, approved_boards=None):
@@ -122,7 +195,7 @@ def collect_optional(source, brief, now, *, make_transport=None, approved_boards
         elif source == "breezy":
             collector = BreezyCollector(client, budget=_DETAIL_BUDGET, clock=clock)
         else:
-            collector = GemReviewCollector(client, details=_DETAIL_BUDGET, clock=clock)
+            collector = _MeasuredGem(client, meter, target.board_id, clock=clock)
         result = collector.collect(target)
 
     candidates = []
@@ -156,9 +229,25 @@ def collect_optional(source, brief, now, *, make_transport=None, approved_boards
             status = "forbidden"
         else:
             status = "rate_limited"
+    summary = {}
+    if isinstance(collector, _MeasuredGem):
+        reasons = collector.summary(len(result.jobs))
+        summary = {"review_gap_counts": reasons, "raw_rows": collector.raw_rows}
+        if status == "partial" and set(reasons) == {"outside_detail_budget"}:
+            status = "partial_budget"
+        elif status == "partial" and reasons.get("detail_network"):
+            status = "partial_network"
+        elif status == "partial" and (
+            reasons.get("invalid_or_conflicting_list_identity")
+            or reasons.get("detail_identity_or_proof_mismatch")
+        ):
+            status = "partial_evidence"
+        elif status == "provider_error" and reasons.get("list_network"):
+            status = "network_failure"
     return {
         "status": status, "board": f"{source}:{target.board_id}",
         "requests": meter.sent, "raw_rows": result.raw_postings_received,
         "normalized": len(result.jobs),
         "review_only": sorted(candidates, key=lambda row: row["url"])[:25],
+        **summary,
     }
