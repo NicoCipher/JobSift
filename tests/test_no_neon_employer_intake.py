@@ -84,3 +84,36 @@ def test_generic_lookalike_and_ambiguous_employer_links_never_create_routes(href
         result = inspect_employer_page(PAGE, client=client)
     assert result.route is None
     assert result.requests == 1
+
+
+def test_official_embedded_board_is_canonicalized_without_loading_the_frame():
+    requests = []
+    def get(request):
+        requests.append(request)
+        return httpx.Response(200, text=(
+            '<iframe src="https://boards.greenhouse.io/embed/job_board?for=new-company"></iframe>'
+            '<iframe src="https://boards.greenhouse.io.evil.test/embed/job_board?for=wrong"></iframe>'
+        ), headers={"Content-Type": "text/html"})
+
+    with httpx.Client(transport=httpx.MockTransport(get)) as client:
+        outcome = inspect_employer_page(PAGE, client=client)
+    assert outcome.route.target_identity == "greenhouse:new-company"
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize(("response", "reason"), [
+    (httpx.Response(429), "unexpected_http_status"),
+    (httpx.Response(302, headers={"Location": "https://bad.invalid/"}), "redirect_or_wrong_page"),
+    (httpx.Response(200, headers={"Content-Type": "application/json"}), "unexpected_content_type"),
+    (httpx.Response(200, content=b"x" * 400_001, headers={"Content-Type": "text/html"}), "response_size_cap"),
+])
+def test_reader_reports_bounded_failure_reason_without_following(response, reason):
+    calls = []
+    def get(request):
+        calls.append(request)
+        return response
+
+    with httpx.Client(transport=httpx.MockTransport(get), follow_redirects=True) as client:
+        result = inspect_employer_page(PAGE, client=client)
+    assert result.reason == reason and result.status == "failed"
+    assert len(calls) == 1
