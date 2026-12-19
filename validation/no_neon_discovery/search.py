@@ -36,6 +36,10 @@ from validation.no_neon_discovery.run import DEFAULT_REGISTRY, run_isolated
 from validation.no_neon_discovery.workday_policy import collect_workday_list_only
 
 PROVIDERS = ("greenhouse", "ashby", "lever", "workday", "smartrecruiters", "workable")
+AUTOMATIC_PROVIDERS = frozenset({
+    "greenhouse", "ashby", "lever", "smartrecruiters", "workable",
+    "personio", "teamtailor", "recruitee", "pinpoint", "breezy",
+})
 BRIEF = Path("config/search_briefs/taiwo_software_remote_us_v2.json")
 CAPS = dict(zip(PROVIDERS, (1, 1, 1, 1, 2, 4), strict=True))
 HOSTS = {
@@ -193,28 +197,35 @@ def _europe_get(url):
 
 def search(registry_path, brief_path, *, skip_discovery=False, now=None,
            company_search=run_isolated, job_search=collect_review, europe_get=_europe_get,
-           optional_search=collect_optional):
+           optional_search=collect_optional, automatic_review=False):
     now = now or datetime.now(UTC)
     targets = select_targets(load_production_registry(registry_path), now)
     brief = load_search_brief(brief_path)
+    enabled = AUTOMATIC_PROVIDERS if automatic_review else frozenset(
+        (*PROVIDERS, *EUROPE_PROVIDERS, *OPTIONAL_PROVIDERS)
+    )
     with ThreadPoolExecutor(max_workers=4) as pool:
         jobs = {source: pool.submit(job_search, target, brief, now)
-                for source, target in targets.items()}
+                for source, target in targets.items() if source in enabled}
         europe = {source: pool.submit(collect_europe_review, source, now, get=europe_get)
-                  for source in EUROPE_PROVIDERS}
+                  for source in EUROPE_PROVIDERS if source in enabled}
         optional = {source: pool.submit(optional_search, source, brief, now)
-                    for source in OPTIONAL_PROVIDERS}
+                    for source in OPTIONAL_PROVIDERS if source in enabled}
         try:
-            companies = company_search(registry=registry_path, max_health_checks=3,
-                                       skip_discovery=skip_discovery)
+            if automatic_review:
+                companies = {"status": "skipped", "reason": "automatic_known_boards_only"}
+            else:
+                companies = company_search(registry=registry_path, max_health_checks=3,
+                                           skip_discovery=skip_discovery)
         except (ValueError, TypeError, OSError, subprocess.SubprocessError) as exc:
             companies = {"status": "failed", "error_type": type(exc).__name__}
         results = {source: (_job_result(jobs[source]) if source in jobs
                             else {"status": "no_approved_board", "requests": 0})
-                   for source in PROVIDERS}
+                   for source in PROVIDERS if source in enabled}
         results.update({source: _job_result(task) for source, task in europe.items()})
         results.update({source: _job_result(task) for source, task in optional.items()})
-    return {"as_of": now.isoformat(), "mode": "no_neon_review", "companies": companies,
+    mode = "automatic_known_board_review" if automatic_review else "no_neon_review"
+    return {"as_of": now.isoformat(), "mode": mode, "companies": companies,
             "providers": results, "links_published": 0, "delivery_history_checked": False}
 
 
@@ -284,13 +295,17 @@ def main():
     parser.add_argument("--brief", type=Path, default=BRIEF)
     parser.add_argument("--skip-discovery", action="store_true")
     parser.add_argument("--board-url", action="append", default=[])
+    parser.add_argument("--automatic-review", action="store_true")
     args = parser.parse_args()
+    if args.board_url and args.automatic_review:
+        parser.error("Automatic review does not accept candidate board inputs.")
     os.umask(0o077)
     try:
         if args.board_url:
             report = review_board_urls(args.board_url, args.registry, args.brief)
         else:
-            report = search(args.registry, args.brief, skip_discovery=args.skip_discovery)
+            report = search(args.registry, args.brief, skip_discovery=args.skip_discovery,
+                            automatic_review=args.automatic_review)
     except ValueError as error:
         parser.error(str(error))
     print(json.dumps(report, indent=2, sort_keys=True))
