@@ -9,6 +9,7 @@ from validation.no_neon_discovery.europe import EUROPE_BOARD_URLS, collect_europ
 from validation.no_neon_discovery.optional import collect_optional
 from validation.no_neon_discovery.search import CAPS, _europe_get, collect_review
 from validation.no_neon_discovery.source_cycle import BoardRead
+from validation.no_neon_discovery.source_evidence import verified_board_yield
 
 CORE = frozenset({"greenhouse", "ashby", "lever", "smartrecruiters", "workable"})
 OPTIONAL = frozenset({"pinpoint", "breezy"})
@@ -20,7 +21,7 @@ CAP = (
 
 def existing_readers(
     catalog, brief, now, *, core=collect_review, optional=collect_optional,
-    europe=collect_europe_review, europe_get=_europe_get, verify=None,
+    europe=collect_europe_review, europe_get=_europe_get, verified_inputs=None,
 ):
     """Return routes and their existing maximum HTTP attempts, without rebuilding collectors."""
     for identity, (source, route) in catalog.items():
@@ -57,7 +58,12 @@ def existing_readers(
                 else "partial" if state.startswith("partial") else "failed"
             )
             hint = report.get("retry_not_before")
-            evidence = tuple(verify(identity, report)) if verify is not None and status == "success" else ()
+            evidence = ()
+            if verified_inputs is not None and status == "success":
+                jobs, proofs, accepting = verified_inputs(identity)
+                evidence = verified_board_yield(
+                    identity, jobs, brief, now=now, proofs=proofs, accepting_jobs=accepting,
+                )
             return BoardRead(
                 report["requests"], status, datetime.fromisoformat(hint) if hint else None, evidence,
             )
