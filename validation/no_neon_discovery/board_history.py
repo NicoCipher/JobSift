@@ -102,12 +102,14 @@ class BoardHistory:
                 [(key, job, observed_ts) for job in eligible],
             )
 
-    def claim_cycle(self, run):
+    def claim_cycle(self, run, *, prior_run=None):
         if not isinstance(run, str) or not 1 <= len(run) <= 120:
             raise ValueError("invalid cycle identity")
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            if db.execute("SELECT 1 FROM observations WHERE run=? LIMIT 1", (run,)).fetchone():
+            if db.execute(
+                "SELECT 1 FROM observations WHERE run IN (?, ?) LIMIT 1", (run, prior_run),
+            ).fetchone():
                 raise ValueError("cycle already observed")
             if not db.execute("INSERT OR IGNORE INTO cycle_receipts VALUES (?)", (run,)).rowcount:
                 raise ValueError("cycle already claimed")
