@@ -11,6 +11,7 @@ from validation.no_neon_discovery.board_plan import PROVIDERS, BoardEvidence, pl
 WINDOW = timedelta(hours=72)
 STATUSES = frozenset({"success", "partial", "failed", "rate_limited"})
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS cycle_receipts (run TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS boards (
     identity TEXT PRIMARY KEY, source TEXT NOT NULL, first_due INTEGER NOT NULL
 );
@@ -101,7 +102,17 @@ class BoardHistory:
                 [(key, job, observed_ts) for job in eligible],
             )
 
-    def plan(self, now, *, provider_caps, global_cap):
+    def claim_cycle(self, run):
+        if not isinstance(run, str) or not 1 <= len(run) <= 120:
+            raise ValueError("invalid cycle identity")
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM observations WHERE run=? LIMIT 1", (run,)).fetchone():
+                raise ValueError("cycle already observed")
+            if not db.execute("INSERT OR IGNORE INTO cycle_receipts VALUES (?)", (run,)).rowcount:
+                raise ValueError("cycle already claimed")
+
+    def evidence(self, now):
         observed = _unix(now)
         cutoff = _unix(now - WINDOW)
         with closing(self._connect()) as db:
@@ -126,4 +137,9 @@ class BoardHistory:
                           bool(unseen), count, requests if not unseen else 0)
             for key, source, due, unseen, count, requests in rows
         ]
-        return plan_by_provider(evidence, now, provider_caps=provider_caps, global_cap=global_cap)
+        return evidence
+
+    def plan(self, now, *, provider_caps, global_cap):
+        return plan_by_provider(
+            self.evidence(now), now, provider_caps=provider_caps, global_cap=global_cap,
+        )
