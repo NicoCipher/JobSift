@@ -48,3 +48,18 @@ def test_gem_or_workday_cannot_enter_known_board_rollout(tmp_path):
                 brief=load_search_brief(BRIEF), now=NOW, run=source, enabled={source},
                 request_budget=1,
             )
+
+
+def test_manual_entry_uses_fixed_ten_within_budget(monkeypatch, capsys):
+    from validation.no_neon_discovery import known_board_review
+
+    def local_fake(history, **kwargs):
+        assert kwargs["enabled"] == set(CAP)
+        assert kwargs["request_budget"] == sum(CAP.values())
+        assert history.evidence(kwargs["now"]) == []
+        return {"mode": "isolated_known_board_review", "links_published": 0}
+
+    monkeypatch.setattr("sys.argv", ["known-board-review"])
+    monkeypatch.setattr(known_board_review, "run_known_review", local_fake)
+    known_board_review.main()
+    assert '"links_published": 0' in capsys.readouterr().out
