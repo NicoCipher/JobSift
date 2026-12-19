@@ -1,0 +1,23 @@
+name: Teamtailor Review Leads
+on:
+  workflow_dispatch:
+    inputs:
+      captures:
+        description: JSON array of up to 25 public Teamtailor captures (no credentials or private data)
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Prepare Teamtailor leads for owner review
+        env:
+          TEAMTAILOR_CAPTURES: ${{ inputs.captures }}
+        run: python -m validation.teamtailor_rss_v1.inbox
