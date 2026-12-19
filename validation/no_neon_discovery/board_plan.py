@@ -1,7 +1,7 @@
 """Pure planning for an isolated, rate-aware discovery and board-review cycle."""
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from fractions import Fraction
 
 PROVIDERS = frozenset({
@@ -73,3 +73,48 @@ def plan_by_provider(rows, now, *, provider_caps, global_cap):
         )
         for source, cap in sorted(provider_caps.items())
     }
+
+
+@dataclass(frozen=True)
+class RequestPlan:
+    """Reservations are upper bounds; collectors still enforce the actual HTTP cap."""
+
+    boards: tuple[BoardEvidence, ...]
+    board_requests: int
+    discovery_requests: int
+    available_requests: int
+
+
+def plan_with_request_budget(
+    rows, now, *, provider_caps, request_cost, total_requests, discovery_requests,
+):
+    """Share a hard cap between discovery and collection without extra fetches."""
+    if (
+        type(total_requests) is not int or type(discovery_requests) is not int
+        or not 0 <= discovery_requests <= total_requests <= 1_200
+        or set(request_cost) != set(provider_caps)
+        or any(type(cost) is not int or not 1 <= cost <= 50 for cost in request_cost.values())
+        or any(type(cap) is not int or not 0 <= cap <= 50 for cap in provider_caps.values())
+        or sum(provider_caps.values()) > 50
+    ):
+        raise ValueError("invalid request budget")
+    prepared = plan_by_provider(
+        rows, now, provider_caps=provider_caps, global_cap=sum(provider_caps.values()),
+    )
+    services = sorted(source for source, boards in prepared.items() if boards)
+    if services:
+        offset = now.astimezone(UTC).date().toordinal() % len(services)
+        services = services[offset:] + services[:offset]
+    remaining = total_requests - discovery_requests
+    selected = []
+    if services:
+        for index in range(max(len(prepared[source]) for source in services)):
+            for source in services:
+                cost = request_cost[source]
+                if index < len(prepared[source]) and cost <= remaining:
+                    selected.append(prepared[source][index])
+                    remaining -= cost
+    return RequestPlan(
+        tuple(selected), total_requests - remaining - discovery_requests,
+        discovery_requests, remaining,
+    )
