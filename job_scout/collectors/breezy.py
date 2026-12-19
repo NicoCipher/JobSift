@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import uuid
+from collections import Counter
 from collections.abc import Callable
 from datetime import UTC, date, datetime, time, timedelta
 from html.parser import HTMLParser
@@ -176,7 +177,13 @@ class BreezyCollector:
                 error="Breezy board exceeds row budget",
                 raw=len(rows),
             )
-        jobs, seen = [], set()
+        id_counts = Counter(
+            code for row in rows
+            if isinstance(row, dict)
+            and isinstance(code := row.get("id"), str)
+            and _ID.fullmatch(code)
+        )
+        jobs = []
         errors, calls = 0, 0
         now, throttled = self.clock(), False
         for row in rows:
@@ -187,7 +194,7 @@ class BreezyCollector:
             if (
                 not isinstance(code, str)
                 or not _ID.fullmatch(code)
-                or code in seen
+                or id_counts[code] != 1
                 or not isinstance(name, str)
                 or not name.strip()
                 or not isinstance(friendly, str)
@@ -195,7 +202,6 @@ class BreezyCollector:
             ):
                 errors += 1
                 continue
-            seen.add(code)
             url = f"{origin}/p/{friendly}"
             published = _timestamp(row.get("published_date"))
             observed_date = None

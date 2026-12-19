@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import uuid
+from collections import Counter
 from datetime import UTC, datetime
 from html.parser import HTMLParser
 from urllib.parse import urljoin
@@ -136,7 +137,13 @@ class PinpointCollector:
                 CollectionStatus.PARTIAL, error="Pinpoint feed exceeds row budget", raw=len(rows)
             )
 
-        jobs, seen = [], set()
+        path_counts = Counter(
+            path for row in rows
+            if isinstance(row, dict)
+            and isinstance(path := row.get("path"), str)
+            and _PATH.fullmatch(path)
+        )
+        jobs = []
         calls, incomplete, throttled = 0, 0, False
         now = self.clock()
         for row in rows:
@@ -164,10 +171,9 @@ class PinpointCollector:
                 incomplete += 1
                 continue
             url = origin + path
-            if variant in seen or row.get("url") != url:
+            if path_counts[path] != 1 or row.get("url") != url:
                 incomplete += 1
                 continue
-            seen.add(variant)
             date, apply, countries = None, None, set()
             mode = row.get("workplace_type")
             description = (
