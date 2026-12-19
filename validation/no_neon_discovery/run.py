@@ -86,7 +86,10 @@ def main() -> None:
     except (ValueError, subprocess.SubprocessError) as error:
         parser.error(str(error))
     print(json.dumps(report, indent=2, sort_keys=True))
+    if report["report"]["discovery"].get("status") == "failed":
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
     main()
+

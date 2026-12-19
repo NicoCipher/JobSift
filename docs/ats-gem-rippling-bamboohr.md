@@ -34,3 +34,21 @@ is currently open or currently deliverable. The retained Fetch test metadata
 comes from the saved #241 public review; descriptions are stubs and HTTP
 list/detail interactions are simulated. Explicit US remote labels are tested;
 the replay does not certify European or worldwide eligibility.
+
+### Vacancy chronology across captures
+
+```sh
+python -m validation.gem_job_board_v1.chronology first.json second.json --details 8
+```
+
+Supply strictly increasing captures for one approved Gem board. The same provider
+adapter verifies paired list/detail rows on every capture. Older verified aliases
+can deprioritize a recent-looking repost before its detail read; changing a post's
+timestamp or rebinding any of the three source IDs across captures leaves the
+affected vacancy on hold. History reconstructed from paired responses can only
+show that a vacancy is known to be older (or that the provider data conflicts).
+It cannot prove a parent vacancy's first public opening. The output remains review
+only, with no delivery candidates. A partial archive never proves that an omitted
+post closed or that an unknown parent is new. Keep the source captures in an
+authorized private evidence store; the chronology does not authenticate archives.
+
