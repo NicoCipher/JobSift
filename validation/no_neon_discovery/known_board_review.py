@@ -73,3 +73,33 @@ def run_known_review(
         "mode": "isolated_known_board_review", "configured_providers": sorted(enabled),
         "held_ambiguous_board_count": sum(key.split(":", 1)[0] in enabled for key in held),
     }
+
+
+def main():
+    """One explicit review-only run with disposable local state."""
+    import argparse
+    import json
+    from datetime import UTC, datetime
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    from job_scout.search_brief import load_search_brief
+    from validation.no_neon_discovery.board_history import BoardHistory
+    from validation.no_neon_discovery.search import BRIEF, DEFAULT_REGISTRY
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--request-budget", type=int, default=sum(CAP.values()))
+    args = parser.parse_args()
+    if not 1 <= args.request_budget <= sum(CAP.values()):
+        parser.error("request budget outside known-board review bounds")
+    with TemporaryDirectory(prefix="jobsift-known-review-") as instead:
+        report = run_known_review(
+            BoardHistory(Path(instead) / "review.sqlite"), registry_path=DEFAULT_REGISTRY,
+            brief=load_search_brief(BRIEF), now=datetime.now(UTC), run="manual-known-board-review",
+            enabled=set(CAP), request_budget=args.request_budget,
+        )
+    print(json.dumps(report, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()
