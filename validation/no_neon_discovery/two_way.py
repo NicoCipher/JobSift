@@ -60,7 +60,7 @@ def _read_optional(future, cap):
 
 def source_two_ways(
     *, board_run, job_search, verify, brief, now, total_requests,
-    board_requests, search_requests, verification_requests,
+    board_requests, search_requests, verification_requests, known_boards=(),
 ):
     """Start board-first and job search together; verify deduped jobs afterward.
 
@@ -90,12 +90,22 @@ def source_two_ways(
     seen = {ref for url in board.verified_urls if (ref := _posting_key(url)) is not None}
     seen.update(board.verified_keys)
     board_verified = len(seen)
+    known = {identity.casefold() for identity in known_boards}
+    known.update(f"{source}:{board}" for source, board, _ in seen)
+    new_board_leads = {}
     verification_used = 0
     verification_attempts = 0
     added = []
     for url in searched.urls:
         key = _posting_key(url)
-        if key is None or key in seen or verification_attempts == verification_requests:
+        if key is None or key in seen:
+            continue
+        identity = f"{key[0]}:{key[1]}"
+        if identity not in known:
+            # The supplied URL is a lead only. Employer affiliation and board
+            # health still need their own evidence before the board can be used.
+            new_board_leads.setdefault(identity, url)
+        if verification_attempts == verification_requests:
             continue
         seen.add(key)
         verification_attempts += 1
@@ -121,6 +131,7 @@ def source_two_ways(
     return {
         "board_verified": board_verified, "job_first_additional": tuple(added),
         "job_search_status": "timed_out" if search_timeout else "completed",
+        "new_board_leads_only": tuple(sorted(new_board_leads.items())),
         "requests": used + verification_used, "verification_attempts": verification_attempts,
         "links_published": 0,
     }
@@ -149,4 +160,5 @@ def ranked_two_way(
         board_run=board_lane, job_search=job_search, verify=verify, brief=brief, now=now,
         total_requests=total_requests, board_requests=board_requests,
         search_requests=search_requests, verification_requests=verification_requests,
+        known_boards=sources,
     )
