@@ -113,3 +113,16 @@ def test_ranked_two_way_reuses_existing_history_and_deduplicates_by_post_identit
     assert observed == [(NEW, 1)] and outcome["job_first_additional"] == (NEW,)
     assert outcome["board_verified"] == 1 and outcome["requests"] == 3
     assert history.evidence(NOW)[0].verified_recent_unique == 1
+
+
+def test_uncatalogued_board_lead_is_not_automatically_admitted_or_verified():
+    first_link = "https://job-boards.greenhouse.io/new-company/jobs/555"
+    result = source_two_ways(
+        board_run=lambda _: BoardWave(1, (DUP,)),
+        job_search=lambda _: SearchedLeads(1, (DUP, first_link, first_link)),
+        verify=lambda *_: (_ for _ in ()).throw(AssertionError("no verification budget")),
+        brief=BRIEF_VALUE, now=NOW, total_requests=5, board_requests=4,
+        search_requests=1, verification_requests=0,
+    )
+    assert result["new_board_leads_only"] == (("greenhouse:new-company", first_link),)
+    assert result["job_first_additional"] == () and result["links_published"] == 0
