@@ -51,7 +51,10 @@ def plan_boards(rows, now, *, capacity, exploration_slots=1):
         ),
     )
     explore = unseen[:exploration_slots]
-    return tuple(known[:capacity - len(explore)] + explore)
+    chosen = known[:capacity - len(explore)] + explore
+    # Do not leave funded slots idle when there are fewer established boards.
+    chosen.extend(unseen[len(explore):len(explore) + capacity - len(chosen)])
+    return tuple(chosen)
 
 
 def plan_by_provider(rows, now, *, provider_caps, global_cap):
@@ -67,9 +70,14 @@ def plan_by_provider(rows, now, *, provider_caps, global_cap):
     for row in rows:
         if row.source in grouped:
             grouped[row.source].append(row)
+    if now.utcoffset() is None:
+        raise ValueError("board planning requires an explicit timezone")
+    # A one-slot provider gets a periodic new-board check rather than starving exploration.
+    exploration_day = now.astimezone(UTC).date().toordinal() % 4 == 0
     return {
         source: plan_boards(
-            grouped[source], now, capacity=cap, exploration_slots=min(1, cap // 2),
+            grouped[source], now, capacity=cap,
+            exploration_slots=int(cap >= 2 or (cap == 1 and exploration_day)),
         )
         for source, cap in sorted(provider_caps.items())
     }
