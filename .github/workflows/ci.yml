@@ -143,6 +143,15 @@ jobs:
           fi
       - name: Install browser
         run: npx playwright install --with-deps chrome
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install Python for frontend interoperability test
+        working-directory: .
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install -e .
       - name: Frontend tests
         run: npm test
       - name: Operator routing browser tests
