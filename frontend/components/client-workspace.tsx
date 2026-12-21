@@ -7,6 +7,7 @@ import { UiIcon } from "@/components/ui-icon";
 import { readOperatorJson } from "@/lib/operator-response";
 import { OperatorFeedback, OperatorNotice } from "@/components/operator-notice";
 import { ExternalLink } from "@/components/external-link";
+import { SourceReviewLeads } from "@/components/source-review-leads";
 import { useOperatorConfirmation } from "@/components/operator-confirmation";
 
 type PendingItem = {
@@ -999,6 +1000,8 @@ export function ClientWorkspace({
           <Link href="/operations">Back to Home</Link>
         </section>
       )}
+
+      <SourceReviewLeads />
     </div>
   );
 }
