@@ -96,7 +96,7 @@ class _MeasuredGem(GemReviewCollector):
     """Attribute review gaps using aggregate observations of this collector."""
 
     def __init__(self, client, meter, board, *, clock):
-        super().__init__(client, clock=clock, details=_DETAIL_BUDGET)
+        super().__init__(client, clock=clock, details=_DETAIL_BUDGET, focus_recent_remote=True)
         self.meter = meter
         self.board = board
         self.raw_rows = None
@@ -154,9 +154,12 @@ class _MeasuredGem(GemReviewCollector):
 
     def summary(self, normalized):
         self.reasons["detail_identity_or_proof_mismatch"] = self.detail_payloads - normalized
-        self.reasons["outside_detail_budget"] = max(0, self.eligible_list_rows - self.details)
+        self.reasons["outside_recent_remote_focus"] = (
+            self.eligible_list_rows - self.detail_candidates
+        )
+        self.reasons["outside_detail_budget"] = max(0, self.detail_candidates - self.details)
         self.reasons["within_budget_not_attempted_after_stop"] = (
-            min(self.eligible_list_rows, self.details) - self.detail_attempts
+            min(self.detail_candidates, self.details) - self.detail_attempts
         )
         return {reason: count for reason, count in sorted(self.reasons.items()) if count > 0}
 

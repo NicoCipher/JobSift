@@ -133,8 +133,11 @@ def collect_review(target, brief, now, make_transport=None):
         headers={"User-Agent": "JobSift/0.1 (+https://github.com/NicoCipher/JobSift)"},
     ) as client:
         source_target = target.source_target()
+        deferrals = []
         if target.source == "workday":
-            result = collect_workday_list_only(source_target, client, observed_at=now)
+            result = collect_workday_list_only(
+                source_target, client, observed_at=now, on_defer=deferrals.append,
+            )
         else:
             result = _collector(target.source, client, now).collect(source_target)
     candidates = []
@@ -155,6 +158,7 @@ def collect_review(target, brief, now, make_transport=None):
         "board_scope": ("isolated_public_control" if target.target_identity ==
                         "smartrecruiters:servicenow" else "pinned_or_allowlisted"),
         "raw_rows": result.raw_postings_received, "normalized": len(result.jobs),
+        **({"retry_not_before": deferrals[0].isoformat()} if deferrals else {}),
         "review_only": sorted(candidates, key=lambda row: row["url"])[:100],
     }
 

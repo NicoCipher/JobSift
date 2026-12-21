@@ -1,7 +1,7 @@
 """No-network, one-request fixtures for the manual Workday review lane."""
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -107,3 +107,40 @@ def test_oversize_reply_never_parsed():
     assert result.status is CollectionStatus.PARSE_FAILURE
     assert not result.jobs
     assert len(calls) == 1
+
+
+def test_workday_exposes_server_cooldown_without_retry_or_job_output():
+    resumed = []
+    sent = []
+
+    def handle(request):
+        sent.append(request)
+        return httpx.Response(429, headers={"Retry-After": "10800"})
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        result = collect_workday_list_only(TARGET, client, observed_at=NOW, on_defer=resumed.append)
+    assert result.status is CollectionStatus.RATE_LIMITED
+    assert resumed == [NOW + timedelta(hours=3)]
+    assert len(sent) == 1 and not result.jobs
+
+
+def test_review_reports_absolute_cooldown_for_the_scheduler_without_waiting():
+    from job_scout.production_registry import ProductionTarget
+    from job_scout.search_brief import load_search_brief
+    from validation.no_neon_discovery.search import BRIEF, collect_review
+
+    target = ProductionTarget(
+        target_identity=f"workday:{CONFIG.board_id}", source="workday",
+        coordinates={"host": CONFIG.host, "tenant": CONFIG.tenant, "site": CONFIG.site},
+        company_hint="Fixture",
+    )
+    report = collect_review(
+        target, load_search_brief(BRIEF), NOW,
+        lambda: httpx.MockTransport(
+            lambda _: httpx.Response(429, headers={"Retry-After": "7200"}),
+        ),
+    )
+    assert report["status"] == "rate_limited"
+    assert report["requests"] == 1
+    assert report["retry_not_before"] == (NOW + timedelta(hours=2)).isoformat()
+    assert report["review_only"] == []

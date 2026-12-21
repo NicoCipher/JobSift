@@ -109,7 +109,7 @@ def test_transport_denies_bad_paths_hosts_methods_and_auth():
     assert meter.sent == len(reached) == 1
 
 
-def _gem_report(*, n=4, invalid_list=False, failure=None):
+def _gem_report(*, n=4, invalid_list=False, failure=None, low_priority=False):
     rows = [
         {
             "id": f"post-{i}", "absolute_url": f"https://jobs.gem.com/fixture/post-{i}",
@@ -119,6 +119,9 @@ def _gem_report(*, n=4, invalid_list=False, failure=None):
         }
         for i in range(n)
     ]
+    if low_priority:
+        for record in rows[1:]:
+            record["title"] = "Office Administrator"
     if invalid_list:
         rows.append(rows[0])
     details = {r["id"]: r for r in rows}
@@ -183,3 +186,14 @@ def test_gem_list_network_has_no_invented_list_or_budget_counts():
     assert report["status"] == "network_failure"
     assert report["raw_rows"] is None
     assert report["review_gap_counts"] == {"list_network": 1}
+
+
+def test_gem_saves_details_when_list_already_shows_weak_fit():
+    report = _gem_report(low_priority=True)
+    assert report["requests"] == 2
+    assert report["raw_rows"] == 4 and report["normalized"] == 1
+    assert report["review_gap_counts"] == {"outside_recent_remote_focus": 3}
+    assert report["status"] != "success"
+    assert not report["review_only"] or all(
+        row["delivery_disposition"] == "unverified_review_only" for row in report["review_only"]
+    )
