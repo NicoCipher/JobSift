@@ -1,11 +1,12 @@
-"""Opt-out job-first ATS board discovery wired into the existing discovery store.
+"""Opt-in job-first ATS board discovery wired into the existing discovery store.
 
-Currently supports Jobicy's free public API (`usa` and `europe` engineering
-feeds) strictly for discovering new canonical employer ATS boards
-(Greenhouse, Ashby, Lever). Job-board timestamps such as Jobicy ``pubDate`` are
-never persisted or treated as original posting publication proof; every
-discovered board still flows through JobSift's existing admission probe,
-collector, matcher, and 72-hour original-proof freshness rules.
+Disabled by default until external-source usage permission is clear. Currently
+supports Jobicy's free public API (`usa` and `europe` engineering feeds) strictly
+for discovering new canonical employer ATS boards (Greenhouse, Ashby, Lever).
+Job-board timestamps such as Jobicy ``pubDate`` are never persisted or treated
+as original posting publication proof; every discovered board still flows
+through JobSift's existing admission probe, collector, matcher, and 72-hour
+original-proof freshness rules.
 """
 
 from __future__ import annotations
@@ -34,7 +35,7 @@ JOBICY_PAGE_COUNT = 100
 
 JOB_FIRST_SOURCES_ENV = "JOBSIFT_JOB_FIRST_SOURCES"
 SUPPORTED_JOB_FIRST_SOURCES = ("jobicy",)
-DEFAULT_JOB_FIRST_SOURCES = ("jobicy",)
+DEFAULT_JOB_FIRST_SOURCES: tuple[str, ...] = ()
 
 _ATS_URL_RE = re.compile(
     r"https?://(?:boards\.greenhouse\.io|job-boards\.greenhouse\.io|"

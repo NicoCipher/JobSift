@@ -45,7 +45,7 @@ jobs:
 
       - name: Discover and health-gate ATS targets
         env:
-          JOBSIFT_JOB_FIRST_SOURCES: ${{ vars.JOBSIFT_JOB_FIRST_SOURCES || 'jobicy' }}
+          JOBSIFT_JOB_FIRST_SOURCES: ${{ vars.JOBSIFT_JOB_FIRST_SOURCES || 'none' }}
           REVIEWED_GREENHOUSE_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.reviewed_greenhouse_v1 == true }}
           REVIEWED_GREENHOUSE_AUTHORIZED: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.run_attempt == '1' }}
         run: |
@@ -66,14 +66,18 @@ jobs:
             reviewed_args+=(--include-reviewed-greenhouse-v1 --skip-discovery)
           fi
 
+          job_first_args=()
+          if [[ "$REVIEWED_GREENHOUSE_REQUESTED" != true && -n "${JOBSIFT_JOB_FIRST_SOURCES:-}" && "$JOBSIFT_JOB_FIRST_SOURCES" != "none" ]]; then
+            job_first_args+=(--job-first-sources "$JOBSIFT_JOB_FIRST_SOURCES")
+          fi
+
           mkdir -p source-discovery-result
           python -m job_scout.source_discovery run \
             --database "$JOBSIFT_DATABASE" \
             --base-registry config/source_registries/production_active_v1.json \
             --max-health-checks 300 \
             --admission-max-age-hours 48 \
-            --job-first-sources "$JOBSIFT_JOB_FIRST_SOURCES" \
-            --output source-discovery-result/report.json "${reviewed_args[@]}"
+            --output source-discovery-result/report.json "${job_first_args[@]}" "${reviewed_args[@]}"
 
       - name: Summarize source coverage
         if: always()

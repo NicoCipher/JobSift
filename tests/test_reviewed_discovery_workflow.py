@@ -34,6 +34,10 @@ def test_workflow_pilot_default_auth_and_existing_concurrency_are_explicit():
     assert "  group: jobsift-live-source-discovery\n  cancel-in-progress: false\n" in workflow
     step = read_discovery_step()
     assert (
+        "JOBSIFT_JOB_FIRST_SOURCES: ${{ vars.JOBSIFT_JOB_FIRST_SOURCES || 'none' }}"
+        in step
+    )
+    assert (
         "REVIEWED_GREENHOUSE_REQUESTED: ${{ github.event_name == 'workflow_dispatch' "
         "&& inputs.reviewed_greenhouse_v1 == true }}"
     ) in step
@@ -48,17 +52,21 @@ def test_workflow_pilot_default_auth_and_existing_concurrency_are_explicit():
 
 
 @pytest.mark.parametrize(
-    ("requested", "authorized", "preflight", "expected_code", "expected_argv"),
+    ("requested", "authorized", "preflight", "job_first", "expected_code", "expected_argv"),
     [
-        ("false", "false", "0", 0, NORMAL_ARGV),
-        ("false", "true", "0", 0, NORMAL_ARGV),
-        ("true", "false", "0", 2, None),
-        ("true", "true", "1", 1, None),
-        ("true", "true", "0", 0, [*NORMAL_ARGV, "--include-reviewed-greenhouse-v1", "--skip-discovery"]),
+        ("false", "false", "0", "", 0, NORMAL_ARGV),
+        ("false", "false", "0", "none", 0, NORMAL_ARGV),
+        ("false", "true", "0", "none", 0, NORMAL_ARGV),
+        ("false", "false", "0", "jobicy", 0, [*NORMAL_ARGV, "--job-first-sources", "jobicy"]),
+        ("false", "true", "0", "jobicy", 0, [*NORMAL_ARGV, "--job-first-sources", "jobicy"]),
+        ("true", "false", "0", "jobicy", 2, None),
+        ("true", "true", "1", "jobicy", 1, None),
+        ("true", "true", "0", "none", 0, [*NORMAL_ARGV, "--include-reviewed-greenhouse-v1", "--skip-discovery"]),
+        ("true", "true", "0", "jobicy", 0, [*NORMAL_ARGV, "--include-reviewed-greenhouse-v1", "--skip-discovery"]),
     ],
 )
 def test_actual_discovery_step_argv_and_guard(
-    tmp_path, requested, authorized, preflight, expected_code, expected_argv
+    tmp_path, requested, authorized, preflight, job_first, expected_code, expected_argv
 ):
     fake_python = tmp_path / "python"
     fake_python.write_text(
@@ -70,18 +78,23 @@ def test_actual_discovery_step_argv_and_guard(
     fake_python.chmod(0o755)
     receipt = tmp_path / "argv.txt"
     script = dedent(read_discovery_step().split("run: |\n", 1)[1])
+    env = {
+        **os.environ,
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "REVIEWED_GREENHOUSE_REQUESTED": requested,
+        "REVIEWED_GREENHOUSE_AUTHORIZED": authorized,
+        "JOBSIFT_DATABASE": "/tmp/jobsift-fixture.sqlite",
+        "FIXTURE_PREFLIGHT": preflight,
+        "FIXTURE_ARGV": str(receipt),
+    }
+    if job_first:
+        env["JOBSIFT_JOB_FIRST_SOURCES"] = job_first
+    else:
+        env.pop("JOBSIFT_JOB_FIRST_SOURCES", None)
     result = subprocess.run(
         ["bash", "-e", "-c", script],
         cwd=tmp_path,
-        env={
-            **os.environ,
-            "PATH": f"{tmp_path}:{os.environ['PATH']}",
-            "REVIEWED_GREENHOUSE_REQUESTED": requested,
-            "REVIEWED_GREENHOUSE_AUTHORIZED": authorized,
-            "JOBSIFT_DATABASE": "/tmp/jobsift-fixture.sqlite",
-            "FIXTURE_PREFLIGHT": preflight,
-            "FIXTURE_ARGV": str(receipt),
-        },
+        env=env,
         capture_output=True,
         check=False,
     )

@@ -64,16 +64,18 @@ def _jobicy_payload(jobs: list[dict]) -> dict:
 
 
 def test_parse_and_env_kill_switch(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert parse_job_first_sources(None) == ("jobicy",)
+    assert parse_job_first_sources(None) == ()
     assert parse_job_first_sources("") == ()
     assert parse_job_first_sources("none") == ()
     assert parse_job_first_sources("jobicy, none, jobicy") == ("jobicy",)
     with pytest.raises(ValueError, match="Unsupported job-first discovery source"):
         parse_job_first_sources("hiringcafe")
 
+    monkeypatch.delenv("JOBSIFT_JOB_FIRST_SOURCES", raising=False)
+    assert configured_job_first_sources() == ()
     monkeypatch.setenv("JOBSIFT_JOB_FIRST_SOURCES", "none")
     assert configured_job_first_sources() == ()
-    monkeypatch.delenv("JOBSIFT_JOB_FIRST_SOURCES")
+    monkeypatch.setenv("JOBSIFT_JOB_FIRST_SOURCES", "jobicy")
     assert configured_job_first_sources() == ("jobicy",)
 
 
@@ -507,3 +509,299 @@ def test_summary_includes_job_first_section() -> None:
     assert "- Enabled sources: jobicy" in text
     assert "- New candidate targets queued: 19" in text
     assert "Board dates are never treated as original posting publication proof." in text
+
+
+def test_jobicy_lead_flows_through_discovery_verify_dedupe_to_ready_batch(
+    tmp_path: Path,
+) -> None:
+    import csv
+
+    from job_scout.collectors.greenhouse import GreenhouseCollector
+    from job_scout.domain.daily_batch import DailyBatchRequest
+    from job_scout.domain.models import MatchDecision, SearchBrief, SourceTarget
+    from job_scout.matching.matcher import match_job
+    from job_scout.orchestration.daily_batch import finalize_daily_batch, prepare_daily_batch
+    from job_scout.posting_freshness import OriginalPublicationProof
+    from job_scout.storage.daily_batches import DailyBatchStore
+
+    repo_root = Path(__file__).resolve().parents[1]
+    us_brief = SearchBrief.model_validate_json(
+        (repo_root / "config/search_briefs/taiwo_software_remote_us_v3.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    base_registry = _write_base_registry(tmp_path / "base.json")
+    db = tmp_path / "disposable.sqlite3"
+    discovery_report_path = tmp_path / "discovery_report.json"
+    ready_csv = tmp_path / "ready_to_deliver.csv"
+
+    fresh_at = (NOW - timedelta(hours=6)).isoformat()
+    estonia_at = (NOW - timedelta(hours=68, minutes=54)).isoformat()
+    shared_desc = (
+        "<p>We are hiring a fully remote Senior Software Engineer in the United States "
+        "to design, build, test, and operate distributed backend APIs and platform services "
+        "in Python and Go. You will partner closely with product engineering teams, "
+        "own reliability metrics, improve automated deployment pipelines, review architecture "
+        "proposals, mentor engineers, and ship durable customer-facing features every week.</p>"
+    )
+    unverified_desc = (
+        "<p>We are hiring a fully remote Backend Developer in the United States "
+        "to build billing pipelines in Go.</p>"
+    )
+    gh_boards = {
+        "newco": {
+            "meta": {"company": "NewCo"},
+            "jobs": [
+                {
+                    "id": 101,
+                    "title": "Senior Software Engineer",
+                    "location": {"name": "Remote - United States"},
+                    "absolute_url": "https://job-boards.greenhouse.io/newco/jobs/101",
+                    "content": shared_desc,
+                    "first_published": fresh_at,
+                    "updated_at": fresh_at,
+                },
+                {
+                    "id": 102,
+                    "title": "Backend Developer",
+                    "location": {"name": "Remote - United States"},
+                    "absolute_url": "https://job-boards.greenhouse.io/newco/jobs/102",
+                    "content": unverified_desc,
+                    "first_published": None,
+                    "updated_at": fresh_at,
+                },
+                {
+                    "id": 103,
+                    "title": "Senior Software Engineer",
+                    "location": {"name": "Remote - United States"},
+                    "absolute_url": "https://job-boards.greenhouse.io/newco/jobs/103",
+                    "content": shared_desc,
+                    "first_published": fresh_at,
+                    "updated_at": fresh_at,
+                },
+            ],
+        },
+        "twilio": {
+            "meta": {"company": "Twilio"},
+            "jobs": [
+                {
+                    "id": 8494651,
+                    "title": "Software Engineer (L2) Supernetwork",
+                    "location": {"name": "Remote - Estonia"},
+                    "absolute_url": "https://job-boards.greenhouse.io/twilio/jobs/8494651",
+                    "content": "<p>Fully remote software engineering role based in Estonia.</p>",
+                    "first_published": estonia_at,
+                    "updated_at": estonia_at,
+                }
+            ],
+        },
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "jobicy.com":
+            if request.url.params.get("geo") == "usa":
+                return httpx.Response(
+                    200,
+                    json=_jobicy_payload(
+                        [
+                            {
+                                "id": 1001,
+                                "url": "https://jobicy.com/jobs/1001-newco",
+                                "jobTitle": "Senior Software Engineer",
+                                "companyName": "NewCo",
+                                "companySlug": "newco",
+                                "jobDescription": "",
+                                "pubDate": NOW.isoformat(),
+                            },
+                            {
+                                "id": 1002,
+                                "url": "https://jobicy.com/jobs/1002-newco-be",
+                                "jobTitle": "Backend Developer",
+                                "companyName": "NewCo",
+                                "companySlug": "newco",
+                                "jobDescription": "",
+                                "pubDate": NOW.isoformat(),
+                            },
+                        ]
+                    ),
+                )
+            return httpx.Response(
+                200,
+                json=_jobicy_payload(
+                    [
+                        {
+                            "id": 1003,
+                            "url": "https://jobicy.com/jobs/1003-twilio",
+                            "jobTitle": "Software Engineer Supernetwork",
+                            "companyName": "Twilio",
+                            "companySlug": "twilio",
+                            "jobDescription": "",
+                            "pubDate": NOW.isoformat(),
+                        }
+                    ]
+                ),
+            )
+        if request.url.host == "boards-api.greenhouse.io":
+            board = request.url.path.split("/")[3]
+            if board in gh_boards:
+                return httpx.Response(200, json=gh_boards[board])
+        return httpx.Response(404)
+
+    class _EmptyCommonCrawl:
+        def __init__(self, client, store, delay_seconds=0.0):
+            pass
+
+        def discover(self, *, base_target_identities, observed_at):
+            return {"source": "commoncrawl-cdx", "queries_failed": 0, "new_targets": 0}
+
+    import job_scout.source_discovery as sd_mod
+
+    original_client = httpx.Client
+
+    def _mock_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return original_client(*args, **kwargs)
+
+    # 1) Discovery + admission via real source_discovery.run_once with explicit Jobicy opt-in
+    orig_client_cls = sd_mod.httpx.Client
+    sd_mod.httpx.Client = _mock_client
+    try:
+        report = run_once(
+            database=db,
+            base_registry_path=base_registry,
+            output=discovery_report_path,
+            max_health_checks=10,
+            discovery_delay_seconds=0.0,
+            health_delay_seconds=0.0,
+            now=NOW,
+            discovery_factory=_EmptyCommonCrawl,
+            job_first_sources=("jobicy",),
+        )
+    finally:
+        sd_mod.httpx.Client = orig_client_cls
+
+    assert report["discovery"]["job_first"]["status"] == "success"
+    assert report["discovery"]["job_first"]["new_targets"] == 2
+    assert report["health"]["newly_admitted"] == 2
+    assert report["runtime_overlay"]["dynamic_admitted_targets"] == 2
+
+    # Replay 10 min later does not re-poll or duplicate targets/evidence.
+    repository = SQLiteRepository(db)
+    store = SourceDiscoveryStore(repository)
+    with httpx.Client(transport=httpx.MockTransport(handler)) as replay_client:
+        replay = JobicyDiscovery(
+            replay_client,
+            store,
+            candidate_parser=candidate_from_url,
+            delay_seconds=0.0,
+        ).discover(base_target_identities={"greenhouse:knownco"}, observed_at=NOW + timedelta(minutes=10))
+    assert replay["status"] == "skipped"
+    assert replay["new_targets"] == 0
+
+    # 2) Existing GreenhouseCollector + real match_job verification on admitted targets
+    collected_jobs = []
+    with httpx.Client(transport=httpx.MockTransport(handler)) as ats_client:
+        collector = GreenhouseCollector(client=ats_client)
+        for board, company in (("newco", "NewCo"), ("twilio", "Twilio")):
+            result = collector.collect(
+                SourceTarget(source="greenhouse", board_id=board, company=company)
+            )
+            collected_jobs.extend(result.jobs)
+
+    assert len(collected_jobs) == 4
+    by_key = {(job.source_board_id, job.source_job_id): job for job in collected_jobs}
+    matches = {}
+    for job in collected_jobs:
+        repository.upsert_job(job)
+        match = match_job(job, us_brief)
+        repository.save_match(match)
+        matches[(job.source_board_id, job.source_job_id)] = match
+
+    # Estonia lead is NOT accepted as deliverable by current JobSift US brief / location.py.
+    assert matches[("twilio", "8494651")].decision is MatchDecision.REJECT
+    assert matches[("newco", "101")].decision in {
+        MatchDecision.STRONG_MATCH,
+        MatchDecision.POSSIBLE_MATCH,
+    }
+    assert matches[("newco", "102")].decision in {
+        MatchDecision.STRONG_MATCH,
+        MatchDecision.POSSIBLE_MATCH,
+    }
+
+    # Build OriginalPublicationProof ONLY when Greenhouse actually supplied first_published.
+    # Missing first_published (job 102) gets NO proof, even though Jobicy's pubDate was NOW.
+    proofs = tuple(
+        OriginalPublicationProof(
+            job_id=job.id,
+            source=job.source,
+            board=job.source_board_id,
+            provider_posting_id=job.source_job_id,
+            canonical_url=str(job.canonical_url),
+            content_fingerprint=job.content_fingerprint,
+            authority="greenhouse_direct_first_published",
+            evidence_ref=str(job.canonical_url),
+            original_at=job.posted_at,
+            verified_at=NOW,
+        )
+        for job in collected_jobs
+        if job.posted_at is not None
+    )
+    assert {p.job_id for p in proofs} == {
+        by_key[("newco", "101")].id,
+        by_key[("newco", "103")].id,
+        by_key[("twilio", "8494651")].id,
+    }
+
+    # 3) Existing ready-to-deliver batch preparation + dedupe + replay safety
+    ids = tuple(sorted(job.id for job in collected_jobs))
+    batch_store = DailyBatchStore(repository)
+    req = DailyBatchRequest(
+        client_id=us_brief.client_id,
+        destination=str(ready_csv),
+        idempotency_key="jobicy-e2e-day-1",
+        requested_quota=10,
+        max_jobs_per_employer_per_batch=2,
+        max_posting_age_hours=72,
+        unknown_posting_age_policy=UnknownEligibilityPolicy.REJECT,
+        freshness_evaluated_at=NOW,
+        evidence_scope_id="jobicy-e2e-scope",
+        evaluation_id="jobicy-e2e-eval-1",
+        candidate_job_ids=ids,
+        evidence_sha256=batch_store.evidence_digest(us_brief.client_id, ids),
+        original_publication_proofs=proofs,
+    )
+    prepared = prepare_daily_batch(repository=repository, request=req)
+    assert prepared.status == "prepared"
+    assert prepared.selected_count == 1
+    assert prepared.items[0].representative_job_id in {
+        by_key[("newco", "101")].id,
+        by_key[("newco", "103")].id,
+    }
+    assert prepared.counts.duplicate_postings_collapsed == 1  # 101 & 103 collapsed
+    assert prepared.counts.unknown_age_suppressed_groups == 1  # 102 blocked (no first_published)
+    assert prepared.counts.rejected_postings == 1  # Estonia twilio:8494651 rejected
+
+    # Idempotent replay returns the exact same batch without duplicating.
+    replayed = prepare_daily_batch(repository=repository, request=req)
+    assert replayed.batch_id == prepared.batch_id
+    assert replayed.selected_count == 1
+
+    # Finalize to disposable CSV and verify only the verified US job appears.
+    delivered = finalize_daily_batch(repository=repository, batch_id=prepared.batch_id)
+    assert delivered.status == "delivered"
+    with ready_csv.open(newline="", encoding="utf-8") as handle:
+        csv_rows = list(csv.DictReader(handle))
+    assert len(csv_rows) == 1
+    assert csv_rows[0]["Company Name"] == "NewCo"
+    assert csv_rows[0]["Job Link"] == "https://job-boards.greenhouse.io/newco/jobs/101"
+
+    # A second run with a new idempotency key does not re-deliver the already delivered job.
+    req_next = req.model_copy(
+        update={
+            "idempotency_key": "jobicy-e2e-day-2",
+            "evaluation_id": "jobicy-e2e-eval-2",
+        }
+    )
+    second_batch = prepare_daily_batch(repository=repository, request=req_next)
+    assert second_batch.selected_count == 0
+    assert second_batch.counts.previously_delivered_groups == 1

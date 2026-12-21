@@ -954,7 +954,7 @@ def main() -> None:
         default=None,
         help=(
             f"Comma-separated job-first discovery sources (default: ${JOB_FIRST_SOURCES_ENV} "
-            "or 'jobicy'; pass 'none' to disable)"
+            "or disabled/'none'; pass 'jobicy' to opt in)"
         ),
     )
 
