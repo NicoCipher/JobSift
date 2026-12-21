@@ -39,6 +39,18 @@ def discovery_summary(report: object) -> str:
         f"- Newly admitted boards: {counter(health, 'newly_admitted')}",
         "- Inventory refresh and sheet delivery are separate outcomes.",
     ]
+    job_first = discovery.get("job_first")
+    if isinstance(job_first, dict):
+        jf_status = str(job_first.get("status") or "unknown")
+        enabled = job_first.get("enabled_sources")
+        enabled_text = ", ".join(str(x) for x in enabled) if isinstance(enabled, list) and enabled else "none"
+        lines.extend([
+            "",
+            f"### Job-first board discovery: {jf_status}",
+            f"- Enabled sources: {enabled_text}",
+            f"- New candidate targets queued: {counter(job_first, 'new_targets')}",
+            "- Board dates are never treated as original posting publication proof.",
+        ])
     if isinstance(reviewed, dict):
         def size(key: str, expected_type: type) -> str:
             value = reviewed.get(key)

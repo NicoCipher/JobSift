@@ -18,6 +18,12 @@ from urllib.parse import quote, urlsplit
 import httpx
 
 from job_scout.greenhouse_request import GreenhouseAttemptDenied, greenhouse_request
+from job_scout.job_first_discovery import (
+    JOB_FIRST_SOURCES_ENV,
+    configured_job_first_sources,
+    parse_job_first_sources,
+    run_job_first_discovery,
+)
 from job_scout.production_registry import (
     ProductionSourceRegistry,
     ProductionTarget,
@@ -705,6 +711,8 @@ def run_once(
     now: datetime | None = None,
     renewal_budget: RenewalBudgetEvidence | None = None,
     discovery_factory: Callable[..., CommonCrawlDiscovery] | None = None,
+    job_first_sources: tuple[str, ...] = (),
+    job_first_runner: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     if include_reviewed_greenhouse_v1 is True and (
         not 1 <= max_health_checks <= 300 or not 1 <= admission_max_age_hours <= 48
@@ -715,6 +723,7 @@ def run_once(
     repository = create_repository(database)
     store = SourceDiscoveryStore(repository)
     base = load_production_registry(base_registry_path)
+    base_identities = {target.target_identity for target in base.targets}
 
     discovery: dict[str, Any]
     with httpx.Client(
@@ -730,9 +739,7 @@ def run_once(
                     store,
                     delay_seconds=discovery_delay_seconds,
                 ).discover(
-                    base_target_identities={
-                        target.target_identity for target in base.targets
-                    },
+                    base_target_identities=base_identities,
                     observed_at=current,
                 )
                 discovery["status"] = (
@@ -742,12 +749,30 @@ def run_once(
                 # Common Crawl is discovery-only. Its outage must not discard the
                 # already persisted admission queue or current health evidence.
                 discovery = {"status": "failed", "error": str(exc)}
+            if job_first_sources:
+                job_first = (job_first_runner or run_job_first_discovery)(
+                    sources=job_first_sources,
+                    client=client,
+                    store=store,
+                    candidate_parser=candidate_from_url,
+                    base_target_identities=base_identities,
+                    observed_at=current,
+                    delay_seconds=health_delay_seconds,
+                )
+                discovery["job_first"] = job_first
+                if (
+                    discovery.get("status") == "success"
+                    and job_first.get("status") in {"failed", "partial"}
+                ) or (
+                    discovery.get("status") == "failed"
+                    and job_first.get("status") == "success"
+                ):
+                    discovery["status"] = "partial"
 
     reviewed_seed = None
     reviewed_expected = {seed.identity for seed in REVIEWED_GREENHOUSE_SEEDS}
     reviewed_probe_results: dict[str, str] = {}
     reviewed_newly_admitted: set[str] = set()
-    base_identities = {target.target_identity for target in base.targets}
     reviewed_authority_as_of = current if now is not None else utc_now()
     renewal_options = {}
     budget = validated_evidence(
@@ -924,6 +949,14 @@ def main() -> None:
         action="store_true",
         help="Queue the approved-coordinate review batch; normal health admission still applies",
     )
+    run.add_argument(
+        "--job-first-sources",
+        default=None,
+        help=(
+            f"Comma-separated job-first discovery sources (default: ${JOB_FIRST_SOURCES_ENV} "
+            "or 'jobicy'; pass 'none' to disable)"
+        ),
+    )
 
     status = commands.add_parser("status")
     status.add_argument("--database", type=Path, required=True)
@@ -934,6 +967,14 @@ def main() -> None:
     if args.command == "run":
         if args.max_health_checks < 1:
             parser.error("--max-health-checks must be positive")
+        try:
+            job_first_sources = (
+                parse_job_first_sources(args.job_first_sources)
+                if args.job_first_sources is not None
+                else configured_job_first_sources()
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
         payload = run_once(
             database=args.database,
             base_registry_path=args.base_registry,
@@ -944,6 +985,7 @@ def main() -> None:
             admission_max_age_hours=args.admission_max_age_hours,
             skip_discovery=args.skip_discovery,
             include_reviewed_greenhouse_v1=args.include_reviewed_greenhouse_v1,
+            job_first_sources=job_first_sources,
         )
         print(json.dumps(payload, sort_keys=True))
         return
