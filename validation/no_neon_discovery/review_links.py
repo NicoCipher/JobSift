@@ -9,158 +9,41 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
-import hashlib
 import json
 import os
-import re
 import sys
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from job_scout.history import source_identity
+from job_scout.storage.needs_review import (
+    AGREED_PROVIDERS,
+    MAX_REVIEW_ROWS_PER_PROVIDER,
+    MAX_SNAPSHOT_ITEMS,
+    REVIEW_WINDOW,
+    canonical_lead_key,
+)
+from job_scout.storage.needs_review import clean_review_url as _clean_url
+from job_scout.storage.needs_review import normalize_review_row as _normalize_row
+from job_scout.storage.needs_review import parse_review_instant as _parse_instant
 
 SEALED_MARKER = "JOBSIFT_SOURCE_REVIEW_SEALED="
-REVIEW_WINDOW = timedelta(hours=72)
-MAX_REVIEW_ROWS_PER_PROVIDER = 100
-MAX_SNAPSHOT_ITEMS = 500
 MAX_SEALED_BYTES = 1_500_000
-AGREED_PROVIDERS = frozenset({
-    "greenhouse", "ashby", "lever", "smartrecruiters", "workday", "workable",
-    "personio", "teamtailor", "recruitee", "pinpoint", "breezy", "gem",
-})
-_TEAMTAILOR_ID = re.compile(r"^/jobs/([1-9][0-9]{0,19})-[a-z0-9][a-z0-9-]{0,220}/?$")
-_PERSONIO_ID = re.compile(r"^/job/([1-9][0-9]{0,19})/?$")
-_BREEZY_ID = re.compile(r"^/p/([a-f0-9]{10,32})(?:-[a-z0-9][a-z0-9-]{0,159})?/?$")
-_PINPOINT_ID = re.compile(r"^/en/postings/([a-f0-9-]{36})/?$")
-_RECRUITEE_SLUG = re.compile(r"^(?:/l/[a-z]{2}(?:-[a-zA-Z]{2})?)?/o/([a-z0-9][a-z0-9-]{0,249})/?$")
-_WORKABLE_CODE = re.compile(r"^(?:/[^/]+)?/j/([A-Za-z0-9]{4,32})(?:/apply)?/?$")
-_GEM_POST = re.compile(r"^/([A-Za-z0-9][A-Za-z0-9_-]{0,127})/([A-Za-z0-9_-]{1,200})/?$")
-_CONTROL_OR_SPACE = re.compile(r"[\x00-\x20\x7f\\]")
-
-
-def _clean_url(value: object) -> str | None:
-    if not isinstance(value, str) or not 1 <= len(value) <= 2000 or not value.isascii():
-        return None
-    if _CONTROL_OR_SPACE.search(value):
-        return None
-    try:
-        parsed = urlsplit(value)
-    except ValueError:
-        return None
-    if (
-        parsed.scheme != "https" or not parsed.hostname
-        or parsed.username or parsed.password
-        or parsed.port not in {None, 443}
-        or parsed.fragment
-    ):
-        return None
-    return urlunsplit(("https", parsed.hostname.casefold(), parsed.path, parsed.query, ""))
-
-
-def _parse_instant(value: object) -> datetime | None:
-    if not isinstance(value, str) or not value.strip():
-        return None
-    try:
-        parsed = datetime.fromisoformat(value.strip())
-    except ValueError:
-        return None
-    if parsed.utcoffset() is None:
-        return None
-    return parsed.astimezone(UTC)
-
-
-def canonical_lead_key(provider: str, url: str) -> str:
-    """Return a stable replay-dedupe identity for a validated HTTPS lead URL."""
-    source, board, posting = source_identity(url)
-    if source == provider and board and posting:
-        return f"{provider}:{board.casefold()}:{posting}"
-    parsed = urlsplit(url)
-    host = (parsed.hostname or "").casefold()
-    path = parsed.path
-    if provider == "teamtailor" and (match := _TEAMTAILOR_ID.fullmatch(path)):
-        return f"teamtailor:{host}:{match[1]}"
-    if provider == "personio" and (match := _PERSONIO_ID.fullmatch(path)):
-        return f"personio:{host}:{match[1]}"
-    if provider == "breezy" and (match := _BREEZY_ID.fullmatch(path)):
-        return f"breezy:{host}:{match[1]}"
-    if provider == "pinpoint" and (match := _PINPOINT_ID.fullmatch(path)):
-        return f"pinpoint:{host}:{match[1]}"
-    if provider == "recruitee" and (match := _RECRUITEE_SLUG.fullmatch(path)):
-        return f"recruitee:{host}:{match[1]}"
-    if provider == "workable" and (match := _WORKABLE_CODE.fullmatch(path)):
-        return f"workable:{host}:{match[1].upper()}"
-    if provider == "gem" and host == "jobs.gem.com" and (match := _GEM_POST.fullmatch(path)):
-        return f"gem:{match[1].casefold()}:{match[2]}"
-    canonical_path = urlunsplit(("https", host, path.rstrip("/"), "", ""))
-    digest = hashlib.sha256(canonical_path.encode("utf-8")).hexdigest()[:24]
-    return f"{provider}:{host}:{digest}"
-
-
-def _clean_text(value: object, max_len: int) -> str | None:
-    if not isinstance(value, str):
-        return None
-    text = " ".join(value.split())
-    if not text or len(text) > max_len:
-        return None
-    return text
-
-
-def _normalize_row(
-    provider: str,
-    board: str | None,
-    raw: object,
-    *,
-    now: datetime,
-    existing_first_seen: datetime | None = None,
-) -> dict[str, object] | None:
-    if provider not in AGREED_PROVIDERS or not isinstance(raw, dict):
-        return None
-    if raw.get("first_publication_verified") is True or raw.get("delivery_eligible") is True:
-        return None
-    url = _clean_url(raw.get("url"))
-    title = _clean_text(raw.get("title"), 300)
-    if url is None or title is None:
-        return None
-    posting_signal = None
-    raw_signal = raw.get("posting_signal")
-    if raw_signal is not None:
-        stamp = _parse_instant(raw_signal)
-        if stamp is None or stamp > now:
-            return None
-        if stamp < now - REVIEW_WINDOW:
-            return None
-        posting_signal = stamp.isoformat()
-    first_seen = _parse_instant(raw.get("first_seen_at")) or existing_first_seen or now
-    if first_seen > now:
-        return None
-    if posting_signal is None and first_seen < now - REVIEW_WINDOW:
-        return None
-    last_seen = _parse_instant(raw.get("last_seen_at")) or now
-    last_seen = min(last_seen, now)
-    reason = _clean_text(
-        raw.get("review_reason") or raw.get("match_signal") or raw.get("posting_signal_source"),
-        120,
-    ) or "needs_review"
-    board_text = _clean_text(board, 250) if board is not None else None
-    return {
-        "id": canonical_lead_key(provider, url),
-        "provider": provider,
-        "board": board_text,
-        "title": title,
-        "url": url,
-        "posting_signal": posting_signal,
-        "first_seen_at": first_seen.isoformat(),
-        "last_seen_at": last_seen.isoformat(),
-        "review_reason": reason,
-        "delivery_disposition": "unverified_review_only",
-        "delivery_eligible": False,
-        "first_publication_verified": False,
-        "status": "needs_review",
-    }
+__all__ = [
+    "AGREED_PROVIDERS",
+    "MAX_REVIEW_ROWS_PER_PROVIDER",
+    "MAX_SEALED_BYTES",
+    "MAX_SNAPSHOT_ITEMS",
+    "REVIEW_WINDOW",
+    "SEALED_MARKER",
+    "build_review_snapshot",
+    "canonical_lead_key",
+    "merge_review_items",
+    "open_review_snapshot",
+    "seal_review_snapshot",
+]
 
 
 def merge_review_items(

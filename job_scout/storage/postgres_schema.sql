@@ -460,6 +460,43 @@ CREATE TABLE IF NOT EXISTS operator_outcome_imports (
   UNIQUE(actor_type, actor_id, client_id, source_reference, external_record_id)
 );
 
+-- Owner-only Needs Review history, strictly separate from delivery tables.
+CREATE TABLE IF NOT EXISTS needs_review_runs (
+  owner_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  observed_at TEXT NOT NULL,
+  provider_statuses_json TEXT NOT NULL,
+  lead_count INTEGER NOT NULL CHECK(lead_count >= 0),
+  recorded_at TEXT NOT NULL,
+  PRIMARY KEY(owner_id, run_id)
+);
+
+CREATE TABLE IF NOT EXISTS needs_review_leads (
+  owner_id TEXT NOT NULL,
+  lead_key TEXT NOT NULL,
+  provider TEXT NOT NULL CHECK(provider IN (
+    'greenhouse','ashby','lever','smartrecruiters','workday','workable',
+    'personio','teamtailor','recruitee','pinpoint','breezy','gem'
+  )),
+  board TEXT,
+  title TEXT NOT NULL,
+  url TEXT NOT NULL,
+  posting_signal TEXT,
+  first_seen_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  review_reason TEXT NOT NULL,
+  seen_count INTEGER NOT NULL CHECK(seen_count >= 1),
+  last_run_id TEXT NOT NULL,
+  delivery_disposition TEXT NOT NULL CHECK(delivery_disposition = 'unverified_review_only'),
+  delivery_eligible INTEGER NOT NULL CHECK(delivery_eligible = 0),
+  first_publication_verified INTEGER NOT NULL CHECK(first_publication_verified = 0),
+  status TEXT NOT NULL CHECK(status = 'needs_review'),
+  PRIMARY KEY(owner_id, lead_key)
+);
+CREATE INDEX IF NOT EXISTS ix_needs_review_leads_owner_seen
+  ON needs_review_leads(owner_id, last_seen_at DESC, lead_key ASC);
+
 INSERT INTO jobsift_schema_metadata(singleton, schema_version, installed_at)
 VALUES (TRUE, 'postgres-v1', CURRENT_TIMESTAMP::text)
 ON CONFLICT (singleton) DO NOTHING;
