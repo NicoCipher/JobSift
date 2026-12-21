@@ -10,6 +10,7 @@ from xml.etree import ElementTree as ET
 import httpx
 
 from validation.personio_public_feed_v1.review import review_personio_feed
+from validation.recruitee_xml_v1.review import parse_feed as parse_recruitee_feed
 from validation.teamtailor_rss_v1.review import parse_feed as parse_teamtailor_feed
 from validation.teamtailor_rss_v1.review import review_leads as review_teamtailor_leads
 
@@ -24,6 +25,15 @@ EUROPE_BOARD_URLS = MappingProxyType({
     "recruitee": "https://careers.tellent.com/api/feeds/offers.xml",
 })
 _XML_TYPES = frozenset({"application/xml", "text/xml", "application/rss+xml"})
+_PERSONIO_FEED = re.compile(
+    r"^https://([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.jobs\.personio\.(de|com)/xml\?language=en$"
+)
+_TEAMTAILOR_FEED = re.compile(
+    r"^https://([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.teamtailor\.com)/jobs\.rss$"
+)
+_RECRUITEE_FEED = re.compile(
+    r"^https://([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.recruitee\.com/api/feeds/offers\.xml$"
+)
 
 
 def _tellent_offers(body, now):
@@ -66,13 +76,36 @@ def _tellent_offers(body, now):
         return None
 
 
-def collect_europe_review(source, now, *, get: Callable[[str], httpx.Response]):
+def _validated_europe_url(source, board_url):
+    if source == "personio":
+        match = _PERSONIO_FEED.fullmatch(board_url)
+        return (match[1], match[2]) if match else None
+    if source == "teamtailor":
+        match = _TEAMTAILOR_FEED.fullmatch(board_url)
+        return (match[1],) if match else None
+    if board_url == EUROPE_BOARD_URLS["recruitee"]:
+        return ("tellent",)
+    match = _RECRUITEE_FEED.fullmatch(board_url)
+    return (match[1],) if match else None
+
+
+def collect_europe_review(
+    source,
+    now,
+    *,
+    get: Callable[[str], httpx.Response],
+    board_url: str | None = None,
+    recruitee_company_id: str | None = None,
+):
     """Request one exact URL only; `get` must bound the stream and reject redirects/retries."""
     if source not in EUROPE_PROVIDERS:
         raise ValueError("Unknown European review provider.")
     if now.utcoffset() is None:
         raise ValueError("Use an explicit evaluation timezone.")
-    url = EUROPE_BOARD_URLS.get(source)
+    url = EUROPE_BOARD_URLS.get(source) if board_url is None else board_url
+    parsed = _validated_europe_url(source, url) if url else None
+    if url is not None and parsed is None:
+        raise ValueError("Invalid European review board URL.")
     out = {
         "board": (f"{source}:{httpx.URL(url).host}" if url else None),
         "status": "not_reviewed_no_vetted_board",
@@ -81,8 +114,10 @@ def collect_europe_review(source, now, *, get: Callable[[str], httpx.Response]):
         "normalized": 0,
         "review_only": [],
     }
-    if url is None:
+    if url is None or parsed is None:
         return out
+    if source == "recruitee" and url != EUROPE_BOARD_URLS["recruitee"] and not recruitee_company_id:
+        return out | {"status": "recruitee_company_id_required"}
     out["requests"] = 1
     try:
         response = get(url)
@@ -109,16 +144,35 @@ def collect_europe_review(source, now, *, get: Callable[[str], httpx.Response]):
         return out | {"status": "transport_failed"}
 
     if source == "recruitee":
-        observed = _tellent_offers(body, now)
-        if observed is None:
-            return out | {"status": "parse_failed"}
-        count, rows = observed
+        if url == EUROPE_BOARD_URLS["recruitee"]:
+            observed = _tellent_offers(body, now)
+            if observed is None:
+                return out | {"status": "parse_failed"}
+            count, rows = observed
+        else:
+            leads = parse_recruitee_feed(
+                tenant=parsed[0], company_id=recruitee_company_id or "",
+                response_url=url, status=200, redirected=False,
+                complete_body=True, observed_at=now, body=body,
+            )
+            if leads is None:
+                return out | {"status": "parse_failed"}
+            count = len(leads)
+            rows = [
+                {"title": lead.title, "url": lead.listing_url,
+                 "posting_signal": (lead.feed_added_at.isoformat() if lead.feed_added_at else None),
+                 "delivery_disposition": "unverified_review_only",
+                 "review_reason": "needs_original_date_proof"}
+                for lead in leads
+                if lead.feed_added_at is None or now - timedelta(hours=72) <= lead.feed_added_at <= now
+            ]
         return out | {"status": "reviewed_not_delivery_verified", "raw_rows": count,
                       "normalized": count, "review_only": sorted(rows, key=lambda row: row["url"])[:100]}
 
     if source == "personio":
+        board, zone = parsed
         leads = review_personio_feed(
-            board="personio", zone="de", response_url=url, status=200,
+            board=board, zone=zone, response_url=url, status=200,
             redirected=False, bounded_complete=True, observed_at=now, now=now, body=body,
         )
         if leads is None:
@@ -131,7 +185,7 @@ def collect_europe_review(source, now, *, get: Callable[[str], httpx.Response]):
         ]
     else:
         leads = parse_teamtailor_feed(
-            host="career.teamtailor.com", response_url=url, status=200,
+            host=parsed[0], response_url=url, status=200,
             redirected=False, complete_body=True, body=body,
         )
         if leads is None:

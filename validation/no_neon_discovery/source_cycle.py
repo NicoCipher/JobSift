@@ -25,6 +25,7 @@ class DiscoveryRead:
 def run_source_cycle(
     history, *, run, now, discover, sources, readers, per_board_request_cost,
     provider_caps, total_requests, discovery_requests, on_verified=None,
+    allowed_providers=PROVIDERS,
 ):
     """Stage independently verified catalog identities, read due boards, save evidence.
 
@@ -35,13 +36,14 @@ def run_source_cycle(
     if now.utcoffset() is None or set(readers) != set(provider_caps):
         raise ValueError("invalid cycle provider configuration")
     if any(
-        key.casefold() != key or source not in PROVIDERS or not key.startswith(source + ":")
+        key.casefold() != key or source not in allowed_providers or not key.startswith(source + ":")
         for key, source in sources.items()
     ):
         raise ValueError("invalid reviewed source catalog")
     policy = {
         "provider_caps": provider_caps, "request_cost": per_board_request_cost,
         "total_requests": total_requests, "discovery_requests": discovery_requests,
+        "allowed_providers": allowed_providers,
     }
     prior = history.evidence(now)
     if any(sources.get(board.identity) != board.source for board in prior):
@@ -60,7 +62,9 @@ def run_source_cycle(
     ):
         raise ValueError("discovery returned unreviewed or over-budget evidence")
     for identity in discovered.board_identities:
-        history.stage_board(sources[identity], identity, first_due=now)
+        history.stage_board(
+            sources[identity], identity, first_due=now, allowed_providers=allowed_providers,
+        )
     plan = plan_with_request_budget(history.evidence(now), now, **policy)
     results = []
     for board in plan.boards:

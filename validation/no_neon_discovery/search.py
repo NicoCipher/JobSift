@@ -11,7 +11,6 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from urllib.parse import urlsplit
 from urllib.request import getproxies, proxy_bypass
 
 import httpx
@@ -24,9 +23,7 @@ from job_scout.collectors.workable import WorkableCollector
 from job_scout.matching.matcher import match_job
 from job_scout.production_registry import ProductionTarget, load_production_registry
 from job_scout.search_brief import load_search_brief
-from job_scout.source_discovery import candidate_from_url
 from validation.no_neon_discovery.europe import (
-    EUROPE_BOARD_URLS,
     EUROPE_PROVIDERS,
     MAX_BODY_BYTES,
     collect_europe_review,
@@ -50,7 +47,11 @@ class Meter(httpx.BaseTransport):
     def __init__(self, target, inner):
         self.inner = inner
         self.target = target
-        source, coordinates = target.source, target.coordinates
+        if isinstance(target, ProductionTarget):
+            source, coordinates = target.source, target.coordinates
+        else:
+            source, coordinates = "workable", {"board": target.board_id}
+        self.source = source
         self.host = HOSTS.get(source)
         if source == "lever":
             self.host = "api.eu.lever.co" if coordinates["instance"] == "eu" else "api.lever.co"
@@ -63,7 +64,7 @@ class Meter(httpx.BaseTransport):
     def handle_request(self, request):
         url = request.url
         workday_search = (
-            self.target.source == "workday" and request.method == "POST"
+            self.source == "workday" and request.method == "POST"
             and url.path.startswith("/wday/cxs/") and url.path.endswith("/jobs")
         )
         if (
@@ -128,18 +129,21 @@ def collect_review(target, brief, now, make_transport=None):
     else:
         inner = make_transport()
     meter = Meter(target, inner)
+    is_prod = isinstance(target, ProductionTarget)
+    source = target.source if is_prod else "workable"
+    identity = target.target_identity if is_prod else f"workable:{target.board_id}"
     with httpx.Client(
         transport=meter, follow_redirects=False, trust_env=False, timeout=10,
         headers={"User-Agent": "JobSift/0.1 (+https://github.com/NicoCipher/JobSift)"},
     ) as client:
-        source_target = target.source_target()
+        source_target = target.source_target() if is_prod else target
         deferrals = []
-        if target.source == "workday":
+        if source == "workday":
             result = collect_workday_list_only(
                 source_target, client, observed_at=now, on_defer=deferrals.append,
             )
         else:
-            result = _collector(target.source, client, now).collect(source_target)
+            result = _collector(source, client, now).collect(source_target)
     candidates = []
     for job in result.jobs:
         match = match_job(job, brief)
@@ -151,12 +155,15 @@ def collect_review(target, brief, now, make_transport=None):
                            "posting_signal": job.posted_at.isoformat(),
                            "delivery_disposition": "unverified_review_only",
                            "match_signal": match.decision.value})
+    scope = (
+        "isolated_public_control" if identity == "smartrecruiters:servicenow"
+        else "pinned_or_allowlisted" if is_prod else "unadmitted_candidate"
+    )
     return {
         "status": "partial_budget" if meter.capped else result.status.value,
-        "detail": ("workday_first_page_no_retry" if target.source == "workday" else None),
-        "board": target.target_identity, "requests": meter.sent,
-        "board_scope": ("isolated_public_control" if target.target_identity ==
-                        "smartrecruiters:servicenow" else "pinned_or_allowlisted"),
+        "detail": ("workday_first_page_no_retry" if source == "workday" else None),
+        "board": identity, "requests": meter.sent,
+        "board_scope": scope,
         "raw_rows": result.raw_postings_received, "normalized": len(result.jobs),
         **({"retry_not_before": deferrals[0].isoformat()} if deferrals else {}),
         "review_only": sorted(candidates, key=lambda row: row["url"])[:100],
@@ -171,7 +178,9 @@ def _job_result(future):
 
 
 def _europe_get(url):
-    if url not in EUROPE_BOARD_URLS.values():
+    from validation.no_neon_discovery.europe import _validated_europe_url
+
+    if not any(_validated_europe_url(source, url) is not None for source in EUROPE_PROVIDERS):
         raise ValueError("Unregistered European control board.")
     with (
         httpx.Client(
@@ -246,39 +255,47 @@ def _board_root_target(parsed):
     )
 
 
-def review_board_urls(urls, registry_path, brief_path, *, now=None, job_search=collect_review):
+def review_board_urls(
+    urls,
+    registry_path,
+    brief_path,
+    *,
+    now=None,
+    job_search=collect_review,
+    optional_search=collect_optional,
+    europe_search=collect_europe_review,
+    europe_get=_europe_get,
+):
     """Verify up to three externally found ATS boards, without admitting them."""
+    from validation.no_neon_discovery.provider_routing import parse_review_board_url
+
     if not 1 <= len(urls) <= 3:
         raise ValueError("Supply one to three public board URLs.")
     known = {target.target_identity.casefold()
              for target in load_production_registry(registry_path).targets}
     brief, now = load_search_brief(brief_path), now or datetime.now(UTC)
-    targets = []
+    parsed_routes = []
     for url in urls:
-        if (len(url) > 512 or not url.isascii()
-                or any(ord(ch) <= 32 or ord(ch) in {92, 127} for ch in url)):
-            raise ValueError("Invalid board URL.")
-        parsed = urlsplit(url)
-        if parsed.scheme != "https" or parsed.username or parsed.password or parsed.port not in {None, 443}:
-            raise ValueError("Public HTTPS ATS URLs only.")
-        root = _board_root_target(parsed)
-        if root is not None:
-            targets.append(root)
-            continue
-        candidate = candidate_from_url(url)
-        if candidate is None or candidate["source"] not in {"greenhouse", "ashby", "lever"}:
+        parsed = parse_review_board_url(url)
+        if parsed is None:
             raise ValueError("Use a supported public ATS board or posting URL.")
-        targets.append(ProductionTarget.model_validate(candidate))
+        parsed_routes.append(parsed)
     results, seen = [], set()
-    for target in targets:
-        identity = target.target_identity
-        key = identity.casefold()
+    for item in parsed_routes:
+        key = item.identity
         if key in known or key in seen:
-            results.append({"board": identity, "status": "already_known", "requests": 0})
+            results.append({"board": key, "status": "already_known", "requests": 0})
             continue
         seen.add(key)
-        report = job_search(target, brief, now)
-        results.append(report | {"board_scope": "unadmitted_candidate"})
+        if item.source in PROVIDERS:
+            report = job_search(item.route, brief, now)
+        elif item.source in OPTIONAL_PROVIDERS:
+            report = optional_search(
+                item.source, brief, now, approved_boards={item.source: item.route},
+            )
+        else:
+            report = europe_search(item.source, now, get=europe_get, board_url=item.route)
+        results.append(report | {"board": report.get("board") or key, "board_scope": "unadmitted_candidate"})
     return {"mode": "supplemental_board_review", "boards": results, "links_published": 0}
 
 

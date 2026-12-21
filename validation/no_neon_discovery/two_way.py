@@ -7,6 +7,8 @@ from job_scout.domain.models import Job
 from job_scout.history import source_identity
 from job_scout.posting_freshness import OriginalPublicationProof
 from validation.no_neon_discovery.employer_intake import _public_https
+from validation.no_neon_discovery.provider_routing import parse_review_board_url
+from validation.no_neon_discovery.review_links import canonical_lead_key
 from validation.no_neon_discovery.source_cycle import run_source_cycle
 from validation.no_neon_discovery.source_evidence import verified_board_yield
 
@@ -22,6 +24,13 @@ def _posting_key(url):
     if source not in DIRECT_SOURCES or not board or not posting:
         return None
     return source, board.casefold(), posting
+
+
+def _lead_board(url):
+    parsed = parse_review_board_url(url)
+    if parsed is None or parsed.kind != "posting":
+        return None
+    return parsed.source, parsed.identity, canonical_lead_key(parsed.source, url)
 
 
 @dataclass(frozen=True)
@@ -98,7 +107,12 @@ def source_two_ways(
     added = []
     for url in searched.urls:
         key = _posting_key(url)
-        if key is None or key in seen:
+        if key is None:
+            lead = _lead_board(url)
+            if lead is not None and lead[1] not in known:
+                new_board_leads.setdefault(lead[1], url)
+            continue
+        if key in seen:
             continue
         identity = f"{key[0]}:{key[1]}"
         if identity not in known:

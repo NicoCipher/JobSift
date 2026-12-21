@@ -8,6 +8,7 @@ PROVIDERS = frozenset({
     "greenhouse", "ashby", "lever", "smartrecruiters", "workable",
     "personio", "teamtailor", "recruitee", "pinpoint", "breezy",
 })
+ALL_PROVIDERS = PROVIDERS | frozenset({"workday", "gem"})
 
 
 @dataclass(frozen=True)
@@ -20,10 +21,11 @@ class BoardEvidence:
     recent_requests: int
 
 
-def plan_boards(rows, now, *, capacity, exploration_slots=1):
+def plan_boards(rows, now, *, capacity, exploration_slots=1, allowed_providers=PROVIDERS):
     """Select bounded board checks; input must come from reviewed evidence."""
     if (not 0 <= exploration_slots <= capacity <= 50
-            or now.utcoffset() is None):
+            or now.utcoffset() is None
+            or not set(allowed_providers) <= ALL_PROVIDERS):
         raise ValueError("invalid board plan bounds")
     seen, eligible = set(), []
     for row in rows:
@@ -38,7 +40,7 @@ def plan_boards(rows, now, *, capacity, exploration_slots=1):
         ):
             raise ValueError("invalid or duplicate board evidence")
         seen.add(key)
-        if row.source in PROVIDERS and row.next_check <= now:
+        if row.source in allowed_providers and row.next_check <= now:
             eligible.append(row)
     unseen = sorted(
         (r for r in eligible if r.is_unseen), key=lambda r: (r.next_check, r.identity)
@@ -57,11 +59,12 @@ def plan_boards(rows, now, *, capacity, exploration_slots=1):
     return tuple(chosen)
 
 
-def plan_by_provider(rows, now, *, provider_caps, global_cap):
+def plan_by_provider(rows, now, *, provider_caps, global_cap, allowed_providers=PROVIDERS):
     """Protect each provider's budget so one large source cannot take every slot."""
     if (
         type(global_cap) is not int or not 0 <= global_cap <= 50
-        or not set(provider_caps) <= PROVIDERS
+        or not set(allowed_providers) <= ALL_PROVIDERS
+        or not set(provider_caps) <= set(allowed_providers)
         or any(type(cap) is not int or cap < 0 for cap in provider_caps.values())
         or sum(provider_caps.values()) > global_cap
     ):
@@ -78,6 +81,7 @@ def plan_by_provider(rows, now, *, provider_caps, global_cap):
         source: plan_boards(
             grouped[source], now, capacity=cap,
             exploration_slots=int(cap >= 2 or (cap == 1 and exploration_day)),
+            allowed_providers=allowed_providers,
         )
         for source, cap in sorted(provider_caps.items())
     }
@@ -95,6 +99,7 @@ class RequestPlan:
 
 def plan_with_request_budget(
     rows, now, *, provider_caps, request_cost, total_requests, discovery_requests,
+    allowed_providers=PROVIDERS,
 ):
     """Share a hard cap between discovery and collection without extra fetches."""
     if (
@@ -108,6 +113,7 @@ def plan_with_request_budget(
         raise ValueError("invalid request budget")
     prepared = plan_by_provider(
         rows, now, provider_caps=provider_caps, global_cap=sum(provider_caps.values()),
+        allowed_providers=allowed_providers,
     )
     services = sorted(source for source, boards in prepared.items() if boards)
     if services:

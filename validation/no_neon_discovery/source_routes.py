@@ -12,27 +12,51 @@ from validation.no_neon_discovery.source_cycle import BoardRead
 from validation.no_neon_discovery.source_evidence import verified_board_yield
 
 CORE = frozenset({"greenhouse", "ashby", "lever", "smartrecruiters", "workable"})
+MANUAL_CORE = frozenset({"workday"})
 OPTIONAL = frozenset({"pinpoint", "breezy"})
+MANUAL_OPTIONAL = frozenset({"gem"})
 CAP = (
     {source: CAPS[source] for source in CORE} | dict.fromkeys(OPTIONAL, 4)
     | dict.fromkeys(EUROPE_BOARD_URLS, 1)
 )
+ALL_CAP = CAP | {"workday": CAPS["workday"], "gem": 4}
+ALL_CORE = CORE | MANUAL_CORE
+ALL_OPTIONAL = OPTIONAL | MANUAL_OPTIONAL
+
+
+def identity_match(source, host, route):
+    if source == "personio":
+        return route == f"https://{host}/xml?language=en"
+    if source == "teamtailor":
+        return route == f"https://{host}/jobs.rss"
+    if source == "recruitee":
+        return route == f"https://{host}/api/feeds/offers.xml"
+    return False
 
 
 def existing_readers(
     catalog, brief, now, *, core=collect_review, optional=collect_optional,
     europe=collect_europe_review, europe_get=_europe_get, verified_inputs=None,
+    on_review_report=None,
 ):
     """Return routes and their existing maximum HTTP attempts, without rebuilding collectors."""
     for identity, (source, route) in catalog.items():
-        if source in CORE:
-            valid = (isinstance(route, ProductionTarget) and route.source == source
-                     and route.target_identity.casefold() == identity)
-        elif source in OPTIONAL:
+        if source in ALL_CORE:
+            valid = (
+                (isinstance(route, ProductionTarget) and route.source == source
+                 and route.target_identity.casefold() == identity)
+                or (source == "workable" and isinstance(route, SourceTarget)
+                    and identity == f"workable:{route.board_id.casefold()}")
+            )
+        elif source in ALL_OPTIONAL:
             valid = isinstance(route, SourceTarget) and identity == f"{source}:{route.board_id}"
         elif source in EUROPE_BOARD_URLS:
-            valid = (route == EUROPE_BOARD_URLS[source]
-                     and identity == f"{source}:{urlsplit(route).hostname}")
+            host = urlsplit(route).hostname if isinstance(route, str) else None
+            valid = (
+                isinstance(route, str) and host is not None
+                and identity == f"{source}:{host.casefold()}"
+                and (route == EUROPE_BOARD_URLS[source] or identity_match(source, host, route))
+            )
         else:
             valid = False
         if not valid:
@@ -43,14 +67,19 @@ def existing_readers(
     def reader(source):
         def call(identity, ceiling):
             board_source, route = catalog[identity]
-            if board_source != source or ceiling != CAP[source]:
+            if board_source != source or ceiling != ALL_CAP[source]:
                 raise ValueError("collector must receive its existing capped budget")
-            if source in CORE:
+            if source in ALL_CORE:
                 report = core(route, brief, now)
-            elif source in OPTIONAL:
+            elif source in ALL_OPTIONAL:
                 report = optional(source, brief, now, approved_boards={source: route})
             else:
-                report = europe(source, now, get=europe_get)
+                if route == EUROPE_BOARD_URLS[source]:
+                    report = europe(source, now, get=europe_get)
+                else:
+                    report = europe(source, now, get=europe_get, board_url=route)
+            if on_review_report is not None:
+                on_review_report(source, identity, report)
             state = report["status"]
             status = (
                 "success" if state in {"success", "reviewed_not_delivery_verified"}
@@ -70,5 +99,5 @@ def existing_readers(
         return call
 
     return {source: reader(source) for source in sorted(active)}, {
-        source: CAP[source] for source in sorted(active)
+        source: ALL_CAP[source] for source in sorted(active)
     }
