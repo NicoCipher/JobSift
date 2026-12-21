@@ -5,6 +5,7 @@ import { encryptProvisioningPayload } from "../lib/provisioning-crypto";
 import {
   mergeSourceReviewSnapshots,
   readSealedSourceReview,
+  sanitizeDurableNeedsReviewResponse,
   SEALED_REVIEW_MARKER,
   type SourceReviewLead,
   type SourceReviewSnapshot,
@@ -26,6 +27,7 @@ function twentySixItems(): SourceReviewLead[] {
     first_seen_at: NOW_ISO,
     last_seen_at: NOW_ISO,
     review_reason: "needs_original_date_proof",
+    expired: false,
     delivery_disposition: "unverified_review_only",
     delivery_eligible: false,
     first_publication_verified: false,
@@ -41,6 +43,7 @@ function twentySixItems(): SourceReviewLead[] {
     first_seen_at: NOW_ISO,
     last_seen_at: NOW_ISO,
     review_reason: "advertised_date_only",
+    expired: false,
     delivery_disposition: "unverified_review_only",
     delivery_eligible: false,
     first_publication_verified: false,
@@ -114,7 +117,7 @@ print(SEALED_MARKER + seal_review_snapshot(snap, "${KEY}"))
   expect(opened!.items.every((row) => row.delivery_eligible === false)).toBe(true);
 });
 
-test("replaying snapshots deduplicates slug renames and excludes stale or excluded providers", () => {
+test("replaying snapshots keeps expired leads visible in history and excludes Rippling and BambooHR", () => {
   const first = makeSnapshot(twentySixItems());
   const renamed = twentySixItems().map((item) =>
     item.provider === "teamtailor"
@@ -145,12 +148,59 @@ test("replaying snapshots deduplicates slug renames and excludes stale or exclud
   ];
   const second = makeSnapshot([...renamed, ...staleAndExcluded], "2026-12-21T13:00:00+00:00");
   const merged = mergeSourceReviewSnapshots([first, second], Date.parse("2026-12-21T13:00:00+00:00"));
+  expect(merged.storage_mode).toBe("transient_sealed_logs");
+  expect(merged.history_complete).toBe(false);
   expect(merged.delivery_eligible).toBe(false);
-  expect(merged.items).toHaveLength(26);
+  expect(merged.total).toBe(27);
+  expect(merged.active_count).toBe(26);
+  expect(merged.expired_count).toBe(1);
+  const stale = merged.items.find((item) => item.url === "https://personio.jobs.personio.de/job/9999999");
+  expect(stale?.expired).toBe(true);
+  expect(stale?.delivery_eligible).toBe(false);
   const teamtailor = merged.items.filter((item) => item.provider === "teamtailor");
   expect(teamtailor).toHaveLength(1);
   expect(teamtailor[0].url).toBe("https://career.teamtailor.com/jobs/8909399-renamed-backend-role");
   expect(teamtailor[0].first_seen_at).toBe(new Date(NOW_MS).toISOString());
+});
+
+test("durable private store response keeps >72h leads across >10 runs and rejects delivery flags", () => {
+  const later = Date.parse("2026-12-25T12:00:00Z");
+  const payload = sanitizeDurableNeedsReviewResponse(
+    {
+      storage_mode: "durable_private_store",
+      history_complete: true,
+      observed_at: NOW_ISO,
+      runs_recorded: 14,
+      total: 26,
+      active_count: 0,
+      expired_count: 26,
+      provider_statuses: { personio: "reviewed_not_delivery_verified" },
+      delivery_eligible: false,
+      items: twentySixItems().map((item) => ({ ...item, expired: false, seen_count: 2 })),
+    },
+    later,
+  );
+  expect(payload.storage_mode).toBe("durable_private_store");
+  expect(payload.history_complete).toBe(true);
+  expect(payload.runs_recorded).toBe(14);
+  expect(payload.active_count).toBe(0);
+  expect(payload.expired_count).toBe(26);
+  expect(payload.items).toHaveLength(26);
+  expect(payload.items.every((item) => item.expired)).toBe(true);
+  expect(payload.items.every((item) => item.delivery_eligible === false)).toBe(true);
+
+  expect(() =>
+    sanitizeDurableNeedsReviewResponse(
+      {
+        storage_mode: "durable_private_store",
+        history_complete: true,
+        observed_at: NOW_ISO,
+        delivery_eligible: false,
+        items: [{ ...twentySixItems()[0], delivery_eligible: true }],
+      },
+      later,
+    ),
+  ).toThrow();
 });
 
 test("rejects wrong keys, tampered envelopes, ambiguous markers, and delivery claims", () => {
@@ -180,12 +230,15 @@ test("rejects wrong keys, tampered envelopes, ambiguous markers, and delivery cl
   ).toThrow();
 });
 
-test("Review page renders all 26 Needs Review links separately with no delivery actions", async ({
+test("Review page renders current and expired history with filters, transient notice, and no delivery actions", async ({
   page,
 }) => {
   test.skip(process.env.NEXT_PUBLIC_JOBSIFT_OPERATOR === "1", "Runs in isolated fixture mode.");
-  const leads = twentySixItems();
+  const leads = twentySixItems().map((item, idx) =>
+    idx === 0 ? { ...item, expired: true, seen_count: 3 } : item,
+  );
   let failSourceReview = false;
+  let storageMode: "durable_private_store" | "transient_sealed_logs" = "transient_sealed_logs";
 
   await page.route("**/api/control/status**", (route) =>
     route.fulfill({
@@ -223,7 +276,13 @@ test("Review page renders all 26 Needs Review links separately with no delivery 
             contentType: "application/json",
             body: JSON.stringify({
               data: {
+                storage_mode: storageMode,
+                history_complete: storageMode === "durable_private_store",
                 observed_at: NOW_ISO,
+                runs_recorded: 12,
+                total: 26,
+                active_count: 25,
+                expired_count: 1,
                 provider_statuses: {
                   personio: "reviewed_not_delivery_verified",
                   teamtailor: "reviewed_not_delivery_verified",
@@ -242,8 +301,18 @@ test("Review page renders all 26 Needs Review links separately with no delivery 
   const panel = page.locator('[data-review-scope="unverified-leads"]');
   await expect(panel.getByRole("heading", { name: /Needs Review/ })).toBeVisible();
   await expect(panel).toContainText("cannot be sent to client Sheets");
+  await expect(panel).toContainText("Temporary history only");
   await expect(panel.locator("article.review-job")).toHaveCount(26);
   await expect(panel.locator(".status.needs_review")).toHaveCount(26);
+  await expect(panel.locator(".status.expired")).toHaveCount(1);
+  await expect(panel).toContainText("Seen 3 times");
+
+  await panel.getByRole("button", { name: /Expired >72h/ }).click();
+  await expect(panel.locator("article.review-job")).toHaveCount(1);
+  await panel.getByRole("button", { name: /Current ≤72h/ }).click();
+  await expect(panel.locator("article.review-job")).toHaveCount(25);
+  await panel.getByRole("button", { name: /All history/ }).click();
+  await expect(panel.locator("article.review-job")).toHaveCount(26);
 
   const openLinks = panel.getByRole("link", { name: "Open job" });
   await expect(openLinks).toHaveCount(26);
@@ -253,6 +322,10 @@ test("Review page renders all 26 Needs Review links separately with no delivery 
   expect(hrefs).toContain("https://personio.jobs.personio.de/job/2919628");
   expect(hrefs).toContain("https://personio.jobs.personio.de/job/2919652");
   await expect(panel.getByRole("button", { name: /Send|Approve|Deliver/i })).toHaveCount(0);
+
+  storageMode = "durable_private_store";
+  await panel.getByRole("button", { name: "Refresh leads" }).click();
+  await expect(panel).not.toContainText("Temporary history only");
 
   failSourceReview = true;
   await panel.getByRole("button", { name: "Refresh leads" }).click();

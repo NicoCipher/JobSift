@@ -3,7 +3,7 @@ import { decryptProvisioningPayload } from "./provisioning-crypto";
 
 export const SEALED_REVIEW_MARKER = "JOBSIFT_SOURCE_REVIEW_SEALED=";
 export const REVIEW_WINDOW_MS = 72 * 60 * 60 * 1000;
-export const MAX_SNAPSHOT_ITEMS = 500;
+export const MAX_SNAPSHOT_ITEMS = 2000;
 
 export const AGREED_PROVIDERS = [
   "greenhouse",
@@ -49,6 +49,8 @@ export type SourceReviewLead = {
   first_seen_at: string;
   last_seen_at: string;
   review_reason: string;
+  seen_count?: number;
+  expired: boolean;
   delivery_disposition: "unverified_review_only";
   delivery_eligible: false;
   first_publication_verified: false;
@@ -63,6 +65,21 @@ export type SourceReviewSnapshot = {
   links_published: 0;
   provider_statuses: Record<string, string>;
   items: SourceReviewLead[];
+};
+
+export type SourceReviewStorageMode = "durable_private_store" | "transient_sealed_logs";
+
+export type SourceReviewPayload = {
+  storage_mode: SourceReviewStorageMode;
+  history_complete: boolean;
+  observed_at: string | null;
+  runs_recorded: number;
+  total: number;
+  active_count: number;
+  expired_count: number;
+  provider_statuses: Record<string, string>;
+  items: SourceReviewLead[];
+  delivery_eligible: false;
 };
 
 const TEAMTAILOR_ID = /^\/jobs\/([1-9][0-9]{0,19})-[a-z0-9][a-z0-9-]{0,220}\/?$/;
@@ -221,6 +238,85 @@ export function canonicalLeadKey(provider: AgreedProvider, url: string): string 
   return `${provider}:${host}:${digest}`;
 }
 
+function isLeadExpired(postingSignal: string | null, firstSeenAt: string, now: number): boolean {
+  const ref = postingSignal ? parseInstant(postingSignal) : parseInstant(firstSeenAt);
+  if (ref === null) return true;
+  return ref < now - REVIEW_WINDOW_MS;
+}
+
+function sanitizeLeadRow(
+  rawItem: unknown,
+  observedMs: number,
+  now: number,
+): SourceReviewLead | null {
+  if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) {
+    throw new Error("Invalid review lead row.");
+  }
+  const row = rawItem as Record<string, unknown>;
+  if (
+    row.delivery_eligible !== false ||
+    row.first_publication_verified !== false ||
+    row.status !== "needs_review" ||
+    row.delivery_disposition !== "unverified_review_only"
+  ) {
+    throw new Error("Review lead must remain non-deliverable.");
+  }
+  if (typeof row.provider !== "string" || !PROVIDER_SET.has(row.provider)) {
+    return null;
+  }
+  const provider = row.provider as AgreedProvider;
+  const url = cleanUrl(row.url);
+  const title = cleanText(row.title, 300);
+  if (!url || !title) throw new Error("Invalid review lead link or title.");
+
+  let postingSignal: string | null = null;
+  if (row.posting_signal !== null && row.posting_signal !== undefined) {
+    const signalMs = parseInstant(row.posting_signal);
+    if (signalMs === null || signalMs > now) return null;
+    postingSignal = new Date(signalMs).toISOString();
+  }
+  const firstSeenMs = parseInstant(row.first_seen_at) ?? observedMs;
+  if (firstSeenMs > now + 60_000) return null;
+  const firstSeenAt = new Date(Math.min(firstSeenMs, now)).toISOString();
+  const lastSeenMs = Math.min(parseInstant(row.last_seen_at) ?? observedMs, now);
+  const seenCount =
+    typeof row.seen_count === "number" &&
+    Number.isSafeInteger(row.seen_count) &&
+    row.seen_count >= 1
+      ? row.seen_count
+      : undefined;
+
+  return {
+    id: canonicalLeadKey(provider, url),
+    provider,
+    board: cleanText(row.board, 250),
+    title,
+    url,
+    posting_signal: postingSignal,
+    first_seen_at: firstSeenAt,
+    last_seen_at: new Date(lastSeenMs).toISOString(),
+    review_reason: cleanText(row.review_reason, 120) ?? "needs_review",
+    ...(seenCount !== undefined ? { seen_count: seenCount } : {}),
+    expired: isLeadExpired(postingSignal, firstSeenAt, now),
+    delivery_disposition: "unverified_review_only",
+    delivery_eligible: false,
+    first_publication_verified: false,
+    status: "needs_review",
+  };
+}
+
+function sanitizeStatuses(raw: unknown): Record<string, string> {
+  const statuses: Record<string, string> = {};
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      const key = cleanText(k, 160);
+      const val = cleanText(v, 80);
+      if (key && val) statuses[key] = val;
+    }
+  }
+  return statuses;
+}
+
 export function sanitizeSourceReviewSnapshot(raw: unknown, now: number): SourceReviewSnapshot {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new Error("Invalid review snapshot.");
@@ -239,63 +335,10 @@ export function sanitizeSourceReviewSnapshot(raw: unknown, now: number): SourceR
   if (observedMs === null || observedMs > now + 60_000) {
     throw new Error("Invalid review snapshot timestamp.");
   }
-  const statuses: Record<string, string> = {};
-  if (value.provider_statuses && typeof value.provider_statuses === "object" && !Array.isArray(value.provider_statuses)) {
-    for (const [k, v] of Object.entries(value.provider_statuses as Record<string, unknown>)) {
-      const key = cleanText(k, 160);
-      const val = cleanText(v, 80);
-      if (key && val) statuses[key] = val;
-    }
-  }
   const items: SourceReviewLead[] = [];
   for (const rawItem of value.items) {
-    if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) {
-      throw new Error("Invalid review lead row.");
-    }
-    const row = rawItem as Record<string, unknown>;
-    if (
-      row.delivery_eligible !== false ||
-      row.first_publication_verified !== false ||
-      row.status !== "needs_review" ||
-      row.delivery_disposition !== "unverified_review_only"
-    ) {
-      throw new Error("Review lead must remain non-deliverable.");
-    }
-    if (typeof row.provider !== "string" || !PROVIDER_SET.has(row.provider)) {
-      continue;
-    }
-    const provider = row.provider as AgreedProvider;
-    const url = cleanUrl(row.url);
-    const title = cleanText(row.title, 300);
-    if (!url || !title) throw new Error("Invalid review lead link or title.");
-
-    let postingSignal: string | null = null;
-    if (row.posting_signal !== null && row.posting_signal !== undefined) {
-      const signalMs = parseInstant(row.posting_signal);
-      if (signalMs === null || signalMs > now) continue;
-      if (signalMs < now - REVIEW_WINDOW_MS) continue;
-      postingSignal = new Date(signalMs).toISOString();
-    }
-    const firstSeenMs = parseInstant(row.first_seen_at) ?? observedMs;
-    if (firstSeenMs > now + 60_000) continue;
-    if (postingSignal === null && firstSeenMs < now - REVIEW_WINDOW_MS) continue;
-    const lastSeenMs = Math.min(parseInstant(row.last_seen_at) ?? observedMs, now);
-
-    items.push({
-      id: canonicalLeadKey(provider, url),
-      provider,
-      board: cleanText(row.board, 250),
-      title,
-      url,
-      posting_signal: postingSignal,
-      first_seen_at: new Date(Math.min(firstSeenMs, now)).toISOString(),
-      last_seen_at: new Date(lastSeenMs).toISOString(),
-      review_reason: cleanText(row.review_reason, 120) ?? "needs_review",
-      delivery_disposition: "unverified_review_only",
-      delivery_eligible: false,
-      first_publication_verified: false,
-      status: "needs_review",
-    });
+    const cleaned = sanitizeLeadRow(rawItem, observedMs, now);
+    if (cleaned) items.push(cleaned);
   }
   return {
     version: 1,
@@ -303,8 +346,81 @@ export function sanitizeSourceReviewSnapshot(raw: unknown, now: number): SourceR
     observed_at: new Date(Math.min(observedMs, now)).toISOString(),
     review_only: true,
     links_published: 0,
-    provider_statuses: statuses,
+    provider_statuses: sanitizeStatuses(value.provider_statuses),
     items: dedupeSourceReviewLeads(items, now),
+  };
+}
+
+export function sanitizeDurableNeedsReviewResponse(
+  raw: unknown,
+  now: number,
+): SourceReviewPayload {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("Invalid saved review history.");
+  }
+  const value = raw as Record<string, unknown>;
+  if (
+    value.storage_mode !== "durable_private_store" ||
+    value.delivery_eligible !== false ||
+    !Array.isArray(value.items) ||
+    value.items.length > MAX_SNAPSHOT_ITEMS
+  ) {
+    throw new Error("Invalid saved review history envelope.");
+  }
+  const observedMs =
+    value.observed_at === null || value.observed_at === undefined
+      ? null
+      : parseInstant(value.observed_at);
+  if (value.observed_at !== null && value.observed_at !== undefined) {
+    if (observedMs === null || observedMs > now + 60_000) {
+      throw new Error("Invalid saved review history timestamp.");
+    }
+  }
+  const fallbackMs = observedMs ?? now;
+  const rawItems: SourceReviewLead[] = [];
+  for (const rawItem of value.items) {
+    const cleaned = sanitizeLeadRow(rawItem, fallbackMs, now);
+    if (cleaned) rawItems.push(cleaned);
+  }
+  const items = dedupeSourceReviewLeads(rawItems, now);
+  const runsRecorded =
+    typeof value.runs_recorded === "number" &&
+    Number.isSafeInteger(value.runs_recorded) &&
+    value.runs_recorded >= 0
+      ? value.runs_recorded
+      : 0;
+  const activeCount = items.filter((item) => !item.expired).length;
+  const expiredCount = items.length - activeCount;
+  const reportedTotal =
+    typeof value.total === "number" &&
+    Number.isSafeInteger(value.total) &&
+    value.total >= items.length
+      ? value.total
+      : items.length;
+  const reportedActive =
+    typeof value.active_count === "number" &&
+    Number.isSafeInteger(value.active_count) &&
+    value.active_count >= 0
+      ? value.active_count
+      : activeCount;
+  const reportedExpired =
+    typeof value.expired_count === "number" &&
+    Number.isSafeInteger(value.expired_count) &&
+    value.expired_count >= 0
+      ? value.expired_count
+      : expiredCount;
+
+  return {
+    storage_mode: "durable_private_store",
+    history_complete: value.history_complete === true,
+    observed_at: observedMs !== null ? new Date(Math.min(observedMs, now)).toISOString() : null,
+    runs_recorded: runsRecorded,
+    total: reportedTotal,
+    active_count: reportedTotal > items.length ? reportedActive : activeCount,
+    expired_count: reportedTotal > items.length ? reportedExpired : expiredCount,
+    provider_statuses: sanitizeStatuses(value.provider_statuses),
+    items,
+    delivery_eligible: false,
   };
 }
 
@@ -318,15 +434,23 @@ export function dedupeSourceReviewLeads(
     const url = cleanUrl(lead.url);
     if (!url) continue;
     const signalMs = lead.posting_signal ? parseInstant(lead.posting_signal) : null;
-    if (signalMs !== null && (signalMs > now || signalMs < now - REVIEW_WINDOW_MS)) continue;
+    if (signalMs !== null && signalMs > now) continue;
     const firstSeenMs = parseInstant(lead.first_seen_at);
-    if (firstSeenMs === null || (signalMs === null && firstSeenMs < now - REVIEW_WINDOW_MS)) {
-      continue;
-    }
+    if (firstSeenMs === null || firstSeenMs > now + 60_000) continue;
     const key = canonicalLeadKey(lead.provider, url);
     const prior = byKey.get(key);
     if (!prior) {
-      byKey.set(key, { ...lead, id: key, url });
+      const normalizedFirst = new Date(Math.min(firstSeenMs, now)).toISOString();
+      byKey.set(key, {
+        ...lead,
+        id: key,
+        url,
+        first_seen_at: normalizedFirst,
+        expired: isLeadExpired(lead.posting_signal, normalizedFirst, now),
+        delivery_eligible: false,
+        first_publication_verified: false,
+        status: "needs_review",
+      });
       continue;
     }
     const priorFirst = parseInstant(prior.first_seen_at) ?? firstSeenMs;
@@ -338,13 +462,15 @@ export function dedupeSourceReviewLeads(
       priorSignal !== null && (signalMs === null || priorSignal < signalMs)
         ? prior.posting_signal
         : lead.posting_signal ?? prior.posting_signal;
+    const keptFirst = new Date(Math.min(priorFirst, firstSeenMs, now)).toISOString();
     byKey.set(key, {
       ...chosen,
       id: key,
       url: curLast >= priorLast ? url : prior.url,
-      first_seen_at: new Date(Math.min(priorFirst, firstSeenMs)).toISOString(),
+      first_seen_at: keptFirst,
       last_seen_at: new Date(Math.max(priorLast, curLast)).toISOString(),
       posting_signal: keptSignal,
+      expired: isLeadExpired(keptSignal, keptFirst, now),
       delivery_eligible: false,
       first_publication_verified: false,
       status: "needs_review",
@@ -352,6 +478,7 @@ export function dedupeSourceReviewLeads(
   }
   return [...byKey.values()]
     .sort((a, b) => {
+      if (a.expired !== b.expired) return a.expired ? 1 : -1;
       const aTime = a.posting_signal ? parseInstant(a.posting_signal) : null;
       const bTime = b.posting_signal ? parseInstant(b.posting_signal) : null;
       if (aTime !== null && bTime === null) return -1;
@@ -388,15 +515,16 @@ export function readSealedSourceReview(
 export function mergeSourceReviewSnapshots(
   snapshots: SourceReviewSnapshot[],
   now: number,
-): {
-  observed_at: string | null;
-  provider_statuses: Record<string, string>;
-  items: SourceReviewLead[];
-  delivery_eligible: false;
-} {
+): SourceReviewPayload {
   if (snapshots.length === 0) {
     return {
+      storage_mode: "transient_sealed_logs",
+      history_complete: false,
       observed_at: null,
+      runs_recorded: 0,
+      total: 0,
+      active_count: 0,
+      expired_count: 0,
       provider_statuses: {},
       items: [],
       delivery_eligible: false,
@@ -411,10 +539,18 @@ export function mergeSourceReviewSnapshots(
     Object.assign(statuses, snapshot.provider_statuses);
     allLeads.push(...snapshot.items);
   }
+  const items = dedupeSourceReviewLeads(allLeads, now);
+  const activeCount = items.filter((item) => !item.expired).length;
   return {
+    storage_mode: "transient_sealed_logs",
+    history_complete: false,
     observed_at: ordered[ordered.length - 1].observed_at,
+    runs_recorded: snapshots.length,
+    total: items.length,
+    active_count: activeCount,
+    expired_count: items.length - activeCount,
     provider_statuses: statuses,
-    items: dedupeSourceReviewLeads(allLeads, now),
+    items,
     delivery_eligible: false,
   };
 }

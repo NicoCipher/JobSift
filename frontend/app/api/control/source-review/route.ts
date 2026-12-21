@@ -4,7 +4,7 @@ import { validProvisioningKey } from "../../../../lib/provisioning-crypto";
 import {
   mergeSourceReviewSnapshots,
   readSealedSourceReview,
-  REVIEW_WINDOW_MS,
+  sanitizeDurableNeedsReviewResponse,
   type SourceReviewSnapshot,
 } from "../../../../lib/source-review";
 
@@ -33,6 +33,31 @@ function respond(data: unknown, status = 200) {
     status,
     headers: { "Cache-Control": "no-store" },
   });
+}
+
+function parseStoreUrl(raw: string): URL | null {
+  try {
+    const parsed = new URL(raw);
+    if (
+      parsed.protocol !== "https:" ||
+      !parsed.hostname ||
+      parsed.username ||
+      parsed.password ||
+      parsed.hash
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function boundedInt(raw: string | null, fallback: number, min: number, max: number): number {
+  if (!raw || !/^\d+$/.test(raw)) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isSafeInteger(parsed)) return fallback;
+  return Math.min(max, Math.max(min, parsed));
 }
 
 async function boundedLog(response: Response): Promise<string> {
@@ -66,6 +91,56 @@ async function boundedLog(response: Response): Promise<string> {
 export async function GET(request: NextRequest) {
   const denied = ownerApiGuard(request);
   if (denied) return denied;
+
+  const now = Date.now();
+  const includeExpired = request.nextUrl.searchParams.get("include_expired") !== "false";
+  const limit = boundedInt(request.nextUrl.searchParams.get("limit"), 500, 1, 2000);
+  const offset = boundedInt(request.nextUrl.searchParams.get("offset"), 0, 0, 100_000);
+
+  const storeUrlRaw = process.env.JOBSIFT_NEEDS_REVIEW_STORE_URL?.trim() ?? "";
+  const storeToken = process.env.JOBSIFT_NEEDS_REVIEW_STORE_TOKEN?.trim() ?? "";
+  if (storeUrlRaw || storeToken) {
+    const storeUrl = parseStoreUrl(storeUrlRaw);
+    if (!storeUrl || !storeToken) {
+      return respond(
+        {
+          error: {
+            code: "SOURCE_REVIEW_NOT_CONFIGURED",
+            message: "Saved review history is only partially configured on this deployment.",
+          },
+        },
+        503,
+      );
+    }
+    storeUrl.searchParams.set("include_expired", includeExpired ? "true" : "false");
+    storeUrl.searchParams.set("limit", String(limit));
+    storeUrl.searchParams.set("offset", String(offset));
+    try {
+      const response = await fetch(storeUrl, {
+        cache: "no-store",
+        signal: AbortSignal.timeout(10_000),
+        headers: {
+          Accept: "application/json",
+          Authorization: `Bearer ${storeToken}`,
+          "User-Agent": "JobSift-source-review",
+        },
+      });
+      if (!response.ok) throw new Error("Saved review history unavailable.");
+      const body = (await response.json()) as { data?: unknown };
+      const payload = sanitizeDurableNeedsReviewResponse(body.data ?? body, now);
+      return respond({ data: payload });
+    } catch {
+      return respond(
+        {
+          error: {
+            code: "SOURCE_REVIEW_LOAD_FAILED",
+            message: "Could not load saved review history. Try again.",
+          },
+        },
+        502,
+      );
+    }
+  }
 
   const token = process.env.JOBSIFT_GITHUB_TOKEN?.trim() ?? "";
   const provisioningKey = process.env.JOBSIFT_PROVISIONING_KEY?.trim() ?? "";
@@ -102,7 +177,6 @@ export async function GET(request: NextRequest) {
     const runsBody = (await runsResponse.json()) as { workflow_runs?: GithubRun[] };
     if (!Array.isArray(runsBody.workflow_runs)) throw new Error("Review runs malformed.");
 
-    const now = Date.now();
     const snapshots: SourceReviewSnapshot[] = [];
     for (const run of runsBody.workflow_runs) {
       const finished = typeof run.updated_at === "string" ? Date.parse(run.updated_at) : NaN;
@@ -117,7 +191,6 @@ export async function GET(request: NextRequest) {
       ) {
         continue;
       }
-      if (finished < now - REVIEW_WINDOW_MS) continue;
       const jobsResponse = await gh(`/actions/runs/${run.id}/jobs?filter=latest&per_page=10`);
       if (!jobsResponse.ok) throw new Error("Review job unavailable.");
       const jobsBody = (await jobsResponse.json()) as { jobs?: GithubJob[] };
@@ -137,7 +210,14 @@ export async function GET(request: NextRequest) {
       if (snapshot) snapshots.push(snapshot);
     }
 
-    return respond({ data: mergeSourceReviewSnapshots(snapshots, now) });
+    const merged = mergeSourceReviewSnapshots(snapshots, now);
+    const filtered = includeExpired ? merged.items : merged.items.filter((item) => !item.expired);
+    return respond({
+      data: {
+        ...merged,
+        items: filtered.slice(offset, offset + limit),
+      },
+    });
   } catch {
     return respond(
       {
