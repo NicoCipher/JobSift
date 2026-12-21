@@ -17,6 +17,7 @@ import re
 import time
 from collections import Counter
 from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import quote
 
@@ -31,11 +32,54 @@ JOBICY_ATTRIBUTION = "Jobicy (https://jobicy.com)"
 JOBICY_REGIONS = ("usa", "europe")
 JOBICY_INDUSTRY = "engineering"
 JOBICY_MIN_POLL_INTERVAL = timedelta(minutes=60)
+JOBICY_DEFAULT_RATE_LIMIT_COOLDOWN = timedelta(minutes=60)
+JOBICY_MAX_RATE_LIMIT_COOLDOWN = timedelta(days=7)
+JOBICY_RATE_LIMIT_CURSOR_KEY = "__rate_limit__"
 JOBICY_PAGE_COUNT = 100
 
 JOB_FIRST_SOURCES_ENV = "JOBSIFT_JOB_FIRST_SOURCES"
 SUPPORTED_JOB_FIRST_SOURCES = ("jobicy",)
 DEFAULT_JOB_FIRST_SOURCES: tuple[str, ...] = ()
+
+
+class JobicyRateLimitedError(RuntimeError):
+    """Raised when Jobicy responds with HTTP 429 for any region."""
+
+    def __init__(self, *, retry_after: timedelta, source: str, region: str) -> None:
+        super().__init__(f"Jobicy HTTP 429 for region {region!r} ({source})")
+        self.retry_after = retry_after
+        self.source = source
+        self.region = region
+
+
+def parse_retry_after(
+    header_value: str | None,
+    *,
+    now: datetime,
+    default: timedelta = JOBICY_DEFAULT_RATE_LIMIT_COOLDOWN,
+    maximum: timedelta = JOBICY_MAX_RATE_LIMIT_COOLDOWN,
+) -> tuple[timedelta, str]:
+    """Parse HTTP Retry-After (delay-seconds or HTTP-date) with a safe fallback."""
+    if header_value is None:
+        return default, "default_missing"
+    raw = header_value.strip()
+    if not raw:
+        return default, "default_missing"
+    if raw.isdigit():
+        seconds = int(raw)
+        if seconds <= 0:
+            return default, "default_non_positive"
+        return min(timedelta(seconds=seconds), maximum), "header_seconds"
+    try:
+        parsed = parsedate_to_datetime(raw)
+    except (TypeError, ValueError, OverflowError):
+        return default, "default_invalid"
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    delta = parsed.astimezone(UTC) - now.astimezone(UTC)
+    if delta.total_seconds() <= 0:
+        return default, "default_past_date"
+    return min(delta, maximum), "header_http_date"
 
 _ATS_URL_RE = re.compile(
     r"https?://(?:boards\.greenhouse\.io|job-boards\.greenhouse\.io|"
@@ -289,6 +333,46 @@ class JobicyDiscovery:
         if self.delay_seconds:
             time.sleep(self.delay_seconds)
 
+    def _rate_limit_until(self, observed_at: datetime) -> datetime | None:
+        cursor = self.store.get_cursor(
+            discovery_source=JOBICY_DISCOVERY_SOURCE,
+            query_id=JOBICY_RATE_LIMIT_CURSOR_KEY,
+        )
+        if cursor is None:
+            return None
+        raw = cursor.get("updated_at")
+        if not isinstance(raw, str):
+            return None
+        try:
+            until = datetime.fromisoformat(raw)
+        except ValueError:
+            return None
+        if until.utcoffset() is None:
+            return None
+        until_utc = until.astimezone(UTC)
+        return until_utc if until_utc > observed_at.astimezone(UTC) else None
+
+    def _record_rate_limit(
+        self,
+        *,
+        observed_at: datetime,
+        retry_after: timedelta,
+        source: str,
+    ) -> datetime:
+        until = observed_at.astimezone(UTC) + retry_after
+        existing = self._rate_limit_until(observed_at)
+        if existing is not None and existing > until:
+            until = existing
+        self.store.set_cursor(
+            discovery_source=JOBICY_DISCOVERY_SOURCE,
+            query_id=JOBICY_RATE_LIMIT_CURSOR_KEY,
+            crawl_id=f"retry-after-{source}",
+            page=0,
+            pages=1,
+            updated_at=until,
+        )
+        return until
+
     def _recently_polled(self, region: str, observed_at: datetime) -> bool:
         cursor = self.store.get_cursor(
             discovery_source=JOBICY_DISCOVERY_SOURCE,
@@ -307,7 +391,9 @@ class JobicyDiscovery:
             return False
         return (observed_at - last.astimezone(UTC)) < self.min_poll_interval
 
-    def _fetch_region_jobs(self, region: str) -> list[dict[str, Any]]:
+    def _fetch_region_jobs(
+        self, region: str, *, observed_at: datetime
+    ) -> list[dict[str, Any]]:
         response = self.client.get(
             JOBICY_API_URL,
             params={
@@ -316,6 +402,16 @@ class JobicyDiscovery:
                 "industry": JOBICY_INDUSTRY,
             },
         )
+        if response.status_code == 429:
+            retry_after, source = parse_retry_after(
+                response.headers.get("Retry-After"),
+                now=observed_at,
+            )
+            raise JobicyRateLimitedError(
+                retry_after=retry_after,
+                source=source,
+                region=region,
+            )
         response.raise_for_status()
         payload = response.json()
         if not isinstance(payload, dict) or not isinstance(payload.get("jobs"), list):
@@ -404,6 +500,26 @@ class JobicyDiscovery:
         base_target_identities: set[str],
         observed_at: datetime,
     ) -> dict[str, Any]:
+        cooldown_until = self._rate_limit_until(observed_at)
+        if cooldown_until is not None:
+            return {
+                "source": JOBICY_DISCOVERY_SOURCE,
+                "status": "skipped",
+                "attribution": JOBICY_ATTRIBUTION,
+                "freshness_note": "Lead discovery only; Jobicy pubDate is never treated as original posting proof.",
+                "rate_limited": True,
+                "retry_after_until": cooldown_until.isoformat(),
+                "regions": [
+                    {"region": region, "status": "skipped", "reason": "rate_limit_cooldown"}
+                    for region in self.regions
+                ],
+                "regions_skipped": len(self.regions),
+                "resolution_requests": 0,
+                "queued_targets": 0,
+                "new_targets": 0,
+                "evidence_rows_inserted": 0,
+            }
+
         totals = Counter()
         local_holds = Counter()
         region_reports: list[dict[str, Any]] = []
@@ -412,8 +528,9 @@ class JobicyDiscovery:
         base_folded = {identity.casefold() for identity in base_target_identities}
         known_company_keys = _registry_company_keys(base_target_identities)
         crawl_id = f"jobicy-{observed_at.strftime('%Y%m%dT%H%M%SZ')}"
+        rate_limited_until: datetime | None = None
 
-        for region in self.regions:
+        for region_index, region in enumerate(self.regions):
             if self._recently_polled(region, observed_at):
                 region_reports.append(
                     {"region": region, "status": "skipped", "reason": "poll_interval"}
@@ -421,7 +538,33 @@ class JobicyDiscovery:
                 totals["regions_skipped"] += 1
                 continue
             try:
-                jobs = self._fetch_region_jobs(region)
+                jobs = self._fetch_region_jobs(region, observed_at=observed_at)
+            except JobicyRateLimitedError as exc:
+                rate_limited_until = self._record_rate_limit(
+                    observed_at=observed_at,
+                    retry_after=exc.retry_after,
+                    source=exc.source,
+                )
+                region_reports.append(
+                    {
+                        "region": region,
+                        "status": "rate_limited",
+                        "error": str(exc),
+                        "retry_after_until": rate_limited_until.isoformat(),
+                        "retry_after_source": exc.source,
+                    }
+                )
+                totals["regions_rate_limited"] += 1
+                for skipped_region in self.regions[region_index + 1 :]:
+                    region_reports.append(
+                        {
+                            "region": skipped_region,
+                            "status": "skipped",
+                            "reason": "rate_limited",
+                        }
+                    )
+                    totals["regions_skipped"] += 1
+                break
             except (httpx.HTTPError, ValueError, TypeError) as exc:
                 region_reports.append(
                     {"region": region, "status": "failed", "error": str(exc)}
@@ -614,7 +757,9 @@ class JobicyDiscovery:
                 totals["unresolved_companies"] += 1
 
         new_targets, evidence_rows = self.store.observe_candidates(pending)
-        if totals["regions_failed"] and not totals["regions_succeeded"]:
+        if rate_limited_until is not None:
+            status = "partial" if totals["regions_succeeded"] else "rate_limited"
+        elif totals["regions_failed"] and not totals["regions_succeeded"]:
             status = "failed"
         elif totals["regions_failed"]:
             status = "partial"
@@ -635,6 +780,9 @@ class JobicyDiscovery:
             "evidence_rows_inserted": evidence_rows,
             **dict(totals),
         }
+        if rate_limited_until is not None:
+            result["rate_limited"] = True
+            result["retry_after_until"] = rate_limited_until.isoformat()
         if local_holds:
             result["local_authorization_holds"] = dict(sorted(local_holds.items()))
         return result
@@ -665,6 +813,7 @@ def run_job_first_discovery(
     new_targets = 0
     evidence_rows = 0
     failed = 0
+    rate_limited = 0
     succeeded = 0
     skipped = 0
 
@@ -694,6 +843,8 @@ def run_job_first_discovery(
         status = report.get("status")
         if status == "failed":
             failed += 1
+        elif status == "rate_limited":
+            rate_limited += 1
         elif status == "partial":
             failed += 1
             succeeded += 1
@@ -704,7 +855,9 @@ def run_job_first_discovery(
 
     if failed and not succeeded:
         overall = "failed"
-    elif failed:
+    elif rate_limited and not succeeded:
+        overall = "rate_limited"
+    elif failed or rate_limited:
         overall = "partial"
     elif skipped and not succeeded:
         overall = "skipped"

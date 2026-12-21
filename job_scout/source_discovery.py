@@ -762,7 +762,7 @@ def run_once(
                 discovery["job_first"] = job_first
                 if (
                     discovery.get("status") == "success"
-                    and job_first.get("status") in {"failed", "partial"}
+                    and job_first.get("status") in {"failed", "partial", "rate_limited"}
                 ) or (
                     discovery.get("status") == "failed"
                     and job_first.get("status") == "success"

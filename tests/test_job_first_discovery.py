@@ -263,7 +263,7 @@ def test_jobicy_region_failure_is_isolated_and_cursor_not_advanced(tmp_path: Pat
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.host == "jobicy.com":
             if request.url.params.get("geo") == "usa":
-                return httpx.Response(429, text="rate limited")
+                return httpx.Response(500, text="server error")
             return httpx.Response(
                 200,
                 json=_jobicy_payload(
@@ -805,3 +805,234 @@ def test_jobicy_lead_flows_through_discovery_verify_dedupe_to_ready_batch(
     second_batch = prepare_daily_batch(repository=repository, request=req_next)
     assert second_batch.selected_count == 0
     assert second_batch.counts.previously_delivered_groups == 1
+
+
+def test_parse_retry_after_seconds_http_date_and_fallbacks() -> None:
+    from email.utils import format_datetime
+
+    from job_scout.job_first_discovery import (
+        JOBICY_DEFAULT_RATE_LIMIT_COOLDOWN,
+        JOBICY_MAX_RATE_LIMIT_COOLDOWN,
+        parse_retry_after,
+    )
+
+    assert parse_retry_after("120", now=NOW) == (timedelta(seconds=120), "header_seconds")
+    assert parse_retry_after("999999999", now=NOW) == (
+        JOBICY_MAX_RATE_LIMIT_COOLDOWN,
+        "header_seconds",
+    )
+    future_date = format_datetime(NOW + timedelta(minutes=90), usegmt=True)
+    delta, src = parse_retry_after(future_date, now=NOW)
+    assert src == "header_http_date"
+    assert abs(delta.total_seconds() - 5400) < 2
+
+    assert parse_retry_after(None, now=NOW) == (
+        JOBICY_DEFAULT_RATE_LIMIT_COOLDOWN,
+        "default_missing",
+    )
+    assert parse_retry_after("", now=NOW) == (
+        JOBICY_DEFAULT_RATE_LIMIT_COOLDOWN,
+        "default_missing",
+    )
+    assert parse_retry_after("0", now=NOW) == (
+        JOBICY_DEFAULT_RATE_LIMIT_COOLDOWN,
+        "default_non_positive",
+    )
+    assert parse_retry_after("not-a-date", now=NOW) == (
+        JOBICY_DEFAULT_RATE_LIMIT_COOLDOWN,
+        "default_invalid",
+    )
+    past_date = format_datetime(NOW - timedelta(minutes=5), usegmt=True)
+    assert parse_retry_after(past_date, now=NOW) == (
+        JOBICY_DEFAULT_RATE_LIMIT_COOLDOWN,
+        "default_past_date",
+    )
+
+
+def test_jobicy_429_with_retry_after_stops_other_region_and_persists_cooldown(
+    tmp_path: Path,
+) -> None:
+    from job_scout.job_first_discovery import JOBICY_RATE_LIMIT_CURSOR_KEY
+
+    db = tmp_path / "cooldown.sqlite3"
+    calls: list[str] = []
+    mode = {"status": 429}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        if request.url.host == "jobicy.com":
+            if mode["status"] == 429:
+                return httpx.Response(429, headers={"Retry-After": "7200"})
+            return httpx.Response(200, json=_jobicy_payload([]))
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        first_store = SourceDiscoveryStore(SQLiteRepository(db))
+        first = JobicyDiscovery(
+            client,
+            first_store,
+            candidate_parser=candidate_from_url,
+            delay_seconds=0.0,
+        ).discover(base_target_identities=set(), observed_at=NOW)
+
+    assert len(calls) == 1  # Stopped after usa 429; did NOT query europe.
+    assert "geo=usa" in calls[0]
+    assert first["status"] == "rate_limited"
+    assert first["rate_limited"] is True
+    assert first["regions_rate_limited"] == 1
+    assert first["regions_skipped"] == 1
+    assert first["regions"][1] == {"region": "europe", "status": "skipped", "reason": "rate_limited"}
+    assert first["retry_after_until"] == (NOW + timedelta(seconds=7200)).isoformat()
+    assert first_store.get_cursor(discovery_source=JOBICY_DISCOVERY_SOURCE, query_id="usa") is None
+    assert first_store.get_cursor(discovery_source=JOBICY_DISCOVERY_SOURCE, query_id="europe") is None
+    rl_cursor = first_store.get_cursor(
+        discovery_source=JOBICY_DISCOVERY_SOURCE,
+        query_id=JOBICY_RATE_LIMIT_CURSOR_KEY,
+    )
+    assert rl_cursor is not None
+    assert rl_cursor["updated_at"] == (NOW + timedelta(seconds=7200)).isoformat()
+
+    # Reopen DB to simulate a separate run during cooldown: zero HTTP requests.
+    calls.clear()
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        second_store = SourceDiscoveryStore(SQLiteRepository(db))
+        second = JobicyDiscovery(
+            client,
+            second_store,
+            candidate_parser=candidate_from_url,
+            delay_seconds=0.0,
+        ).discover(base_target_identities=set(), observed_at=NOW + timedelta(minutes=90))
+
+    assert calls == []
+    assert second["status"] == "skipped"
+    assert second["rate_limited"] is True
+    assert second["regions_skipped"] == 2
+
+    # After cooldown expires, polling resumes for both regions.
+    mode["status"] = 200
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        third_store = SourceDiscoveryStore(SQLiteRepository(db))
+        third = JobicyDiscovery(
+            client,
+            third_store,
+            candidate_parser=candidate_from_url,
+            delay_seconds=0.0,
+        ).discover(base_target_identities=set(), observed_at=NOW + timedelta(minutes=121))
+
+    assert len(calls) == 2
+    assert third["status"] == "success"
+    assert third["regions_succeeded"] == 2
+
+
+def test_jobicy_429_without_retry_after_keeps_other_sources_working(
+    tmp_path: Path,
+) -> None:
+    from job_scout.job_first_discovery import (
+        JOBICY_DEFAULT_RATE_LIMIT_COOLDOWN,
+        JOBICY_RATE_LIMIT_CURSOR_KEY,
+    )
+
+    base_registry = _write_base_registry(tmp_path / "base.json")
+    db = tmp_path / "state.sqlite3"
+    output = tmp_path / "report.json"
+    jobicy_calls: list[str] = []
+    cc_runs = {"count": 0}
+
+    class _WorkingCommonCrawl:
+        def __init__(self, client, store, delay_seconds=0.0):
+            self.store = store
+
+        def discover(self, *, base_target_identities, observed_at):
+            cc_runs["count"] += 1
+            cand = candidate_from_url("https://job-boards.greenhouse.io/otherco/jobs/42")
+            assert cand is not None
+            new_t, ev = self.store.observe_candidates(
+                [
+                    {
+                        **cand,
+                        "discovery_source": "commoncrawl-cdx",
+                        "crawl_id": f"cc-{cc_runs['count']}",
+                        "query_id": "greenhouse-global",
+                        "captured_at": observed_at.strftime("%Y%m%d%H%M%S"),
+                        "discovered_url": "https://job-boards.greenhouse.io/otherco/jobs/42",
+                        "observed_at": observed_at,
+                    }
+                ]
+            )
+            return {
+                "source": "commoncrawl-cdx",
+                "queries_failed": 0,
+                "new_targets": new_t,
+                "evidence_rows_inserted": ev,
+            }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "jobicy.com":
+            jobicy_calls.append(str(request.url))
+            return httpx.Response(429)  # No Retry-After header.
+        if request.url.host == "boards-api.greenhouse.io" and "/otherco/" in request.url.path:
+            return httpx.Response(200, json={"jobs": [{"id": 42}]})
+        return httpx.Response(404)
+
+    import job_scout.source_discovery as sd_mod
+
+    original_client = httpx.Client
+
+    def _mock_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return original_client(*args, **kwargs)
+
+    orig_cls = sd_mod.httpx.Client
+    sd_mod.httpx.Client = _mock_client
+    try:
+        first = run_once(
+            database=db,
+            base_registry_path=base_registry,
+            output=output,
+            max_health_checks=5,
+            discovery_delay_seconds=0.0,
+            health_delay_seconds=0.0,
+            now=NOW,
+            discovery_factory=_WorkingCommonCrawl,
+            job_first_sources=("jobicy",),
+        )
+        second = run_once(
+            database=db,
+            base_registry_path=base_registry,
+            output=output,
+            max_health_checks=5,
+            discovery_delay_seconds=0.0,
+            health_delay_seconds=0.0,
+            now=NOW + timedelta(minutes=30),
+            discovery_factory=_WorkingCommonCrawl,
+            job_first_sources=("jobicy",),
+        )
+    finally:
+        sd_mod.httpx.Client = orig_cls
+
+    # First run: Jobicy stopped after 1 request, applied default cooldown,
+    # while Common Crawl + health admission succeeded uninterrupted.
+    assert len(jobicy_calls) == 1
+    assert first["discovery"]["job_first"]["status"] == "rate_limited"
+    assert first["discovery"]["status"] == "partial"
+    assert first["discovery"]["job_first"]["sources"]["jobicy"]["retry_after_until"] == (
+        NOW + JOBICY_DEFAULT_RATE_LIMIT_COOLDOWN
+    ).isoformat()
+    assert first["health"]["newly_admitted"] == 1
+    assert first["runtime_overlay"]["dynamic_admitted_targets"] == 1
+
+    # Second run (30 min later): Jobicy stayed paused (no extra request),
+    # while Common Crawl kept running.
+    assert len(jobicy_calls) == 1
+    assert cc_runs["count"] == 2
+    assert second["discovery"]["job_first"]["status"] == "skipped"
+    assert second["discovery"]["job_first"]["sources"]["jobicy"]["rate_limited"] is True
+    assert second["runtime_overlay"]["dynamic_admitted_targets"] == 1
+
+    store = SourceDiscoveryStore(SQLiteRepository(db))
+    rl_cursor = store.get_cursor(
+        discovery_source=JOBICY_DISCOVERY_SOURCE,
+        query_id=JOBICY_RATE_LIMIT_CURSOR_KEY,
+    )
+    assert rl_cursor is not None
+    assert rl_cursor["crawl_id"] == "retry-after-default_missing"
