@@ -16,7 +16,7 @@ on:
       workday_targets:
         description: "Guarded Workday targets per hourly refresh (1, 5, 10, 20, or 25)"
         required: false
-        default: "1"
+        default: "25"
         type: choice
         options:
           - "1"
@@ -192,17 +192,14 @@ jobs:
           JOBSIFT_REPEAT_INVALID_BUDGET: ${{ vars.JOBSIFT_REPEAT_INVALID_BUDGET }}
           JOBSIFT_PILOT_WORKABLE_ENABLED: ${{ vars.JOBSIFT_WORKABLE_CANARY_ENABLED }}
         run: |
-          defer_args=()
-          if [ "$REFRESH_MODE" = scheduled ]; then
-            defer_args+=(--defer-recent-hpe-failure)
-            if [ -n "$REPEAT_INVALID_ONCE" ]; then
-              defer_args+=(--repeat-invalid-pilot-spec "$REPEAT_INVALID_ONCE")
-            else
-              defer_args+=(--scheduled-priority-greenhouse)
-            fi
+          defer_args=(--defer-recent-hpe-failure)
+          if [ "$REFRESH_MODE" = scheduled ] && [ -n "$REPEAT_INVALID_ONCE" ]; then
+            defer_args+=(--repeat-invalid-pilot-spec "$REPEAT_INVALID_ONCE")
           elif [ "$REFRESH_MODE" = manual ] && [ "$CYPHER_RANKED" = true ]; then
             test "$GITHUB_REF" = refs/heads/main
             defer_args+=(--cypher-ranked)
+          else
+            defer_args+=(--scheduled-priority-greenhouse)
           fi
           python -m job_scout.inventory_refresh plan "${defer_args[@]}" \
             --registry config/source_registries/production_active_v1.json \
