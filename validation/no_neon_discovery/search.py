@@ -155,7 +155,7 @@ def collect_review(target, brief, now, make_transport=None):
         "board_scope": ("isolated_public_control" if target.target_identity ==
                         "smartrecruiters:servicenow" else "pinned_or_allowlisted"),
         "raw_rows": result.raw_postings_received, "normalized": len(result.jobs),
-        "review_only": sorted(candidates, key=lambda row: row["url"])[:25],
+        "review_only": sorted(candidates, key=lambda row: row["url"])[:100],
     }
 
 

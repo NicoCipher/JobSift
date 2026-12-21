@@ -248,6 +248,6 @@ def collect_optional(source, brief, now, *, make_transport=None, approved_boards
         "status": status, "board": f"{source}:{target.board_id}",
         "requests": meter.sent, "raw_rows": result.raw_postings_received,
         "normalized": len(result.jobs),
-        "review_only": sorted(candidates, key=lambda row: row["url"])[:25],
+        "review_only": sorted(candidates, key=lambda row: row["url"])[:100],
         **summary,
     }

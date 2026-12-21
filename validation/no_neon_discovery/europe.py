@@ -114,7 +114,7 @@ def collect_europe_review(source, now, *, get: Callable[[str], httpx.Response]):
             return out | {"status": "parse_failed"}
         count, rows = observed
         return out | {"status": "reviewed_not_delivery_verified", "raw_rows": count,
-                      "normalized": count, "review_only": sorted(rows, key=lambda row: row["url"])[:25]}
+                      "normalized": count, "review_only": sorted(rows, key=lambda row: row["url"])[:100]}
 
     if source == "personio":
         leads = review_personio_feed(
@@ -147,5 +147,5 @@ def collect_europe_review(source, now, *, get: Callable[[str], httpx.Response]):
         ]
     return out | {
         "status": "reviewed_not_delivery_verified", "raw_rows": len(leads),
-        "normalized": len(leads), "review_only": sorted(rows, key=lambda row: row["url"])[:25],
+        "normalized": len(leads), "review_only": sorted(rows, key=lambda row: row["url"])[:100],
     }

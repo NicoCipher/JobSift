@@ -8,8 +8,11 @@ python -m validation.no_neon_discovery.search
 
 The manual Review source search workflow invokes this entry point; it does not
 change either production workflow, a schedule, or delivery. It does not load
-Neon or Sheets credentials. The GitHub run publishes counts only, not raw rows
-or descriptions.
+Neon or Sheets credentials. The GitHub step summary publishes counts only, not
+raw rows or descriptions; when `JOBSIFT_PROVISIONING_KEY` is configured, a
+separate sealing step encrypts review-only links (`v1` AES-256-GCM) for the
+private owner-authenticated Review page so plaintext links never enter public
+logs or artifacts.
 
 Company search rotates one Common Crawl query, with no index retries,
 five-second index request timeouts, a 45-second subprocess deadline, and at

@@ -33,10 +33,11 @@ jobs:
           python-version: "3.12"
       - name: Install JobSift without delivery extras
         run: python -m pip install -e .
-      - name: Search public sources and show only aggregate evidence
+      - name: Search public sources and seal review-only links
         env:
           BOARD_URLS: ${{ inputs.board_urls }}
           KNOWN_BOARD_REVIEW: ${{ inputs.known_board_review }}
+          REVIEW_SEAL_KEY: ${{ secrets.JOBSIFT_PROVISIONING_KEY }}
         run: |
           set -euo pipefail
           report="$(mktemp)"
@@ -53,18 +54,26 @@ jobs:
               echo "Choose known-board review or supply board links, not both." >&2
               exit 2
             fi
-            python -m validation.no_neon_discovery.known_board_review > "$report"
+            env -u REVIEW_SEAL_KEY python -m validation.no_neon_discovery.known_board_review > "$report"
           elif [[ -z "$KNOWN_BOARD_REVIEW" || "$KNOWN_BOARD_REVIEW" == "false" ]]; then
-            python -m validation.no_neon_discovery.search "${args[@]}" > "$report"
+            env -u REVIEW_SEAL_KEY python -m validation.no_neon_discovery.search "${args[@]}" > "$report"
           else
             exit 2
           fi
-          python - "$report" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          JOBSIFT_PROVISIONING_KEY="$REVIEW_SEAL_KEY" \
+            python -m validation.no_neon_discovery.review_links seal "$report"
+          sealed_state="not sealed (missing JOBSIFT_PROVISIONING_KEY)"
+          if [[ -n "$REVIEW_SEAL_KEY" ]]; then
+            sealed_state="sealed for the private Review page (no plaintext links logged)"
+          fi
+          SEALED_STATE="$sealed_state" python - "$report" <<'PY' >> "$GITHUB_STEP_SUMMARY"
           import json
+          import os
           import sys
 
           with open(sys.argv[1], encoding="utf-8") as handle:
               report = json.load(handle)
+          sealed_state = os.environ["SEALED_STATE"]
           if report["mode"] == "isolated_known_board_review":
               print("### Known-board review (no discovery or delivery)")
               print(f"Requests: {report['requests']}; ambiguous aliases held: "
@@ -74,7 +83,7 @@ jobs:
               for row in report["boards"]:
                   print(f"| {row['board']} | {row['status']} | "
                         f"{row['requests']} | {row['verified_observed']} |")
-              print("No production admission, delivery, or data upload.")
+              print(f"Review links: {sealed_state}. No production admission, delivery, or uploads.")
               raise SystemExit(0)
           if report["mode"] == "supplemental_board_review":
               rows = report["boards"]
@@ -85,6 +94,7 @@ jobs:
               for row in rows:
                   print(f"- {row['status']}: {row.get('normalized', 0)} observed listings; "
                         f"{len(row.get('review_only', []))} held for review.")
+              print(f"Review links: {sealed_state}.")
               raise SystemExit(0)
           companies = report["companies"]
           discovery = companies.get("report", {}).get("discovery", {})
@@ -108,5 +118,5 @@ jobs:
                   print(f"- {source} review gaps: " + ", ".join(
                       f"{name}={count}" for name, count in sorted(gaps.items()) if count
                   ))
-          print("No production admission, client delivery, delivery-history check, or uploads.")
+          print(f"Review links: {sealed_state}. No production admission, client delivery, delivery-history check, or uploads.")
           PY
