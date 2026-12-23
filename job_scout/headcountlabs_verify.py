@@ -31,6 +31,8 @@ from job_scout.collectors.smartrecruiters import (
     SmartRecruitersCollector,
     _PostingDetails,
 )
+from job_scout.collectors.workable import _BOARD as _WORKABLE_BOARD
+from job_scout.collectors.workable import _CODE as _WORKABLE_CODE
 from job_scout.collectors.workable import WorkableCollector
 from job_scout.collectors.workday import WorkdayCollector
 from job_scout.domain.daily_batch import DailyBatchRequest
@@ -303,33 +305,61 @@ def _verify_workable(
         return None, "deferred_missing_posting_id", 0, "Workable URL lacks shortcode"
     board = target.board_id.strip()
     code = lead.provider_posting_id.strip()
+    try:
+        advertised = urlsplit(lead.discovered_url or "")
+    except ValueError:
+        return None, "deferred_exact_route_unproven", 0, "invalid Workable posting URL"
+    route = f"/{board}/j/{code}"
+    if (
+        not _WORKABLE_BOARD.fullmatch(board) or board.endswith("-")
+        or not _WORKABLE_CODE.fullmatch(code)
+        or advertised.scheme != "https" or advertised.netloc.casefold() != "apply.workable.com"
+        or advertised.fragment
+        or advertised.path not in {route, route + "/", route + "/apply", route + "/apply/"}
+    ):
+        return None, "deferred_exact_route_unproven", 0, "unbound Workable board or shortcode"
     url = f"https://apply.workable.com/api/v2/accounts/{quote(board, safe='')}/jobs/{quote(code, safe='')}"
     try:
         response = client.get(url, follow_redirects=False)
     except httpx.RequestError as exc:
         return None, "network_error", 1, type(exc).__name__
 
+    if response.status_code == 429 or (
+        response.status_code != 200 and "retry-after" in response.headers
+    ):
+        return None, "rate_limited", 1, f"HTTP {response.status_code}"
     if response.status_code in {404, 410}:
         return None, "closed_at_employer", 1, f"HTTP {response.status_code}"
-    if response.status_code == 429:
-        return None, "rate_limited", 1, "HTTP 429"
-    if response.status_code != 200:
+    if response.status_code != 200 or str(response.url) != url:
         return None, "provider_error", 1, f"HTTP {response.status_code}"
     try:
         payload = response.json()
         if not isinstance(payload, dict) or payload.get("shortcode") != code:
             raise ValueError("Workable shortcode mismatch")
+        if payload.get("isInternal") is True or payload.get("state") in (
+            "archived", "confidential", "draft", "internal",
+        ):
+            return None, "closed_at_employer", 1, "Workable listing is not public"
         if payload.get("state") != "published" or payload.get("isInternal") is not False:
-            return None, "closed_at_employer", 1, "Workable listing not explicitly public/published"
-        title = str(payload.get("title") or lead.title).strip()
+            raise ValueError("Workable public state unproven")
+        title = payload.get("title")
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError("Workable detail has no official title")
         # Without the board list row, Workable's corroborated publication rule keeps
         # posted_at=None rather than inventing an uncorroborated publication timestamp.
         job = WorkableCollector(client, clock=lambda: now)._normalize(
-            target, board, code, title, {}, payload, None, now
+            target, board, code, title.strip(), {}, payload, None, now
         )
     except (ValueError, ValidationError) as exc:
         return None, "malformed_response", 1, str(exc)[:160]
-    return job, "verified", 1, None
+    # The URL can be constructed, but that is not evidence the application
+    # opens or accepts submissions. Keep this exact detail observation held.
+    return job.model_copy(update={
+        "apply_url": None,
+        "raw_metadata": {
+            **job.raw_metadata, "review_only": True, "accepting_application_verified": False,
+        },
+    }), "verified", 1, None
 
 
 def verify_single_posting(
@@ -580,6 +610,7 @@ def verify_and_route_leads(
     disposition_counts: Counter[str] = Counter()
     deferred_counts: Counter[str] = Counter()
 
+    workable_deferred = False
     for lead in leads:
         if (
             lead.rejection_reason is None
@@ -604,7 +635,22 @@ def verify_and_route_leads(
             deferred_counts["deferred_request_budget"] += 1
             continue
 
-        result = verify_single_posting(lead, client=client, now=aware_now)
+        if (
+            workable_deferred and lead.rejection_reason is None and lead.ats_candidate
+            and lead.ats_candidate.get("source") == "workable"
+        ):
+            result = LeadVerificationResult(
+                headcountlabs_job_id=lead.job_id, region=lead.region,
+                employer=lead.employer_name, title=lead.title, source="workable",
+                provider_posting_id=lead.provider_posting_id, official_url=lead.discovered_url,
+                verification_status="deferred_provider_throttled", employer_requests=0,
+                review_disposition="deferred_provider_throttled",
+                discovery_evidence=dict(lead.source_posting_evidence),
+            )
+        else:
+            result = verify_single_posting(lead, client=client, now=aware_now)
+        if result.source == "workable" and result.verification_status == "rate_limited":
+            workable_deferred = True
         employer_requests += result.employer_requests
         if result.verification_status.startswith("deferred_"):
             deferred_counts[result.verification_status] += 1
