@@ -4,7 +4,6 @@ import re
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
-from urllib.parse import urlsplit
 from xml.etree import ElementTree as ET
 
 import httpx
@@ -31,6 +30,15 @@ EUROPE_BOARD_URLS = MappingProxyType({
 _XML_TYPES = frozenset({"application/xml", "text/xml", "application/rss+xml"})
 
 
+def _offer_field(row: ET.Element, name: str) -> str:
+    fields = row.findall(name)
+    if len(fields) > 1 or (fields and len(fields[0])):
+        # A duplicated scalar is an ambiguous feed, not a first-wins identity
+        # or date. Preserve the prior private checkpoint on such a response.
+        raise ValueError("Ambiguous Recruitee offer field")
+    return (fields[0].text or "").strip() if fields else ""
+
+
 def _tellent_offers(body):
     # The public careers endpoint returns offers, not the syndication jobs feed.
     try:
@@ -42,23 +50,29 @@ def _tellent_offers(body):
             return None
         ids, paths, leads = set(), set(), []
         for row in root:
-            offer_id, slug = row.findtext("id", "").strip(), row.findtext("slug", "").strip()
-            title = row.findtext("title", "").strip()
-            link = row.findtext("careers_url", "").strip()
-            origin = urlsplit(link)
+            offer_id = _offer_field(row, "id")
+            slug = _offer_field(row, "slug")
+            title = _offer_field(row, "title")
+            link = _offer_field(row, "careers_url")
+            company = _offer_field(row, "company_name")
+            # Validate the value we will actually display, not a URL parser's
+            # normalized copy (which may silently strip embedded whitespace).
+            path = f"/o/{slug}"
             if (
-                row.tag != "offer" or row.findtext("company_name", "").strip() != "Tellent"
+                row.tag != "offer" or company != "Tellent"
                 or not re.fullmatch(r"[1-9][0-9]{0,15}", offer_id)
                 or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,149}", slug)
-                or not title or len(title) > 300 or origin.scheme != "https"
-                or origin.netloc != "careers.tellent.com" or origin.path != f"/o/{slug}"
-                or origin.query or origin.fragment or offer_id in ids or origin.path in paths
+                or not title or len(title) > 300
+                or link != f"https://careers.tellent.com{path}"
+                or offer_id in ids or path in paths
             ):
                 return None
             ids.add(offer_id)
-            paths.add(origin.path)
+            paths.add(path)
+            # A sole invalid date remains unknown; duplicates fail the feed.
+            published = _offer_field(row, "published_at")
             try:
-                stamp = datetime.strptime(row.findtext("published_at", ""), "%Y-%m-%d %H:%M:%S UTC")
+                stamp = datetime.strptime(published, "%Y-%m-%d %H:%M:%S UTC")
                 stamp = stamp.replace(tzinfo=UTC)
             except ValueError:
                 stamp = None
