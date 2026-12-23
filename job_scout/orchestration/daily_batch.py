@@ -64,6 +64,8 @@ def _delivery_priority_key(candidate):
 
 def _freshness_disposition(request, candidate) -> str | None:
     job = candidate.job
+    if candidate.lifecycle_blocks_publication:
+        return "posting_closed"
     if not source_publish_allowed(job.source, request) or known_duplicate_or_stale_posting(
         job.source, job.source_board_id, job.source_job_id,
     ):
@@ -113,9 +115,14 @@ def _assemble(request, candidates):
         if qualified_members[group]:
             continue
         reasons = {candidate_freshness[v.job.id] for v in members}
+        # An already closed alias should not hide why another alias is held.
+        if len(reasons) > 1:
+            reasons.discard("posting_closed")
         suppressed_reason[group] = (
             "provider_publication_paused"
             if reasons == {"provider_publication_paused"}
+            else "posting_closed"
+            if reasons == {"posting_closed"}
             else "posting_time_invalid"
             if "posting_time_invalid" in reasons
             else "posting_age_unknown"
@@ -230,6 +237,9 @@ def _assemble(request, candidates):
         invalid_time_suppressed_groups=len(invalid_time_groups),
         provider_paused_suppressed_groups=sum(
             reason == "provider_publication_paused" for reason in suppressed_reason.values()
+        ),
+        closed_posting_suppressed_groups=sum(
+            reason == "posting_closed" for reason in suppressed_reason.values()
         ),
         company_cap_suppressed_groups=len(company_cap_groups),
         selected_groups=len(selected),
