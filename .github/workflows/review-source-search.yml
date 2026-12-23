@@ -72,6 +72,8 @@ jobs:
           print(f"- Negative controls: {r.get('negative_controls', {})}")
           if r.get("stop_reason") or r.get("reason"):
               print(f"- Stop reason: {r.get('stop_reason') or r.get('reason')} (HTTP {r.get('stop_http_status') or r.get('http_status')})")
+          if r.get("stop_detail"):
+              print(f"- Provider response: {r['stop_detail']}")
           jobs = r.get("jobs") or []
           if jobs:
               print("")

@@ -40,7 +40,7 @@ DEFAULT_COOLDOWN_SECONDS = 60
 MAX_COOLDOWN_SECONDS = 86_400
 MAX_COUNTRIES_PER_QUERY = 10
 MAX_JOBS_PAGE_LIMIT = 250
-MAX_TITLE_ADVANCED_LENGTH = 400  # official /v1/jobs and /v1/jobs/count OpenAPI
+MAX_TITLE_ADVANCED_LENGTH = 200  # stricter published Boolean query-language contract
 
 BUDGET_CURSOR_ID = "__budget__"
 COOLDOWN_CURSOR_ID = "__cooldown__"
@@ -58,11 +58,9 @@ EUROPE_REGION_COUNTRIES: tuple[str, ...] = (
 # Narrow software-role title filter for pre-filtering Headcount Labs volume without
 # broad slow q= searches. Official matching still runs deterministically on ATS data.
 DEFAULT_SOFTWARE_TITLE_QUERY = (
-    '("software engineer" OR "software developer" OR "backend engineer" OR '
-    '"backend developer" OR "frontend engineer" OR "frontend developer" OR '
-    '"full stack" OR "fullstack" OR "application developer" OR "web developer" OR '
-    '"mobile engineer" OR "ios engineer" OR "android engineer" OR "platform engineer") '
-    'AND NOT ("engineering manager" OR "director of engineering" OR "product manager")'
+    '("software" OR "backend" OR "frontend" OR "full stack" OR "fullstack" OR '
+    '"application" OR "web" OR "mobile" OR "ios" OR "android" OR "platform") '
+    'AND ("engineer" OR "developer")'
 )
 
 _KEY_PLACEHOLDER_RE = re.compile(r"^\$\{.+\}$")
@@ -216,33 +214,51 @@ def _countries_from_brief(brief: SearchBrief | None, fallback: tuple[str, ...]) 
 
 
 def build_title_advanced(brief: SearchBrief | None = None) -> str:
-    """Build a supported <=400-character Boolean role filter.
+    """Honor the stricter 200-character Boolean language contract.
 
-    Exclusions here are optional search narrowing only. The authoritative
-    matcher always applies the complete brief after official ATS verification.
+    Discovery may broaden a title query but the authoritative matcher always
+    applies the full SearchBrief to the employer's official posting.
     """
     if brief is None or not brief.target_roles:
         return DEFAULT_SOFTWARE_TITLE_QUERY
 
     def phrase(value: str) -> str:
-        return " ".join(value.replace('"', " ").replace("\\", " ").split())
+        return " ".join(value.replace('"', " ").replace("\\", " ").split()).casefold()
+
+    def group(values: Iterable[str]) -> str:
+        return "(" + " OR ".join(f'"{value}"' for value in dict.fromkeys(values)) + ")"
 
     roles = list(dict.fromkeys(phrase(role) for role in brief.target_roles if phrase(role)))
     if not roles:
         return DEFAULT_SOFTWARE_TITLE_QUERY
-    expr = "(" + " OR ".join(f'"{role}"' for role in roles) + ")"
-    if len(expr) > MAX_TITLE_ADVANCED_LENGTH:
-        return DEFAULT_SOFTWARE_TITLE_QUERY
-    exclusions: list[str] = []
-    for title in brief.excluded_titles:
-        if not phrase(title):
-            continue
-        proposed = exclusions + [f'"{phrase(title)}"']
-        if len(expr + " AND NOT (" + " OR ".join(proposed) + ")") <= MAX_TITLE_ADVANCED_LENGTH:
-            exclusions = proposed
-    if exclusions:
-        expr += " AND NOT (" + " OR ".join(exclusions) + ")"
-    return expr
+    exact = group(roles)
+    if len(exact) <= MAX_TITLE_ADVANCED_LENGTH:
+        return exact
+
+    # Software-role briefs share a suffix. Factor the common suffix out of the
+    # OR list rather than silently dropping any configured role phrase.
+    parts = [role.rsplit(" ", 1) for role in roles]
+    if all(len(part) == 2 and part[1] in {"engineer", "developer"} for part in parts):
+        compact = group(part[0] for part in parts) + " AND " + group(part[1] for part in parts)
+        if len(compact) <= MAX_TITLE_ADVANCED_LENGTH:
+            return compact
+
+    # For a different long brief, choose a word cover: every configured role
+    # must still satisfy at least one positive word. This broadens discovery,
+    # not delivery eligibility. If no bounded cover exists, fail explicitly.
+    remaining = [set(re.findall(r"[a-z0-9_-]+", role)) for role in roles]
+    selected = []
+    while remaining:
+        candidates = set().union(*remaining)
+        if not candidates:
+            raise ValueError("Headcount role cannot be represented by a positive title word")
+        token = max(candidates, key=lambda word: (sum(word in row for row in remaining), len(word), word))
+        selected.append(token)
+        remaining = [row for row in remaining if token not in row]
+    compact = group(selected)
+    if len(compact) > MAX_TITLE_ADVANCED_LENGTH:
+        raise ValueError("Headcount title brief requires more than one bounded query")
+    return compact
 
 
 def _parse_retry_after(raw: str | None, now: datetime) -> int:
@@ -797,9 +813,16 @@ class HeadcountLabsDiscovery:
                 retry_after_seconds=retry_after,
             )
         if status == 400:
+            detail = str(error_obj.get("message") or "")
+            if self._api_key:
+                detail = detail.replace(self._api_key, "[redacted]")
+            detail = re.sub(r"(?i)(?:jc_live_|ar_live_)[A-Za-z0-9_.-]+", "[redacted]", detail)
+            detail = re.sub(r"(?i)Bearer\s+[^\s,;]+", "Bearer [redacted]", detail)
+            detail = " ".join(detail.split())[:240]
             raise HeadcountLabsStopError(
                 "invalid_request",
-                f"Headcount Labs rejected request ({error_code or 'HTTP 400'})",
+                f"Headcount Labs rejected request ({error_code or 'HTTP 400'})"
+                + (f": {detail}" if detail else ""),
                 http_status=400,
                 code=error_code,
             )

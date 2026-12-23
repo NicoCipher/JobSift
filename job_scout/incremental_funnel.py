@@ -24,6 +24,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+import httpx
+
 TWELVE_ATS_PROVIDERS: tuple[str, ...] = (
     "greenhouse",
     "ashby",
@@ -77,7 +79,7 @@ ADAPTER_CONTRACTS: Mapping[str, ATSAdapterContract] = {
         smallest_endpoint_template="https://boards-api.greenhouse.io/v1/boards/{board}/jobs?content=false",
         supports_conditional_http=True,
         supports_single_posting_detail=True,
-        change_signal="first_published",
+        change_signal="updated_at+indexed_identity; first_published for age",
         requires_board_fetch=False,
         storage_policy="delta_only",
     ),
@@ -137,7 +139,7 @@ ADAPTER_CONTRACTS: Mapping[str, ATSAdapterContract] = {
         activation_tier="canary_only",
         adapter_ref="job_scout.collectors.workable:WorkableCollector",
         fetch_mode="index_only",
-        smallest_endpoint_template="https://apply.workable.com/api/v2/accounts/{board}/jobs",
+        smallest_endpoint_template="https://apply.workable.com/api/v1/widget/accounts/{board}",
         supports_conditional_http=True,
         supports_single_posting_detail=True,
         change_signal="published_on+detail.published",
@@ -296,6 +298,31 @@ def discover_registered_providers(repo_root: Path = Path(".")) -> set[str]:
     return found
 
 
+CONDITIONAL_BOARD_SOURCES = frozenset({"ashby", "lever"})
+
+
+def strong_board_etag(value: object) -> str | None:
+    # One strong ETag only. Never send persisted control characters, weak
+    # validators, comma-joined values or a wildcard as a conditional request.
+    if (
+        isinstance(value, str) and 2 <= len(value) <= 256
+        and value.startswith('"') and value.endswith('"')
+        and all(33 <= ord(ch) <= 126 and ch not in {'"', ','} for ch in value[1:-1])
+    ):
+        return value
+    return None
+
+
+def matches_board_not_modified(response: httpx.Response, url: httpx.URL, etag: str | None) -> bool:
+    return bool(
+        strong_board_etag(etag) and response.status_code == 304
+        and not response.content and not response.history
+        and response.url == url and response.request.method == "GET"
+        and response.request.headers.get("if-none-match") == etag
+        and response.headers.get("etag") == etag
+    )
+
+
 def digest_content(*parts: str | None) -> str:
     """Compute a compact SHA-256 content signature locally (never storing raw descriptions)."""
     hasher = hashlib.sha256()
@@ -303,6 +330,26 @@ def digest_content(*parts: str | None) -> str:
         hasher.update((part or "").encode("utf-8", errors="ignore"))
         hasher.update(b"\x1f")
     return hasher.hexdigest()[:16]
+
+
+def greenhouse_index_revision(
+    updated_at: datetime | None, title: str, location: str | None, url: str,
+) -> str | None:
+    """An edit signal only: never use Greenhouse updated_at as publication proof."""
+    if updated_at is None or updated_at.utcoffset() is None:
+        return None
+    return digest_content(updated_at.astimezone(UTC).isoformat(), title, location, url)
+
+
+def select_index_details(
+    provider: str, revisions: Mapping[str, str | None], retained: Mapping[str, str],
+) -> tuple[list[str], dict[str, str]]:
+    """Use only matching, nonempty provider signals as positive retention evidence."""
+    validate_adapter_contracts((provider,))
+    if not ADAPTER_CONTRACTS[provider].supports_single_posting_detail:
+        raise ValueError(f"{provider} has no single-posting incremental route")
+    unchanged = {pid: token for pid, token in revisions.items() if token and retained.get(pid) == token}
+    return [pid for pid in revisions if pid not in unchanged], unchanged
 
 
 def _parse_iso(raw: str | None) -> datetime | None:
@@ -335,6 +382,7 @@ class PostingSnapshot:
     title: str | None = None
     source_url: str | None = None
     payload_bytes: int = 0
+    provider_revision: str | None = None
 
 
 @dataclass(frozen=True)
@@ -346,6 +394,7 @@ class PostingCheckpointRecord:
     status: Literal["active", "closed"]
     first_seen: str
     last_seen: str
+    rev: str | None = None
 
 
 @dataclass(frozen=True)
@@ -360,6 +409,7 @@ class BoardCheckpoint:
     last_checked_at: str | None = None
     last_complete_at: str | None = None
     planning_seeded_at: str | None = None
+    last_full_payload_at: str | None = None
     postings: dict[str, PostingCheckpointRecord] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -372,7 +422,11 @@ class BoardCheckpoint:
             "last_checked_at": self.last_checked_at,
             "last_complete_at": self.last_complete_at,
             "planning_seeded_at": self.planning_seeded_at,
-            "postings": {pid: asdict(rec) for pid, rec in sorted(self.postings.items())},
+            "last_full_payload_at": self.last_full_payload_at,
+            "postings": {
+                pid: {key: value for key, value in asdict(rec).items() if key != "rev" or value is not None}
+                for pid, rec in sorted(self.postings.items())
+            },
         }
 
     @classmethod
@@ -384,6 +438,7 @@ class BoardCheckpoint:
                 status="closed" if rec.get("status") == "closed" else "active",
                 first_seen=str(rec.get("first_seen") or ""),
                 last_seen=str(rec.get("last_seen") or ""),
+                rev=rec.get("rev"),
             )
             for pid, rec in (data.get("postings") or {}).items()
             if isinstance(rec, dict)
@@ -397,6 +452,7 @@ class BoardCheckpoint:
             last_checked_at=data.get("last_checked_at"),
             last_complete_at=data.get("last_complete_at"),
             planning_seeded_at=data.get("planning_seeded_at"),
+            last_full_payload_at=data.get("last_full_payload_at"),
             postings=postings,
         )
 
@@ -534,6 +590,7 @@ class IncrementalFunnel:
         observed_at: datetime,
         bytes_transferred: int = 0,
         persist_partial: bool = False,
+        full_payload: bool = False,
     ) -> IncrementalDelta:
         """Diff one board observation locally outside Neon and update the compact checkpoint."""
         contract = self.contract_for(provider)
@@ -553,6 +610,7 @@ class IncrementalFunnel:
                         last_checked_at=now_iso,
                         last_complete_at=prev.last_complete_at,
                         planning_seeded_at=prev.planning_seeded_at,
+                        last_full_payload_at=prev.last_full_payload_at,
                         postings=dict(prev.postings),
                     )
                 )
@@ -615,6 +673,7 @@ class IncrementalFunnel:
                     status="active",
                     first_seen=old.first_seen if old is not None else now_iso,
                     last_seen=now_iso,
+                    rev=snap.provider_revision,
                 )
                 continue
 
@@ -629,6 +688,7 @@ class IncrementalFunnel:
                     status="active",
                     first_seen=old.first_seen,
                     last_seen=now_iso,
+                    rev=snap.provider_revision,
                 )
             elif snap.content_sha256 != old.sig or snap.publication_token != old.pub:
                 # Generic edit or metadata change WITHOUT a newer publication date:
@@ -640,6 +700,7 @@ class IncrementalFunnel:
                     status="active",
                     first_seen=old.first_seen,
                     last_seen=now_iso,
+                    rev=snap.provider_revision,
                 )
             else:
                 unchanged_ids.append(pid)
@@ -649,6 +710,7 @@ class IncrementalFunnel:
                     status="active",
                     first_seen=old.first_seen,
                     last_seen=now_iso,
+                    rev=snap.provider_revision,
                 )
 
         closed_ids: list[str] = []
@@ -686,6 +748,7 @@ class IncrementalFunnel:
                     last_checked_at=now_iso,
                     last_complete_at=now_iso if complete else (prev.last_complete_at if prev else None),
                     planning_seeded_at=prev.planning_seeded_at if prev else None,
+                    last_full_payload_at=now_iso if full_payload else (prev.last_full_payload_at if prev else None),
                     postings=next_postings,
                 )
             )

@@ -1660,3 +1660,47 @@ def test_headcount_direct_job_and_fanin_share_postgres_observation_guard(migrati
         with repo.connect() as connection:
             row = connection.execute("SELECT lifecycle FROM jobs WHERE source_job_id='123'").fetchone()
             assert row["lifecycle"] == "closed"
+
+
+def test_postgres_retained_board_observation_updates_scalars_without_reopening(migration_database):
+    repo = PostgresRepository(migration_database)
+    store = InventoryRunStore(repo)
+    start = datetime(2026, 12, 23, 9, 0, tzinfo=UTC)
+    refreshed = start + timedelta(minutes=20)
+    jobs = [
+        Job(
+            id=f"retained-{pid}", source="greenhouse", source_board_id="compact-board",
+            source_job_id=pid, title="Software Engineer", company="Example",
+            job_url=f"https://boards.greenhouse.io/compact-board/jobs/{pid}",
+            canonical_url=f"https://boards.greenhouse.io/compact-board/jobs/{pid}",
+            description_text="Software Engineering" * 200,
+            posted_at=start, discovered_at=start, last_seen_at=start, content_fingerprint=f"fp-{pid}",
+        )
+        for pid in ("101", "102")
+    ]
+    repo.upsert_jobs(jobs)
+    with repo.connect() as c:
+        c.execute("UPDATE jobs SET lifecycle='closed',last_verified_at=? WHERE id=?", (
+            (refreshed + timedelta(minutes=1)).isoformat(), "retained-102",
+        ))
+        old = c.execute("SELECT payload_json FROM jobs WHERE id='retained-101'").fetchone()["payload_json"]
+    assert store.create_if_absent(run_id="retained-run", plan_id="retained-plan", started_at=start)
+    gaps = set()
+    store.persist_jobs_and_finish(
+        run_id="retained-run", jobs=[], memberships=[],
+        retained_memberships=[
+            ("greenhouse:compact-board", "greenhouse", "compact-board", pid, refreshed)
+            for pid in ("101", "102", "103")
+        ],
+        retained_gaps=gaps, status="success", completed_at=refreshed,
+    )
+    assert gaps == {("greenhouse", "compact-board")}
+    assert store.get("retained-run").status == "partial"
+    assert store.job_ids("retained-run") == ("retained-101",)
+    with repo.connect() as c:
+        live = c.execute("SELECT payload_json,last_seen_at FROM jobs WHERE id='retained-101'").fetchone()
+        closed = c.execute("SELECT lifecycle,last_verified_at FROM jobs WHERE id='retained-102'").fetchone()
+    assert live["payload_json"] == old
+    assert datetime.fromisoformat(live["last_seen_at"]) == refreshed
+    assert closed["lifecycle"] == "closed"
+    assert datetime.fromisoformat(closed["last_verified_at"]) > refreshed

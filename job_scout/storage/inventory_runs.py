@@ -395,6 +395,8 @@ class InventoryRunStore:
         run_id: str,
         jobs: Iterable[Job],
         memberships: Iterable[tuple[str, Job]],
+        retained_memberships: Iterable[tuple[str, str, str, str, datetime]] = (),
+        retained_gaps: set[tuple[str, str]] | None = None,
         stale_jobs: Iterable[Job] = (),
         invalidated_identities: Iterable[tuple[str, str, str]] = (),
         checkpoint_invalidations: Iterable[tuple[tuple[str, str, str], datetime]] = (),
@@ -411,6 +413,7 @@ class InventoryRunStore:
             raise ValueError("invalid inventory run status")
         job_values = list(jobs)
         membership_values = list(memberships)
+        retained_values = list(dict.fromkeys(retained_memberships))
         stale_values = list(stale_jobs)
         invalidation_values = list(dict.fromkeys(invalidated_identities))
         checkpoint_values = list(checkpoint_invalidations)
@@ -468,10 +471,40 @@ class InventoryRunStore:
                 stale_values,
                 pruned_at=pruned_at,
             )
+            retained_updates = []
+            missing_boards: set[tuple[str, str]] = set()
+            # Resolve only compact identity rows under the writer lock. A
+            # warm hit cannot reopen a newer closure or hide absent payloads.
+            for offset in range(0, len(retained_values), 100):
+                chunk = retained_values[offset:offset + 100]
+                values_sql = ",".join("(?,?,?,?,?)" for _ in chunk)
+                params = tuple(value for t, source, board, pid, checked in chunk
+                               for value in (t, source, board, pid, checked.isoformat()))
+                rows = connection.execute(
+                    "WITH retained(target_key,source,board,pid,checked) AS (VALUES " + values_sql + ") "
+                    "SELECT r.target_key,r.source,r.board,r.pid,r.checked,j.id,j.lifecycle "
+                    "FROM retained r LEFT JOIN jobs j ON j.source=r.source "
+                    "AND j.source_board_id=r.board AND j.source_job_id=r.pid",
+                    params,
+                ).fetchall()
+                for row in rows:
+                    if row["id"] is None or row["lifecycle"] == "closed":
+                        missing_boards.add((row["source"], row["board"]))
+                    else:
+                        retained_updates.append(row)
+            if missing_boards:
+                if retained_gaps is not None:
+                    retained_gaps.update(missing_boards)
+                if status == "success":
+                    status = "partial"
+                invalidation_values = [identity for identity in invalidation_values if identity[:2] not in missing_boards]
             # A separate job-first observation may have refreshed a vacancy
             # since our board snapshot. Hold the older closure under the same
             # writer lock; never invalidate a newer known-active observation.
             for identity, cutoff in checkpoint_values:
+                if identity[:2] in missing_boards:
+                    held_checkpoint.add(identity)
+                    continue
                 row = connection.execute(
                     "SELECT last_seen_at FROM jobs WHERE source=? AND source_board_id=? AND source_job_id=?",
                     identity,
@@ -509,6 +542,18 @@ class InventoryRunStore:
                         (run_id, job.id, target_identity)
                         for target_identity, job in membership_values
                     ],
+                )
+            if retained_updates:
+                connection.executemany(
+                    "UPDATE jobs SET "
+                    "last_seen_at=CASE WHEN last_seen_at<? THEN ? ELSE last_seen_at END, "
+                    "last_verified_at=CASE WHEN last_verified_at<? THEN ? ELSE last_verified_at END "
+                    "WHERE id=? AND lifecycle!='closed'",
+                    [(row["checked"],) * 4 + (row["id"],) for row in retained_updates],
+                )
+                connection.executemany(
+                    "INSERT OR IGNORE INTO inventory_run_jobs (run_id,job_id,target_identity) VALUES (?,?,?)",
+                    [(run_id, row["id"], row["target_key"]) for row in retained_updates],
                 )
             if observation_values:
                 connection.executemany(

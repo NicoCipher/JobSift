@@ -1215,3 +1215,287 @@ def test_headcount_competing_observation_holds_explicit_closure_and_stale_payloa
         row = c.execute("SELECT lifecycle,payload_json FROM jobs WHERE id='job-a'").fetchone()
         assert row["lifecycle"] != "closed"
         assert Job.model_validate_json(row["payload_json"]).posted_at == direct_at
+
+
+@pytest.mark.parametrize("mixed_age", [False, True])
+def test_runtime_warm_greenhouse_reads_only_changed_details(tmp_path, monkeypatch, mixed_age):
+    import httpx
+
+    from job_scout.collectors.greenhouse import GreenhouseCollector
+    from job_scout.incremental_collection import snapshot_incremental_target_state
+    from job_scout.incremental_funnel import IncrementalCheckpointStore
+
+    registry = _registry()
+    repo = SQLiteRepository(tmp_path / "lightweight.sqlite3")
+    checkpoint_path = tmp_path / "checkpoint.json"
+    initial = datetime.now(UTC) - timedelta(minutes=5)
+    items = {
+        i: {
+            "id": i, "title": "Software Engineer",
+            "absolute_url": f"https://boards.greenhouse.io/a/jobs/{i}",
+            "location": {"name": "Remote, United States"},
+            "updated_at": initial.isoformat(), "first_published": initial.isoformat(),
+            "content": "<p>" + ("Build our reliable remote software products. " * 300) + "</p>",
+            "departments": [{"name": "Engineering"}],
+            "offices": [{"name": "Remote", "location": "United States"}],
+            "metadata": [{"name": "Employment Type", "value": "Full Time"}],
+        } for i in range(1, 9)
+    }
+    if mixed_age:
+        # The planner already knows most boards' old publications. They
+        # should not force an 80-detail storm or a fallback board download.
+        older = initial - timedelta(days=5)
+        target = registry.targets[0].source_target()
+        for pid in range(100, 180):
+            items[pid] = {
+                **items[1], "id": pid, "absolute_url": f"https://boards.greenhouse.io/a/jobs/{pid}",
+                "updated_at": older.isoformat(), "first_published": older.isoformat(),
+            }
+        repo.upsert_jobs([_job(target).model_copy(update={
+            "id": f"older-{pid}", "source_job_id": str(pid), "posted_at": older,
+            "content_fingerprint": f"older-{pid}",
+        }) for pid in range(100, 180)])
+    requests = []
+    underfilled = False
+
+    def handler(request):
+        parts = request.url.path.split("/")
+        if parts[3] == "b":
+            value = {"jobs": [], "meta": {"total": 0}}
+        elif len(parts) == 5:
+            jobs = list(items.values())
+            if request.url.params["content"] == "false":
+                jobs = [{key: value for key, value in job.items() if key != "content"} for job in jobs]
+            value = {"jobs": jobs, "meta": {"total": len(jobs) + int(underfilled)}}
+        else:
+            value = items[int(parts[-1])]
+        response = httpx.Response(200, json=value)
+        requests.append((request.url.path, request.url.params.get("content"), len(response.content)))
+        return response
+
+    def factory(*args, **kwargs):
+        return GreenhouseCollector(httpx.Client(transport=httpx.MockTransport(handler)), **kwargs)
+
+    monkeypatch.setattr(inventory_refresh, "GreenhouseCollector", factory)
+
+    def run(observed):
+        checkpoint = IncrementalCheckpointStore.load(checkpoint_path)
+        states = snapshot_incremental_target_state(repo, registry, checkpoint=checkpoint, observed_at=observed)
+        checkpoint.save_atomic(checkpoint_path)
+        plan, subset, manifest = inventory_refresh.build_refresh_plan(
+            registry=registry, cohort=0, incremental_target_state=states,
+        )
+        artifacts = [inventory_refresh.collect_refresh_shard(
+            registry=subset, manifest=manifest, plan=plan, shard_id=shard.shard_id,
+        ) for shard in manifest.shards]
+        report = persist_shard_artifacts(
+            repository=repo, registry=subset, manifest=manifest, artifacts=artifacts,
+            checkpoint_path=checkpoint_path, now=lambda: datetime.now(UTC),
+        )
+        return report, artifacts
+
+    baseline, _ = run(initial)
+    assert baseline.metrics.inventory_memberships == 8
+    assert requests[0][0:2] == ("/v1/boards/a/jobs", "true")
+    full_bytes = sum(request[2] for request in requests)
+    requests.clear()
+    warm, _ = run(datetime.now(UTC))
+    assert warm.metrics.inventory_memberships == 8
+    assert warm.metrics.normalized_job_records == 0
+    assert requests[0][0:2] == ("/v1/boards/a/jobs", "false")
+    assert all(path.count("/") == 4 for path, _, _ in requests)
+    warm_bytes = sum(request[2] for request in requests)
+    print(f"Greenhouse HTTP fixture cold={full_bytes} warm={warm_bytes} bytes")
+    assert warm_bytes < full_bytes / 5
+    assert InventoryRunStore(repo).job_ids(warm.run_id) == InventoryRunStore(repo).job_ids(baseline.run_id)
+    with repo.connect() as c:
+        before = c.execute("SELECT source_job_id,payload_json FROM jobs ORDER BY source_job_id").fetchall()
+    requests.clear()
+    items[1]["updated_at"] = (initial + timedelta(minutes=1)).isoformat()
+    items[1]["content"] = "<p>Changed description, same publication date.</p>"
+    del items[8]
+    changed, _ = run(datetime.now(UTC))
+    assert changed.metrics.normalized_job_records == 1
+    assert changed.metrics.inventory_memberships == 7
+    assert [path for path, _, _ in requests if path.count("/") == 5] == ["/v1/boards/a/jobs/1"]
+    with repo.connect() as c:
+        after = c.execute("SELECT source_job_id,payload_json,lifecycle FROM jobs ORDER BY source_job_id").fetchall()
+    after_by_id = {row["source_job_id"]: row for row in after}
+    before_by_id = {row["source_job_id"]: row for row in before}
+    assert Job.model_validate_json(after[0]["payload_json"]).posted_at == initial
+    assert Job.model_validate_json(after[0]["payload_json"]).description_text == "Changed description, same publication date."
+    # A deliberately age-filtered observation cannot invalidate an unseen
+    # row; a fully covered unfiltered board can.
+    assert (after_by_id["8"]["lifecycle"] == "closed") is not mixed_age
+    assert all(before_by_id[str(pid)]["payload_json"] == after_by_id[str(pid)]["payload_json"] for pid in range(2, 8))
+    # An HTTP 200 body with an advertised total greater than its records
+    # cannot close an absent job, even after the optimized path falls back.
+    underfilled = True
+    del items[1]
+    requests.clear()
+    run(datetime.now(UTC))
+    assert ("/v1/boards/a/jobs", "true") in [r[:2] for r in requests]
+    with repo.connect() as c:
+        assert c.execute("SELECT lifecycle FROM jobs WHERE source_job_id='1'").fetchone()["lifecycle"] != "closed"
+
+
+@pytest.mark.parametrize("provider", ["ashby", "lever"])
+def test_runtime_conditional_board_requires_committed_strong_validator(tmp_path, monkeypatch, provider):
+    from dataclasses import replace
+
+    import httpx
+    from test_ashby import raw_job as ashby_job
+    from test_lever import raw_job as lever_job
+
+    from job_scout.collectors.ashby import AshbyCollector
+    from job_scout.collectors.lever import LeverCollector
+    from job_scout.incremental_collection import snapshot_incremental_target_state
+    from job_scout.incremental_funnel import IncrementalCheckpointStore
+
+    target_id = "lever:global:acme" if provider == "lever" else "ashby:acme"
+    coords = {"instance": "global", "site": "acme"} if provider == "lever" else {"board": "acme"}
+    registry = build_production_registry(
+        universe={"target_records": [{
+            "target_identity": target_id, "source": provider, "coordinates": coords, "company_hint": "Acme",
+        }]},
+        health={"manifest_sha256": "a" * 64, "updated_at": NOW.isoformat(), "results": [{
+            "target_identity": target_id, "source": provider, "classification": "active",
+            "current_postings": 1, "inventory_exact": True, "manifest_sha256": "a" * 64,
+        }]},
+        target_universe_git_blob_sha="b" * 40, registry_id=f"{provider}-runtime",
+    )
+    repo = SQLiteRepository(tmp_path / "runtime.sqlite3")
+    checkpoint_path = tmp_path / "checkpoint.json"
+    stamp = datetime.now(UTC) - timedelta(minutes=10)
+    payload = (
+        [lever_job(createdAt=int(stamp.timestamp() * 1000), descriptionBodyPlain="We build software. " * 1000)]
+        if provider == "lever" else {
+            "apiVersion": "1", "jobs": [
+                ashby_job(publishedAt=stamp.isoformat(), descriptionPlain="We build software. " * 1000),
+            ],
+        }
+    )
+    requests = []
+    tag = '"opaque-board-version-1"'
+    invalid_304_body = b""
+
+    def handler(request):
+        supplied = request.headers.get("if-none-match")
+        headers = {} if tag is None else {"ETag": tag}
+        response = (
+            httpx.Response(304, headers=headers, content=invalid_304_body)
+            if supplied and supplied == tag else httpx.Response(200, json=payload, headers=headers)
+        )
+        requests.append((supplied, response.status_code, len(response.content)))
+        return response
+
+    def factory(source):
+        assert source == provider
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        return LeverCollector(client, delay=0) if provider == "lever" else AshbyCollector(client)
+
+    monkeypatch.setattr(inventory_refresh, "default_collector_factory", factory)
+
+    def run():
+        checkpoint = IncrementalCheckpointStore.load(checkpoint_path)
+        states = snapshot_incremental_target_state(repo, registry, checkpoint=checkpoint)
+        checkpoint.save_atomic(checkpoint_path)
+        plan, subset, manifest = inventory_refresh.build_refresh_plan(
+            registry=registry, cohort=0, incremental_target_state=states,
+        )
+        artifacts = [inventory_refresh.collect_refresh_shard(
+            registry=subset, manifest=manifest, plan=plan, shard_id=shard.shard_id,
+        ) for shard in manifest.shards]
+        return persist_shard_artifacts(
+            repository=repo, registry=subset, manifest=manifest, artifacts=artifacts,
+            checkpoint_path=checkpoint_path,
+        )
+
+    cold = run()
+    assert cold.metrics.inventory_memberships == 1
+    assert requests[-1][:2] == (None, 200)
+    warm = run()
+    assert warm.metrics.inventory_memberships == 1
+    assert warm.metrics.normalized_job_records == 0
+    assert requests[-1] == (tag, 304, 0)
+    print(f"{provider} HTTP fixture cold={requests[-2][2]} warm={requests[-1][2]} bytes")
+    # A compact positive board observation cannot reopen a local closure.
+    with repo.connect() as c:
+        c.execute("UPDATE jobs SET lifecycle='closed'")
+    gap = run()
+    assert gap.status == "partial"
+    assert gap.metrics.inventory_memberships == 0
+    recovery = run()
+    assert recovery.status == "success"
+    assert recovery.metrics.inventory_memberships == 1
+    assert requests[-1][:2] == (None, 200)
+    invalid_304_body = b"unexpected body"
+    assert run().status == "failure"
+    with repo.connect() as c:
+        assert c.execute("SELECT lifecycle FROM jobs").fetchone()["lifecycle"] != "closed"
+    invalid_304_body = b""
+    # A validated match is re-fetched in full after our refresh interval.
+    checkpoint = IncrementalCheckpointStore.load(checkpoint_path)
+    board_id = registry.targets[0].source_target().board_id
+    old = checkpoint.get(provider, board_id)
+    checkpoint.put(replace(old, last_full_payload_at=(stamp - timedelta(hours=24)).isoformat()))
+    checkpoint.save_atomic(checkpoint_path)
+    assert run().status == "success"
+    assert requests[-1][:2] == (None, 200)
+    # Do not re-send an obsolete validator when a new 200 omits it.
+    tag = None
+    run()
+    run()
+    assert requests[-1][0] is None
+
+
+def test_every_registry_provider_routes_success_through_shared_incremental_commit(tmp_path):
+    from job_scout.incremental_funnel import IncrementalCheckpointStore
+    from job_scout.production_registry import PROVIDERS, ProductionSourceRegistry, ProductionTarget
+
+    routes = {
+        "greenhouse": ("example", {"board": "example"}),
+        "ashby": ("example", {"board": "example"}),
+        "smartrecruiters": ("example", {"board": "example"}),
+        "workable": ("flosum", {"board": "flosum"}),
+        "lever": ("global:example", {"instance": "global", "site": "example"}),
+        "workday": ("example.wd1.myworkdayjobs.com:example:Careers", {
+            "host": "example.wd1.myworkdayjobs.com", "tenant": "example", "site": "Careers",
+        }),
+    }
+    # Adding a provider requires a real routing case, not just a contract flag.
+    assert set(routes) == set(PROVIDERS)
+    registry = ProductionSourceRegistry(
+        registry_id="checkpoint-provider-matrix", target_universe_git_blob_sha="b" * 40,
+        health_manifest_sha256="a" * 64, health_evidence_updated_at=NOW.isoformat(),
+        target_counts_by_source=dict.fromkeys(PROVIDERS, 1),
+        targets=[ProductionTarget(
+            target_identity=f"{s}:{routes[s][0]}", source=s,
+            coordinates=routes[s][1], company_hint="Example",
+        ) for s in sorted(PROVIDERS)],
+    )
+
+    class Collector:
+        def __init__(self, source):
+            self.source = source
+
+        def collect(self, target):
+            job = _job(target).model_copy(update={"source": self.source, "id": f"{self.source}-job"})
+            return CollectionResult(
+                source=self.source, target=target, status=CollectionStatus.SUCCESS,
+                jobs=[job], raw_postings_received=1,
+            )
+
+    manifest = build_shard_manifest(registry, shard_counts_by_source=dict.fromkeys(PROVIDERS, 1))
+    artifacts = [collect_shard(
+        registry=registry, manifest=manifest, shard_id=shard.shard_id, collector_factory=Collector,
+    ) for shard in manifest.shards]
+    checkpoint_path = tmp_path / "checkpoint-provider-matrix.json"
+    report = persist_shard_artifacts(
+        repository=SQLiteRepository(tmp_path / "checkpoint-provider-matrix.sqlite3"),
+        registry=registry, manifest=manifest, artifacts=artifacts, checkpoint_path=checkpoint_path,
+    )
+    assert report.metrics.inventory_memberships == len(PROVIDERS)
+    committed = IncrementalCheckpointStore.load(checkpoint_path)
+    for source, (board, _) in routes.items():
+        assert committed.get(source, board).postings[f"job-{board}"].status == "active"

@@ -795,6 +795,7 @@ def run_live_job_level_check(
             collected_leads: list[HeadcountLabsLead] = []
             stop_reason: str | None = None
             stop_http: int | None = None
+            stop_detail: str | None = None
 
             # Prioritize ATS providers with direct single-posting endpoints (zero full-board refreshes).
             for source_name in ("greenhouse", "smartrecruiters", "workday"):
@@ -833,6 +834,7 @@ def run_live_job_level_check(
                 except HeadcountLabsStopError as exc:
                     stop_reason = exc.reason
                     stop_http = exc.http_status
+                    stop_detail = str(exc)
                     break
 
                 items = list_body.get("data") if isinstance(list_body.get("data"), list) else []
@@ -955,6 +957,7 @@ def run_live_job_level_check(
                 "status": ("partial" if collected_leads else "stopped") if stop_reason else "success",
                 "stop_reason": stop_reason,
                 "stop_http_status": stop_http,
+                "stop_detail": stop_detail,
                 "production_writes": False,
                 "attribution": HEADCOUNTLABS_ATTRIBUTION,
                 "api_requests_sent": discovery._requests_sent,
