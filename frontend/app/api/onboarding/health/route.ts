@@ -170,11 +170,13 @@ export async function GET(request: NextRequest) {
     const index = requiredSecrets.indexOf(name as (typeof requiredSecrets)[number]);
     return index >= 0 && secretProbes[index].status === 200;
   });
+  const workerProvisioningKeyPresent = repositorySecrets.JOBSIFT_PROVISIONING_KEY.status === "present";
   const ready =
     keyConfigured &&
     publicKeyValid &&
     workflowActive &&
     healthWorkflowActive &&
+    workerProvisioningKeyPresent &&
     workerSecretsPresent;
 
   let summary = "Backend preflight passed. The worker check will verify database connectivity and Google authentication.";
@@ -184,6 +186,8 @@ export async function GET(request: NextRequest) {
     summary = "GitHub denied or failed the Actions secrets API check. Check the token's repository access and Secrets permissions.";
   } else if (!workflowActive || !healthWorkflowActive) {
     summary = "A required GitHub provisioning or health workflow is missing, inaccessible, or inactive.";
+  } else if (!workerProvisioningKeyPresent) {
+    summary = "The GitHub worker provisioning key is missing or inaccessible. The health check does not change credentials.";
   } else if (!workerSecretsPresent) {
     summary = "The Neon database URL or Google service-account secret is missing or inaccessible.";
   }
