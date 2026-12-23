@@ -1499,3 +1499,137 @@ def test_every_registry_provider_routes_success_through_shared_incremental_commi
     committed = IncrementalCheckpointStore.load(checkpoint_path)
     for source, (board, _) in routes.items():
         assert committed.get(source, board).postings[f"job-{board}"].status == "active"
+
+
+def test_greenhouse_date_less_light_probe_is_not_repeated_after_committed_full_capture(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    import httpx
+
+    from job_scout.collectors.greenhouse import GreenhouseCollector
+    from job_scout.incremental_collection import snapshot_incremental_target_state
+    from job_scout.incremental_funnel import IncrementalCheckpointStore
+
+    registry = _registry()
+    repo = SQLiteRepository(tmp_path / "date-less.sqlite3")
+    checkpoint_path = tmp_path / "checkpoint.json"
+    initial = datetime.now(UTC) - timedelta(minutes=10)
+    fixture = json.loads(Path("tests/fixtures/greenhouse_jobs.json").read_text())
+    # Keep the fixture's original job descriptions. Use a recent recorded
+    # publication for this replay; the simulated skinny response follows
+    # Greenhouse's public List Jobs example, which omits first_published.
+    jobs = [
+        {**row, "first_published": initial.isoformat(), "updated_at": initial.isoformat()}
+        for row in fixture["jobs"]
+    ]
+    calls = []
+    incomplete = False
+    fail_full = False
+
+    def handler(request):
+        board = request.url.path.split("/")[3]
+        content = request.url.params.get("content")
+        assert content in {"true", "false"}, "unexpected posting detail read"
+        if board == "a" and content == "true" and fail_full:
+            response = httpx.Response(429)
+        else:
+            rows = jobs if board == "a" else []
+            if content == "false":
+                rows = [{
+                    key: value for key, value in row.items()
+                    if key not in {"content", "first_published", "departments", "offices"}
+                } for row in rows]
+            advertised_total = len(rows) + int(incomplete and board == "a")
+            response = httpx.Response(200, json={"jobs": rows, "meta": {"total": advertised_total}})
+        if board == "a":
+            calls.append((content, len(response.content)))
+        return response
+
+    def factory(*args, **kwargs):
+        return GreenhouseCollector(httpx.Client(transport=httpx.MockTransport(handler)), **kwargs)
+
+    monkeypatch.setattr(inventory_refresh, "GreenhouseCollector", factory)
+
+    def run():
+        checkpoint = IncrementalCheckpointStore.load(checkpoint_path)
+        states = snapshot_incremental_target_state(repo, registry, checkpoint=checkpoint)
+        checkpoint.save_atomic(checkpoint_path)
+        plan, subset, manifest = inventory_refresh.build_refresh_plan(
+            registry=registry, cohort=0, incremental_target_state=states,
+        )
+        artifacts = [inventory_refresh.collect_refresh_shard(
+            registry=subset, manifest=manifest, plan=plan, shard_id=shard.shard_id,
+        ) for shard in manifest.shards]
+        report = persist_shard_artifacts(
+            repository=repo, registry=subset, manifest=manifest, artifacts=artifacts,
+            checkpoint_path=checkpoint_path,
+        )
+        return report, artifacts
+
+    run()
+    calls.clear()
+    # Evidence from the complete but date-less index must not be committed
+    # when its authoritative fallback fails.
+    fail_full = True
+    partial, _ = run()
+    assert partial.status == "partial"
+    board = IncrementalCheckpointStore.load(checkpoint_path).get("greenhouse", "a")
+    assert board.last_lightweight_pub_miss_at is None
+    fail_full = False
+    calls.clear()
+    baseline, baseline_artifacts = run()
+    expected_ids = InventoryRunStore(repo).job_ids(baseline.run_id)
+    assert len(expected_ids) == 2
+    assert [content for content, _ in calls] == ["false", "true"]
+    base_bytes = sum(size for _, size in calls)
+    board = IncrementalCheckpointStore.load(checkpoint_path).get("greenhouse", "a")
+    recorded = board.last_lightweight_pub_miss_at
+    assert recorded
+    calls.clear()
+
+    warm, warm_artifacts = run()
+    assert [content for content, _ in calls] == ["true"]
+    assert InventoryRunStore(repo).job_ids(warm.run_id) == expected_ids
+
+    def normalized(artifacts):
+        return [
+            job.model_dump(mode="json", exclude={"discovered_at", "last_seen_at"})
+            for artifact in artifacts for target in artifact.targets for job in target.jobs
+        ]
+
+    assert normalized(warm_artifacts) == normalized(baseline_artifacts)
+    assert warm.metrics.inventory_memberships == baseline.metrics.inventory_memberships == 2
+    assert sum(size for _, size in calls) < base_bytes
+    print(f"Greenhouse date-less index replay: 2 requests / {base_bytes} bytes -> 1 / {calls[0][1]}")
+    checkpoint = IncrementalCheckpointStore.load(checkpoint_path)
+    assert checkpoint.get("greenhouse", "a").last_lightweight_pub_miss_at == recorded
+    assert all(posting.pub == initial.isoformat() for posting in checkpoint.get("greenhouse", "a").postings.values())
+
+    # The authoritative representation still captures a genuine publisher
+    # timestamp change and does not close a posting from an underfilled 200.
+    calls.clear()
+    incomplete = True
+    missing = jobs.pop()
+    reposted = initial + timedelta(minutes=1)
+    jobs[0]["first_published"] = reposted.isoformat()
+    jobs[0]["updated_at"] = reposted.isoformat()
+    run()
+    assert [content for content, _ in calls] == ["true"]
+    with repo.connect() as connection:
+        retained = connection.execute("SELECT lifecycle FROM jobs WHERE source_job_id=?", (str(missing["id"]),)).fetchone()
+        changed = connection.execute("SELECT payload_json FROM jobs WHERE source_job_id=?", (str(jobs[0]["id"]),)).fetchone()
+    assert retained["lifecycle"] != "closed"
+    assert Job.model_validate_json(changed["payload_json"]).posted_at == reposted
+
+    # Backoff never rolls with ordinary full collects, and it expires even
+    # when we refresh full payloads often. Failed/partial board observations
+    # cannot keep extending it.
+    calls.clear()
+    board = checkpoint.get("greenhouse", "a")
+    checkpoint.put(replace(board, last_lightweight_pub_miss_at=(initial - timedelta(hours=24)).isoformat()))
+    checkpoint.save_atomic(checkpoint_path)
+    run()
+    assert [content for content, _ in calls] == ["false", "true"]
+    with repo.connect() as connection:
+        state = connection.execute("SELECT lifecycle FROM jobs WHERE source_job_id=?", (str(missing["id"]),)).fetchone()
+    assert state["lifecycle"] != "closed"

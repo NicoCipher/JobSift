@@ -92,6 +92,12 @@ def snapshot_incremental_target_state(
                     full_payload is not None and full_payload.utcoffset() is not None
                     and now - timedelta(hours=24) <= full_payload <= checked
                 )
+                if can_reuse and source == "greenhouse" and old.last_lightweight_pub_miss_at:
+                    missed = datetime.fromisoformat(old.last_lightweight_pub_miss_at)
+                    # This negative evidence selects the ordinary full path;
+                    # it never substitutes for original publication evidence.
+                    if missed.utcoffset() is not None and now - timedelta(hours=24) < missed <= checked:
+                        can_reuse = False
                 cached_states.append(IncrementalTargetState(
                     source=source, board_id=board_id,
                     known_source_job_ids=sorted(old.postings),

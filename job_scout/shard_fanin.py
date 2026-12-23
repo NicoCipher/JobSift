@@ -404,6 +404,13 @@ def _observe_committed_artifacts(
                     or target.source == "greenhouse" and target.telemetry.get("full_board_payload") == 1
                 ),
             )
+            if (
+                target.source == "greenhouse"
+                and target.telemetry.get("lightweight_pub_miss") == 1
+                and target.telemetry.get("full_board_payload") == 1
+                and (current := store.get(target.source, board)) is not None
+            ):
+                store.put(replace(current, last_lightweight_pub_miss_at=target.completed_at.isoformat()))
             if target.source in {"ashby", "lever"}:
                 # Never carry a previous representation's validator forward
                 # after a changed, partial or paginated response.
