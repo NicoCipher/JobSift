@@ -15,6 +15,7 @@ import time
 from collections import defaultdict
 from collections.abc import Callable
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
@@ -37,6 +38,7 @@ from job_scout.workday_index import (
     TERMINAL_LISTING_STATUSES,
     UNSAFE_CAP_PARTITION_ERRORS,
     WorkdayIndexScanner,
+    WorkdayIndexTargetResult,
     definitely_older_than_72h,
     role_title_candidate,
 )
@@ -47,10 +49,33 @@ from job_scout.workday_index import (
 HPE_POST_SCAN_DETAIL_COOLDOWN_SECONDS = 20.0
 MGB_BOARD_ID = "massgeneralbrigham.wd1.myworkdayjobs.com:massgeneralbrigham:mgbexternal"
 MGB_PILOT_MAX_DETAILS = 4
-_FIRST_PAGE_FAILURE_TELEMETRY_BOARDS = frozenset({
+_FIRST_PAGE_DIAGNOSTIC_BOARDS = frozenset({
     "alto.wd1.myworkdayjobs.com:alto:Alto_External_Career_Site",
     "alto.wd1.myworkdayjobs.com:alto:FuzeHealthCareerSite",
 })
+
+
+def _first_page_failure_class(
+    index: WorkdayIndexTargetResult,
+) -> Literal["http_other_4xx", "http_unexpected_status", "transport", "invalid_shape"] | None:
+    """Return a bounded label, never the provider's error or exception text."""
+    if index.broad_total is not None or len(index.errors) != 1:
+        return None
+    prefix = "broad offset 0: "
+    error = index.errors[0]
+    if not error.startswith(prefix):
+        return None
+    if index.status is CollectionStatus.NETWORK_FAILURE:
+        return "transport"
+    if index.status is CollectionStatus.PARSE_FAILURE:
+        return "invalid_shape"
+    match = re.fullmatch(r"HTTP ([1-4][0-9]{2})", error.removeprefix(prefix))
+    if index.status is not CollectionStatus.PROVIDER_ERROR or match is None:
+        return None
+    code = int(match[1])
+    if code in {200, 401, 403, 404, 429}:  # measured elsewhere or not a failure
+        return None
+    return "http_other_4xx" if code >= 400 else "http_unexpected_status"
 
 
 class WorkdayBriefBinding(BaseModel):
@@ -353,8 +378,10 @@ class IndexFirstWorkdayCollector:
             ]
             index_counts["index_http_429_errors"] = http_codes.count(429)
             index_counts["index_http_5xx_errors"] = sum(code >= 500 for code in http_codes)
-            if target.board_id in _FIRST_PAGE_FAILURE_TELEMETRY_BOARDS and index.first_page_failure_class:
-                index_counts["index_first_page_failure_class"] = index.first_page_failure_class
+            if target.board_id in _FIRST_PAGE_DIAGNOSTIC_BOARDS:
+                category = _first_page_failure_class(index)
+                if category is not None:
+                    index_counts["index_first_page_failure_class"] = category
 
         if is_hpe:
             index_counts["index_scans"] = scans

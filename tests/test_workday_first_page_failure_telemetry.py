@@ -5,7 +5,6 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 import httpx
-from pydantic import ValidationError
 
 from job_scout.collectors.workday import WorkdayCollector
 from job_scout.production_registry import (
@@ -14,7 +13,7 @@ from job_scout.production_registry import (
     build_shard_manifest,
 )
 from job_scout.shard_collection import collect_shard
-from job_scout.workday_index import WorkdayIndexScanner, WorkdayIndexTargetResult
+from job_scout.workday_index import WorkdayIndexScanner
 from job_scout.workday_production import IndexFirstWorkdayCollector
 
 ALTO = "alto.wd1.myworkdayjobs.com:alto:Alto_External_Career_Site"
@@ -44,6 +43,8 @@ def _exercise(board, mode):
         index_requests.append(json.loads(request.content)["offset"])
         if mode == "transport":
             raise httpx.ReadTimeout(SECRET, request=request)
+        if mode == "not-json":
+            return httpx.Response(200, text=SECRET)
         if mode == "shape":
             return httpx.Response(200, json={"total": 0, "jobPostings": {"detail": SECRET}})
         if mode == "healthy":
@@ -86,6 +87,8 @@ def test_exact_workday_routes_explain_other_first_page_failures_without_more_req
         (ALTO, 302, "http_unexpected_status", 1, 3, "rate_limited"),
         (FUZE, "transport", "transport", 3, 3, "rate_limited"),
         (ALTO, "shape", "invalid_shape", 1, 0, "parse_failure"),
+        (FUZE, "not-json", "invalid_shape", 1, 3, "rate_limited"),
+        (FUZE, 206, "http_unexpected_status", 1, 3, "rate_limited"),
     ):
         result, index, fallback = _exercise(board, mode)
         assert result.status == last_status
@@ -106,18 +109,3 @@ def test_existing_index_counts_terminal_and_unrelated_routes_keep_current_teleme
             assert result.telemetry["index_http_429_errors"] == 1
         if mode == "healthy":
             assert result.status == "success"
-
-
-def test_first_page_class_cannot_be_injected_into_standalone_index_artifact():
-    row = WorkdayIndexTargetResult(
-        target_identity=f"workday:{ALTO}", status="provider_error", started_at=START,
-        completed_at=START, runtime_ms=0, provider_rows_seen=0, errors=["synthetic"],
-    )
-    payload = row.model_dump()
-    assert not any("failure_class" in field for field in payload)
-    assert row.first_page_failure_class is None
-    try:
-        WorkdayIndexTargetResult.model_validate(payload | {"first_page_failure_class": "transport"})
-    except ValidationError:
-        return
-    raise AssertionError("standalone index artifacts must reject an unhashed class field")

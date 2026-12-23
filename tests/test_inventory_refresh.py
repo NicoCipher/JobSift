@@ -254,7 +254,7 @@ def test_failed_target_does_not_advance_oldest_due_fairness(tmp_path):
 
 
 @pytest.mark.parametrize("source", ["ashby", "greenhouse", "lever"])
-def test_repeat_invalid_backoff_only_ranks_route_lower_for_six_hours(tmp_path, source):
+def test_repeat_invalid_backoff_only_ranks_route_lower_for_twelve_hours(tmp_path, source):
     registry = inventory_refresh.load_production_registry(REGISTRY)
     targets = (target for target in registry.targets if target.source == source)
     invalid, healthy = next(targets), next(targets)
@@ -301,7 +301,11 @@ def test_repeat_invalid_backoff_only_ranks_route_lower_for_six_hours(tmp_path, s
     assert selected(now, opt_in=False) == {invalid.target_identity}
     assert selected(now) == {healthy.target_identity}
     assert selected(now, limit=2) == {invalid.target_identity, healthy.target_identity}
-    assert selected(last_failure + timedelta(hours=6)) == {invalid.target_identity}
+    assert selected(last_failure + timedelta(hours=6)) == {healthy.target_identity}
+    assert selected(last_failure + timedelta(hours=12) - timedelta(microseconds=1)) == {
+        healthy.target_identity
+    }
+    assert selected(last_failure + timedelta(hours=12)) == {invalid.target_identity}
     record("rate_limit", "rate_limited", now - timedelta(minutes=1))
     assert selected(now) == {invalid.target_identity}
 
