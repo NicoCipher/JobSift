@@ -4,6 +4,8 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 
+from job_scout.normalization.country_codes import COUNTRY_CODES
+
 US_STATE_CODES = frozenset(
     [
         "AL",
@@ -70,13 +72,20 @@ COUNTRY_PATTERNS = {
         re.IGNORECASE,
     ),
     "Canada": re.compile(r"(?<![A-Za-z])Canada(?![A-Za-z])", re.IGNORECASE),
-    # Match explicit country labels only; PL and generic Europe/EMEA are not proof.
-    "Poland": re.compile(r"^(?:remote\s*[,–—-]\s*)?Poland$", re.IGNORECASE),
 }
 CITY_STATE_PATTERN = re.compile(
     r"^\s*([^,]+?)\s*,\s*([A-Za-z]{2})(?:\s*,\s*(?:United States|USA|US))?\s*$",
     re.IGNORECASE,
 )
+
+
+# This is a label recognizer, not a supported-market list. No country is
+# inferred from an ISO code, a city, or a broad region. A bare Georgia might
+# be the US state; "Congo" likewise does not distinguish the two countries.
+_UNAMBIGUOUS_COUNTRY_NAMES = {
+    name.casefold(): name for name in COUNTRY_CODES.values() if name not in {"Georgia", "Congo"}
+}
+_WORK_MODE_PREFIX = re.compile(r"^(?:remote|hybrid|on[- ]?site)\s*[,–—-]\s*", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -106,9 +115,13 @@ def normalize_location(
             )
 
     evidence = [primary, *(value.strip() for value in office_locations if value.strip())]
-    countries = frozenset(
+    countries = {
         country
         for country, pattern in COUNTRY_PATTERNS.items()
         if any(pattern.search(value) for value in evidence)
-    )
-    return NormalizedLocation(countries=countries)
+    }
+    for value in evidence:
+        label = _WORK_MODE_PREFIX.sub("", value, count=1).strip().casefold()
+        if country := _UNAMBIGUOUS_COUNTRY_NAMES.get(label):
+            countries.add(country)
+    return NormalizedLocation(countries=frozenset(countries))

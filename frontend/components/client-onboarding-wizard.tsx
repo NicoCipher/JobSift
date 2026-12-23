@@ -1,5 +1,7 @@
 "use client";
 
+import { onboardingCountryCodes } from "../lib/onboarding-countries";
+
 import Link from "next/link";
 import { OperatorNotice } from "@/components/operator-notice";
 import { UiIcon } from "@/components/ui-icon";
@@ -102,6 +104,7 @@ export function ClientOnboardingWizard() {
   const excludedTerms = useMemo(() => splitTerms(exclusions), [exclusions]);
   const preferredTerms = useMemo(() => splitTerms(preferred), [preferred]);
   const timezoneValid = validTimeZone(timezone);
+  const countryCodes = onboardingCountryCodes(country.split(","));
 
   const requiredMapped = mappingFields
     .filter((field) => field.required)
@@ -111,7 +114,7 @@ export function ClientOnboardingWizard() {
     (step === 1 && clientName.trim().length > 0) ||
     (step === 2 &&
       roleTitles.length > 0 &&
-      /^[A-Z]{2}$/.test(country.trim().toUpperCase()) &&
+      countryCodes !== null &&
       workModes.length > 0) ||
     (step === 3 &&
       Number.isInteger(Number(dailyLimit)) &&
@@ -123,7 +126,7 @@ export function ClientOnboardingWizard() {
   const canCreate =
     clientName.trim().length > 0 &&
     roleTitles.length > 0 &&
-    /^[A-Z]{2}$/.test(country.trim().toUpperCase()) &&
+    countryCodes !== null &&
     workModes.length > 0 &&
     Number.isInteger(Number(dailyLimit)) &&
     Number(dailyLimit) >= 1 &&
@@ -325,7 +328,9 @@ export function ClientOnboardingWizard() {
         client_name: clientName.trim(),
         criteria: {
           role_titles: roleTitles,
-          country: country.trim().toUpperCase(),
+          ...(countryCodes?.length === 1
+            ? { country: countryCodes[0] }
+            : { countries: countryCodes }),
           work_modes: workModes,
           exclusions: excludedTerms,
           preferred_terms: preferredTerms,
@@ -450,14 +455,15 @@ export function ClientOnboardingWizard() {
 
           <div className="onboarding-two-col">
             <label>
-              Target country
+              Target countries
               <input
                 value={country}
                 onChange={(event) => setCountry(event.target.value.toUpperCase())}
-                maxLength={2}
+                maxLength={256}
                 aria-describedby="country-help"
+                aria-invalid={countryCodes === null}
               />
-              <span id="country-help" className="metadata">Two-letter country code, e.g. US.</span>
+              <span id="country-help" className="metadata">Enter two-letter country codes separated by commas, e.g. PL, DE.</span>
             </label>
             <label>
               Freshness
@@ -656,7 +662,7 @@ export function ClientOnboardingWizard() {
           <div className="confirm-client">
             <div><span>Client</span><strong>{clientName}</strong></div>
             <div><span>Roles</span><strong>{roleTitles.join(", ")}</strong></div>
-            <div><span>Market</span><strong>{country.toUpperCase()} · {workModes.join(", ")}</strong></div>
+            <div><span>Market</span><strong>{countryCodes?.join(", ")} · {workModes.join(", ")}</strong></div>
             <div><span>Freshness</span><strong>Last {freshness} hours · undated jobs excluded</strong></div>
             <div><span>Delivery</span><strong>{deliveryMode === "review" ? "Review first" : "Auto"} · up to {dailyLimit}/day</strong></div>
             <div><span>Daily reset</span><strong>{timezone}</strong></div>

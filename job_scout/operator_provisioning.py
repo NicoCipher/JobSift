@@ -14,7 +14,7 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from job_scout.delivery_destinations import (
     ClientSheetDestinationStore,
@@ -29,6 +29,7 @@ from job_scout.delivery_profiles import (
 from job_scout.domain.daily_batch import BatchConflict
 from job_scout.domain.models import SearchBrief
 from job_scout.export.batch_sheets import GoogleSheetsGateway
+from job_scout.normalization.country_codes import country_name
 from job_scout.operator_clients import (
     OperatorProvisioningStore,
     brief_sha256,
@@ -108,7 +109,8 @@ class CriteriaPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     role_titles: list[str]
-    country: str
+    country: str | None = None
+    countries: list[str] | None = Field(default=None, min_length=1, max_length=64)
     work_modes: list[str]
     exclusions: list[str] = Field(default_factory=list)
     preferred_terms: list[str] = Field(default_factory=list)
@@ -122,13 +124,21 @@ class CriteriaPayload(BaseModel):
             raise ValueError("at least one value is required")
         return cleaned
 
-    @field_validator("country")
-    @classmethod
-    def country_code(cls, value: str) -> str:
-        value = value.strip().upper()
-        if not re.fullmatch(r"[A-Z]{2}", value):
-            raise ValueError("country must be a two-letter code")
-        return value
+    @model_validator(mode="after")
+    def explicit_countries(self) -> CriteriaPayload:
+        fields = {"country", "countries"} & self.model_fields_set
+        values = self.countries if "countries" in fields else [self.country]
+        if len(fields) != 1 or not values or any(
+            value is None or not re.fullmatch(r"[A-Za-z]{2}", value.strip())
+            or country_name(value) is None
+            for value in values
+        ):
+            raise ValueError("provide one or more valid two-letter country codes")
+        return self
+
+    def country_names(self) -> list[str]:
+        values = self.countries if self.countries is not None else [self.country or ""]
+        return sorted({resolved for value in values if (resolved := country_name(value))})
 
     @field_validator("work_modes")
     @classmethod
@@ -232,7 +242,7 @@ def _search_brief(client_id: str, criteria: CriteriaPayload) -> SearchBrief:
             "client_id": client_id,
             "target_roles": criteria.role_titles,
             "target_market": {
-                "countries": [criteria.country],
+                "countries": criteria.country_names(),
                 "intent": "must",
                 "unknown_policy": "review",
             },

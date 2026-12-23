@@ -501,10 +501,11 @@ def test_cli_routes_workday_with_explicit_coordinates(tmp_path, monkeypatch, cap
 def test_frozen_matcher_dedupe_and_brief_bytes_unchanged():
     # Preserve the accepted e20787a dedupe and brief baseline. The matcher pin
     # includes the independently tested, default-off attendance rule and
-    # the Europe-only Secrets Manager title correction. See the regional
-    # regression cases; the existing US matcher behavior is preserved.
+    # the Europe-only Secrets Manager correction plus configured ISO-code
+    # compatibility (no saved-profile rewrite or fallback from ambiguous evidence).
+    # Named-country and existing US behavior have dedicated regression tests.
     expected = {
-        "job_scout/matching/matcher.py": "95804c62c9e45755c5f245a58aa2fda01b86d19f",
+        "job_scout/matching/matcher.py": "2f8c9826368af9a5027edb58aa84d2a96c94eae2",
         "job_scout/dedupe/resolver.py": "42068e1657b3bf73e7516f1101867d20ee47268d",
         "config/search_briefs/taiwo_operator_sourcing_v1.json": "5ea6ba5ea8d5dbabf85dd1d9b35e40896dc5edf8",
     }
