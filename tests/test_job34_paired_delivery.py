@@ -1,5 +1,7 @@
+import json
 import os
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from threading import Barrier
 from types import SimpleNamespace
@@ -98,7 +100,7 @@ def posting(identity, countries, *, age=2, remote="remote"):
     )
 
 
-def prepare(repo, dest, key, jobs):
+def prepare(repo, dest, key, jobs, *, source_failures=()):
     countries = {"Poland"} if dest.client_id == EU else {"United States"}
     brief = SearchBrief.model_validate({
         "client_id": dest.client_id, "target_roles": ["Backend Engineer"],
@@ -116,6 +118,7 @@ def prepare(repo, dest, key, jobs):
         destination_config_sha256=dest.config_sha256, idempotency_key=key, requested_quota=5,
         evidence_scope_id="fake", evaluation_id="fake", candidate_job_ids=ids,
         evidence_sha256=store.evidence_digest(dest.client_id, ids),
+        source_failures=source_failures,
         max_jobs_per_employer_per_batch=2, max_posting_age_hours=72, freshness_evaluated_at=NOW, unknown_posting_age_policy="reject",
     )
     return prepare_daily_batch(repository=repo, request=request)
@@ -161,6 +164,71 @@ def test_lost_reply_holds_peer_then_reconciles_without_retry(repo):
     assert us.append_calls == 1
     assert eu.append_calls == 0
     assert prepare(repo, eu_dest, "eu-fresh", [job]).selected_count == 0
+
+
+def test_journal_reconciliation_reads_only_digests_after_loading_batch(repo, monkeypatch):
+    sheet = Sheet("us")
+    dest = destination(repo, US, sheet)
+    failures = tuple(
+        f"workday:fixture-employer-{n:04}: detail request timed out"
+        for n in range(400)
+    )
+    batch = prepare(
+        repo, dest, "journal-projection", [posting(1991, ["United States"])],
+        source_failures=failures,
+    )
+    sheet.uncertain = True
+    assert publish(repo, batch, sheet).status == "failed"
+
+    digests_sql = (
+        "SELECT export_before_sha256,export_after_sha256 FROM daily_batches WHERE batch_id=?"
+    )
+    with repo.connect() as c:
+        baseline = dict(c.execute(
+            "SELECT * FROM daily_batches WHERE batch_id=?", (batch.batch_id,),
+        ).fetchone())
+        projected = dict(c.execute(digests_sql, (batch.batch_id,)).fetchone())
+
+    def serialized_bytes(record):
+        return len(json.dumps(record, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+
+    assert projected == {key: baseline[key] for key in projected}
+    assert projected["export_before_sha256"] != projected["export_after_sha256"]
+    assert serialized_bytes(projected) == 180
+    assert serialized_bytes(baseline) > 20_000
+    print(f"journal SQL result compact UTF-8 JSON: {serialized_bytes(baseline)} -> "
+          f"{serialized_bytes(projected)} bytes")
+
+    queries = []
+    real_connect = repo.connect
+
+    class TracedConnection:
+        def __init__(self, connection):
+            self.connection = connection
+
+        def execute(self, sql, params=()):
+            queries.append(sql)
+            return self.connection.execute(sql, params)
+
+        def __getattr__(self, name):
+            return getattr(self.connection, name)
+
+    @contextmanager
+    def traced_connect(*args, **kwargs):
+        with real_connect(*args, **kwargs) as connection:
+            yield TracedConnection(connection)
+
+    monkeypatch.setattr(repo, "connect", traced_connect)
+    result = finalize_daily_batch(
+        repository=repo, batch_id=batch.batch_id, sheets_gateway=sheet,
+        expected_generation_id=batch.generation_id, reconcile_only=True,
+    )
+    assert queries.count(digests_sql) == 1
+    assert result.status == "delivered"
+    assert result.generation_id == batch.generation_id
+    assert result.request == batch.request
+    assert result.items == batch.items
+    assert sheet.append_calls == 1
 
 
 def test_paused_europe_profile_strict_brief_quota_and_shared_history(repo):

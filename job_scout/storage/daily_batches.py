@@ -1150,7 +1150,9 @@ class DailyBatchStore:
                         restore_before_send(c, refusal)
                         raise
                 row = c.execute(
-                    "SELECT * FROM daily_batches WHERE batch_id=?", (batch_id,)
+                    "SELECT export_before_sha256,export_after_sha256 "
+                    "FROM daily_batches WHERE batch_id=?",
+                    (batch_id,),
                 ).fetchone()
                 before, after = row["export_before_sha256"], row["export_after_sha256"]
                 if confirmed_existing_only:
