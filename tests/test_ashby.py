@@ -244,7 +244,7 @@ def test_unlisted_skipped_without_schema_failure_and_counts_reset():
     for _ in range(2):
         result = source.collect(TARGET)
         assert result.status == "success" and len(result.jobs) == 1
-        assert source.last_counts == {
+        assert {key: value for key, value in source.last_counts.items() if not key.startswith("http_")} == {
             "received": 2,
             "skipped_unlisted": 1,
             "normalized": 1,
@@ -500,9 +500,14 @@ def test_cli_routes_workday_with_explicit_coordinates(tmp_path, monkeypatch, cap
 
 def test_frozen_matcher_dedupe_and_brief_bytes_unchanged():
     # Preserve the accepted e20787a dedupe and brief baseline. The matcher pin
-    # specifically includes the independently tested, default-off attendance rule.
+    # includes the independently tested, default-off attendance rule and
+    # the Europe-only Secrets Manager correction plus configured ISO-code
+    # compatibility (no saved-profile rewrite or fallback from ambiguous evidence).
+    # The opt-in exact Lever public Requirements negative marker is also tested.
+    # Keyword matching reuses folded text; order and decisions are unchanged.
+    # Named-country and existing US behavior have dedicated regression tests.
     expected = {
-        "job_scout/matching/matcher.py": "2d4879f71a38b06cc04b3a58572ed095ba7ad22c",
+        "job_scout/matching/matcher.py": "e9cab2675f82025f3f2f365367950ba2268e5ad0",
         "job_scout/dedupe/resolver.py": "42068e1657b3bf73e7516f1101867d20ee47268d",
         "config/search_briefs/taiwo_operator_sourcing_v1.json": "5ea6ba5ea8d5dbabf85dd1d9b35e40896dc5edf8",
     }

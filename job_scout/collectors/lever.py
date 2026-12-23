@@ -23,6 +23,12 @@ from job_scout.domain.models import (
     RemoteStatus,
     SourceTarget,
 )
+from job_scout.incremental_funnel import matches_board_not_modified, strong_board_etag
+from job_scout.matching.attendance import (
+    LEVER_PUBLIC_ATTENDANCE_KEY,
+    exact_lever_public_posting,
+    lever_public_requirements_show_attendance,
+)
 from job_scout.normalization.core import canonicalize_url, html_to_text
 from job_scout.normalization.location import normalize_location
 
@@ -83,6 +89,7 @@ class _LeverJob(BaseModel):
     descriptionBodyPlain: str | None = None
     createdAt: Any = None
     salaryRange: Any = None
+    lists: Any = None
 
 
 class LeverCollector:
@@ -103,6 +110,7 @@ class LeverCollector:
         )
         self.delay = delay
         self.last_counts: dict[str, int | str] = {}
+        self.board_etags: dict[str, str] = {}
 
     def collect(self, target: SourceTarget) -> CollectionResult:
         self.last_counts = {"pages": 0, "received": 0, "normalized": 0, "quarantined": 0}
@@ -116,9 +124,14 @@ class LeverCollector:
         signatures: set[str] = set()
         provider_ids: set[str] = set()
         offset = 0
+        etag = strong_board_etag(self.board_etags.get(config.board_id))
         try:
             while True:
                 response = self._request_page(config, offset)
+                expected_url = httpx.URL(self._base(config), params=self._page_query(offset))
+                if offset == 0 and matches_board_not_modified(response, expected_url, etag):
+                    self.last_counts["board_not_modified_etag"] = etag
+                    return CollectionResult(source=self.source, target=target, status=CollectionStatus.SUCCESS, raw_postings_received=0)
                 if response.status_code == 404:
                     return self._failure(target, CollectionStatus.INVALID_TARGET, "HTTP 404")
                 if response.status_code == 401:
@@ -137,6 +150,8 @@ class LeverCollector:
                 if response.status_code == 429:
                     return self._failure(target, CollectionStatus.RATE_LIMITED, "HTTP 429")
                 response.raise_for_status()
+                if response.status_code != 200:
+                    return self._failure(target, CollectionStatus.PROVIDER_ERROR, f"HTTP {response.status_code}")
                 try:
                     page = response.json()
                 except ValueError as exc:
@@ -165,6 +180,9 @@ class LeverCollector:
                         errors.append(f"offset {offset} job[{index}] rejected: {exc}")
 
                 if len(page) < PAGE_LIMIT:
+                    current = strong_board_etag(response.headers.get("etag"))
+                    if offset == 0 and current and not errors and not response.history and response.url == expected_url:
+                        self.last_counts["full_board_etag"] = current
                     break
                 offset += PAGE_LIMIT
                 self._pause(1)
@@ -197,18 +215,26 @@ class LeverCollector:
     def _base(config: LeverTargetConfig) -> str:
         return f"{_API_HOSTS[config.instance]}/v0/postings/{quote(config.site, safe='')}"
 
+    @staticmethod
+    def _page_query(offset: int) -> dict[str, str | int]:
+        return {"mode": "json", "skip": offset, "limit": PAGE_LIMIT}
+
     def _request_page(self, config: LeverTargetConfig, offset: int) -> httpx.Response:
+        etag = strong_board_etag(self.board_etags.get(config.board_id)) if offset == 0 else None
         for attempt in range(RETRIES + 1):
+            self.last_counts["http_requests"] = int(self.last_counts.get("http_requests", 0)) + 1
             try:
                 response = self.client.get(
                     self._base(config),
-                    params={"mode": "json", "skip": offset, "limit": PAGE_LIMIT},
+                    params=self._page_query(offset), follow_redirects=False,
+                    **({"headers": {"If-None-Match": etag}} if etag is not None else {}),
                 )
             except httpx.RequestError:
                 if attempt == RETRIES:
                     raise
                 self._pause(attempt + 1)
                 continue
+            self.last_counts["http_body_bytes"] = int(self.last_counts.get("http_body_bytes", 0)) + len(response.content)
             if response.status_code == 429 or response.status_code >= 500:
                 if attempt == RETRIES:
                     return response
@@ -259,6 +285,15 @@ class LeverCollector:
             "createdAt": item.createdAt,
             "salaryRange": item.salaryRange,
         }
+        if (
+            exact_lever_public_posting(
+                config.board_id, provider_id, str(item.hostedUrl), str(item.applyUrl)
+            )
+            and lever_public_requirements_show_attendance(item.lists)
+        ):
+            # Keep only a bound negative signal; leave description/matching
+            # features and provider date semantics unchanged.
+            raw_metadata[LEVER_PUBLIC_ATTENDANCE_KEY] = True
         fingerprint = hashlib.sha256(
             json.dumps(
                 {

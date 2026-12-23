@@ -90,6 +90,33 @@ def test_unicode_keywords_keep_order_and_repeated_reasons() -> None:
     ]
 
 
+@pytest.mark.parametrize("description", [None, "", "C++ and C#; not GoLang; Python"])
+def test_required_terms_are_checked_once_without_reordering_avoid_or_missing_reasons(monkeypatch, description):
+    brief = SearchBrief(
+        client_id="c1", target_roles=["Backend Engineer"],
+        avoid_terms=["EngineEr", "C++"], must_have_terms=["Python", "Go", "Go", "C#"],
+        preferred_terms=["irrelevant"],
+    )
+    calls = []
+    actual = matcher._contains_folded
+
+    def observe(term, text):
+        calls.append((term, text))
+        return actual(term, text)
+
+    monkeypatch.setattr(matcher, "_contains_folded", observe)
+    result = match_job(make_job(description_text=description), brief)
+    assert [term for term, _ in calls] == ["EngineEr", "C++", "Python", "Go", "Go", "C#"]
+    assert all(text is calls[0][1] for _, text in calls)
+    assert result.decision is MatchDecision.REJECT
+    expected = ["excluded keyword present: EngineEr"]
+    if description:
+        expected.extend(["excluded keyword present: C++", "must-have term missing: Go", "must-have term missing: Go"])
+    elif description == "":
+        expected.extend(f"must-have term missing: {term}" for term in ["Python", "Go", "Go", "C#"])
+    assert result.rejection_reasons == expected
+
+
 def test_explicit_exclusion_rejects() -> None:
     result = match_job(make_job(title="Backend Engineering Manager"), profile())
     assert result.decision is MatchDecision.REJECT
@@ -193,6 +220,15 @@ STRICT_US_PATH = "config/search_briefs/taiwo_software_remote_us_v2.json"
         "Quarterly retreats are optional, and staff must attend monthly meetings in person.",
         "Team members should expect to get together every three months for on-site work sessions.",
         "On-site attendance is mandatory twice a year.",
+        "You must attend biweekly in-person meetings.",
+        "You must travel to our office every Monday.",
+        "You must attend annual in-person retreats.",
+        "You must attend weekly in-person meetings or join remotely with prior approval.",
+        "You must attend weekly in-person meetings; you can attend optional training remotely.",
+        (
+            "You must attend weekly in-person meetings or join remotely. "
+            "You must travel to our office every Monday."
+        ),
     ],
 )
 def test_recurring_in_person_requirement_only_blocks_opted_in_strict_us_brief(description):
@@ -222,6 +258,10 @@ def test_recurring_in_person_requirement_only_blocks_opted_in_strict_us_brief(de
         "There are no required quarterly in-person team sessions.",
         "There are no expected quarterly on-site working sessions.",
         "We don't require in-person attendance at quarterly meetings.",
+        "Optional annual in-person meetings.",
+        "You must attend weekly virtual meetings.",
+        "You must attend weekly in-person meetings or join remotely.",
+        "You must attend biweekly on-site team sessions, or you may attend via video.",
         "No required travel: code with stakeholders at quarterly virtual sessions.",
         "You must not attend weekly in-person client meetings.",
         "Collaborate with customer engineering teams on quarterly reviews.",

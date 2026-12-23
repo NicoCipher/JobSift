@@ -98,3 +98,168 @@ def test_workflow_keeps_mode_in_data_not_executable_inputs():
     assert workflow.index("id: trigger") < workflow.index("actions/setup-python@v5")
     assert workflow.count("group: jobsift-live-inventory-refresh") == 1
     assert "REFRESH_MODE: ${{ needs.plan.outputs.mode }}" in workflow
+
+
+@pytest.mark.parametrize(("mode", "pin", "cypher", "expected"), [
+    ("scheduled", "", "false", ["--defer-recent-hpe-failure", "--scheduled-priority-greenhouse"]),
+    ("scheduled", "test-pin", "false", [
+        "--defer-recent-hpe-failure", "--repeat-invalid-pilot-spec", "test-pin",
+    ]),
+    ("manual", "test-pin", "false", [
+        "--defer-recent-hpe-failure", "--scheduled-priority-greenhouse",
+    ]),
+    ("scheduled", "", "true", ["--defer-recent-hpe-failure", "--scheduled-priority-greenhouse"]),
+    ("manual", "", "true", ["--defer-recent-hpe-failure", "--cypher-ranked"]),
+])
+def test_static_backoff_workflow_transport_default_off(mode, pin, cypher, expected):
+    workflow = (ROOT / ".github/workflows/refresh-live-inventory.yml").read_text()
+    step = workflow.split("      - name: Build rotating refresh cohort", 1)[1]
+    step = step.split("      - name: Export worker matrix", 1)[0]
+    shell = step.split("        run: |\n", 1)[1].split(
+        '          python -m job_scout.inventory_refresh plan', 1
+    )[0]
+    result = subprocess.run(
+        ["/bin/bash", "-eu", "-c", shell + '\nfor arg in "${defer_args[@]}"; do echo "$arg"; done'],
+        env={
+            "REFRESH_MODE": mode,
+            "REPEAT_INVALID_ONCE": pin,
+            "CYPHER_RANKED": cypher,
+            "GITHUB_REF": "refs/heads/main",
+        },
+        check=True, text=True, capture_output=True,
+    )
+    assert result.stdout.splitlines() == expected
+
+
+def _workflow_input_defaults(workflow_text: str) -> dict[str, str]:
+    import re
+
+    block = workflow_text.split("    inputs:\n", 1)[1].split("  schedule:\n", 1)[0]
+    defaults: dict[str, str] = {}
+    current: str | None = None
+    for line in block.splitlines():
+        if match := re.fullmatch(r"      ([a-z_]+):", line):
+            current = match[1]
+        elif current is not None and (match := re.fullmatch(r'        default: "?([^"]+)"?', line)):
+            defaults[current] = match[1]
+    return defaults
+
+
+def test_manual_default_and_schedule_produce_identical_plan(tmp_path):
+    import json
+    import sys
+
+    workflow_text = (ROOT / ".github/workflows/refresh-live-inventory.yml").read_text()
+    defaults = _workflow_input_defaults(workflow_text)
+    assert {
+        key: defaults[key]
+        for key in (
+            "workday_targets",
+            "workday_detail_concurrency",
+            "fast_provider_coverage_cohorts",
+            "yield_extra_budget",
+            "cypher_ranked",
+        )
+    } == {
+        "workday_targets": "25",
+        "workday_detail_concurrency": "4",
+        "fast_provider_coverage_cohorts": "6",
+        "yield_extra_budget": "100",
+        "cypher_ranked": "false",
+    }
+
+    step = workflow_text.split("      - name: Build rotating refresh cohort", 1)[1]
+    step = step.split("      - name: Export worker matrix", 1)[0]
+    shell = step.split("        run: |\n", 1)[1].split(
+        "          python -m job_scout.inventory_refresh plan", 1
+    )[0]
+
+    def run_for_trigger(name: str, trigger_env: dict[str, str]) -> dict[str, object]:
+        trigger = subprocess.run(
+            ["/bin/bash", str(ROOT / "scripts/resolve-inventory-refresh-trigger.sh")],
+            env={**BASE, **trigger_env, "PATH": "/usr/bin:/bin"},
+            check=True, text=True, capture_output=True,
+        )
+        mode = trigger.stdout.strip().removeprefix("mode=")
+        resolved = {
+            "WORKDAY_TARGETS": defaults["workday_targets"] if mode == "manual" else "25",
+            "WORKDAY_DETAIL_CONCURRENCY": (
+                defaults["workday_detail_concurrency"] if mode == "manual" else "4"
+            ),
+            "FAST_PROVIDER_COVERAGE_COHORTS": (
+                defaults["fast_provider_coverage_cohorts"] if mode == "manual" else "6"
+            ),
+            "YIELD_EXTRA_BUDGET": defaults["yield_extra_budget"] if mode == "manual" else "100",
+            "REFRESH_MODE": mode,
+            "CYPHER_RANKED": defaults["cypher_ranked"],
+            "REPEAT_INVALID_ONCE": "",
+            "GITHUB_REF": "refs/heads/main",
+        }
+        flags = subprocess.run(
+            ["/bin/bash", "-eu", "-c", shell + '\nfor arg in "${defer_args[@]}"; do echo "$arg"; done'],
+            env=resolved, check=True, text=True, capture_output=True,
+        ).stdout.splitlines()
+
+        out_dir = tmp_path / name
+        db_path = tmp_path / f"{name}.sqlite3"
+        subprocess.run(
+            [
+                sys.executable, "-m", "job_scout.inventory_refresh", "plan",
+                *flags,
+                "--registry", str(ROOT / "config/source_registries/production_active_v1.json"),
+                "--database", str(db_path),
+                "--plan-dir", str(ROOT / "config/sourcing_plans"),
+                "--repo-root", str(ROOT),
+                "--cohort", "499390",
+                "--workday-limit", resolved["WORKDAY_TARGETS"],
+                "--workday-detail-concurrency", resolved["WORKDAY_DETAIL_CONCURRENCY"],
+                "--fast-provider-coverage-cohorts", resolved["FAST_PROVIDER_COVERAGE_COHORTS"],
+                "--yield-extra-budget", resolved["YIELD_EXTRA_BUDGET"],
+                "--output-dir", str(out_dir),
+            ],
+            env={
+                "PATH": "/usr/bin:/bin",
+                "JOBSIFT_PERSISTENCE_BACKEND": "sqlite",
+            },
+            cwd=str(ROOT),
+            check=True,
+            text=True,
+            capture_output=True,
+        )
+        return {
+            "mode": mode,
+            "flags": flags,
+            "resolved": resolved,
+            "plan": json.loads((out_dir / "plan.json").read_text(encoding="utf-8")),
+            "matrix": json.loads((out_dir / "matrix.json").read_text(encoding="utf-8")),
+        }
+
+    scheduled = run_for_trigger(
+        "scheduled",
+        {"EVENT_NAME": "schedule", "BACKUP_ENABLED": "", "BACKUP_SLOT": "", "BACKUP_REQUESTED": "false"},
+    )
+    manual = run_for_trigger(
+        "manual",
+        {"EVENT_NAME": "workflow_dispatch", "BACKUP_ENABLED": "", "BACKUP_SLOT": "", "BACKUP_REQUESTED": "false"},
+    )
+    assert scheduled["mode"] == "scheduled"
+    assert manual["mode"] == "manual"
+    assert manual["flags"] == scheduled["flags"] == [
+        "--defer-recent-hpe-failure",
+        "--scheduled-priority-greenhouse",
+    ]
+    for key in (
+        "WORKDAY_TARGETS",
+        "WORKDAY_DETAIL_CONCURRENCY",
+        "FAST_PROVIDER_COVERAGE_COHORTS",
+        "YIELD_EXTRA_BUDGET",
+    ):
+        assert manual["resolved"][key] == scheduled["resolved"][key]
+    assert manual["plan"] == scheduled["plan"]
+    assert manual["matrix"] == scheduled["matrix"]
+    assert manual["plan"]["target_limits_by_source"]["workday"] == 25
+    assert manual["plan"]["target_counts_by_source"]["workday"] == 25
+    assert manual["plan"]["workday_detail_concurrency"] == 4
+    assert '          - "1"\n' in workflow_text
+    assert '          - "25"\n' in workflow_text
+    assert '          - "50"\n' not in workflow_text.split("      workday_detail_concurrency:", 1)[0]

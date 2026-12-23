@@ -6,6 +6,7 @@ import type { ManagedProfile } from "@/components/operations-control";
 import { UiIcon } from "@/components/ui-icon";
 import { readOperatorJson } from "@/lib/operator-response";
 import { OperatorFeedback, OperatorNotice } from "@/components/operator-notice";
+import { DeferredReview } from "@/components/deferred-review";
 import { ExternalLink } from "@/components/external-link";
 import { useOperatorConfirmation } from "@/components/operator-confirmation";
 
@@ -166,7 +167,9 @@ function reasonText(reason: string) {
 export function ClientWorkspace({
   profiles,
   surface,
+  showDeferredReview = false,
 }: {
+  showDeferredReview?: boolean;
   profiles: ManagedProfile[];
   surface: "clients" | "review";
 }) {
@@ -784,6 +787,18 @@ export function ClientWorkspace({
         <div className="notice">
           Review actions are locked until JobSift verifies the latest client state.
         </div>
+      ) : null}
+
+      {showDeferredReview && stateVerified ? (
+        <section aria-label="Needs Review" className="review-batches">
+          <h3>Needs Review</h3>
+          {configured.filter(({ state }) => state?.operator_managed && state.profile_status === "active").map(({ config, state }) => (
+            <div key={config.profile_id}>
+              <h4>{config.client_name}</h4>
+              <DeferredReview profile={config.profile_id} capability={state?.control_capability ?? ""} />
+            </div>
+          ))}
+        </section>
       ) : null}
 
       {pending.length ? (
