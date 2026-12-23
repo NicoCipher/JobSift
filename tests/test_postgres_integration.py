@@ -1556,3 +1556,151 @@ def test_postgres_reviewed_claim_is_durable_but_does_not_fence_legacy_writers(mi
     from validation.reviewed_greenhouse_claim_v1.exercise import exercise_durable_claim
 
     exercise_durable_claim(migration_database)
+
+
+def test_real_fanin_repeat_transfers_no_full_job_payloads(migration_database, monkeypatch):
+    from test_shard_fanin import NOW, _artifact, _registry
+
+    from job_scout.production_registry import build_shard_manifest
+    from job_scout.shard_fanin import persist_shard_artifacts
+
+    repo = PostgresRepository(migration_database)
+    registry = _registry()
+    manifest = build_shard_manifest(registry, shard_counts_by_source={"greenhouse": 2})
+    writes = []
+    original = PostgresConnection.executemany
+
+    def record(connection, statement, parameters):
+        values = list(parameters)
+        if statement.startswith(("INSERT INTO jobs ", "UPDATE jobs SET canonical_url=")):
+            writes.append((statement, values))
+        return original(connection, statement, values)
+
+    monkeypatch.setattr(PostgresConnection, "executemany", record)
+
+    def run(observed):
+        return persist_shard_artifacts(
+            repository=repo, registry=registry, manifest=manifest,
+            artifacts=[_artifact(registry, manifest, shard.shard_id, observed_at=observed)
+                       for shard in manifest.shards], now=lambda: observed + timedelta(minutes=1),
+        )
+
+    first = run(NOW)
+    assert first.status == "success"
+    assert len(writes) == 1 and writes[0][0].startswith("INSERT INTO jobs ")
+    assert len(writes[0][1]) == 2
+    first_bytes = sum(len(str(v).encode()) for row in writes[0][1] for v in row)
+    writes.clear()
+    latest = NOW + timedelta(hours=1)
+    second = run(latest)
+    assert second.status == "success" and second.run_id != first.run_id
+    assert second.metrics.inventory_memberships == first.metrics.inventory_memberships == 2
+    assert len(writes) == 1 and writes[0][0].startswith("UPDATE jobs SET canonical_url=")
+    assert len(writes[0][1]) == 2
+    repeat_bytes = sum(len(str(v).encode()) for row in writes[0][1] for v in row)
+    assert repeat_bytes < first_bytes
+    with repo.connect() as connection:
+        rows = connection.execute("SELECT id,last_seen_at,payload_json FROM jobs ORDER BY id").fetchall()
+        assert len(rows) == 2
+        assert all(datetime.fromisoformat(row["last_seen_at"]) == latest for row in rows)
+        assert all(Job.model_validate_json(row["payload_json"]).description_text for row in rows)
+
+
+def test_headcount_direct_job_and_fanin_share_postgres_observation_guard(migration_database, monkeypatch):
+    import httpx
+    from test_headcountlabs_verify import NOW, US_BRIEF, _hcl_record
+    from test_shard_fanin import _artifact, _registry
+
+    from job_scout.headcountlabs import extract_headcountlabs_lead
+    from job_scout.headcountlabs_verify import persist_admitted_verified_leads
+    from job_scout.production_registry import build_shard_manifest
+    from job_scout.shard_fanin import persist_shard_artifacts
+
+    monkeypatch.setenv("JOBSIFT_HEADCOUNTLABS_ENABLED", "true")
+    repo = PostgresRepository(migration_database)
+    registry = _registry()
+    manifest = build_shard_manifest(registry, shard_counts_by_source={"greenhouse": 1})
+    url = "https://job-boards.greenhouse.io/a/jobs/123"
+    lead = extract_headcountlabs_lead(
+        _hcl_record("direct", url, "greenhouse"),
+        region="us", allowed_countries={"US"}, brief=US_BRIEF,
+    )
+    def handler(request):
+        assert request.url.path == "/v1/boards/a/jobs/123"
+        return httpx.Response(200, json={
+            "id": 123, "title": "Software Engineer", "absolute_url": url,
+            "location": {"name": "Remote, United States"},
+            "content": "<p>Remote US software engineer role.</p>",
+            "first_published": (NOW - timedelta(hours=6)).isoformat(),
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        def direct():
+            return persist_admitted_verified_leads(
+                [lead], repository=repo, brief=US_BRIEF, now=NOW, client=client,
+                approved_companies={"greenhouse:a": "Alpha"},
+            )
+        assert direct()["persisted_jobs"] == 1
+        older = [_artifact(registry, manifest, manifest.shards[0].shard_id,
+                           observed_at=NOW - timedelta(hours=1), empty_board="a")]
+        persist_shard_artifacts(
+            repository=repo, registry=registry, manifest=manifest, artifacts=older,
+            now=lambda: NOW+timedelta(minutes=3),
+            invalidated_identities=[("greenhouse", "a", "123")],
+        )
+        with repo.connect() as connection:
+            row = connection.execute("SELECT lifecycle FROM jobs WHERE source_job_id='123'").fetchone()
+            assert row["lifecycle"] != "closed"
+            connection.execute("BEGIN IMMEDIATE")
+            repo._compact_invalidated_identities_in_connection(
+                connection, [("greenhouse", "a", "123")],
+                invalidated_at=NOW + timedelta(minutes=1),
+            )
+        assert direct()["persisted_jobs"] == 0
+        with repo.connect() as connection:
+            row = connection.execute("SELECT lifecycle FROM jobs WHERE source_job_id='123'").fetchone()
+            assert row["lifecycle"] == "closed"
+
+
+def test_postgres_retained_board_observation_updates_scalars_without_reopening(migration_database):
+    repo = PostgresRepository(migration_database)
+    store = InventoryRunStore(repo)
+    start = datetime(2026, 12, 23, 9, 0, tzinfo=UTC)
+    refreshed = start + timedelta(minutes=20)
+    jobs = [
+        Job(
+            id=f"retained-{pid}", source="greenhouse", source_board_id="compact-board",
+            source_job_id=pid, title="Software Engineer", company="Example",
+            job_url=f"https://boards.greenhouse.io/compact-board/jobs/{pid}",
+            canonical_url=f"https://boards.greenhouse.io/compact-board/jobs/{pid}",
+            description_text="Software Engineering" * 200,
+            posted_at=start, discovered_at=start, last_seen_at=start, content_fingerprint=f"fp-{pid}",
+        )
+        for pid in ("101", "102")
+    ]
+    repo.upsert_jobs(jobs)
+    with repo.connect() as c:
+        c.execute("UPDATE jobs SET lifecycle='closed',last_verified_at=? WHERE id=?", (
+            (refreshed + timedelta(minutes=1)).isoformat(), "retained-102",
+        ))
+        old = c.execute("SELECT payload_json FROM jobs WHERE id='retained-101'").fetchone()["payload_json"]
+    assert store.create_if_absent(run_id="retained-run", plan_id="retained-plan", started_at=start)
+    gaps = set()
+    store.persist_jobs_and_finish(
+        run_id="retained-run", jobs=[], memberships=[],
+        retained_memberships=[
+            ("greenhouse:compact-board", "greenhouse", "compact-board", pid, refreshed)
+            for pid in ("101", "102", "103")
+        ],
+        retained_gaps=gaps, status="success", completed_at=refreshed,
+    )
+    assert gaps == {("greenhouse", "compact-board")}
+    assert store.get("retained-run").status == "partial"
+    assert store.job_ids("retained-run") == ("retained-101",)
+    with repo.connect() as c:
+        live = c.execute("SELECT payload_json,last_seen_at FROM jobs WHERE id='retained-101'").fetchone()
+        closed = c.execute("SELECT lifecycle,last_verified_at FROM jobs WHERE id='retained-102'").fetchone()
+    assert live["payload_json"] == old
+    assert datetime.fromisoformat(live["last_seen_at"]) == refreshed
+    assert closed["lifecycle"] == "closed"
+    assert datetime.fromisoformat(closed["last_verified_at"]) > refreshed

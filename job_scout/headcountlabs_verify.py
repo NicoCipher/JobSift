@@ -1,0 +1,988 @@
+"""Single-posting official ATS verification and disposable Review routing for Headcount Labs leads.
+
+Preserves each discovered job's exact official URL, employer, provider posting ID,
+and discovery evidence. Fetches only the single official posting payload (zero
+full-board refreshes) for ATS providers that expose a single-posting endpoint:
+Greenhouse, SmartRecruiters, Workday, Lever, and Workable. Providers without a single-posting
+endpoint (Ashby) are explicitly deferred rather than inventing proof or
+refreshing entire boards.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import tempfile
+from collections import Counter
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass, replace
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote, urlsplit
+
+import httpx
+from pydantic import ValidationError
+
+from job_scout.collectors.greenhouse import GreenhouseCollector, _GreenhouseJob
+from job_scout.collectors.lever import LeverCollector, _LeverJob
+from job_scout.collectors.smartrecruiters import (
+    SmartRecruitersCollector,
+    _PostingDetails,
+)
+from job_scout.collectors.workable import WorkableCollector
+from job_scout.collectors.workday import WorkdayCollector
+from job_scout.domain.daily_batch import DailyBatchRequest
+from job_scout.domain.models import (
+    Job,
+    JobMatch,
+    LeverTargetConfig,
+    SourceTarget,
+    WorkdayTargetConfig,
+)
+from job_scout.greenhouse_request import GreenhouseAttemptDenied, greenhouse_request
+from job_scout.headcountlabs import (
+    EUROPE_REGION_COUNTRIES,
+    HEADCOUNTLABS_ATTRIBUTION,
+    HEADCOUNTLABS_USER_AGENT,
+    MONTHLY_RECORD_CAP,
+    US_REGION_COUNTRIES,
+    HeadcountLabsDiscovery,
+    HeadcountLabsLead,
+    HeadcountLabsStopError,
+    build_title_advanced,
+    extract_headcountlabs_lead,
+    load_us_brief,
+    resolve_api_key,
+)
+from job_scout.matching.matcher import match_job
+from job_scout.orchestration.daily_batch import prepare_daily_batch
+from job_scout.search_brief import SearchBrief
+from job_scout.storage.daily_batches import DailyBatchStore
+from job_scout.storage.factory import create_repository
+from job_scout.storage.source_discovery import SourceDiscoveryStore
+
+SINGLE_POSTING_PROVIDERS = frozenset({"greenhouse", "smartrecruiters", "workday", "workable", "lever"})
+DEFERRED_NO_SINGLE_POSTING_PROVIDERS = frozenset({"ashby"})
+MAX_AGE_HOURS = 72
+_USER_AGENT = "JobSift-HeadcountLabsVerify/1.0 (+https://github.com/NicoCipher/JobSift)"
+
+
+@dataclass(frozen=True)
+class LeadVerificationResult:
+    """Outcome of verifying one exact Headcount Labs job lead at the official ATS."""
+
+    headcountlabs_job_id: str
+    region: str
+    employer: str
+    title: str
+    source: str | None
+    provider_posting_id: str | None
+    official_url: str | None
+    verification_status: str
+    employer_requests: int
+    freshness_status: str | None = None
+    match_decision: str | None = None
+    match_reasons: tuple[str, ...] = ()
+    review_disposition: str | None = None
+    error: str | None = None
+    job: Job | None = None
+    discovery_evidence: dict[str, Any] | None = None
+
+    def public_summary(self) -> dict[str, Any]:
+        """Sanitized job-level summary suitable for CI step summaries (no secrets)."""
+        return {
+            "headcountlabs_job_id": self.headcountlabs_job_id,
+            "region": self.region,
+            "employer": self.employer,
+            "title": self.title,
+            "source": self.source,
+            "provider_posting_id": self.provider_posting_id,
+            "verification_status": self.verification_status,
+            "employer_requests": self.employer_requests,
+            "freshness_status": self.freshness_status,
+            "match_decision": self.match_decision,
+            "match_reasons": list(self.match_reasons),
+            "review_disposition": self.review_disposition,
+            "error": self.error,
+        }
+
+
+def _freshness_status(job: Job, *, now: datetime, max_age_hours: int = MAX_AGE_HOURS) -> str:
+    if job.posted_at is None or job.posted_at.tzinfo is None:
+        return "unknown_posting_age"
+    age = now.astimezone(UTC) - job.posted_at.astimezone(UTC)
+    if age < timedelta(0):
+        return "future_timestamp"
+    if age > timedelta(hours=max_age_hours):
+        return "stale_over_72h"
+    return "fresh_72h"
+
+
+def _source_target(lead: HeadcountLabsLead) -> SourceTarget:
+    assert lead.ats_candidate is not None
+    source = str(lead.ats_candidate["source"])
+    coords = lead.ats_candidate["coordinates"]
+    company = lead.employer_name or str(lead.ats_candidate.get("company_hint") or source)
+    if source in {"greenhouse", "ashby", "smartrecruiters", "workable"}:
+        board_id = str(coords["board"])
+        return SourceTarget(source=source, board_id=board_id, company=company, enabled=True)
+    if source == "lever":
+        return SourceTarget(
+            source="lever",
+            board_id=f"{coords['instance']}:{coords['site']}",
+            company=company,
+            enabled=True,
+            lever=LeverTargetConfig.model_validate(coords),
+        )
+    if source == "workday":
+        config = WorkdayTargetConfig.model_validate(coords)
+        return SourceTarget(
+            source="workday",
+            board_id=config.board_id,
+            company=company,
+            enabled=True,
+            config=dict(coords),
+        )
+    raise ValueError(f"unsupported ATS source: {source}")
+
+
+def _verify_greenhouse(
+    lead: HeadcountLabsLead, target: SourceTarget, client: httpx.Client
+) -> tuple[Job | None, str, int, str | None]:
+    if not lead.provider_posting_id or not lead.provider_posting_id.isdigit():
+        return None, "deferred_missing_posting_id", 0, "Greenhouse URL lacks numeric posting ID"
+    post_id = int(lead.provider_posting_id)
+    if post_id < 1:
+        return None, "deferred_missing_posting_id", 0, "Greenhouse posting ID must be positive"
+    board = target.board_id.strip()
+    url = f"{GreenhouseCollector.base_url}/{quote(board, safe='')}/jobs/{post_id}"
+    try:
+        response = greenhouse_request(
+            "GET",
+            url,
+            {"follow_redirects": False},
+            lambda: client.get(url, follow_redirects=False),
+        )
+    except GreenhouseAttemptDenied as exc:
+        return None, "deferred_local_hold", 0, str(exc)
+    except httpx.RequestError as exc:
+        return None, "network_error", 1, type(exc).__name__
+
+    if response.status_code in {404, 410}:
+        return None, "closed_at_employer", 1, f"HTTP {response.status_code}"
+    if response.status_code == 429:
+        return None, "rate_limited", 1, "HTTP 429"
+    if response.status_code != 200:
+        return None, "provider_error", 1, f"HTTP {response.status_code}"
+    try:
+        payload = response.json()
+        if not isinstance(payload, dict) or type(payload.get("id")) is not int or payload["id"] != post_id:
+            return None, "malformed_response", 1, "Greenhouse detail ID mismatch"
+        item = _GreenhouseJob.model_validate(payload)
+        job = GreenhouseCollector(client)._normalize(item, target)
+    except (ValueError, ValidationError) as exc:
+        return None, "malformed_response", 1, str(exc)[:160]
+    return job, "verified", 1, None
+
+
+def _verify_lever(
+    lead: HeadcountLabsLead, target: SourceTarget, client: httpx.Client,
+) -> tuple[Job | None, str, int, str | None]:
+    # Documented public exact posting endpoint:
+    # https://github.com/lever/postings-api#get-a-specific-job-posting
+    if not lead.provider_posting_id or target.lever is None:
+        return None, "deferred_missing_posting_id", 0, "Lever identity is incomplete"
+    config = target.lever
+    posting_id = lead.provider_posting_id
+    url = f"{LeverCollector._base(config)}/{quote(posting_id, safe='')}"
+    try:
+        response = client.get(url, params={"mode": "json"}, follow_redirects=False)
+    except httpx.RequestError as exc:
+        return None, "network_error", 1, type(exc).__name__
+    if response.status_code in {404, 410}:
+        return None, "closed_at_employer", 1, f"HTTP {response.status_code}"
+    if response.status_code == 429 or (response.status_code == 403 and "retry-after" in response.headers):
+        return None, "rate_limited", 1, f"HTTP {response.status_code}"
+    if response.status_code != 200:
+        return None, "provider_error", 1, f"HTTP {response.status_code}"
+    try:
+        item = _LeverJob.model_validate(response.json())
+        if item.id != posting_id:
+            return None, "malformed_response", 1, "Lever posting ID mismatch"
+        expected_host = "jobs.lever.co" if config.instance == "global" else "jobs.eu.lever.co"
+        for link in (item.hostedUrl, item.applyUrl):
+            parts = urlsplit(str(link))
+            segments = [part for part in parts.path.split("/") if part]
+            if (parts.scheme != "https" or parts.hostname != expected_host
+                or segments not in ([config.site, posting_id], [config.site, posting_id, "apply"])):
+                return None, "malformed_response", 1, "Lever posting URL mismatch"
+        job = LeverCollector(client)._normalize(item, target, config)
+    except (ValueError, ValidationError) as exc:
+        return None, "malformed_response", 1, str(exc)[:160]
+    # createdAt is normalized only when the employer payload supplies a valid
+    # value; an index timestamp can never replace it.
+    return job, "verified", 1, None
+
+
+def _verify_smartrecruiters(
+    lead: HeadcountLabsLead, target: SourceTarget, client: httpx.Client
+) -> tuple[Job | None, str, int, str | None]:
+    if not lead.provider_posting_id:
+        return None, "deferred_missing_posting_id", 0, "SmartRecruiters URL lacks posting ID"
+    board = target.board_id.strip()
+    posting_id = lead.provider_posting_id.strip()
+    url = f"{SmartRecruitersCollector.base_url}/{quote(board, safe='')}/postings/{quote(posting_id, safe='')}"
+    try:
+        response = client.get(url, follow_redirects=False)
+    except httpx.RequestError as exc:
+        return None, "network_error", 1, type(exc).__name__
+
+    if response.status_code in {404, 410}:
+        return None, "closed_at_employer", 1, f"HTTP {response.status_code}"
+    if response.status_code == 429:
+        return None, "rate_limited", 1, "HTTP 429"
+    if response.status_code != 200:
+        return None, "provider_error", 1, f"HTTP {response.status_code}"
+    try:
+        detail = _PostingDetails.model_validate(response.json())
+        if detail.active is False:
+            return None, "closed_at_employer", 1, "posting active=false"
+        if detail.id != posting_id:
+            return None, "malformed_response", 1, "SmartRecruiters posting ID mismatch"
+        parsed = urlsplit(str(detail.postingUrl))
+        parts = [p for p in parsed.path.split("/") if p]
+        if (
+            parsed.scheme != "https"
+            or parsed.hostname != "jobs.smartrecruiters.com"
+            or len(parts) < 2
+            or parts[0].casefold() != board.casefold()
+            or not (parts[1] == posting_id or parts[1].startswith(posting_id + "-"))
+        ):
+            return None, "malformed_response", 1, "SmartRecruiters canonical URL mismatch"
+        job = SmartRecruitersCollector(client)._normalize(detail, target, board=board)
+    except (ValueError, ValidationError) as exc:
+        return None, "malformed_response", 1, str(exc)[:160]
+    return job, "verified", 1, None
+
+
+def _verify_workday(
+    lead: HeadcountLabsLead, target: SourceTarget, client: httpx.Client
+) -> tuple[Job | None, str, int, str | None]:
+    if not lead.external_path or not WorkdayCollector._valid_external_path(lead.external_path):
+        return None, "deferred_missing_posting_id", 0, "Workday URL lacks valid /job/ external path"
+    assert lead.ats_candidate is not None
+    config = WorkdayTargetConfig.model_validate(lead.ats_candidate["coordinates"])
+    url = f"{WorkdayCollector._base(config)}{lead.external_path}"
+    try:
+        response = client.get(url, follow_redirects=False)
+    except httpx.RequestError as exc:
+        return None, "network_error", 1, type(exc).__name__
+
+    if response.status_code in {404, 410}:
+        return None, "closed_at_employer", 1, f"HTTP {response.status_code}"
+    if response.status_code == 429:
+        return None, "rate_limited", 1, "HTTP 429"
+    if response.status_code != 200:
+        return None, "provider_error", 1, f"HTTP {response.status_code}"
+    try:
+        body = response.json()
+        if not isinstance(body, dict):
+            raise TypeError("Workday detail payload is not an object")
+        job = WorkdayCollector(client)._normalize(body, target, config, lead.external_path)
+    except (TypeError, ValueError, ValidationError) as exc:
+        return None, "malformed_response", 1, str(exc)[:160]
+    return job, "verified", 1, None
+
+
+def _verify_workable(
+    lead: HeadcountLabsLead, target: SourceTarget, client: httpx.Client, now: datetime
+) -> tuple[Job | None, str, int, str | None]:
+    if not lead.provider_posting_id:
+        return None, "deferred_missing_posting_id", 0, "Workable URL lacks shortcode"
+    board = target.board_id.strip()
+    code = lead.provider_posting_id.strip()
+    url = f"https://apply.workable.com/api/v2/accounts/{quote(board, safe='')}/jobs/{quote(code, safe='')}"
+    try:
+        response = client.get(url, follow_redirects=False)
+    except httpx.RequestError as exc:
+        return None, "network_error", 1, type(exc).__name__
+
+    if response.status_code in {404, 410}:
+        return None, "closed_at_employer", 1, f"HTTP {response.status_code}"
+    if response.status_code == 429:
+        return None, "rate_limited", 1, "HTTP 429"
+    if response.status_code != 200:
+        return None, "provider_error", 1, f"HTTP {response.status_code}"
+    try:
+        payload = response.json()
+        if not isinstance(payload, dict) or payload.get("shortcode") != code:
+            raise ValueError("Workable shortcode mismatch")
+        if payload.get("state") != "published" or payload.get("isInternal") is not False:
+            return None, "closed_at_employer", 1, "Workable listing not explicitly public/published"
+        title = str(payload.get("title") or lead.title).strip()
+        # Without the board list row, Workable's corroborated publication rule keeps
+        # posted_at=None rather than inventing an uncorroborated publication timestamp.
+        job = WorkableCollector(client, clock=lambda: now)._normalize(
+            target, board, code, title, {}, payload, None, now
+        )
+    except (ValueError, ValidationError) as exc:
+        return None, "malformed_response", 1, str(exc)[:160]
+    return job, "verified", 1, None
+
+
+def verify_single_posting(
+    lead: HeadcountLabsLead,
+    *,
+    client: httpx.Client,
+    now: datetime,
+) -> LeadVerificationResult:
+    """Verify exactly one Headcount Labs job lead directly at its official ATS."""
+    evidence = dict(lead.source_posting_evidence)
+    if lead.rejection_reason is not None or lead.ats_candidate is None:
+        return LeadVerificationResult(
+            headcountlabs_job_id=lead.job_id,
+            region=lead.region,
+            employer=lead.employer_name,
+            title=lead.title,
+            source=lead.source_platform or None,
+            provider_posting_id=lead.provider_posting_id,
+            official_url=lead.discovered_url,
+            verification_status=lead.rejection_reason or "rejected_prefilter",
+            employer_requests=0,
+            review_disposition=f"rejected_{lead.rejection_reason or 'prefilter'}",
+            discovery_evidence=evidence,
+        )
+
+    source = str(lead.ats_candidate["source"])
+    if source in DEFERRED_NO_SINGLE_POSTING_PROVIDERS:
+        return LeadVerificationResult(
+            headcountlabs_job_id=lead.job_id,
+            region=lead.region,
+            employer=lead.employer_name,
+            title=lead.title,
+            source=source,
+            provider_posting_id=lead.provider_posting_id,
+            official_url=lead.discovered_url,
+            verification_status="deferred_no_single_posting_api",
+            employer_requests=0,
+            review_disposition="deferred_no_single_posting_api",
+            error=f"{source} collector exposes board-level endpoint only; refusing full-board refresh",
+            discovery_evidence=evidence,
+        )
+    if source not in SINGLE_POSTING_PROVIDERS:
+        return LeadVerificationResult(
+            headcountlabs_job_id=lead.job_id,
+            region=lead.region,
+            employer=lead.employer_name,
+            title=lead.title,
+            source=source,
+            provider_posting_id=lead.provider_posting_id,
+            official_url=lead.discovered_url,
+            verification_status="unsupported_source",
+            employer_requests=0,
+            review_disposition="deferred_unsupported_source",
+            discovery_evidence=evidence,
+        )
+
+    target = _source_target(lead)
+    if source == "greenhouse":
+        job, status, reqs, err = _verify_greenhouse(lead, target, client)
+    elif source == "lever":
+        job, status, reqs, err = _verify_lever(lead, target, client)
+    elif source == "smartrecruiters":
+        job, status, reqs, err = _verify_smartrecruiters(lead, target, client)
+    elif source == "workday":
+        job, status, reqs, err = _verify_workday(lead, target, client)
+    else:
+        job, status, reqs, err = _verify_workable(lead, target, client, now)
+
+    if job is not None:
+        # Preserve non-authoritative discovery provenance separately from official ATS facts.
+        meta = dict(job.raw_metadata or {})
+        meta["headcountlabs_discovery"] = evidence
+        job = job.model_copy(update={"raw_metadata": meta})
+        return LeadVerificationResult(
+            headcountlabs_job_id=lead.job_id,
+            region=lead.region,
+            employer=job.company,
+            title=job.title,
+            source=source,
+            provider_posting_id=job.source_job_id,
+            official_url=job.canonical_url,
+            verification_status=status,
+            employer_requests=reqs,
+            freshness_status=_freshness_status(job, now=now),
+            error=err,
+            job=job,
+            discovery_evidence=evidence,
+        )
+
+    disposition = (
+        "rejected_closed"
+        if status == "closed_at_employer"
+        else f"deferred_{status}"
+        if status.startswith("deferred_")
+        else f"failed_{status}"
+    )
+    return LeadVerificationResult(
+        headcountlabs_job_id=lead.job_id,
+        region=lead.region,
+        employer=lead.employer_name,
+        title=lead.title,
+        source=source,
+        provider_posting_id=lead.provider_posting_id,
+        official_url=lead.discovered_url,
+        verification_status=status,
+        employer_requests=reqs,
+        review_disposition=disposition,
+        error=err,
+        discovery_evidence=evidence,
+    )
+
+
+def persist_admitted_verified_leads(
+    leads: Sequence[HeadcountLabsLead],
+    *,
+    repository: Any,
+    brief: SearchBrief | None,
+    now: datetime,
+    client: httpx.Client,
+    approved_companies: dict[str, str],
+    seen_postings: set[tuple[str, str, str]] | None = None,
+) -> dict[str, int]:
+    """Feed exact, fresh, eligible jobs on authorized boards into shared inventory.
+
+    Unadmitted employers still use the existing health-gated board fallback.
+    Never create a separate review batch, destination or writer here.
+    """
+    counts: Counter[str] = Counter()
+    jobs: dict[tuple[str, str, str], Job] = {}
+    seen: set[tuple[str, str, str]] = seen_postings if seen_postings is not None else set()
+    throttled_sources: set[str] = set()
+    if brief is None:
+        return {"verified_jobs": 0, "employer_requests_sent": 0}
+    for lead in leads:
+        if lead.rejection_reason or not lead.ats_candidate:
+            continue
+        candidate = lead.ats_candidate
+        identity = str(candidate["target_identity"])
+        source = str(candidate["source"])
+        # Workable's canary has a separate activation and publication fence.
+        if source not in SINGLE_POSTING_PROVIDERS - {"workable"}:
+            counts["deferred_provider"] += 1
+            continue
+        if identity not in approved_companies:
+            counts["deferred_unadmitted"] += 1
+            continue
+        if source in throttled_sources:
+            counts["retry_required"] += 1
+            continue
+        posting = lead.provider_posting_id or lead.external_path
+        if not posting:
+            counts["deferred_missing_posting_id"] += 1
+            continue
+        key = (source, identity, posting)
+        if key in seen:
+            counts["duplicate_leads"] += 1
+            continue
+        seen.add(key)
+        result = verify_single_posting(
+            replace(lead, employer_name=approved_companies[identity] or lead.employer_name),
+            client=client, now=now,
+        )
+        counts["employer_requests_sent"] += result.employer_requests
+        if result.job is None:
+            counts["deferred_or_closed"] += 1
+            if result.verification_status in {"network_error", "rate_limited", "deferred_local_hold"} or (
+                result.verification_status == "provider_error" and
+                (result.error or "").startswith("HTTP 5")
+            ):
+                counts["retry_required"] += 1
+            if result.verification_status == "rate_limited":
+                throttled_sources.add(source)
+            continue
+        if result.freshness_status != "fresh_72h":
+            counts["rejected_freshness"] += 1
+            continue
+        job = result.job
+        if match_job(job, brief).decision != "strong_match":
+            counts["rejected_brief"] += 1
+            continue
+        # The normalized job remains subject to normal delivery matching, history,
+        # open-state confirmation, quotas and the existing writer.
+        counts["verified_jobs"] += 1
+        job = job.model_copy(update={"discovered_at": now, "last_seen_at": now})
+        jobs[(job.source, job.source_board_id, job.source_job_id)] = job
+
+    persisted = 0
+    if jobs:
+        # Use exactly the shared PostgreSQL/SQLite writer lock. Only inspect
+        # timestamps for matching identities, never download stored descriptions.
+        predicates = " OR ".join("(source=? AND source_board_id=? AND source_job_id=?)" for _ in jobs)
+        parameters = tuple(value for identity in jobs for value in identity)
+        with repository.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            rows = connection.execute(
+                "SELECT source,source_board_id,source_job_id,last_seen_at,last_verified_at "
+                "FROM jobs WHERE " + predicates, parameters,
+            ).fetchall()
+            for row in rows:
+                identity = (row["source"], row["source_board_id"], row["source_job_id"])
+                try:
+                    # A later board observation or closure outranks this earlier
+                    # direct observation. Equal-time verification is held too.
+                    later = max(
+                        datetime.fromisoformat(row["last_seen_at"]),
+                        datetime.fromisoformat(row["last_verified_at"]),
+                    )
+                    if later >= now:
+                        jobs.pop(identity, None)
+                        counts["held_newer_observation"] += 1
+                except (ValueError, TypeError):
+                    jobs.pop(identity, None)
+                    counts["held_newer_observation"] += 1
+            if jobs:
+                repository._upsert_jobs_in_connection(
+                    connection, jobs.values(), datetime.now(UTC).isoformat(),
+                )
+                persisted = len(jobs)
+    return {
+        **dict(counts),
+        "verified_jobs": counts["verified_jobs"],
+        "employer_requests_sent": counts["employer_requests_sent"],
+        "persisted_jobs": persisted,
+    }
+
+
+def verify_and_route_leads(
+    leads: Sequence[HeadcountLabsLead],
+    *,
+    repository: Any,
+    brief: SearchBrief,
+    now: datetime,
+    client: httpx.Client,
+    max_employer_requests: int = 15,
+    client_id: str | None = None,
+    destination: Path | None = None,
+    idempotency_key: str = "headcountlabs-review",
+) -> dict[str, Any]:
+    """Verify preserved leads individually and route only verified matches into Review."""
+    aware_now = now.astimezone(UTC)
+    target_client_id = client_id or brief.client_id
+    out_destination = destination or Path("/tmp/headcountlabs-disposable-review.csv")
+
+    results: list[LeadVerificationResult] = []
+    employer_requests = 0
+    verified_jobs: list[Job] = []
+    matches_by_job_id: dict[str, JobMatch] = {}
+    disposition_counts: Counter[str] = Counter()
+    deferred_counts: Counter[str] = Counter()
+
+    for lead in leads:
+        if (
+            lead.rejection_reason is None
+            and lead.ats_candidate is not None
+            and str(lead.ats_candidate["source"]) in SINGLE_POSTING_PROVIDERS
+            and employer_requests >= max_employer_requests
+        ):
+            deferred = LeadVerificationResult(
+                headcountlabs_job_id=lead.job_id,
+                region=lead.region,
+                employer=lead.employer_name,
+                title=lead.title,
+                source=str(lead.ats_candidate["source"]),
+                provider_posting_id=lead.provider_posting_id,
+                official_url=lead.discovered_url,
+                verification_status="deferred_request_budget",
+                employer_requests=0,
+                review_disposition="deferred_request_budget",
+                discovery_evidence=dict(lead.source_posting_evidence),
+            )
+            results.append(deferred)
+            deferred_counts["deferred_request_budget"] += 1
+            continue
+
+        result = verify_single_posting(lead, client=client, now=aware_now)
+        employer_requests += result.employer_requests
+        if result.verification_status.startswith("deferred_"):
+            deferred_counts[result.verification_status] += 1
+
+        if result.job is not None:
+            job = result.job
+            match = match_job(job, brief)
+            repository.upsert_job(job)
+            repository.save_match(match)
+            matches_by_job_id[job.id] = match
+            verified_jobs.append(job)
+            fresh = result.freshness_status
+            if fresh == "stale_over_72h":
+                disposition = "rejected_stale"
+            elif fresh in {"unknown_posting_age", "future_timestamp"}:
+                disposition = "rejected_unknown_age"
+            elif match.decision != "strong_match":
+                disposition = "rejected_brief"
+            else:
+                disposition = "candidate_for_review"
+            result = LeadVerificationResult(
+                **{
+                    **asdict(result),
+                    "match_decision": match.decision,
+                    "match_reasons": tuple(match.rejection_reasons),
+                    "review_disposition": disposition,
+                }
+            )
+        results.append(result)
+
+    batch_selected_ids: set[str] = set()
+    batch_counts: dict[str, int] = {}
+    if verified_jobs:
+        candidate_ids = tuple(dict.fromkeys(j.id for j in verified_jobs))
+        evidence_digest = DailyBatchStore(repository).evidence_digest(target_client_id, candidate_ids)
+        batch_result = prepare_daily_batch(
+            repository=repository,
+            request=DailyBatchRequest(
+                client_id=target_client_id,
+                destination=str(out_destination),
+                idempotency_key=idempotency_key,
+                requested_quota=max(len(candidate_ids), 1),
+                include_needs_review=False,
+                max_jobs_per_employer_per_batch=brief.delivery_policy.max_jobs_per_employer_per_batch,
+                employer_cooldown_days=brief.delivery_policy.employer_cooldown_days,
+                max_posting_age_hours=MAX_AGE_HOURS,
+                unknown_posting_age_policy="reject",
+                freshness_evaluated_at=aware_now,
+                evidence_scope_id="headcountlabs-job-verify",
+                evaluation_id=idempotency_key,
+                candidate_job_ids=candidate_ids,
+                evidence_sha256=evidence_digest,
+            ),
+        )
+        batch_selected_ids = {item.representative_job_id for item in batch_result.items}
+        batch_counts = batch_result.counts.model_dump()
+
+    finalized_results: list[LeadVerificationResult] = []
+    for res in results:
+        if res.job is not None:
+            if res.job.id in batch_selected_ids:
+                res = LeadVerificationResult(**{**asdict(res), "review_disposition": "selected_for_review"})
+            elif res.review_disposition == "candidate_for_review":
+                res = LeadVerificationResult(**{**asdict(res), "review_disposition": "suppressed_by_batch_gate"})
+        disposition_counts[res.review_disposition or "unknown"] += 1
+        finalized_results.append(res)
+
+    return {
+        "total_leads": len(finalized_results),
+        "employer_requests_sent": employer_requests,
+        "verified_at_employer": len(verified_jobs),
+        "selected_for_review": len(batch_selected_ids),
+        "deferred_counts": dict(sorted(deferred_counts.items())),
+        "dispositions": dict(sorted(disposition_counts.items())),
+        "batch_counts": batch_counts,
+        "selected_job_ids": sorted(batch_selected_ids),
+        "jobs": [r.public_summary() for r in finalized_results],
+    }
+
+
+def _make_control_lead(
+    job_id: str,
+    url: str,
+    source: str,
+    *,
+    region: str = "us",
+    country: str = "US",
+    title: str = "Software Engineer",
+    employer: str = "Control Corp",
+) -> HeadcountLabsLead:
+    return extract_headcountlabs_lead(
+        {
+            "job_id": job_id,
+            "employer_name": {"state": "known", "value": employer},
+            "title": {"state": "known", "value": title},
+            "work_arrangement": {"state": "known", "value": "remote"},
+            "locations": [{"state": "known", "value": {"country": country}}],
+            "currentness": "current",
+            "stale": False,
+            "postings": [
+                {
+                    "source": source,
+                    "posting_status": "listed",
+                    "posting_url": {"state": "known", "value": url},
+                    "application_url": {"state": "known", "value": url},
+                    "source_posted_at": None,
+                }
+            ],
+        },
+        region=region,
+        allowed_countries=set(US_REGION_COUNTRIES) if region == "us" else set(EUROPE_REGION_COUNTRIES),
+    )
+
+
+def run_live_job_level_check(
+    *,
+    max_records: int = 25,
+    max_employer_requests: int = 15,
+    output: Path | None = None,
+    api_key: str | None = None,
+    now: datetime | None = None,
+    hcl_client: httpx.Client | None = None,
+    ats_client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """Bounded, free-tier live auth/count/job-level check into disposable SQLite Review.
+
+    Never writes to Neon, Sheets, or any production destination.
+    """
+    current = (now or datetime.now(UTC)).astimezone(UTC)
+    key = resolve_api_key(api_key)
+    if key is None:
+        return {
+            "mode": "headcountlabs_live_job_check",
+            "status": "skipped",
+            "reason": "missing_api_key",
+            "production_writes": False,
+            "api_records_consumed": 0,
+            "employer_requests_sent": 0,
+        }
+
+    us_brief = load_us_brief()
+    assert us_brief is not None
+    posted_since = (current - timedelta(hours=84)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    title_expr = build_title_advanced(us_brief)
+    safe_max_records = min(max(int(max_records), 1), 100)
+    safe_max_employer = min(max(int(max_employer_requests), 1), 30)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        repo = create_repository(tmp_dir / "disposable_review.sqlite3")
+        store = SourceDiscoveryStore(repo)
+        own_hcl = hcl_client is None
+        own_ats = ats_client is None
+        client_hcl = hcl_client or httpx.Client(
+            timeout=httpx.Timeout(30.0), headers={"User-Agent": HEADCOUNTLABS_USER_AGENT}
+        )
+        client_ats = ats_client or httpx.Client(
+            timeout=httpx.Timeout(20.0), headers={"User-Agent": _USER_AGENT}
+        )
+        try:
+            discovery = HeadcountLabsDiscovery(
+                client_hcl,
+                store,
+                api_key=key,
+                enabled=True,
+                monthly_record_cap=MONTHLY_RECORD_CAP,
+                max_records_per_run=safe_max_records,
+                max_requests_per_run=12,
+                us_brief=us_brief,
+            )
+            try:
+                month_used = discovery._preflight_usage(current)
+            except HeadcountLabsStopError as exc:
+                return {
+                    "mode": "headcountlabs_live_job_check",
+                    "status": "stopped",
+                    "reason": exc.reason,
+                    "http_status": exc.http_status,
+                    "error": str(exc),
+                    "production_writes": False,
+                    "api_requests_sent": discovery._requests_sent,
+                    "api_records_consumed": discovery._records_consumed,
+                    "employer_requests_sent": 0,
+                }
+
+            remaining_records = min(safe_max_records, max(MONTHLY_RECORD_CAP - month_used, 0))
+            provider_counts: dict[str, int] = {}
+            collected_leads: list[HeadcountLabsLead] = []
+            stop_reason: str | None = None
+            stop_http: int | None = None
+            stop_detail: str | None = None
+
+            # Exercise the actual production role/country filter, not an
+            # unsupported source+title_advanced count. The provider explicitly
+            # rejects that combination unless it is company/job scoped.
+            params: dict[str, Any] = {
+                "country": "US",
+                "work_arrangement": "remote",
+                "currentness": "current",
+                "stale": "false",
+                "has_application_url": "true",
+                "title_advanced": title_expr,
+                "posted_since": posted_since,
+            }
+            if remaining_records >= 1 and month_used < MONTHLY_RECORD_CAP:
+                try:
+                    count_body, month_used = discovery._request_json(
+                        "/v1/jobs/count", params=params, now=current,
+                        expect_records=False, known_used=month_used,
+                    )
+                    cnt = count_body.get("count")
+                    if type(cnt) is not int or cnt < 0:
+                        raise HeadcountLabsStopError("malformed_response", "Headcount count was invalid")
+                    provider_counts["all_sources"] = cnt
+                    if cnt > 0:
+                        list_body, month_used = discovery._request_json(
+                            "/v1/jobs",
+                            params={**params, "sort": "updated", "limit": min(remaining_records, cnt)},
+                            now=current, expect_records=True, known_used=month_used,
+                        )
+                        items = list_body.get("data")
+                        if not isinstance(items, list) or len(items) > remaining_records:
+                            raise HeadcountLabsStopError("malformed_response", "Headcount returned an invalid list")
+                        for rec in items:
+                            if isinstance(rec, dict):
+                                collected_leads.append(extract_headcountlabs_lead(
+                                    rec, region="us", allowed_countries={"US"}, brief=us_brief,
+                                ))
+                except HeadcountLabsStopError as exc:
+                    stop_reason = exc.reason
+                    stop_http = exc.http_status
+                    stop_detail = str(exc)
+
+            routing = verify_and_route_leads(
+                collected_leads,
+                repository=repo,
+                brief=us_brief,
+                now=current,
+                client=client_ats,
+                max_employer_requests=safe_max_employer,
+                destination=tmp_dir / "review_batch_1.csv",
+                idempotency_key="hcl-live-check-1",
+            )
+
+            # Repeat control: replay exact same verified job IDs through a second Review prepare.
+            repeat_selected = 0
+            if routing["selected_job_ids"]:
+                replay_ids = tuple(routing["selected_job_ids"])
+                batch_store = DailyBatchStore(repo)
+                with repo.connect() as conn:
+                    row = conn.execute(
+                        "SELECT batch_id FROM daily_batches WHERE client_id=? ORDER BY assembled_at DESC LIMIT 1",
+                        (us_brief.client_id,),
+                    ).fetchone()
+                if row is not None:
+                    from job_scout.orchestration.daily_batch import finalize_daily_batch
+
+                    finalize_daily_batch(repository=repo, batch_id=row["batch_id"])
+                replay_res = prepare_daily_batch(
+                    repository=repo,
+                    request=DailyBatchRequest(
+                        client_id=us_brief.client_id,
+                        destination=str(tmp_dir / "review_batch_1.csv"),
+                        idempotency_key="hcl-live-check-2",
+                        requested_quota=max(len(replay_ids), 1),
+                        include_needs_review=False,
+                        max_jobs_per_employer_per_batch=us_brief.delivery_policy.max_jobs_per_employer_per_batch,
+                        employer_cooldown_days=us_brief.delivery_policy.employer_cooldown_days,
+                        max_posting_age_hours=MAX_AGE_HOURS,
+                        unknown_posting_age_policy="reject",
+                        freshness_evaluated_at=current,
+                        evidence_scope_id="headcountlabs-job-verify",
+                        evaluation_id="hcl-live-check-2",
+                        candidate_job_ids=replay_ids,
+                        evidence_sha256=batch_store.evidence_digest(us_brief.client_id, replay_ids),
+                    ),
+                )
+                repeat_selected = len(replay_res.items)
+
+            # Negative controls (offline mock transport — 0 external requests): closed, stale, wrong-region.
+            def ctrl_handler(request: httpx.Request) -> httpx.Response:
+                if request.url.path.endswith("/9001"):
+                    return httpx.Response(404)
+                if request.url.path.endswith("/9002"):
+                    return httpx.Response(
+                        200,
+                        json={
+                            "id": 9002,
+                            "title": "Software Engineer",
+                            "absolute_url": "https://job-boards.greenhouse.io/ctrl/jobs/9002",
+                            "location": {"name": "Remote, United States"},
+                            "content": "<p>Remote software engineer role</p>",
+                            "first_published": (current - timedelta(hours=120)).isoformat(),
+                        },
+                    )
+                if request.url.path.endswith("/9003"):
+                    return httpx.Response(
+                        200,
+                        json={
+                            "id": 9003,
+                            "title": "Software Engineer",
+                            "absolute_url": "https://job-boards.greenhouse.io/ctrl/jobs/9003",
+                            "location": {"name": "Remote, United Kingdom"},
+                            "content": "<p>Remote software engineer role in UK</p>",
+                            "first_published": (current - timedelta(hours=6)).isoformat(),
+                        },
+                    )
+                return httpx.Response(404)
+
+            with httpx.Client(transport=httpx.MockTransport(ctrl_handler)) as ctrl_client:
+                controls = verify_and_route_leads(
+                    [
+                        _make_control_lead("ctrl-closed", "https://job-boards.greenhouse.io/ctrl/jobs/9001", "greenhouse"),
+                        _make_control_lead("ctrl-stale", "https://job-boards.greenhouse.io/ctrl/jobs/9002", "greenhouse"),
+                        _make_control_lead("ctrl-region", "https://job-boards.greenhouse.io/ctrl/jobs/9003", "greenhouse"),
+                    ],
+                    repository=repo,
+                    brief=us_brief,
+                    now=current,
+                    client=ctrl_client,
+                    max_employer_requests=5,
+                    destination=tmp_dir / "review_controls.csv",
+                    idempotency_key="hcl-controls",
+                )
+
+            report: dict[str, Any] = {
+                "mode": "headcountlabs_live_job_check",
+                "status": ("partial" if collected_leads else "stopped") if stop_reason else "success",
+                "stop_reason": stop_reason,
+                "stop_http_status": stop_http,
+                "stop_detail": stop_detail,
+                "production_writes": False,
+                "attribution": HEADCOUNTLABS_ATTRIBUTION,
+                "api_requests_sent": discovery._requests_sent,
+                "api_records_consumed": discovery._records_consumed,
+                "monthly_records_used": month_used,
+                "monthly_record_cap": MONTHLY_RECORD_CAP,
+                "provider_counts_us_remote_software": provider_counts,
+                "employer_requests_sent": routing["employer_requests_sent"],
+                "raw_indexed_leads": len(collected_leads),
+                "verified_at_employer": routing["verified_at_employer"],
+                "eligible_review_count": routing["selected_for_review"],
+                "repeat_control_selected": repeat_selected,
+                "deferred_counts": routing["deferred_counts"],
+                "dispositions": routing["dispositions"],
+                "negative_controls": {
+                    "selected_for_review": controls["selected_for_review"],
+                    "dispositions": controls["dispositions"],
+                },
+                "jobs": routing["jobs"],
+            }
+            if output is not None:
+                output.parent.mkdir(parents=True, exist_ok=True)
+                output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            return report
+        finally:
+            if own_hcl:
+                client_hcl.close()
+            if own_ats:
+                client_ats.close()
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m job_scout.headcountlabs_verify")
+    sub = parser.add_subparsers(dest="command", required=True)
+    live = sub.add_parser("verify-live")
+    live.add_argument("--max-records", type=int, default=25)
+    live.add_argument("--max-employer-requests", type=int, default=15)
+    live.add_argument("--output", type=Path, default=None)
+    args = parser.parse_args(argv)
+    report = run_live_job_level_check(
+        max_records=args.max_records,
+        max_employer_requests=args.max_employer_requests,
+        output=args.output,
+    )
+    print(json.dumps(report, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,7 +1,8 @@
 """Authoritative, non-identifying operator state projection.
 
 This module reads durable JobSift state and prints a bounded snapshot that the
-operator frontend can safely consume through private GitHub Actions logs.
+operator frontend can consume through public GitHub Actions logs. Review
+items and Sheet identifiers are encrypted before output.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from job_scout.delivery_profiles import (
     delivery_profile_control_id,
 )
 from job_scout.normalization.core import canonicalize_url
+from job_scout.operator_transport import seal_evidence, transport_key
 from job_scout.storage.daily_batches import DailyBatchStore
 from job_scout.storage.factory import create_repository
 
@@ -136,10 +138,10 @@ def _delivered_today(
     return len(links)
 
 
-def _pending_batch(connection, *, client_id: str, destination: str):
+def _pending_batch(connection, *, client_id: str, destination: str, profile_id: str):
     row = connection.execute(
         "SELECT batch_id,status,assembled_at,requested_quota,selected_count,"
-        "shortfall,counts_json,error,export_before_sha256,export_after_sha256 "
+        "shortfall,counts_json,export_before_sha256,export_after_sha256 "
         "FROM daily_batches WHERE client_id=? AND destination=? "
         "AND status!='delivered' AND (status='prepared' "
         "OR export_before_sha256 IS NOT NULL OR export_after_sha256 IS NOT NULL) "
@@ -150,23 +152,33 @@ def _pending_batch(connection, *, client_id: str, destination: str):
         return None
 
     counts = json.loads(row["counts_json"])
-    item_rows = connection.execute(
-        "SELECT ordinal,export_row_json FROM daily_batch_items "
-        "WHERE batch_id=? ORDER BY ordinal LIMIT ?",
-        (row["batch_id"], MAX_BATCH_PREVIEW_ITEMS),
-    ).fetchall()
-    preview = []
-    for item in item_rows:
-        export = json.loads(item["export_row_json"])
-        preview.append(
-            {
-                "ordinal": item["ordinal"],
-                "title": str(export.get("Job Title", "")).strip(),
-                "company": str(export.get("Company Name", "")).strip(),
-                "link": str(export.get("Job Link", "")).strip(),
-                "platform": str(export.get("Job Platform", "")).strip(),
-            }
-        )
+    key = transport_key(os.getenv("JOBSIFT_PROVISIONING_KEY", "").strip())
+    sealed_preview, preview_count = None, 0
+    if key is not None and row["selected_count"] > 0:
+        item_rows = connection.execute(
+            "SELECT ordinal,export_row_json FROM daily_batch_items "
+            "WHERE batch_id=? ORDER BY ordinal LIMIT ?",
+            (row["batch_id"], MAX_BATCH_PREVIEW_ITEMS),
+        ).fetchall()
+        preview = []
+        for item in item_rows:
+            export = json.loads(item["export_row_json"])
+            link = str(export.get("Job Link", "")).strip()
+            preview.append(
+                {
+                    "ordinal": item["ordinal"],
+                    "title": str(export.get("Job Title", "")).strip()[:240],
+                    "company": str(export.get("Company Name", "")).strip()[:240],
+                    "link": link if len(link) <= 2048 else None,
+                    "platform": str(export.get("Job Platform", "")).strip()[:80],
+                }
+            )
+        if preview:
+            encoded = json.dumps(preview, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            sealed_preview = seal_evidence(
+                key, encoded, context=f"jobsift-operator-preview-v1:{profile_id}:{row['batch_id']}",
+            )
+            preview_count = len(preview)
 
     allowed_counts = {
         key: counts.get(key)
@@ -196,13 +208,12 @@ def _pending_batch(connection, *, client_id: str, destination: str):
         "selected_count": row["selected_count"],
         "shortfall": row["shortfall"],
         "counts": allowed_counts,
-        "preview": preview,
-        "preview_truncated": row["selected_count"] > len(preview),
+        "preview_ciphertext": sealed_preview,
+        "preview_truncated": row["selected_count"] > preview_count,
         "recovery_required": (
             row["export_before_sha256"] is not None
             or row["export_after_sha256"] is not None
         ),
-        "error": row["error"],
     }
 
 
@@ -270,6 +281,7 @@ def snapshot(repository) -> dict[str, object]:
                 raise RuntimeError("delivery profile destination is missing")
 
             destination = logical_destination(profile.destination_id)
+            profile_id = delivery_profile_control_id(profile.client_id, profile.destination_id)
             operator_row = (
                 connection.execute(
                     "SELECT display_name,destination_name FROM operator_clients "
@@ -281,9 +293,7 @@ def snapshot(repository) -> dict[str, object]:
             )
             rows.append(
                 {
-                    "profile_id": delivery_profile_control_id(
-                        profile.client_id, profile.destination_id
-                    ),
+                    "profile_id": profile_id,
                     "profile_status": profile.status,
                     "delivery_mode": profile.delivery_mode,
                     "daily_quota": profile.daily_quota,
@@ -298,10 +308,7 @@ def snapshot(repository) -> dict[str, object]:
                     ),
                     "sheet_ciphertext": (
                         _sheet_ciphertext(
-                            profile_id=delivery_profile_control_id(
-                                profile.client_id,
-                                profile.destination_id,
-                            ),
+                            profile_id=profile_id,
                             spreadsheet_id=destination_row["spreadsheet_id"],
                             sheet_id=destination_row["sheet_id"],
                         )
@@ -318,6 +325,7 @@ def snapshot(repository) -> dict[str, object]:
                         connection,
                         client_id=profile.client_id,
                         destination=destination,
+                        profile_id=profile_id,
                     ),
                 }
             )
@@ -335,11 +343,12 @@ def snapshot(repository) -> dict[str, object]:
 
 def main() -> None:
     database_path = Path(os.getenv("JOBSIFT_DATABASE", "/tmp/jobsift.sqlite3"))
-    repository = create_repository(database_path)
-    print(
-        "JOBSIFT_OPERATOR_STATE="
-        + json.dumps(snapshot(repository), sort_keys=True, separators=(",", ":"))
-    )
+    try:
+        repository = create_repository(database_path)
+        payload = json.dumps(snapshot(repository), sort_keys=True, separators=(",", ":"))
+    except Exception:  # noqa: BLE001 - do not echo private backend errors to a public log
+        raise SystemExit("JobSift could not read and protect operator state.") from None
+    print("JOBSIFT_OPERATOR_STATE=" + payload)
 
 
 if __name__ == "__main__":

@@ -2,22 +2,32 @@ from __future__ import annotations
 
 import base64
 from contextlib import contextmanager
+from datetime import timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from test_job34_europe_matcher import NOW as EUROPE_FIXTURE_NOW
+from test_job34_europe_matcher import collect as collect_greenhouse
+from test_matcher import make_job
 
 from job_scout.delivery_destinations import ClientSheetDestinationStore
 from job_scout.delivery_profiles import ClientDeliveryProfileStore
+from job_scout.domain.daily_batch import DailyBatchRequest
+from job_scout.domain.models import MatchDecision
+from job_scout.matching.matcher import match_job
 from job_scout.operator_clients import OperatorClientStore, OperatorProvisioningStore
 from job_scout.operator_provisioning import (
+    CriteriaPayload,
     _encrypt_result,
     health_check,
     inspect_sheet,
     process_request,
     propose_mapping,
 )
+from job_scout.orchestration.daily_batch import prepare_daily_batch
+from job_scout.storage.daily_batches import DailyBatchStore
 from job_scout.storage.sqlite import SQLiteRepository
 
 
@@ -109,7 +119,7 @@ def test_create_client_persists_sheet_brief_and_active_profile(tmp_path):
     client = clients[0]
     assert client.display_name == "Acme Software"
     assert client.brief.target_roles == ["Software Engineer", "Backend Developer"]
-    assert client.brief.target_market.countries == {"US"}
+    assert client.brief.target_market.countries == {"United States"}
     assert client.brief.target_market.unknown_policy == "review"
     assert client.brief.work_mode.modes == {"remote"}
     assert client.brief.work_mode.unknown_policy == "review"
@@ -415,3 +425,123 @@ def test_provisioning_result_envelope_hides_private_result_fields(monkeypatch):
     )
     assert b"Private Jobs" in plaintext
     assert b"Secret Role" in plaintext
+
+@pytest.mark.parametrize(("wire", "expected"), [
+    ({"country": "US"}, {"United States"}),
+    ({"country": "PL"}, {"Poland"}),
+    ({"countries": ["PL", "DE", "pl"]}, {"Poland", "Germany"}),
+])
+def test_created_client_matches_explicit_country_names(tmp_path, wire, expected):
+    repo = SQLiteRepository(tmp_path / "job34-country.db")
+    payload = create_payload()
+    payload["criteria"].pop("country")
+    payload["criteria"].update(wire)
+    process_request(repo, request_id=str(uuid4()), operation="create_client", payload=payload,
+                    gateway=FakeSheet())
+    client, = OperatorClientStore(repo).list()
+    for observed in expected:
+        result = match_job(make_job(title="Software Engineer", eligible_countries={observed}), client.brief)
+        assert result.decision is MatchDecision.STRONG_MATCH
+    assert client.brief.target_market.countries == expected
+    assert match_job(make_job(title="Software Engineer", eligible_countries={"Canada"}), client.brief).decision is (
+        MatchDecision.REJECT
+    )
+    assert match_job(make_job(title="Software Engineer", eligible_countries=set(), country=None), client.brief).decision is (
+        MatchDecision.NEEDS_REVIEW
+    )
+
+@pytest.mark.parametrize("wire", [
+    {"country": "US", "countries": ["PL"]}, {"countries": []}, {"country": "ZZ"},
+    {"countries": ["EU"]}, {"countries": ["POLAND"]}, {"countries": ["PL"] * 65},
+    {"country": "USextra"}, {"countries": ["PL", None]}, {"country": None}, {},
+])
+def test_rejects_unknown_malformed_or_ambiguous_country_input(wire):
+    criteria = create_payload()["criteria"]
+    criteria.pop("country")
+    with pytest.raises(ValueError):
+        CriteriaPayload.model_validate(criteria | wire)
+
+
+@pytest.mark.parametrize(("legacy_code", "observed"), [
+    ("US", "United States"), ("PL", "Poland"),
+])
+def test_legacy_country_code_brief_matches_without_mutating_saved_data(tmp_path, legacy_code, observed):
+    repo = SQLiteRepository(tmp_path / "legacy-code.db")
+    process_request(repo, request_id=str(uuid4()), operation="create_client",
+                    payload=create_payload(), gateway=FakeSheet())
+    client, = OperatorClientStore(repo).list()
+    brief = client.brief.model_copy(update={
+        "target_market": client.brief.target_market.model_copy(update={"countries": {legacy_code}}),
+    })
+    assert match_job(make_job(title="Software Engineer", eligible_countries={observed}), brief).decision is (
+        MatchDecision.STRONG_MATCH
+    )
+    assert brief.target_market.countries == {legacy_code}
+    assert match_job(make_job(title="Software Engineer", location_text="Remote, EMEA", eligible_countries=set()), brief).decision is (
+        MatchDecision.NEEDS_REVIEW
+    )
+    assert match_job(make_job(title="Software Engineer", eligible_countries={"CA"}), brief).decision is MatchDecision.REJECT
+
+def test_multi_country_onboarding_collects_and_prepares_exact_named_greenhouse_jobs(tmp_path):
+    repo = SQLiteRepository(tmp_path / "greenhouse-country-prepare.db")
+    payload = create_payload()
+    payload["criteria"].pop("country")
+    payload["criteria"]["countries"] = ["PL", "DE"]
+    payload["criteria"]["preferred_terms"] = ["software"]
+    process_request(repo, request_id=str(uuid4()), operation="create_client",
+                    payload=payload, gateway=FakeSheet())
+    client, = OperatorClientStore(repo).list()
+    assert client.brief.target_market.countries == {"Poland", "Germany"}
+
+    # Same provider-shaped path for each; titles, locations and dates below are
+    # synthetic replay controls, not current live listing claims.
+    cases = [
+        (99001, "Remote, Poland", "Poland", MatchDecision.STRONG_MATCH, EUROPE_FIXTURE_NOW),
+        (99002, "Remote, Germany", "Germany", MatchDecision.STRONG_MATCH, EUROPE_FIXTURE_NOW),
+        (99003, "Remote, EMEA", None, MatchDecision.NEEDS_REVIEW, EUROPE_FIXTURE_NOW),
+        (99004, "Remote, DE", None, MatchDecision.NEEDS_REVIEW, EUROPE_FIXTURE_NOW),
+        (99005, "Wilmington, DE", "United States", MatchDecision.REJECT, EUROPE_FIXTURE_NOW),
+        (99006, "Hybrid, Germany", "Germany", MatchDecision.REJECT, EUROPE_FIXTURE_NOW),
+        (99007, "Remote, Germany", "Germany", MatchDecision.STRONG_MATCH,
+         EUROPE_FIXTURE_NOW - timedelta(hours=72, seconds=1)),
+        (99008, "Remote, Germany", "Germany", MatchDecision.STRONG_MATCH, None),
+        (99009, "Berlin", None, MatchDecision.REJECT, EUROPE_FIXTURE_NOW),
+        (99010, "Remote, United States", "United States", MatchDecision.REJECT, EUROPE_FIXTURE_NOW),
+        (99011, "Remote, Georgia", None, MatchDecision.NEEDS_REVIEW, EUROPE_FIXTURE_NOW),
+    ]
+    job_ids, expected_ids = [], set()
+    for n, location, country, decision, published in cases:
+        job = collect_greenhouse(
+            n, alias_of=8977395002, unique_url=True, title=f"Software Engineer, Fixture {n}",
+            location=location, published=published,
+        )
+        assert job.country == country, location
+        match = match_job(job, client.brief)
+        if n == 99009:
+            # Bare city is not geographic proof. Unknown work mode may be
+            # reviewable rather than rejected in generic onboarding.
+            assert match.decision in {MatchDecision.REJECT, MatchDecision.NEEDS_REVIEW}
+        else:
+            assert match.decision is decision, location
+        repo.upsert_job(job)
+        repo.save_match(match)
+        job_ids.append(job.id)
+        if n in {99001, 99002}:
+            expected_ids.add(job.id)
+
+    dest = ClientSheetDestinationStore(repo).get(client.client_id, client.destination_id)
+    ids = tuple(job_ids)
+    prepared = prepare_daily_batch(repository=repo, request=DailyBatchRequest(
+        client_id=client.client_id, destination=dest.logical_uri, destination_id=dest.destination_id,
+        destination_config_sha256=dest.config_sha256, idempotency_key="country-proof",
+        requested_quota=10, evidence_scope_id="country-proof", evaluation_id="country-proof",
+        candidate_job_ids=ids, evidence_sha256=DailyBatchStore(repo).evidence_digest(
+            client.client_id, ids,
+        ),
+        max_posting_age_hours=client.brief.posting_freshness.max_age_hours,
+        unknown_posting_age_policy=client.brief.posting_freshness.unknown_policy,
+        freshness_evaluated_at=EUROPE_FIXTURE_NOW,
+    ))
+    assert {item.representative_job_id for item in prepared.items} == expected_ids
+    assert prepared.counts.stale_posting_suppressed_groups == 1
+    assert prepared.counts.unknown_age_suppressed_groups == 1

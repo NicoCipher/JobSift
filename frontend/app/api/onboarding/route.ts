@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { ownerApiGuard } from "../../../lib/owner-auth";
+import { onboardingCountryCodes } from "../../../lib/onboarding-countries";
 import {
   decryptProvisioningPayload,
   encryptProvisioningPayload,
@@ -125,7 +126,10 @@ function validatePayload(operation: string, raw: unknown): Record<string, unknow
   const workModes = boundedStrings(criteria.work_modes, 3, 20);
   const exclusions = boundedStrings(criteria.exclusions ?? [], 50, 120);
   const preferredTerms = boundedStrings(criteria.preferred_terms ?? [], 50, 120);
-  const country = clean(criteria.country, 2).toUpperCase();
+  const hasCountry = Object.hasOwn(criteria, "country");
+  const hasCountries = Object.hasOwn(criteria, "countries");
+  if (hasCountry === hasCountries) return null;
+  const countries = onboardingCountryCodes(hasCountries ? criteria.countries : [criteria.country]);
   const freshnessHours = Number(criteria.freshness_hours);
   const dailyLimit = Number(source.daily_limit);
   const deliveryMode = clean(source.delivery_mode, 12).toLowerCase();
@@ -147,7 +151,7 @@ function validatePayload(operation: string, raw: unknown): Record<string, unknow
   if (
     !roleTitles?.length ||
     !workModes?.length ||
-    !/^[A-Z]{2}$/.test(country) ||
+    !countries ||
     workModes.some((mode) => !["remote", "hybrid", "onsite"].includes(mode.toLowerCase())) ||
     !Number.isInteger(freshnessHours) ||
     freshnessHours < 1 ||
@@ -170,7 +174,7 @@ function validatePayload(operation: string, raw: unknown): Record<string, unknow
     client_name: clientName,
     criteria: {
       role_titles: roleTitles,
-      country,
+      ...(hasCountries ? { countries } : { country: countries[0] }),
       work_modes: workModes.map((mode) => mode.toLowerCase()),
       exclusions,
       preferred_terms: preferredTerms,

@@ -39,17 +39,22 @@ def known_duplicate_or_stale_posting(source: str, board: str | None, posting_id:
     )
 
 
+_GREENHOUSE_LEGACY_EXPORT_HOSTS = {
+    "boards.greenhouse.io": "job-boards.greenhouse.io",
+    "boards.eu.greenhouse.io": "job-boards.eu.greenhouse.io",
+}
+
+
 def known_duplicate_or_stale_export_link(url: str) -> bool:
     try:
         parsed = urlsplit(url)
-        aliases = {
-            "boards.greenhouse.io": "job-boards.greenhouse.io",
-            "boards.eu.greenhouse.io": "job-boards.eu.greenhouse.io",
-        }
-        if parsed.hostname in aliases:
-            if parsed.scheme not in {"http", "https"} or parsed.username or parsed.password or parsed.port:
+        canonical_host = _GREENHOUSE_LEGACY_EXPORT_HOSTS.get(parsed.hostname or "")
+        if canonical_host is not None:
+            # This compatibility rule is deliberately local to the frozen
+            # link fence. Credentials and ports do not identify a public host.
+            if parsed.scheme not in {"http", "https"} or parsed.netloc.casefold() != parsed.hostname:
                 return False
-            url = parsed._replace(netloc=aliases[parsed.hostname]).geturl()
+            url = parsed._replace(netloc=canonical_host).geturl()
         source, board, posting_id = source_identity(url)
     except ValueError:
         return False
