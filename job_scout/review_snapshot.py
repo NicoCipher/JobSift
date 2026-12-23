@@ -16,7 +16,7 @@ from job_scout.domain.daily_batch import BatchConflict
 from job_scout.domain.models import MatchDecision
 from job_scout.operator_clients import OperatorClientStore
 from job_scout.operator_transport import seal_evidence, transport_key
-from job_scout.posting_freshness import posting_freshness_disposition
+from job_scout.posting_freshness import delivery_posting_freshness_disposition
 from job_scout.storage.daily_batches import DailyBatchStore
 from job_scout.storage.factory import create_repository
 
@@ -115,12 +115,17 @@ def review_snapshot(repository, *, profile_id: str, batch_id: str) -> dict[str, 
 
     items: list[dict[str, object]] = []
     all_release_ready = result.status == "prepared" and not recovery_required
+    require_original_proof = result.request.original_publication_proofs is not None
     for item in item_rows:
         candidate = candidates_by_id[item["representative_job_id"]]
         export = json.loads(item["export_row_json"])
         evidence_verified = candidate.evidence_sha256 == item["evidence_sha256"]
-        freshness = posting_freshness_disposition(
-            posted_at=candidate.job.posted_at,
+        job = candidate.job
+        proof = result.request.original_publication_proof_for(job.id)
+        freshness = delivery_posting_freshness_disposition(
+            job=job,
+            proof=proof,
+            require_original_proof=require_original_proof,
             max_age_hours=result.request.max_posting_age_hours,
             unknown_policy=result.request.unknown_posting_age_policy,
             evaluated_at=observed_at,
@@ -155,7 +160,14 @@ def review_snapshot(repository, *, profile_id: str, batch_id: str) -> dict[str, 
         elif candidate.match.decision not in selectable:
             warnings.append("This job is no longer eligible under the prepared batch policy.")
 
-        job = candidate.job
+        displayed_posted_at = job.posted_at
+        if require_original_proof:
+            displayed_posted_at = (
+                proof.original_at
+                if proof is not None
+                and freshness not in {"posting_age_unknown", "posting_time_invalid"}
+                else None
+            )
         items.append(
             {
                 "ordinal": item["ordinal"],
@@ -163,8 +175,8 @@ def review_snapshot(repository, *, profile_id: str, batch_id: str) -> dict[str, 
                 "company": str(export.get("Company Name", "")).strip(),
                 "application_link": str(export.get("Job Link", "")).strip() or None,
                 "source": str(export.get("Job Platform", "")).strip() or job.source,
-                "posted_at": job.posted_at.isoformat() if job.posted_at else None,
-                "age_hours": _age_hours(job.posted_at, observed_at),
+                "posted_at": displayed_posted_at.isoformat() if displayed_posted_at else None,
+                "age_hours": _age_hours(displayed_posted_at, observed_at),
                 "location": job.location_text
                 or ", ".join(part for part in (job.city, job.region, job.country) if part)
                 or None,
@@ -198,7 +210,11 @@ def review_snapshot(repository, *, profile_id: str, batch_id: str) -> dict[str, 
         "batch_status": result.status,
         "selected_count": result.selected_count,
         "requested_quota": result.request.requested_quota,
-        "freshness_limit_hours": result.request.max_posting_age_hours,
+        "freshness_limit_hours": (
+            min(result.request.max_posting_age_hours or 72, 72)
+            if require_original_proof
+            else result.request.max_posting_age_hours
+        ),
         "safe_to_release": all_release_ready,
         "recovery_required": recovery_required,
         "error": result.error,
