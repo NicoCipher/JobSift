@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import uuid
+from collections import Counter
 from datetime import UTC, datetime
 from html.parser import HTMLParser
 from urllib.parse import urljoin
@@ -59,9 +60,10 @@ class _Page(HTMLParser):
 def _date(value, now):
     try:
         result = datetime.fromisoformat(value)
-    except (ValueError, TypeError):
+        stamp = result.astimezone(UTC) if result.utcoffset() is not None else None
+        return stamp if stamp is not None and stamp <= now else None
+    except (OverflowError, ValueError, TypeError):
         return None
-    return result.astimezone(UTC) if result.tzinfo and result <= now else None
 
 
 def _geography(detail):
@@ -85,8 +87,13 @@ class PinpointCollector:
         if not 0 <= budget <= 20:
             raise ValueError("Pinpoint detail budget must be between 0 and 20")
         self.client = client or httpx.Client(timeout=8, follow_redirects=False)
+        self._owns_client = client is None
         self.budget = budget
         self.clock = clock or (lambda: datetime.now(UTC))
+
+    def close(self):
+        if self._owns_client:
+            self.client.close()
 
     def collect(self, target):
         board = target.board_id.strip().casefold()
@@ -108,7 +115,7 @@ class PinpointCollector:
             response = self.client.get(origin + "/postings.json", follow_redirects=False)
         except httpx.RequestError:
             return result(CollectionStatus.NETWORK_FAILURE, error="Pinpoint feed request failed")
-        if not response.is_success:
+        if response.status_code != 200:
             status = {
                 404: CollectionStatus.INVALID_TARGET,
                 429: CollectionStatus.RATE_LIMITED,
@@ -130,7 +137,13 @@ class PinpointCollector:
                 CollectionStatus.PARTIAL, error="Pinpoint feed exceeds row budget", raw=len(rows)
             )
 
-        jobs, seen = [], set()
+        path_counts = Counter(
+            path for row in rows
+            if isinstance(row, dict)
+            and isinstance(path := row.get("path"), str)
+            and _PATH.fullmatch(path)
+        )
+        jobs = []
         calls, incomplete, throttled = 0, 0, False
         now = self.clock()
         for row in rows:
@@ -158,10 +171,9 @@ class PinpointCollector:
                 incomplete += 1
                 continue
             url = origin + path
-            if variant in seen or row.get("url") != url:
+            if path_counts[path] != 1 or row.get("url") != url:
                 incomplete += 1
                 continue
-            seen.add(variant)
             date, apply, countries = None, None, set()
             mode = row.get("workplace_type")
             description = (
@@ -174,9 +186,11 @@ class PinpointCollector:
                     calls += 1
                     try:
                         page = self.client.get(url, follow_redirects=False)
-                        if page.status_code in (403, 429):
-                            throttled = True
-                        page.raise_for_status()
+                        if page.status_code != 200:
+                            throttled = (
+                                page.status_code in (403, 429) or "retry-after" in page.headers
+                            )
+                            raise ValueError("incomplete Pinpoint detail response")
                         parsed = _Page()
                         parsed.feed(page.text)
                         details = [

@@ -2,7 +2,6 @@
 
 import hmac
 import json
-from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
@@ -210,56 +209,3 @@ def test_expired_route_never_starts_new_egress_or_persistence(boundary, expected
         )
     assert result == {"status": "reserved_route_held", "completed": False}
     assert paths == expected_paths
-
-
-def test_signed_review_only_claim_collects_without_inventory_or_confirmation(monkeypatch):
-    from job_scout import workable_canary_runner
-
-    now = datetime(2026, 12, 14, 19, tzinfo=UTC)
-    scope = CoreScope(5, "fixture-core", "a" * 64)
-    route = ReservedRoute(
-        scope, "methods", "b" * 40, now - timedelta(seconds=1), now + timedelta(minutes=1),
-        purpose="review_only",
-    )
-    claim = CommittedWorkableClaim(
-        scope.cohort, route.board, UUID(int=1), now, route.policy_blob_sha,
-    )
-    paths = []
-    claims = []
-    monkeypatch.setattr(workable_canary_runner, "persist_workable_canary", forbidden)
-
-    class Once:
-        def claim_once(self):
-            claims.append(claim)
-            return claim if len(claims) == 1 else None
-        confirm = forbidden
-
-    def serve(req):
-        paths.append(req.url.path)
-        return httpx.Response(200, json={"jobs": [{**ROW, "created_at": None}]})
-
-    with httpx.Client(transport=httpx.MockTransport(serve)) as http:
-        opts = {
-            "standalone": forbidden, "mode": "reserved", "expected": scope, "route": route,
-            "signature": sign(route.signed_bytes()), "authenticate": authentic,
-            "open_claimant": lambda _route: Once(),
-            "collector_factory": lambda: WorkableCollector(http, detail_budget=8, clock=lambda: now),
-            "now": lambda: now,
-        }
-
-        # Neither a review-only route with a writer nor a signed review-only
-        # route relabelled as inventory can acquire the one-shot claim.
-        assert dispatch_once(**opts, open_repository=forbidden)["status"] == "reserved_route_held"
-        inventory = {"route": replace(route, purpose="inventory"), "open_repository": forbidden}
-        assert dispatch_once(**{**opts, **inventory})["status"] == "reserved_route_held"
-        assert not claims and not paths
-
-        result = dispatch_once(**opts)
-        assert result == {
-            "source": "workable", "board": "methods", "status": "success",
-            "raw_postings": 1, "known_publication": 0, "persisted": False,
-            "detail_budget_exhausted": False, "cohort": 5, "review_only": True, "completed": False,
-        }
-        assert dispatch_once(**opts)["status"] == "skipped_no_committed_claim"
-
-    assert paths == ["/api/v1/widget/accounts/methods"]

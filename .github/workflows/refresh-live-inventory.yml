@@ -16,7 +16,7 @@ on:
       workday_targets:
         description: "Guarded Workday targets per hourly refresh (1, 5, 10, 20, or 25)"
         required: false
-        default: "1"
+        default: "25"
         type: choice
         options:
           - "1"
@@ -52,6 +52,11 @@ on:
           - "50"
           - "75"
           - "100"
+      cypher_ranked:
+        description: "Manual only: rank previously productive boards and deliver only to Cypher US"
+        required: false
+        default: false
+        type: boolean
       control_request_id:
         description: "Opaque correlation ID from the operator interface"
         required: false
@@ -170,6 +175,14 @@ jobs:
           if-no-files-found: error
           retention-days: 2
 
+      - name: Restore incremental employer checkpoint
+        if: ${{ steps.schedule.outputs.should_run == 'true' && github.ref == 'refs/heads/main' && vars.JOBSIFT_INCREMENTAL_FUNNEL_ENABLED == 'true' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: refresh-plan/incremental-checkpoint.json
+          key: jobsift-incremental-main-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: jobsift-incremental-main-v1-
+
       - name: Build rotating refresh cohort
         if: ${{ steps.schedule.outputs.should_run == 'true' }}
         env:
@@ -181,10 +194,24 @@ jobs:
           YIELD_EXTRA_BUDGET: ${{ steps.trigger.outputs.mode == 'manual' && inputs.yield_extra_budget || '100' }}
           LOGICAL_COHORT: ${{ steps.schedule.outputs.cohort }}
           REFRESH_MODE: ${{ steps.trigger.outputs.mode }}
+          CYPHER_RANKED: ${{ inputs.cypher_ranked || false }}
+          # Exact run number + main commit + registry pin; no wildcard or persistent activation.
+          REPEAT_INVALID_ONCE: ${{ vars.JOBSIFT_REPEAT_INVALID_ONCE }}
+          JOBSIFT_REPEAT_INVALID_BUDGET: ${{ vars.JOBSIFT_REPEAT_INVALID_BUDGET }}
+          JOBSIFT_PILOT_WORKABLE_ENABLED: ${{ vars.JOBSIFT_WORKABLE_CANARY_ENABLED }}
+          INCREMENTAL_FUNNEL_ENABLED: ${{ vars.JOBSIFT_INCREMENTAL_FUNNEL_ENABLED }}
         run: |
-          defer_args=()
-          if [ "$REFRESH_MODE" = scheduled ]; then
-            defer_args+=(--defer-recent-hpe-failure)
+          defer_args=(--defer-recent-hpe-failure)
+          if [ "$GITHUB_REF" = refs/heads/main ] && [ "${INCREMENTAL_FUNNEL_ENABLED:-false}" = true ]; then
+            defer_args+=(--incremental-checkpoint refresh-plan/incremental-checkpoint.json)
+          fi
+          if [ "$REFRESH_MODE" = scheduled ] && [ -n "$REPEAT_INVALID_ONCE" ]; then
+            defer_args+=(--repeat-invalid-pilot-spec "$REPEAT_INVALID_ONCE")
+          elif [ "$REFRESH_MODE" = manual ] && [ "$CYPHER_RANKED" = true ]; then
+            test "$GITHUB_REF" = refs/heads/main
+            defer_args+=(--cypher-ranked)
+          else
+            defer_args+=(--scheduled-priority-greenhouse)
           fi
           python -m job_scout.inventory_refresh plan "${defer_args[@]}" \
             --registry config/source_registries/production_active_v1.json \
@@ -251,7 +278,16 @@ jobs:
             --refresh-plan refresh-plan/plan.json \
             --shard-id "${{ matrix.shard_id }}" \
             --repo-root . \
-            --output "shard-output/${{ matrix.shard_id }}.json"
+            --output "shard-output/${{ matrix.shard_id }}.json" \
+            --pilot-budget-output "pilot-budget/${{ matrix.shard_id }}.json"
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && hashFiles('pilot-budget/*.json') != '' }}
+        with:
+          name: jobsift-pilot-budget-${{ matrix.shard_id }}-${{ github.run_id }}
+          path: pilot-budget/
+          if-no-files-found: error
+          retention-days: 2
 
       - uses: actions/upload-artifact@v4
         with:
@@ -302,6 +338,17 @@ jobs:
           path: shard-artifacts
           merge-multiple: true
 
+      - uses: actions/download-artifact@v4
+        if: ${{ hashFiles('refresh-plan/repeat-invalid-pilot.json') != '' }}
+        with:
+          pattern: jobsift-pilot-budget-*-${{ github.run_id }}
+          path: pilot-budget
+          merge-multiple: true
+
+      - name: Validate single-run request receipts
+        if: ${{ hashFiles('refresh-plan/repeat-invalid-pilot.json') != '' }}
+        run: python -m job_scout.repeat_invalid_pilot --plan-dir refresh-plan --receipts pilot-budget --shards shard-artifacts
+
       - name: Validate persistent runtime
         run: |
           test -n "$NEON_DATABASE_URL" || { echo "Missing NEON_DATABASE_URL secret"; exit 1; }
@@ -315,12 +362,19 @@ jobs:
             --repo-root .
 
       - name: Persist shared inventory
+        id: persist_inventory
         env:
           REFRESH_MODE: ${{ needs.plan.outputs.mode }}
+          INCREMENTAL_FUNNEL_ENABLED: ${{ vars.JOBSIFT_INCREMENTAL_FUNNEL_ENABLED }}
+          JOBSIFT_HEADCOUNTLABS_ENABLED: ${{ vars.JOBSIFT_HEADCOUNTLABS_ENABLED }}
         run: |
           mkdir -p refresh-result
           started=$SECONDS
           defer_args=()
+          if [ "$GITHUB_REF" = refs/heads/main ] && [ "${INCREMENTAL_FUNNEL_ENABLED:-false}" = true ]; then
+            test -f refresh-plan/incremental-checkpoint.json
+            defer_args+=(--incremental-checkpoint refresh-plan/incremental-checkpoint.json)
+          fi
           if [ "$REFRESH_MODE" = scheduled ]; then
             defer_args+=(--allow-hpe-deferral)
           fi
@@ -335,6 +389,19 @@ jobs:
             --skip-retention \
             --output refresh-result/report.json
           echo "Persist shared inventory: $((SECONDS - started))s" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save committed incremental employer checkpoint
+        continue-on-error: true
+        id: save_incremental_checkpoint
+        if: ${{ steps.persist_inventory.outcome == 'success' && github.ref == 'refs/heads/main' && vars.JOBSIFT_INCREMENTAL_FUNNEL_ENABLED == 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: refresh-plan/incremental-checkpoint.json
+          key: jobsift-incremental-main-v1-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Report checkpoint cache failure
+        if: ${{ steps.save_incremental_checkpoint.outcome == 'failure' }}
+        run: echo '::warning::Incremental checkpoint not cached; next eligible refresh will bootstrap missing state.'
 
       # A successful inventory cohort stays complete even if Sheets is
       # unavailable. Delivery retries reuse the existing profile batch journal
@@ -351,7 +418,7 @@ jobs:
       # The optional board never affects authoritative core fan-in or writes
       # to Sheets. Only a newly completed, healthy native cohort can run it.
       - name: Collect one approved Workable board
-        if: ${{ needs.plan.outputs.mode == 'scheduled' && github.event_name == 'schedule' && github.run_attempt == 1 && vars.JOBSIFT_WORKABLE_CANARY_ENABLED == 'true' }}
+        if: ${{ needs.plan.outputs.mode == 'scheduled' && github.event_name == 'schedule' && github.run_attempt == 1 && vars.JOBSIFT_WORKABLE_CANARY_ENABLED == 'true' && hashFiles('refresh-plan/repeat-invalid-pilot.json') == '' }}
         continue-on-error: true
         env:
           LOGICAL_COHORT: ${{ needs.plan.outputs.cohort }}
@@ -372,6 +439,7 @@ jobs:
       - name: Deliver to active client profiles
         env:
           JOBSIFT_FAN_IN_REPORT: refresh-result/report.json
+          JOBSIFT_CYPHER_RANKED: ${{ needs.plan.outputs.mode == 'manual' && inputs.cypher_ranked || false }}
           JOBSIFT_WORKABLE_CANARY_ENABLED: ${{ vars.JOBSIFT_WORKABLE_CANARY_ENABLED }}
           JOBSIFT_WORKABLE_PUBLISH_ENABLED: ${{ needs.plan.outputs.mode == 'scheduled' && github.event_name == 'schedule' && vars.JOBSIFT_WORKABLE_PUBLISH_ENABLED == 'true' }}
           JOBSIFT_WORKABLE_PUBLISH_CLIENT_ID: ${{ vars.JOBSIFT_WORKABLE_PUBLISH_CLIENT_ID }}

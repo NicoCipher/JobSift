@@ -11,6 +11,7 @@ import {
   OperationsControl,
   type ManagedProfile,
 } from "@/components/operations-control";
+import { deferredReviewEnabled } from "@/lib/deferred-review";
 import { ClientWorkspace } from "@/components/client-workspace";
 function deliveryProfileControlId(clientId: string, destinationId: string) {
   return createHash("sha256")
@@ -108,6 +109,7 @@ export default async function SectionPage({
         <ClientWorkspace
           profiles={profiles}
           surface={section === "clients" ? "clients" : "review"}
+          showDeferredReview={section === "review" && deferredReviewEnabled()}
         />
       );
   } else if (section === "settings")
