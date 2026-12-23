@@ -1,5 +1,6 @@
 """Offline reproducible SmartRecruiters re-release and original-age review boundary."""
 
+import json
 import sqlite3
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
@@ -28,6 +29,8 @@ _BOARD = "fixturesr"
 _CLIENT = "sr-proof-fixture"
 _DESTINATION = "fixture-jobs"
 _ID = "701"
+_UUID_A = "8bb6399b-4300-47e7-a488-eaa7ba05d25d"
+_UUID_B = "1aa2288a-3200-4286-a764-bfb44042c787"
 _LINK = f"https://jobs.smartrecruiters.com/{_BOARD}/{_ID}-fixture-software-engineer"
 
 
@@ -55,10 +58,10 @@ def repository(monkeypatch, request):
         yield MemoryRepository(uri)
 
 
-def _collect(released_at, states=None):
+def _collect(released_at, states=None, *, provider_uuid=_UUID_A):
     posting = {
         "id": _ID,
-        "uuid": "8bb6399b-4300-47e7-a488-eaa7ba05d25d",
+        "uuid": provider_uuid,
         "name": "Backend Software Engineer",
         "refNumber": "FIXTURE-701",
         "company": {"identifier": _BOARD, "name": "Fixture Company"},
@@ -213,7 +216,7 @@ def test_review_uses_original_age_at_the_same_gate_as_preappend(repository, orig
         provider_posting_id=job.source_job_id, canonical_url=str(job.canonical_url),
         content_fingerprint=job.content_fingerprint, authority="employer_verified_first_publication",
         evidence_ref="fixture:independent employer original publication", original_at=original,
-        verified_at=prepared_at,
+        verified_at=prepared_at, provider_posting_uuid=job.raw_metadata["posting_uuid"],
     )
     request, gateway = _setup(repository, job, evaluated=prepared_at, proof=(proof,))
     request = request.model_copy(update={"max_posting_age_hours": 96})
@@ -239,3 +242,101 @@ def test_review_uses_original_age_at_the_same_gate_as_preappend(repository, orig
     else:
         assert "stale_posting" in (held.error or "")
         assert gateway.append_calls == 0
+
+
+@pytest.mark.parametrize(
+    ("prior_uuid", "replacement_uuid", "eligible"),
+    [
+        (_UUID_A, _UUID_B, False),
+        (None, _UUID_A, False),
+        (_UUID_A, None, False),
+        (_UUID_A, "invalid-provider-value", False),
+        (_UUID_A, _UUID_A.upper(), True),
+    ],
+)
+def test_reusing_same_numeric_id_cannot_transfer_strict_uuid_bound_proof(
+    repository, prior_uuid, replacement_uuid, eligible,
+):
+    now = datetime.now(UTC)
+    original = now - timedelta(hours=4)
+    prior = _refresh(repository, now=now, prior_date=original)
+    proof = OriginalPublicationProof(
+        job_id=prior.id, source=prior.source, board=prior.source_board_id,
+        provider_posting_id=prior.source_job_id, canonical_url=str(prior.canonical_url),
+        content_fingerprint=prior.content_fingerprint, authority="employer_verified_first_publication",
+        evidence_ref="fixture:verified first publication for UUID A", original_at=original,
+        verified_at=now, provider_posting_uuid=prior_uuid,
+    )
+    serialized = proof.model_dump_json()
+    assert ("provider_posting_uuid" in serialized) is (prior_uuid is not None)
+    proof = OriginalPublicationProof.model_validate_json(serialized)
+    if prior_uuid is not None:
+        assert proof.matches(prior)
+
+    current = _collect(now - timedelta(hours=1), provider_uuid=replacement_uuid)
+    assert current.id == prior.id and current.canonical_url == prior.canonical_url
+    assert current.content_fingerprint == prior.content_fingerprint
+    assert proof.matches(current) is eligible
+    repository.upsert_job(current)
+
+    request, gateway = _setup(repository, current, evaluated=now, proof=(proof,))
+    prepared = prepare_daily_batch(repository=repository, request=request)
+    assert prepared.selected_count == int(eligible)
+    assert prepared.counts.unknown_age_suppressed_groups == int(not eligible)
+    assert gateway.append_calls == 0
+    if eligible:
+        result = finalize_daily_batch(
+            repository=repository, batch_id=prepared.batch_id, sheets_gateway=gateway,
+        )
+        assert result.status == "failed" and gateway.append_calls == 1  # No-send fixture.
+
+
+def test_old_smartrecruiters_proof_can_reconcile_confirmed_after_image(repository):
+    class RecordedLostReply(NoSendGateway):
+        def __init__(self):
+            super().__init__()
+            self.values = [["Role", "Link"]]
+
+        def read_table_rows(self, spreadsheet_id, tab):
+            assert (spreadsheet_id, tab) == ("fixture123", "Sheet1")
+            return [row.copy() for row in self.values]
+
+        def append_table_rows(self, spreadsheet_id, tab, rows):
+            assert (spreadsheet_id, tab) == ("fixture123", "Sheet1")
+            self.append_calls += 1
+            self.values.extend([row.copy() for row in rows])
+            raise OSError("fixture committed only to memory, then lost its reply")
+
+    now = datetime.now(UTC)
+    original = now - timedelta(hours=4)
+    job = _refresh(repository, now=now, prior_date=original)
+    proof = OriginalPublicationProof(
+        job_id=job.id, source=job.source, board=job.source_board_id,
+        provider_posting_id=job.source_job_id, canonical_url=str(job.canonical_url),
+        content_fingerprint=job.content_fingerprint, authority="employer_verified_first_publication",
+        evidence_ref="fixture:historical receipt before UUID binding", original_at=original,
+        verified_at=now, provider_posting_uuid=_UUID_A,
+    )
+    request, _ = _setup(repository, job, evaluated=now, proof=(proof,))
+    prepared = prepare_daily_batch(repository=repository, request=request)
+    gateway = RecordedLostReply()
+    uncertain = finalize_daily_batch(
+        repository=repository, batch_id=prepared.batch_id, sheets_gateway=gateway,
+    )
+    assert uncertain.status == "failed" and gateway.append_calls == 1
+    # Simulate the legacy receipt's wire shape without changing its saved
+    # generation, selected-item evidence, or exact pre-/after-image journal.
+    with repository.connect() as connection:
+        stored = connection.execute(
+            "SELECT request_json FROM daily_batches WHERE batch_id=?", (prepared.batch_id,),
+        ).fetchone()
+        payload = json.loads(stored["request_json"])
+        del payload["original_publication_proofs"][0]["provider_posting_uuid"]
+        connection.execute(
+            "UPDATE daily_batches SET request_json=? WHERE batch_id=?",
+            (json.dumps(payload), prepared.batch_id),
+        )
+    reconciled = finalize_daily_batch(
+        repository=repository, batch_id=prepared.batch_id, sheets_gateway=gateway,
+    )
+    assert reconciled.status == "delivered" and gateway.append_calls == 1
