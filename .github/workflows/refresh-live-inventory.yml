@@ -366,6 +366,7 @@ jobs:
         env:
           REFRESH_MODE: ${{ needs.plan.outputs.mode }}
           INCREMENTAL_FUNNEL_ENABLED: ${{ vars.JOBSIFT_INCREMENTAL_FUNNEL_ENABLED }}
+          JOBSIFT_HEADCOUNTLABS_ENABLED: ${{ vars.JOBSIFT_HEADCOUNTLABS_ENABLED }}
         run: |
           mkdir -p refresh-result
           started=$SECONDS

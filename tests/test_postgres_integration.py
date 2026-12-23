@@ -1604,3 +1604,59 @@ def test_real_fanin_repeat_transfers_no_full_job_payloads(migration_database, mo
         assert len(rows) == 2
         assert all(datetime.fromisoformat(row["last_seen_at"]) == latest for row in rows)
         assert all(Job.model_validate_json(row["payload_json"]).description_text for row in rows)
+
+
+def test_headcount_direct_job_and_fanin_share_postgres_observation_guard(migration_database, monkeypatch):
+    import httpx
+    from test_headcountlabs_verify import NOW, US_BRIEF, _hcl_record
+    from test_shard_fanin import _artifact, _registry
+
+    from job_scout.headcountlabs import extract_headcountlabs_lead
+    from job_scout.headcountlabs_verify import persist_admitted_verified_leads
+    from job_scout.production_registry import build_shard_manifest
+    from job_scout.shard_fanin import persist_shard_artifacts
+
+    monkeypatch.setenv("JOBSIFT_HEADCOUNTLABS_ENABLED", "true")
+    repo = PostgresRepository(migration_database)
+    registry = _registry()
+    manifest = build_shard_manifest(registry, shard_counts_by_source={"greenhouse": 1})
+    url = "https://job-boards.greenhouse.io/a/jobs/123"
+    lead = extract_headcountlabs_lead(
+        _hcl_record("direct", url, "greenhouse"),
+        region="us", allowed_countries={"US"}, brief=US_BRIEF,
+    )
+    def handler(request):
+        assert request.url.path == "/v1/boards/a/jobs/123"
+        return httpx.Response(200, json={
+            "id": 123, "title": "Software Engineer", "absolute_url": url,
+            "location": {"name": "Remote, United States"},
+            "content": "<p>Remote US software engineer role.</p>",
+            "first_published": (NOW - timedelta(hours=6)).isoformat(),
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        def direct():
+            return persist_admitted_verified_leads(
+                [lead], repository=repo, brief=US_BRIEF, now=NOW, client=client,
+                approved_companies={"greenhouse:a": "Alpha"},
+            )
+        assert direct()["persisted_jobs"] == 1
+        older = [_artifact(registry, manifest, manifest.shards[0].shard_id,
+                           observed_at=NOW - timedelta(hours=1), empty_board="a")]
+        persist_shard_artifacts(
+            repository=repo, registry=registry, manifest=manifest, artifacts=older,
+            now=lambda: NOW+timedelta(minutes=3),
+            invalidated_identities=[("greenhouse", "a", "123")],
+        )
+        with repo.connect() as connection:
+            row = connection.execute("SELECT lifecycle FROM jobs WHERE source_job_id='123'").fetchone()
+            assert row["lifecycle"] != "closed"
+            connection.execute("BEGIN IMMEDIATE")
+            repo._compact_invalidated_identities_in_connection(
+                connection, [("greenhouse", "a", "123")],
+                invalidated_at=NOW + timedelta(minutes=1),
+            )
+        assert direct()["persisted_jobs"] == 0
+        with repo.connect() as connection:
+            row = connection.execute("SELECT lifecycle FROM jobs WHERE source_job_id='123'").fetchone()
+            assert row["lifecycle"] == "closed"

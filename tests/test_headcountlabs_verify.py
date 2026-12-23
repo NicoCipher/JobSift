@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 
 from job_scout.headcountlabs import (
     HEADCOUNTLABS_ATTRIBUTION,
@@ -170,6 +171,14 @@ def test_single_posting_verification_hits_only_detail_endpoints_and_defers_board
                     "locations": [{"country": "United States", "countryCode": "US", "hidden": False}],
                 },
             )
+        if url == "https://api.lever.co/v0/postings/acme/22222222-2222-2222-2222-222222222222?mode=json":
+            link = "https://jobs.lever.co/acme/22222222-2222-2222-2222-222222222222"
+            return httpx.Response(200, json={
+                "id": "22222222-2222-2222-2222-222222222222", "text": "Software Engineer",
+                "hostedUrl": link, "applyUrl": link + "/apply", "descriptionPlain": "Remote US.",
+                "workplaceType": "remote", "country": "US", "categories": {"location": "Remote, US"},
+                # A missing date must fail the freshness gate even when this is live.
+            })
         return httpx.Response(500, json={"error": f"unexpected request {url}"})
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
@@ -228,7 +237,7 @@ def test_single_posting_verification_hits_only_detail_endpoints_and_defers_board
             now=NOW,
         )
 
-    assert len(requested_urls) == 4  # exactly 1 GET per verifiable provider; 0 board refreshes!
+    assert len(requested_urls) == 5  # exactly 1 GET per verifiable provider; 0 board refreshes!
     assert gh_res.verification_status == "verified" and gh_res.freshness_status == "fresh_72h"
     assert gh_res.job is not None and gh_res.job.raw_metadata["headcountlabs_discovery"]["authoritative_publication_proof"] is False
     assert sr_res.verification_status == "verified" and sr_res.freshness_status == "fresh_72h"
@@ -236,7 +245,8 @@ def test_single_posting_verification_hits_only_detail_endpoints_and_defers_board
     # Workable single-posting cannot corroborate list-row original date, so fails closed as unknown_posting_age.
     assert wk_res.verification_status == "verified" and wk_res.freshness_status == "unknown_posting_age"
     assert ashby_res.verification_status == "deferred_no_single_posting_api" and ashby_res.employer_requests == 0
-    assert lever_res.verification_status == "deferred_no_single_posting_api" and lever_res.employer_requests == 0
+    assert lever_res.verification_status == "verified" and lever_res.employer_requests == 1
+    assert lever_res.freshness_status == "unknown_posting_age"
 
 
 def test_disposable_review_routing_with_repeat_closed_stale_unknown_and_region_controls(tmp_path: Path) -> None:
@@ -423,3 +433,148 @@ def test_live_check_cli_flow_and_secondary_board_fallback_summary(tmp_path: Path
     assert "HEADCOUNTLABS_API_KEY: ${{ secrets.HEADCOUNTLABS_API_KEY }}" in wf
     assert "NEON_DATABASE_URL" not in wf
     assert "GOOGLE_SERVICE_ACCOUNT_JSON" not in wf
+
+
+@pytest.mark.parametrize("new_board_admitted", [False, True])
+def test_automatic_source_discovery_persists_direct_job_into_shared_inventory(tmp_path, monkeypatch, new_board_admitted):
+    from job_scout.source_discovery import run_once
+    from job_scout.sourcing_plan import evaluate_recent_inventory
+
+    calls = []
+    fresh = (NOW - timedelta(hours=6)).isoformat()
+    approved = "https://job-boards.greenhouse.io/10alabs/jobs/777"
+    stale = "https://job-boards.greenhouse.io/10alabs/jobs/778"
+    unknown = "https://job-boards.greenhouse.io/unadmitted/jobs/779"
+    records = [
+        _hcl_record("direct", approved, "greenhouse"),
+        _hcl_record("duplicate", approved, "greenhouse"),
+        _hcl_record("stale", stale, "greenhouse"),
+        _hcl_record("unknown", unknown, "greenhouse"),
+    ]
+
+    def handler(request):
+        calls.append(str(request.url))
+        if request.url.host == "api.headcountlabs.com":
+            if request.url.path == "/v1/usage/analytics":
+                return httpx.Response(200, json={"data": []})
+            if request.url.path == "/v1/jobs/count":
+                return httpx.Response(200, json={"count": len(records) if request.url.params.get("country") == "US" else 0})
+            if request.url.path == "/v1/jobs":
+                return httpx.Response(200, json={"data": records, "next_cursor": None})
+        if request.url.path in {"/v1/boards/10alabs/jobs/777", "/v1/boards/10alabs/jobs/778"}:
+            pid = int(request.url.path.rsplit("/", 1)[-1])
+            return httpx.Response(200, json={
+                "id": pid, "title": "Software Engineer",
+                "absolute_url": f"https://job-boards.greenhouse.io/10alabs/jobs/{pid}",
+                "location": {"name": "Remote, United States"},
+                "content": "<p>Remote US software engineer role.</p>",
+                "first_published": fresh if pid == 777 else (NOW - timedelta(days=4)).isoformat(),
+            })
+        # Health probe of unknown board is permitted but cannot yield direct job data.
+        if request.url.path == "/v1/boards/unadmitted/jobs":
+            assert request.url.params.get("content") == "false"
+            return httpx.Response(200, json={"jobs": [{"id": 779}]}) if new_board_admitted else httpx.Response(404)
+        if request.url.path == "/v1/boards/unadmitted/jobs/779" and new_board_admitted:
+            return httpx.Response(200, json={
+                "id": 779, "title": "Software Engineer", "absolute_url": unknown,
+                "location": {"name": "Remote, United States"},
+                "content": "<p>Remote US software engineer role.</p>", "first_published": fresh,
+            })
+        raise AssertionError(f"unexpected request: {request.url}")
+
+    original_client = httpx.Client
+    monkeypatch.setenv("HEADCOUNTLABS_API_KEY", "jc_live_test")
+    monkeypatch.setattr("job_scout.source_discovery.httpx.Client", lambda **kw: original_client(transport=httpx.MockTransport(handler), **kw))
+    db = tmp_path / "normal.sqlite3"
+    report = run_once(
+        database=db, base_registry_path=Path("config/source_registries/production_active_v1.json"),
+        output=tmp_path / "report.json", now=NOW, max_health_checks=40,
+        enable_headcountlabs=True,
+        discovery_factory=lambda *_a, **_k: type("NoCC", (), {"discover": lambda self, **_: {"queries_failed": 0}})(),
+        headcountlabs_factory=lambda *args, **kwargs: HeadcountLabsDiscovery(*args, delay_seconds=0, **kwargs),
+    )
+    hcl = report["headcountlabs"]
+    assert hcl["persisted_jobs"] == (2 if new_board_admitted else 1)
+    assert hcl["employer_requests_sent"] == (3 if new_board_admitted else 2)
+    assert len([u for u in calls if "10alabs/jobs/777" in u]) == 1
+    assert not any("10alabs/jobs?" in u or u.endswith("/10alabs/jobs") for u in calls)
+    repository = create_repository(db)
+    _, ids = evaluate_recent_inventory(repository=repository, brief=US_BRIEF, retention_hours=72, evaluated_at=NOW)
+    assert len(ids) == (2 if new_board_admitted else 1)
+    from job_scout.domain.daily_batch import DailyBatchRequest
+    from job_scout.orchestration.daily_batch import prepare_daily_batch
+    from job_scout.storage.daily_batches import DailyBatchStore
+
+    dest = str(tmp_path / "shared-delivery.csv")
+    def prepare(key):
+        store = DailyBatchStore(repository)
+        return prepare_daily_batch(repository=repository, request=DailyBatchRequest(
+            client_id=US_BRIEF.client_id, destination=dest, idempotency_key=key,
+            requested_quota=20, include_needs_review=False,
+            max_jobs_per_employer_per_batch=2, max_posting_age_hours=72,
+            unknown_posting_age_policy="reject", freshness_evaluated_at=NOW,
+            evidence_scope_id=key, evaluation_id=key, candidate_job_ids=ids,
+            evidence_sha256=store.evidence_digest(US_BRIEF.client_id, ids),
+        ))
+    batch = prepare("direct-inventory-batch-1")
+    assert len(batch.items) == (2 if new_board_admitted else 1)
+    finalize_daily_batch(repository=repository, batch_id=batch.batch_id)
+    assert not prepare("direct-inventory-batch-2").items
+
+
+def test_direct_job_observation_cannot_resurrect_later_closed_job(tmp_path):
+    from job_scout.domain.models import JobLifecycle
+    from job_scout.headcountlabs_verify import persist_admitted_verified_leads
+
+    lead = extract_headcountlabs_lead(
+        _hcl_record("direct", "https://job-boards.greenhouse.io/acme/jobs/123", "greenhouse"),
+        region="us", allowed_countries={"US"}, brief=US_BRIEF,
+    )
+    def handler(request):
+        return httpx.Response(200, json={
+            "id": 123, "title": "Software Engineer",
+            "absolute_url": "https://job-boards.greenhouse.io/acme/jobs/123",
+            "location": {"name": "Remote, United States"},
+            "content": "<p>Remote US software engineer role.</p>",
+            "first_published": (NOW - timedelta(hours=6)).isoformat(),
+        })
+    repo = create_repository(tmp_path / "race.sqlite3")
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        def run():
+            return persist_admitted_verified_leads(
+                [lead], repository=repo, brief=US_BRIEF, now=NOW,
+                client=client, approved_companies={"greenhouse:acme": "Acme"},
+            )
+        assert run()["persisted_jobs"] == 1
+        with repo.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            repo._compact_invalidated_identities_in_connection(
+                connection, [("greenhouse", "acme", "123")],
+                invalidated_at=NOW + timedelta(seconds=1),
+            )
+        assert run()["persisted_jobs"] == 0
+        with repo.connect() as connection:
+            row = connection.execute("SELECT lifecycle FROM jobs").fetchone()
+        assert row["lifecycle"] == JobLifecycle.CLOSED.value
+
+
+@pytest.mark.parametrize("host,api", [("jobs.lever.co","api.lever.co"),("jobs.eu.lever.co","api.eu.lever.co")])
+def test_lever_exact_detail_requires_employer_timestamp_and_instance(host, api):
+    pid = "22222222-2222-2222-2222-222222222222"
+    link = f"https://{host}/acme/{pid}"
+    lead = extract_headcountlabs_lead(
+        _hcl_record("lever-1", link, "lever"), region="us", allowed_countries={"US"},
+    )
+    body = {"id": pid, "text": "Software Engineer", "hostedUrl": link,
+            "applyUrl": link + "/apply", "workplaceType": "remote",
+            "country": "US", "categories": {"location": "Remote, US"},
+            "createdAt": int((NOW-timedelta(hours=6)).timestamp()*1000)}
+    def handler(request):
+        assert str(request.url) == f"https://{api}/v0/postings/acme/{pid}?mode=json"
+        return httpx.Response(200, json=body)
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        assert verify_single_posting(lead, client=client, now=NOW).freshness_status == "fresh_72h"
+        body.pop("createdAt")
+        assert verify_single_posting(lead, client=client, now=NOW).freshness_status == "unknown_posting_age"
+        body["applyUrl"] = f"https://{host}/unrelated/{pid}/apply"
+        assert verify_single_posting(lead, client=client, now=NOW).verification_status == "malformed_response"

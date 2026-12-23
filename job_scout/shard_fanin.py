@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -351,7 +352,7 @@ def _observe_committed_artifacts(
                 target.source, board, snapshots=snapshots, complete=complete,
                 observed_at=target.completed_at, persist_partial=True,
             )
-            closed.extend(((target.source, board, pid), target.completed_at) for pid in delta.closed_ids)
+            closed.extend(((target.source, board, pid), target.started_at) for pid in delta.closed_ids)
     # Check size/serializability before the transaction, not after.
     store.export_bytes()
     return store, sorted(set(closed))
@@ -533,6 +534,15 @@ def persist_shard_artifacts(
         for target_identity, identity in retained_memberships
     ]
     persisted_at = now()
+    competing_cutoffs = {}
+    if os.environ.get("JOBSIFT_HEADCOUNTLABS_ENABLED") == "true":
+        for artifact in ordered:
+            for target in artifact.targets:
+                if target.source not in {"greenhouse", "smartrecruiters", "workday", "lever"}:
+                    continue
+                board = (target.source, targets[target.target_identity].board_id)
+                cutoff = target.started_at
+                competing_cutoffs[board] = min(competing_cutoffs.get(board, cutoff), cutoff)
     held_checkpoint = inventory.persist_jobs_and_finish(
         run_id=run_id,
         jobs=jobs,
@@ -540,6 +550,7 @@ def persist_shard_artifacts(
         stale_jobs=stale_jobs,
         invalidated_identities=invalidation_values,
         checkpoint_invalidations=extra_invalidations,
+        **({"competing_board_cutoffs": competing_cutoffs} if competing_cutoffs else {}),
         target_observations=_target_observation_rows(ordered),
         pruned_at=retention_evaluated_at,
         status=status,

@@ -377,86 +377,77 @@ def test_rate_limit_429_persists_cooldown_and_402_stops_free_only(tmp_path: Path
     assert res_402["reason"] == "card_required"
 
 
-def test_incremental_changes_cursor_and_400_fallback(tmp_path: Path) -> None:
+def test_filtered_incremental_pages_resume_without_losing_jobs(tmp_path: Path) -> None:
     store = _store(tmp_path)
-    seen_paths: list[tuple[str, dict[str, str]]] = []
-    phase = {"step": 1}
+    seen = []
+    calls = {"phase": 1}
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen_paths.append((request.url.path, dict(request.url.params)))
+    def handler(request):
+        params = dict(request.url.params)
+        seen.append((request.url.path, params))
         if request.url.path == "/v1/usage/analytics":
             return httpx.Response(200, json=_usage_payload(0))
         if request.url.path == "/v1/jobs/count":
-            return httpx.Response(200, json={"count": 0})
-        if request.url.path == "/v1/jobs/changes":
-            if phase["step"] == 2:
-                return httpx.Response(
-                    200,
-                    json={
-                        "data": [
-                            {
-                                "event_id": "ev-1",
-                                "job_id": "j-1",
-                                "type": "created",
-                                "occurred_at": "2026-12-23T08:05:00Z",
-                                "job": _hcl_job("j-1", application_url="https://job-boards.greenhouse.io/newco/jobs/1"),
-                            }
-                        ],
-                        "resume_cursor": "cur-1",
-                        "has_more": False,
-                        "snapshot_watermark": "2026-12-23T08:05:00Z",
-                    },
-                )
-            if phase["step"] == 3:
-                if "after" in request.url.params:
-                    return httpx.Response(400, json={"error": {"code": "invalid_request"}})
-                return httpx.Response(
-                    200,
-                    json={
-                        "data": [
-                            {
-                                "event_id": "ev-1",  # duplicate skipped
-                                "job_id": "j-1",
-                                "type": "created",
-                                "occurred_at": "2026-12-23T08:05:00Z",
-                                "job": _hcl_job("j-1", application_url="https://job-boards.greenhouse.io/newco/jobs/1"),
-                            },
-                            {
-                                "event_id": "ev-2",
-                                "job_id": "j-2",
-                                "type": "created",
-                                "occurred_at": "2026-12-23T08:10:00Z",
-                                "job": _hcl_job("j-2", application_url="https://job-boards.greenhouse.io/otherco/jobs/2"),
-                            },
-                        ],
-                        "resume_cursor": "cur-2",
-                        "has_more": False,
-                        "snapshot_watermark": "2026-12-23T08:10:00Z",
-                    },
-                )
-        return httpx.Response(404)
+            return httpx.Response(200, json={"count": 3 if params["country"] == "US" else 0})
+        assert request.url.path == "/v1/jobs"
+        assert params["country"] == "US"
+        assert "title_advanced" in params
+        if calls["phase"] == 1:
+            assert not params.get("cursor")
+            return httpx.Response(200, json={
+                "data": [_hcl_job("j1"), _hcl_job("j2", application_url="https://job-boards.greenhouse.io/newco/jobs/2")],
+                "next_cursor": "next-page", "has_more": True,
+            })
+        if calls["phase"] == 2:
+            assert params["cursor"] == "next-page"
+            assert params["limit"] == "2"
+            return httpx.Response(200, json={
+                "data": [_hcl_job("j3", application_url="https://job-boards.greenhouse.io/otherco/jobs/3")],
+                "next_cursor": None, "has_more": False,
+            })
+        assert params["updated_since"] == (NOW - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return httpx.Response(200, json={"data": [], "next_cursor": None})
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-        r1 = HeadcountLabsDiscovery(client, store, api_key="jc_live_test", enabled=True, delay_seconds=0).discover(
-            base_target_identities=set(), observed_at=NOW
-        )
-        assert r1["status"] == "success"
-        assert r1["records_consumed"] == 0  # count==0 skipped /v1/jobs completely
+        def run(phase, at):
+            calls["phase"] = phase
+            return HeadcountLabsDiscovery(
+                client, store, api_key="jc_live_test", enabled=True,
+                delay_seconds=0, max_records_per_run=2,
+            ).discover(base_target_identities=set(), observed_at=at)
 
-        phase["step"] = 2
-        r2 = HeadcountLabsDiscovery(client, store, api_key="jc_live_test", enabled=True, delay_seconds=0).discover(
-            base_target_identities=set(), observed_at=NOW + timedelta(minutes=10)
-        )
-        assert r2["regions"]["us"]["mode"] == "changes"
-        assert r2["new_targets"] == 1  # deduplicated across region:us and region:eu
+        first = run(1, NOW)
+        assert first["records_consumed"] == 2
+        assert first["regions"]["us"]["status"] == "partial"
+        second = run(2, NOW + timedelta(minutes=10))
+        assert second["records_consumed"] == 1
+        assert second["new_targets"] == 1
+        assert second["regions"]["us"]["status"] == "success"
+        third = run(3, NOW + timedelta(minutes=20))
+        assert third["records_consumed"] == 0
+        assert not any(path == "/v1/jobs/changes" for path, _ in seen)
 
-        # Replay with stale cursor 400 falls back to since and deduplicates ev-1.
-        phase["step"] = 3
-        r3 = HeadcountLabsDiscovery(client, store, api_key="jc_live_test", enabled=True, delay_seconds=0).discover(
-            base_target_identities=set(), observed_at=NOW + timedelta(minutes=20)
+
+def test_filtered_cursor_does_not_advance_on_failed_lead_handler(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    def handler(request):
+        if request.url.path == "/v1/usage/analytics":
+            return httpx.Response(200, json=_usage_payload(0))
+        if request.url.path == "/v1/jobs/count":
+            return httpx.Response(200, json={"count": 1})
+        return httpx.Response(200, json={"data": [_hcl_job("j1")], "next_cursor": "next"})
+
+    def fail(*_):
+        raise RuntimeError("transaction failed")
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        runner = HeadcountLabsDiscovery(
+            client, store, api_key="jc_live_test", enabled=True, delay_seconds=0,
+            lead_handler=fail,
         )
-        assert r3["status"] == "success"
-        assert r3["new_targets"] == 1  # only otherco added
+        with pytest.raises(RuntimeError, match="transaction failed"):
+            runner.discover(base_target_identities=set(), observed_at=NOW)
+    assert store.get_cursor(discovery_source=HEADCOUNTLABS_DISCOVERY_SOURCE, query_id="region:us") is None
 
 
 def test_run_once_keeps_headcountlabs_default_off_and_fault_isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -532,3 +523,35 @@ def test_run_summary_and_workflow_keep_default_off_and_no_links() -> None:
         coordinates={"board": "gitlab"},
         company_hint="gitlab",
     )
+
+
+def test_expired_filtered_cursor_restarts_same_chunk(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    phase = 0
+    paths = []
+    def handler(request):
+        params = dict(request.url.params)
+        paths.append((request.url.path, params))
+        if request.url.path == "/v1/usage/analytics":
+            return httpx.Response(200, json=_usage_payload(0))
+        if request.url.path == "/v1/jobs/count":
+            return httpx.Response(200, json={"count": 1 if params["country"] == "US" else 0})
+        if phase == 0:
+            return httpx.Response(200, json={"data": [_hcl_job("j1")], "next_cursor": "expired"})
+        if phase == 1:
+            assert params.get("cursor") == "expired"
+            return httpx.Response(400, json={"error": {"code": "invalid_request"}})
+        assert not params.get("cursor")
+        return httpx.Response(200, json={"data": [_hcl_job("j2")], "next_cursor": None})
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        def run():
+            return HeadcountLabsDiscovery(
+                client, store, api_key="jc_live_test", enabled=True, delay_seconds=0,
+                max_records_per_run=1,
+            ).discover(base_target_identities=set(), observed_at=NOW+timedelta(hours=phase))
+        assert run()["records_consumed"] == 1
+        phase = 1
+        assert run()["status"] == "stopped"
+        phase = 2
+        assert run()["records_consumed"] == 1
+    assert paths[-1][1]["posted_since"] == (NOW-timedelta(hours=84)).strftime("%Y-%m-%dT%H:%M:%SZ")
