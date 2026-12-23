@@ -23,6 +23,7 @@ from job_scout.domain.models import (
     RemoteStatus,
     SourceTarget,
 )
+from job_scout.incremental_funnel import validate_adapter_contracts
 from job_scout.normalization.core import html_to_text
 
 _SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
@@ -82,13 +83,12 @@ def _identity(row, board):
 class GemReviewCollector:
     source = "gem"
 
-    def __init__(self, client, *, clock=lambda: datetime.now(UTC), details=8,
-                 focus_recent_remote=False):
+    def __init__(self, client, *, clock=lambda: datetime.now(UTC), details=8, skip_stale_details=False):
         if type(details) is not int or not 0 <= details <= 8:
             raise ValueError("Gem detail cap is 0 to 8")
         self.client, self.clock, self.details = client, clock, details
-        self.focus_recent_remote = focus_recent_remote
-        self.detail_candidates = 0
+        self.skip_stale_details = skip_stale_details
+        self.stale_detail_skips = 0
 
     def _get(self, url):
         with self.client.stream("GET", url, follow_redirects=False) as r:
@@ -102,8 +102,9 @@ class GemReviewCollector:
             return json.loads(buf)
 
     def collect(self, target: SourceTarget, *, prior=None):
+        validate_adapter_contracts((self.source,))
+        self.stale_detail_skips = 0
         board = target.board_id
-        self.detail_candidates = 0
         prior = prior or {}  # explicit saved map: (board, internal ID, requisition) -> earliest
         now = self.clock()
         if now.utcoffset() is None:
@@ -161,6 +162,16 @@ class GemReviewCollector:
                 earliest[key] = min(earliest.get(key, stamp), stamp)
             validated.append((row, identity, key, stamp))
         cutoff = now - timedelta(hours=72)
+        if self.skip_stale_details:
+            # Exact list/detail first_published_at agreement is required below.
+            # An unambiguously stale list timestamp therefore cannot pass the
+            # review window, regardless of what detail says. Unknown dates
+            # and newer repost/alias evidence must still take the existing path.
+            before = len(validated)
+            validated = [entry for entry in validated if entry[3] is None or entry[3] >= cutoff]
+            self.stale_detail_skips = before - len(validated)
+        if len(validated) > self.details:
+            incomplete = True
 
         def priority(candidate):
             row, _, key, stamp = candidate
@@ -171,12 +182,9 @@ class GemReviewCollector:
                       and _SOFTWARE_TITLE.search(title))
             return not (likely and stamp is not None and earliest[key] >= cutoff)
 
-        focused = [item for item in validated if not priority(item)] if self.focus_recent_remote else validated
-        self.detail_candidates = len(focused)
-        incomplete |= len(focused) != len(validated) or len(focused) > self.details
         selected = (
-            sorted(focused, key=priority)[:self.details]
-            if len(focused) > self.details else focused
+            sorted(validated, key=priority)[:self.details]
+            if len(validated) > self.details else validated
         )
         for row, (post, internal, req), key, stamp in selected:
             try:

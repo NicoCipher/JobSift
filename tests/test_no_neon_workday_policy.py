@@ -109,22 +109,15 @@ def test_oversize_reply_never_parsed():
     assert len(calls) == 1
 
 
-def test_workday_exposes_server_cooldown_without_retry_or_job_output():
-    resumed = []
-    sent = []
-
-    def handle(request):
-        sent.append(request)
-        return httpx.Response(429, headers={"Retry-After": "10800"})
-
-    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
-        result = collect_workday_list_only(TARGET, client, observed_at=NOW, on_defer=resumed.append)
-    assert result.status is CollectionStatus.RATE_LIMITED
-    assert resumed == [NOW + timedelta(hours=3)]
-    assert len(sent) == 1 and not result.jobs
-
-
-def test_review_reports_absolute_cooldown_for_the_scheduler_without_waiting():
+@pytest.mark.parametrize(("status", "value", "hours"), [
+    (429, None, 1),
+    (429, "invalid", 1),
+    (429, "30", 1),
+    (429, "7200", 2),
+    (503, "Fri, 18 Dec 2026 03:00:00 GMT", 3),
+    (429, "Thu, 17 Dec 2026 23:00:00 GMT", 1),
+])
+def test_manual_runtime_reports_cooldown_without_retry(status, value, hours):
     from job_scout.production_registry import ProductionTarget
     from job_scout.search_brief import load_search_brief
     from validation.no_neon_discovery.search import BRIEF, collect_review
@@ -134,13 +127,22 @@ def test_review_reports_absolute_cooldown_for_the_scheduler_without_waiting():
         coordinates={"host": CONFIG.host, "tenant": CONFIG.tenant, "site": CONFIG.site},
         company_hint="Fixture",
     )
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        return httpx.Response(status, headers={"Retry-After": value} if value else {})
+
     report = collect_review(
-        target, load_search_brief(BRIEF), NOW,
-        lambda: httpx.MockTransport(
-            lambda _: httpx.Response(429, headers={"Retry-After": "7200"}),
-        ),
+        target, load_search_brief(BRIEF), NOW, lambda: httpx.MockTransport(handle),
     )
     assert report["status"] == "rate_limited"
-    assert report["requests"] == 1
-    assert report["retry_not_before"] == (NOW + timedelta(hours=2)).isoformat()
+    assert report["requests"] == len(calls) == 1
+    assert report["retry_not_before"] == (NOW + timedelta(hours=hours)).isoformat()
     assert report["review_only"] == []
+
+
+def test_oversized_valid_delay_never_wraps_to_a_shorter_cooldown():
+    from validation.no_neon_discovery.workday_policy import workday_defer_until
+
+    assert workday_defer_until("999999999999", NOW) == datetime.max.replace(tzinfo=UTC)

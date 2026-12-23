@@ -21,6 +21,7 @@ from job_scout.collectors.greenhouse import GreenhouseCollector
 from job_scout.collectors.lever import LeverCollector
 from job_scout.collectors.smartrecruiters import SmartRecruitersCollector
 from job_scout.collectors.workable import WorkableCollector
+from job_scout.incremental_funnel import validate_adapter_contracts
 from job_scout.matching.matcher import match_job
 from job_scout.production_registry import ProductionTarget, load_production_registry
 from job_scout.search_brief import load_search_brief
@@ -32,6 +33,7 @@ from validation.no_neon_discovery.europe import (
     collect_europe_review,
 )
 from validation.no_neon_discovery.optional import OPTIONAL_PROVIDERS, collect_optional
+from validation.no_neon_discovery.review_feed_checkpoint import ReviewFeedCheckpoint
 from validation.no_neon_discovery.run import DEFAULT_REGISTRY, run_isolated
 from validation.no_neon_discovery.workday_policy import collect_workday_list_only
 
@@ -123,17 +125,18 @@ def _https_transport(host):
 
 
 def collect_review(target, brief, now, make_transport=None):
+    validate_adapter_contracts((target.source,))
     if make_transport is None:
         inner = _https_transport(Meter(target, None).host)
     else:
         inner = make_transport()
     meter = Meter(target, inner)
+    deferrals = []
     with httpx.Client(
         transport=meter, follow_redirects=False, trust_env=False, timeout=10,
         headers={"User-Agent": "JobSift/0.1 (+https://github.com/NicoCipher/JobSift)"},
     ) as client:
         source_target = target.source_target()
-        deferrals = []
         if target.source == "workday":
             result = collect_workday_list_only(
                 source_target, client, observed_at=now, on_defer=deferrals.append,
@@ -170,7 +173,7 @@ def _job_result(future):
         return {"status": "failed", "error_type": type(exc).__name__}
 
 
-def _europe_get(url):
+def _europe_get(url, *, headers=None):
     if url not in EUROPE_BOARD_URLS.values():
         raise ValueError("Unregistered European control board.")
     with (
@@ -178,10 +181,10 @@ def _europe_get(url):
             transport=_https_transport(httpx.URL(url).host), trust_env=False,
             follow_redirects=False, timeout=10,
         ) as client,
-        client.stream("GET", url, headers={"Accept-Encoding": "identity"}) as response,
+        client.stream("GET", url, headers={"Accept-Encoding": "identity", **(headers or {})}) as response,
     ):
         if response.status_code != 200:
-            return httpx.Response(response.status_code, request=response.request)
+            return httpx.Response(response.status_code, headers=response.headers, request=response.request)
         if response.headers.get("Content-Encoding", "identity").lower() != "identity":
             raise httpx.ReadError("Unexpected feed encoding.", request=response.request)
         content = bytearray()
@@ -197,14 +200,15 @@ def _europe_get(url):
 
 def search(registry_path, brief_path, *, skip_discovery=False, now=None,
            company_search=run_isolated, job_search=collect_review, europe_get=_europe_get,
-           optional_search=collect_optional):
+           optional_search=collect_optional, feed_checkpoint=None):
     now = now or datetime.now(UTC)
     targets = select_targets(load_production_registry(registry_path), now)
     brief = load_search_brief(brief_path)
     with ThreadPoolExecutor(max_workers=4) as pool:
         jobs = {source: pool.submit(job_search, target, brief, now)
                 for source, target in targets.items()}
-        europe = {source: pool.submit(collect_europe_review, source, now, get=europe_get)
+        europe = {source: pool.submit(collect_europe_review, source, now, get=europe_get,
+                                      checkpoint=feed_checkpoint)
                   for source in EUROPE_PROVIDERS}
         optional = {source: pool.submit(optional_search, source, brief, now)
                     for source in OPTIONAL_PROVIDERS}
@@ -288,13 +292,24 @@ def main():
     parser.add_argument("--brief", type=Path, default=BRIEF)
     parser.add_argument("--skip-discovery", action="store_true")
     parser.add_argument("--board-url", action="append", default=[])
+    parser.add_argument("--review-feed-checkpoint", type=Path,
+                        help="Optional private local checkpoint for the three review-only feeds")
     args = parser.parse_args()
+    if args.board_url and args.review_feed_checkpoint is not None:
+        parser.error("--review-feed-checkpoint only applies to the standard source review")
     os.umask(0o077)
     try:
         if args.board_url:
             report = review_board_urls(args.board_url, args.registry, args.brief)
         else:
-            report = search(args.registry, args.brief, skip_discovery=args.skip_discovery)
+            checkpoint = (
+                ReviewFeedCheckpoint.load(args.review_feed_checkpoint, EUROPE_BOARD_URLS)
+                if args.review_feed_checkpoint is not None else None
+            )
+            report = search(args.registry, args.brief, skip_discovery=args.skip_discovery,
+                            feed_checkpoint=checkpoint)
+            if checkpoint is not None:
+                checkpoint.save(args.review_feed_checkpoint)
     except ValueError as error:
         parser.error(str(error))
     print(json.dumps(report, indent=2, sort_keys=True))

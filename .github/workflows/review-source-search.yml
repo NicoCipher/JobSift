@@ -3,10 +3,20 @@ name: Review source search
 on:
   workflow_dispatch:
     inputs:
+      known_board_review:
+        description: Run ranked known-board checks only (ten ATSs, no delivery)
+        required: false
+        type: boolean
+        default: false
       board_urls:
         description: Optional review of up to three candidate ATS board or posting URLs, one per line
         required: false
         type: string
+      headcountlabs_check:
+        description: Run isolated free Headcount Labs auth/count/job-level check (disposable SQLite only, no Neon or Sheets)
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -28,9 +38,64 @@ jobs:
           python-version: "3.12"
       - name: Install JobSift without delivery extras
         run: python -m pip install -e .
+      - name: Check Headcount Labs job-level auth and routing (no Neon/Sheets)
+        if: ${{ inputs.headcountlabs_check == true }}
+        env:
+          HEADCOUNTLABS_API_KEY: ${{ secrets.HEADCOUNTLABS_API_KEY }}
+        run: |
+          set -euo pipefail
+          report="$(mktemp)"
+          trap 'rm -f "$report"' EXIT
+          python -m job_scout.headcountlabs_verify verify-live \
+            --max-records 25 \
+            --max-employer-requests 15 \
+            --output "$report" > /dev/null
+          python - "$report" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as handle:
+              r = json.load(handle)
+          print(f"### Headcount Labs isolated job-level check: {r.get('status')}")
+          print(f"- Production writes: {r.get('production_writes')}")
+          print(f"- API requests sent: {r.get('api_requests_sent', 0)}")
+          print(f"- API records consumed: {r.get('api_records_consumed', 0)}")
+          print(f"- Monthly records used / cap: {r.get('monthly_records_used', 'unknown')} / {r.get('monthly_record_cap', 90000)}")
+          print(f"- Role-first free count (US remote software, all sources): {r.get('provider_counts_us_remote_software', {})}")
+          print(f"- Employer single-posting requests sent: {r.get('employer_requests_sent', 0)}")
+          print(f"- Raw indexed leads: {r.get('raw_indexed_leads', 0)}")
+          print(f"- Verified at employer: {r.get('verified_at_employer', 0)}")
+          print(f"- Eligible Review rows (disposable SQLite): {r.get('eligible_review_count', 0)}")
+          print(f"- Repeat control selected: {r.get('repeat_control_selected', 0)}")
+          print(f"- Deferred counts: {r.get('deferred_counts', {})}")
+          print(f"- Dispositions: {r.get('dispositions', {})}")
+          print(f"- Negative controls: {r.get('negative_controls', {})}")
+          if r.get("stop_reason") or r.get("reason"):
+              print(f"- Stop reason: {r.get('stop_reason') or r.get('reason')} (HTTP {r.get('stop_http_status') or r.get('http_status')})")
+          if r.get("stop_detail"):
+              print(f"- Provider response: {r['stop_detail']}")
+          jobs = r.get("jobs") or []
+          if jobs:
+              print("")
+              print("| Source | Posting ID | Employer | Title | Verification | Freshness | Match | Review |")
+              print("|---|---|---|---|---|---|---|---|")
+              for j in jobs:
+                  print(
+                      f"| {j.get('source')} | {j.get('provider_posting_id') or '-'} | "
+                      f"{j.get('employer')} | {j.get('title')} | "
+                      f"{j.get('verification_status')} | {j.get('freshness_status') or '-'} | "
+                      f"{j.get('match_decision') or '-'} | {j.get('review_disposition') or '-'} |"
+                  )
+          print("")
+          print("No Neon, Sheets, production admission, or live delivery writes.")
+          if r.get("status") != "success":
+              raise SystemExit("Isolated Headcount API check did not complete successfully.")
+          PY
       - name: Search public sources and show only aggregate evidence
+        if: ${{ inputs.headcountlabs_check != true }}
         env:
           BOARD_URLS: ${{ inputs.board_urls }}
+          KNOWN_BOARD_REVIEW: ${{ inputs.known_board_review }}
         run: |
           set -euo pipefail
           report="$(mktemp)"
@@ -42,13 +107,34 @@ jobs:
               args+=(--board-url "$url")
             fi
           done <<< "$BOARD_URLS"
-          python -m validation.no_neon_discovery.search "${args[@]}" > "$report"
+          if [[ "$KNOWN_BOARD_REVIEW" == "true" ]]; then
+            if (( ${#args[@]} != 0 )); then
+              echo "Choose known-board review or supply board links, not both." >&2
+              exit 2
+            fi
+            python -m validation.no_neon_discovery.known_board_review > "$report"
+          elif [[ -z "$KNOWN_BOARD_REVIEW" || "$KNOWN_BOARD_REVIEW" == "false" ]]; then
+            python -m validation.no_neon_discovery.search "${args[@]}" > "$report"
+          else
+            exit 2
+          fi
           python - "$report" <<'PY' >> "$GITHUB_STEP_SUMMARY"
           import json
           import sys
 
           with open(sys.argv[1], encoding="utf-8") as handle:
               report = json.load(handle)
+          if report["mode"] == "isolated_known_board_review":
+              print("### Known-board review (no discovery or delivery)")
+              print(f"Requests: {report['requests']}; ambiguous aliases held: "
+                    f"{report['held_ambiguous_board_count']}.")
+              print("| Board | Result | Requests | Verified observations |")
+              print("|---|---|---:|---:|")
+              for row in report["boards"]:
+                  print(f"| {row['board']} | {row['status']} | "
+                        f"{row['requests']} | {row['verified_observed']} |")
+              print("No production admission, delivery, or data upload.")
+              raise SystemExit(0)
           if report["mode"] == "supplemental_board_review":
               rows = report["boards"]
               verified = sum(row["status"] == "success" and row.get("normalized", 0) > 0 for row in rows)

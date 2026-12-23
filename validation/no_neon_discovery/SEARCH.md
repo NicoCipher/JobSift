@@ -43,3 +43,33 @@ verification, not automated employer discovery or approval to add a source.
 The supplemental review also accepts direct Greenhouse (global), Ashby and
 Lever (global/EU) company board URLs. A board and one of its posting URLs
 consume at most one board check. This is review evidence, not admission.
+
+### Private local incremental review
+
+A local caller may reuse the same **private, untracked** file between review
+commands: `python -m validation.no_neon_discovery.search --skip-discovery
+--review-feed-checkpoint /path/to/private-review-feeds.json`. Create the
+parent directory first. The bounded 0600 file contains only compact parsed
+review rows and response validators, not descriptions or raw feed bodies.
+Do not commit or upload it. The default GitHub review does not retain this
+state, so its European controls remain cold across runs.
+
+Personio, Teamtailor and Recruitee use the existing scoped XML/RSS endpoints
+(one request each). If the publisher provides an ETag, the same endpoint gets
+a conditional request for up to 24 hours; an accepted 304 downloads zero
+body bytes and re-evaluates the saved review rows at the current time.
+Feeds that ignore the condition still get checked normally and report local
+new/changed/unchanged counts. Feed omissions never prove job closure, recent
+feed dates never prove original posting age, and an invalid/incomplete
+response does not replace the last valid local evidence.
+
+Pinpoint, Breezy HR and Gem use their smallest approved public JSON board
+indexes and the existing capped exact detail reads. Gem's review control
+skips a detail only for a valid employer first-post timestamp strictly
+older than 72 hours; the exact list/detail date agreement gate makes such
+a listing ineligible regardless of detail. Unknown dates and later
+postings still use the existing evidence checks. Their review reports
+record actual response body bytes consumed. The list does not prove
+that independently fetched detail data is unchanged; without durable
+verified detail validators, no warm detail skips are claimed. Neither
+route writes to production or publishes links.

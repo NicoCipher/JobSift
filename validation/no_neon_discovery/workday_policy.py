@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from urllib.parse import unquote
@@ -35,30 +36,34 @@ def _safe_path(path: object) -> bool:
 
 
 def workday_defer_until(hint: str | None, observed_at: datetime) -> datetime:
-    """Respect a valid hint without retrying in the current Workday read."""
+    """Keep the one-hour floor, and never shorten a valid server cooldown."""
     if observed_at.utcoffset() is None:
-        raise ValueError("Workday cooldown requires an explicit timezone")
-    observed_at = observed_at.astimezone(UTC)
-    default = observed_at + timedelta(hours=1)
+        raise ValueError("Workday cooldown requires a timezone")
+    ceiling = datetime.max.replace(tzinfo=UTC)
+    try:
+        observed_at = observed_at.astimezone(UTC)
+        default = observed_at + timedelta(hours=1)
+    except OverflowError:
+        return ceiling
     value = (hint or "").strip()
     if value.isascii() and value.isdecimal():
         digits = value.lstrip("0") or "0"
-        # Oversized values are held for operator review rather than parsed as delays.
         if len(digits) > 8:
-            return datetime.max.replace(tzinfo=UTC)
-        defer = observed_at + timedelta(seconds=int(digits))
-    else:
+            return ceiling
         try:
-            defer = parsedate_to_datetime(value)
-        except (TypeError, ValueError, OverflowError):
-            return default
-        if defer.utcoffset() is None:
-            return default
-    return max(default, defer)
+            return max(default, observed_at + timedelta(seconds=int(digits)))
+        except OverflowError:
+            return ceiling
+    try:
+        defer = parsedate_to_datetime(value)
+        return max(default, defer.astimezone(UTC)) if defer.utcoffset() is not None else default
+    except (TypeError, ValueError, OverflowError):
+        return default
 
 
 def collect_workday_list_only(
-    target: SourceTarget, client: httpx.Client, *, observed_at: datetime, on_defer=None,
+    target: SourceTarget, client: httpx.Client, *, observed_at: datetime,
+    on_defer: Callable[[datetime], None] | None = None,
 ) -> CollectionResult:
     """Return a first-page observation, not active, eligible or fresh-vacancy proof."""
     def result(status, *, message, jobs=(), raw=None):
