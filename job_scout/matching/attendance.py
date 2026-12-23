@@ -58,6 +58,18 @@ _ONE_OFF_ONBOARDING = re.compile(
 _NON_VISIT = re.compile(r"\bmust not\s+(?:attend|travel|join|meet|work|be)\b")
 
 
+# Accept only an explicit, unconditional choice for the same occurrence.
+# Full-clause matching avoids waiving another obligation or conditional access.
+_DIRECT_REMOTE_ALTERNATIVE = re.compile(
+    r"(?:you )?must (?:attend|join) (?:the )?" + _RECURRENCE.pattern
+    + r" (?:in[- ]person|on[- ]?site) (?:team )?"
+    r"(?:meetings?|sessions?|gatherings?|retreats?|off[- ]?sites?)"
+    r",? or (?:(?:alternatively|you (?:may|can)) )?"
+    r"(?:(?:attend|join|participate) )?"
+    r"(?:remotely|online|virtually|(?:by|via) video)"
+)
+
+
 _REFERENCED_EVENT = re.compile(
     r"\b(?:attendance at (?:these|those) (?P<noun>sessions|meetings|gatherings|retreats|offsites)"
     r"\s+(?:is|will be)\s+(?:required|mandatory|expected)"
@@ -185,6 +197,7 @@ def has_recurring_physical_attendance(description: str) -> bool:
             or _INTERVIEW.search(clean)
             or _ONE_OFF_ONBOARDING.search(clean)
             or _NON_VISIT.search(clean)
+            or _DIRECT_REMOTE_ALTERNATIVE.fullmatch(clean.strip(" \t•-:"))
         )
         if not excluded:
             if (
