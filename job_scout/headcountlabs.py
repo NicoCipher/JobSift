@@ -24,6 +24,7 @@ from urllib.parse import unquote, urlsplit
 
 import httpx
 
+from job_scout.europe_brief_policy import EUROPE_REGION_COUNTRIES, explicit_europe_countries
 from job_scout.search_brief import SearchBrief, load_search_brief
 from job_scout.storage.source_discovery import SourceDiscoveryStore
 
@@ -48,12 +49,6 @@ DEFAULT_US_BRIEF_PATH = Path("config/search_briefs/taiwo_software_remote_us_v3.j
 
 # Headcount Labs country filter expects exact two-letter ISO codes (max 10 per call).
 US_REGION_COUNTRIES: tuple[str, ...] = ("US",)
-EUROPE_REGION_COUNTRIES: tuple[str, ...] = (
-    "AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR",
-    "DE", "GR", "HU", "IS", "IE", "IT", "LV", "LT", "LU", "MT",
-    "NL", "NO", "PL", "PT", "RO", "RS", "SK", "SI", "ES", "SE",
-    "CH", "UA", "GB",
-)
 
 # Narrow software-role title filter for pre-filtering Headcount Labs volume without
 # broad slow q= searches. Official matching still runs deterministically on ATS data.
@@ -579,6 +574,7 @@ class HeadcountLabsDiscovery:
         delay_seconds: float = MIN_REQUEST_INTERVAL_SECONDS,
         us_brief: SearchBrief | None = None,
         eu_brief: SearchBrief | None = None,
+        allow_unconfigured_europe: bool = True,
         candidate_extractor: Callable[[str], dict[str, Any] | None] | None = None,
         lead_handler: Callable[[Sequence[HeadcountLabsLead], SearchBrief | None, datetime], dict[str, int]] | None = None,
         clock: Callable[[], datetime] | None = None,
@@ -601,6 +597,10 @@ class HeadcountLabsDiscovery:
         self.delay_seconds = max(delay_seconds, 0.0)
         self.us_brief = us_brief if us_brief is not None else load_us_brief()
         self.eu_brief = eu_brief
+        self.eu_countries = (
+            _countries_from_brief(eu_brief, EUROPE_REGION_COUNTRIES)
+            if allow_unconfigured_europe else explicit_europe_countries(eu_brief)
+        )
         self.candidate_extractor = candidate_extractor or _default_candidate_extractor
         self.lead_handler = lead_handler
         self._clock = clock or (lambda: datetime.now(UTC))
@@ -1204,6 +1204,8 @@ class HeadcountLabsDiscovery:
             "monthly_record_cap": self.monthly_record_cap,
             "free_allowance": self.free_allowance,
             "europe_profile_status": (
+                "no_authorized_active_europe_profile"
+                if not self.eu_countries else
                 "discovery_only_no_production_profile_on_main"
                 if self.eu_brief is None
                 else "configured_brief_discovery_only"
@@ -1269,9 +1271,16 @@ class HeadcountLabsDiscovery:
 
         region_specs = (
             ("us", _countries_from_brief(self.us_brief, US_REGION_COUNTRIES), self.us_brief),
-            ("eu", _countries_from_brief(self.eu_brief, EUROPE_REGION_COUNTRIES), self.eu_brief),
+            ("eu", self.eu_countries, self.eu_brief),
         )
         for region, countries, brief in region_specs:
+            if region == "eu" and not countries:
+                base_report["regions"][region] = {
+                    "region": region,
+                    "status": "skipped",
+                    "reason": "no_authorized_active_europe_profile",
+                }
+                continue
             if remaining_run_records < 1 or month_used >= self.monthly_record_cap:
                 base_report["regions"][region] = {
                     "region": region,

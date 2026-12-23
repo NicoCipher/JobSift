@@ -11,17 +11,12 @@ from job_scout.delivery_destinations import (
     ClientSheetRegistrationRequest,
     spreadsheet_id_from_value,
 )
-from job_scout.domain.models import RemoteStatus, RuleIntent, UnknownEligibilityPolicy
-from job_scout.headcountlabs import EUROPE_REGION_COUNTRIES
-from job_scout.normalization.country_codes import COUNTRY_CODES, country_name
+from job_scout.europe_brief_policy import EUROPE_CLIENT_ID, approved_europe_brief
 from job_scout.profile_delivery_runner import resolve_plan
 from job_scout.search_brief import load_search_brief
 from job_scout.sourcing_plan import load_sourcing_plan
 
-EUROPE_CLIENT_ID = "europe_software_remote_v1"
 _REQUIRED_COLUMNS = {"Job Title", "Company Name", "Job Link"}
-# Regional membership validates an explicit brief; it never supplies a default scope.
-_EUROPE_COUNTRY_NAMES = frozenset(COUNTRY_CODES[code] for code in EUROPE_REGION_COUNTRIES)
 
 
 def validate(
@@ -59,21 +54,7 @@ def validate(
     brief = load_search_brief(brief_path)
     if brief.client_id != EUROPE_CLIENT_ID:
         raise ValueError("paired Europe plan and SearchBrief client IDs must match")
-    countries = {country_name(country) for country in brief.target_market.countries}
-    reject = UnknownEligibilityPolicy.REJECT
-    if (
-        not countries or not countries <= _EUROPE_COUNTRY_NAMES
-        or brief.target_market.intent is not RuleIntent.MUST
-        or brief.target_market.unknown_policy is not reject
-        or brief.work_mode.intent is not RuleIntent.MUST
-        or brief.work_mode.modes != {RemoteStatus.REMOTE}
-        or brief.work_mode.unknown_policy is not reject
-        or brief.management_roles is not RuleIntent.AVOID
-        or brief.posting_freshness.max_age_hours is None
-        or brief.posting_freshness.max_age_hours > 72
-        or brief.posting_freshness.unknown_policy is not reject
-        or brief.delivery_policy.max_jobs_per_employer_per_batch != 2
-    ):
+    if not approved_europe_brief(brief):
         raise ValueError("paired Europe requires the approved strict country and delivery rules")
 
 

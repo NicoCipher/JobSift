@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import time
 from collections import Counter
 from collections.abc import Callable
@@ -755,6 +756,7 @@ def run_once(
 
         if headcountlabs_active:
             try:
+                from job_scout.headcount_europe import load_active_europe_brief
                 from job_scout.headcountlabs_verify import persist_admitted_verified_leads
 
                 # Count direct verification against the existing health-check budget.
@@ -785,6 +787,10 @@ def run_once(
                     store,
                     enabled=True,
                     max_records_per_run=max(1, direct_limit),
+                    eu_brief=load_active_europe_brief(
+                        repository, plan_dir=Path(os.getenv("JOBSIFT_PLAN_DIR", "config/sourcing_plans")),
+                    ),
+                    allow_unconfigured_europe=False,
                     lead_handler=handle_leads if direct_limit else None,
                 )
                 headcountlabs_report = hcl_runner.discover(
