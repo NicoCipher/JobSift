@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from job_scout.delivery_profiles import (
 from job_scout.domain.daily_batch import BatchConflict
 from job_scout.domain.models import MatchDecision
 from job_scout.operator_clients import OperatorClientStore
+from job_scout.operator_transport import seal_evidence, transport_key
 from job_scout.posting_freshness import delivery_posting_freshness_disposition
 from job_scout.storage.daily_batches import DailyBatchStore
 from job_scout.storage.factory import create_repository
@@ -130,6 +132,7 @@ def review_snapshot(repository, *, profile_id: str, batch_id: str) -> dict[str, 
         )
         release_ready = (
             evidence_verified
+            and not candidate.lifecycle_blocks_publication
             and freshness is None
             and not candidate.historical
             and candidate.group_id not in delivered_groups
@@ -140,6 +143,8 @@ def review_snapshot(repository, *, profile_id: str, batch_id: str) -> dict[str, 
         warnings: list[str] = []
         if not evidence_verified:
             warnings.append("Job or match evidence changed after this review batch was prepared.")
+        if candidate.lifecycle_blocks_publication:
+            warnings.append("The employer posting is closed or may no longer be accepting applications.")
         if freshness == "stale_posting":
             warnings.append("This job is now older than the client's freshness limit.")
         elif freshness == "posting_age_unknown":
@@ -155,16 +160,14 @@ def review_snapshot(repository, *, profile_id: str, batch_id: str) -> dict[str, 
         elif candidate.match.decision not in selectable:
             warnings.append("This job is no longer eligible under the prepared batch policy.")
 
-        displayed_posted_at = (
-            (
+        displayed_posted_at = job.posted_at
+        if require_original_proof:
+            displayed_posted_at = (
                 proof.original_at
                 if proof is not None
                 and freshness not in {"posting_age_unknown", "posting_time_invalid"}
                 else None
             )
-            if require_original_proof
-            else job.posted_at
-        )
         items.append(
             {
                 "ordinal": item["ordinal"],
@@ -219,17 +222,45 @@ def review_snapshot(repository, *, profile_id: str, batch_id: str) -> dict[str, 
     }
 
 
+_REQUEST_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+_REVIEW_CONTEXT = "jobsift-client-review-v1:"
+_MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024
+_CHUNK_CHARS = 8192
+
+
+def sealed_review_log(payload: dict[str, object], *, request_id: str, key: bytes) -> tuple[str, ...]:
+    """Emit only encrypted review evidence, bound to this review request."""
+    if _REQUEST_ID.fullmatch(request_id) is None:
+        raise ValueError("Invalid review request ID.")
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    if len(encoded) > _MAX_SNAPSHOT_BYTES:
+        raise ValueError("Review evidence exceeds its transport limit.")
+    envelope = seal_evidence(key, encoded, context=_REVIEW_CONTEXT + request_id)
+    chunks = [envelope[i:i + _CHUNK_CHARS] for i in range(0, len(envelope), _CHUNK_CHARS)]
+    return tuple(
+        f"JOBSIFT_SEALED_REVIEW={request_id}:{i + 1}/{len(chunks)}:{chunk}"
+        for i, chunk in enumerate(chunks)
+    )
+
+
 def main() -> None:
     profile_id = os.getenv("JOBSIFT_PROFILE_CONTROL_ID", "").strip()
     batch_id = os.getenv("JOBSIFT_REVIEW_BATCH_ID", "").strip()
-    if not profile_id or not batch_id:
-        raise SystemExit("profile and batch identifiers are required")
-    repository = create_repository(Path(os.getenv("JOBSIFT_DATABASE", "/tmp/jobsift.sqlite3")))
-    payload = review_snapshot(repository, profile_id=profile_id, batch_id=batch_id)
-    print(
-        "JOBSIFT_REVIEW_STATE="
-        + json.dumps(payload, sort_keys=True, separators=(",", ":"))
-    )
+    request_id = os.getenv("JOBSIFT_REVIEW_REQUEST_ID", "").strip().lower()
+    if not profile_id or not batch_id or _REQUEST_ID.fullmatch(request_id) is None:
+        raise SystemExit("profile, batch and review request identifiers are required")
+    key = transport_key(os.getenv("JOBSIFT_PROVISIONING_KEY", "").strip())
+    if key is None:
+        raise SystemExit("Secure review transport is not configured.")
+    try:
+        repository = create_repository(Path(os.getenv("JOBSIFT_DATABASE", "/tmp/jobsift.sqlite3")))
+        payload = review_snapshot(repository, profile_id=profile_id, batch_id=batch_id)
+        lines = sealed_review_log(payload, request_id=request_id, key=key)
+    except Exception:  # noqa: BLE001 - do not echo private backend errors to a public log
+        # Actions logs are public; even internal errors may include row values.
+        raise SystemExit("JobSift could not read and protect review evidence.") from None
+    for line in lines:
+        print(line)
 
 
 if __name__ == "__main__":

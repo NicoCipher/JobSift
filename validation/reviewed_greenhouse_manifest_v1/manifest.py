@@ -102,29 +102,31 @@ def _https(value, label: str):
 
 
 class _OwnerAnchors(HTMLParser):
-    def __init__(self, link: str):
+    def __init__(self, link: str, *, tag: str = "a", attribute: str = "href"):
         super().__init__(convert_charrefs=True)
         self.link = link
+        self.tag = tag
+        self.attribute = attribute
         self.found = False
         self.stack: list[tuple[str, bool]] = []
 
     def handle_starttag(self, tag, attrs):
         values = dict(attrs)
         hidden = (
-            tag in _INERT or "hidden" in values
+            "hidden" in values
             or (values.get("aria-hidden") or "").lower() == "true"
             or _INLINE_HIDDEN.search(values.get("style") or "") is not None
         )
         if (
-            tag == "a" and not hidden and not any(inert for _, inert in self.stack)
-            and sum(name == "href" for name, _ in attrs) == 1
-            and values.get("href") == self.link
+            tag == self.tag and not hidden and not any(inert for _, inert in self.stack)
+            and sum(name == self.attribute for name, _ in attrs) == 1
+            and values.get(self.attribute) == self.link
         ):
             self.found = True
         if tag not in _VOID:
             if len(self.stack) >= 256:
                 raise ValueError("owner HTML nesting is unverified")
-            self.stack.append((tag, hidden))
+            self.stack.append((tag, hidden or tag in _INERT))
 
     def handle_endtag(self, tag):
         for index in range(len(self.stack) - 1, -1, -1):
@@ -137,15 +139,17 @@ class _OwnerAnchors(HTMLParser):
         self.handle_starttag(tag, attrs)
 
 
-def _direct_owner_link(raw: bytes, link: str) -> None:
-    parser = _OwnerAnchors(link)
+def _direct_owner_link(
+    raw: bytes, link: str, *, tag: str = "a", attribute: str = "href",
+) -> None:
+    parser = _OwnerAnchors(link, tag=tag, attribute=attribute)
     try:
         parser.feed(raw.decode("utf-8"))
         parser.close()
     except (UnicodeError, RecursionError) as error:
         raise ValueError("malformed owner capture") from error
     if not parser.found:
-        raise ValueError("direct owner link was not present in original HTML")
+        raise ValueError("direct owner link was not present in the captured HTML")
 
 
 def _capture(value, label, expected_type, captures, *, reviewed_at, now):
