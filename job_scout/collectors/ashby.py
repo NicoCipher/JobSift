@@ -163,11 +163,17 @@ def _identity(item: _AshbyJob, board: str) -> tuple[str, str]:
     if isinstance(item.id, str) and re.fullmatch(
         r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}", item.id.strip()
     ):
+        hosted = _hosted_posting_route(item.jobUrl, application=False)
+        if hosted is not None and hosted[0].casefold() != board.casefold():
+            raise ValueError("Ashby hosted vacancy board contradicts requested board")
         identifier = item.id.strip()
         try:
             identifier = str(uuid.UUID(identifier))
         except ValueError:
-            pass
+            pass  # An opaque provider token cannot be compared to a URL UUID.
+        else:
+            if hosted is not None and hosted[1] != identifier:
+                raise ValueError("Ashby hosted vacancy UUID contradicts provider posting ID")
         return identifier, "provider_id"
     parts = urlsplit(str(item.jobUrl))
     segments = parts.path.strip("/").split("/")
@@ -181,7 +187,9 @@ def _identity(item: _AshbyJob, board: str) -> tuple[str, str]:
     )
 
 
-def _hosted_posting_id(value: HttpUrl, board: str, *, application: bool) -> str | None:
+def _hosted_posting_route(
+    value: HttpUrl, *, application: bool, board_token: str | None = None
+) -> tuple[str, str] | None:
     parts = urlsplit(str(value))
     if (
         parts.scheme != "https" or parts.hostname != "jobs.ashbyhq.com"
@@ -192,23 +200,24 @@ def _hosted_posting_id(value: HttpUrl, board: str, *, application: bool) -> str 
     # The saved public endpoint pairs /<board>/<UUID> with /application
     # on that same posting. Never derive an application URL from this shape.
     route_suffix = "/application" if application else ""
+    board_pattern = re.escape(board_token) if board_token else r"[A-Za-z0-9][A-Za-z0-9._-]*"
     found = re.fullmatch(
-        rf"/{re.escape(board)}/([a-fA-F0-9-]{{36}}){route_suffix}/?", parts.path
+        rf"/({board_pattern})/([a-fA-F0-9-]{{36}}){route_suffix}/?", parts.path
     )
     if found is None:
         return None
     try:
-        posting_id = str(uuid.UUID(found[1]))
+        posting_id = str(uuid.UUID(found[2]))
     except ValueError:
         return None
-    return posting_id if found[1].casefold() == posting_id else None
+    return (found[1], posting_id) if found[2].casefold() == posting_id else None
 
 
 def _bound_application_url(item: _AshbyJob, board: str, source_id: str) -> str | None:
     if (
         item.applyUrl is None
-        or _hosted_posting_id(item.jobUrl, board, application=False) != source_id
-        or _hosted_posting_id(item.applyUrl, board, application=True) != source_id
+        or _hosted_posting_route(item.jobUrl, application=False, board_token=board) != (board, source_id)
+        or _hosted_posting_route(item.applyUrl, application=True, board_token=board) != (board, source_id)
     ):
         return None
     return canonicalize_url(str(item.applyUrl))
