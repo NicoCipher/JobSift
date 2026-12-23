@@ -28,6 +28,7 @@ from job_scout.headcountlabs import (
 from job_scout.history import source_identity
 from job_scout.matching.matcher import _management_title_kind
 from job_scout.operator_transport import seal_evidence, transport_key
+from job_scout.pinpoint_identity import exact_pinpoint_coordinates
 
 if TYPE_CHECKING:
     from job_scout.headcountlabs import HeadcountLabsLead
@@ -131,6 +132,21 @@ class GemReviewEvidence(ReviewEvidence):
             and bool(_GEM_POST.fullmatch(self.provider_posting_id))
             and self.canonical_url == f"https://jobs.gem.com/{self.board}/{self.provider_posting_id}"
         )
+
+
+class PinpointReviewEvidence(ReviewEvidence):
+    """Advertised opening date for one posting variant, not verified parent publication."""
+
+    provider: Literal["pinpoint"] = "pinpoint"
+    attribution: Literal["Observed on the employer’s Pinpoint posting"] = (
+        "Observed on the employer’s Pinpoint posting"
+    )
+    advertised_source: Literal["pinpoint_public_page_latest_opening_at"] = (
+        "pinpoint_public_page_latest_opening_at"
+    )
+
+    def _exact_canonical_link(self) -> bool:
+        return exact_pinpoint_coordinates(self.canonical_url) == (self.board, str(self.provider_posting_id))
 
 
 def _compact(value: str, limit: int) -> str:

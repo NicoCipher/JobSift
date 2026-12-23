@@ -782,6 +782,7 @@ def run_once(
     direct_limit = 0
     pending_direct = []
     seen_postings: set[tuple[str, str, str]] = set()
+    private_review_throttled_sources: set[str] = set()
 
     discovery: dict[str, Any]
     with httpx.Client(
@@ -834,6 +835,7 @@ def run_once(
                         now=observed_at if now is not None else utc_now(),
                         client=client, approved_companies=approved,
                         seen_postings=seen_postings,
+                        private_review_throttled_sources=private_review_throttled_sources,
                         deferred_review_store=(deferred_review_stores or {}).get(brief.client_id) if brief else None,
                     )
 

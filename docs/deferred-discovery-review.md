@@ -89,3 +89,24 @@ kind. It uses the same server-only encrypted transport implementation with
 a separate context and a short request/profile ticket. No evidence titles,
 employers, URLs, or client names should appear in public logs, summaries or
 artifacts. Existing prepared batch Release remains separate.
+
+
+### Pinpoint exact private Review (default off)
+
+The Pinpoint posting variant UUID is not its parent requisition ID. This
+observer is disabled with an empty reviewed-account allowlist. A separately
+approved account can use the existing scoped Headcount entry point or
+`python -m job_scout.headcountlabs_verify review-pinpoint-exact --database ... --client-id ... --profile-id ... --posting-url ...`.
+Both use one exact HTTPS GET of the canonical `/en/postings/{uuid}` vacancy,
+no board feed, application submission, inventory writer or Sheet access.
+The page must expose one matching structured job, title/description, explicit
+remote applicant geography, a timezone-aware advertised opening date inside
+the configured freshness limit, and the same-post `/applications/new` anchor.
+An application route is not form acceptance. [Pinpoint documents that
+reopening changes the opening date](https://help.pinpoint.support/en/articles/2613522-reopening-a-job);
+parent publication remains unverified. The typed encrypted card explicitly
+records both proofs as missing and expires in at most six hours; it is never
+release-ready. An exact confirmed closure or other positive contradiction
+retracts its own provider/board/variant card, not an Ashby or Gem peer.
+Do not approve a live account or alter existing source registry with this
+implementation. No real candidate or production yield is asserted.
