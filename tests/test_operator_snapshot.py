@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import base64
+import json
 from datetime import UTC, datetime
+
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from job_scout.delivery_destinations import ClientSheetDestinationStore
 from job_scout.delivery_profiles import (
@@ -11,7 +15,7 @@ from job_scout.domain.daily_batch import DailyBatchRequest
 from job_scout.domain.models import Job, JobMatch, SearchBrief
 from job_scout.normalization.core import content_fingerprint
 from job_scout.operator_clients import OperatorClientStore
-from job_scout.operator_snapshot import snapshot
+from job_scout.operator_snapshot import main, snapshot
 from job_scout.orchestration.daily_batch import prepare_daily_batch
 from job_scout.review_snapshot import review_snapshot
 from job_scout.storage.daily_batches import DailyBatchStore
@@ -26,7 +30,7 @@ class FakeSheet:
         return [["JOB TITLE", "COMPANY NAME", "LINKS", "DESCRIPTION"]]
 
 
-def test_snapshot_keeps_prepared_batch_when_profile_is_paused(tmp_path, monkeypatch):
+def test_snapshot_keeps_prepared_batch_when_profile_is_paused(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv(
         "JOBSIFT_CONTROL_REQUEST_ID",
         "01234567-89ab-4cde-8fab-0123456789ab",
@@ -130,14 +134,23 @@ def test_snapshot_keeps_prepared_batch_when_profile_is_paused(tmp_path, monkeypa
     assert row["profile_status"] == "paused"
     assert row["operator_managed"] is True
     assert row["sheet_ciphertext"].startswith("v1.")
-    serialized_state = __import__("json").dumps(state)
+    serialized_state = json.dumps(state)
     assert "sheet123" not in serialized_state
     assert "gid=7" not in serialized_state
     assert "sheet_url" not in serialized_state
     assert row["pending_batch"]["batch_id"] == prepared.batch_id
     assert row["pending_batch"]["selected_count"] == 1
     assert row["pending_batch"]["counts"]["selected_groups"] == 1
-    assert row["pending_batch"]["preview"] == [
+    assert "preview" not in row["pending_batch"]
+    version, iv, body, tag = row["pending_batch"]["preview_ciphertext"].split(".")
+    assert version == "v1"
+
+    def decode(value):
+        return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
+    context = f"jobsift-operator-preview-v1:{row['profile_id']}:{prepared.batch_id}".encode()
+    decrypted = AESGCM(bytes(32)).decrypt(decode(iv), decode(body) + decode(tag), context)
+    assert json.loads(decrypted) == [
         {
             "ordinal": 1,
             "title": "Software Engineer",
@@ -160,6 +173,26 @@ def test_snapshot_keeps_prepared_batch_when_profile_is_paused(tmp_path, monkeypa
     assert recovery["batch_id"] == prepared.batch_id
     assert recovery["status"] == "failed"
     assert recovery["recovery_required"] is True
+    assert "error" not in recovery
+
+    monkeypatch.setattr("job_scout.operator_snapshot.create_repository", lambda _: repo)
+    main()
+    log = capsys.readouterr().out
+    assert "https://example.com/job-1/apply" not in log
+    assert "Software Engineer" not in log
+    assert "Google Sheets append outcome uncertain" not in log
+    log_batch = json.loads(log.removeprefix("JOBSIFT_OPERATOR_STATE="))["profiles"][0]["pending_batch"]
+    assert log_batch["selected_count"] == 1 and log_batch["recovery_required"] is True
+    assert log_batch["preview_ciphertext"].startswith("v1.")
+
+    # Status and recovery remain available if there is no encryption key.
+    monkeypatch.delenv("JOBSIFT_PROVISIONING_KEY")
+    main()
+    log = capsys.readouterr().out
+    assert "https://example.com/job-1/apply" not in log
+    no_key = json.loads(log.removeprefix("JOBSIFT_OPERATOR_STATE="))["profiles"][0]["pending_batch"]
+    assert no_key["preview_ciphertext"] is None
+    assert no_key["selected_count"] == 1 and no_key["recovery_required"] is True
 
 
 def test_review_snapshot_exposes_only_current_frozen_evidence(tmp_path):

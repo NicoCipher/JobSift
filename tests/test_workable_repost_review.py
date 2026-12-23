@@ -1,6 +1,7 @@
 from datetime import timedelta
 
 import pytest
+from pydantic import HttpUrl
 from test_client_sheet_destinations import CLIENT, FakeClientSheet, register
 from test_postgres_integration import (
     POSTGRES_URL,
@@ -16,7 +17,8 @@ from test_workable import (
 )
 
 from job_scout.domain.daily_batch import DailyBatchRequest
-from job_scout.domain.models import JobMatch
+from job_scout.domain.models import Job, JobMatch
+from job_scout.export.batch_sheets import SHEET_COLUMNS
 from job_scout.orchestration.daily_batch import finalize_daily_batch, prepare_daily_batch
 from job_scout.storage.daily_batches import DailyBatchStore
 from job_scout.storage.postgres import PostgresRepository
@@ -28,6 +30,21 @@ DESCRIPTION = "<p>" + (
     "Investigate production issues with the platform team and own customer uptime. "
     "Write tests and collaborate with engineers across infrastructure deployments. "
 ) * 2 + "</p>"
+
+
+# Explicit synthetic snapshots of separately supplied direct-application
+# evidence. The receipt review assumes such evidence is already verified;
+# these fixtures do not assert that the collector or real provider verified it.
+_DIRECT_APPLICATION_EVIDENCE = {
+    ("flosum", CODE): "https://apply.workable.com/flosum/j/AABBCCDDEE/apply",
+    ("flosum", "1122334455"): "https://apply.workable.com/flosum/j/1122334455/apply",
+    ("flosum", "AB12345678"): "https://apply.workable.com/flosum/j/AB12345678/apply",
+}
+
+
+def with_synthetic_direct_application(job: Job) -> Job:
+    url = _DIRECT_APPLICATION_EVIDENCE[(job.source_board_id, job.source_job_id)]
+    return job.model_copy(update={"apply_url": HttpUrl(url)})
 
 
 def posting(code, *, created="2026-12-12", published="2026-12-12", description=DESCRIPTION):
@@ -61,8 +78,14 @@ def test_workable_repost_review_authenticates_finalized_item_without_changing_de
     monkeypatch.setenv("JOBSIFT_WORKABLE_PUBLISH_CLIENT_ID", CLIENT)
     monkeypatch.setenv("JOBSIFT_WORKABLE_PUBLISH_DESTINATION_ID", destination.destination_id)
 
-    prior = posting(CODE, created="2026-12-10", published="2026-12-10")
-    clone = posting("1122334455")
+    prior = with_synthetic_direct_application(
+        posting(CODE, created="2026-12-10", published="2026-12-10")
+    )
+    native_clone = posting("1122334455")
+    assert native_clone.raw_metadata["detail_verified"] is True
+    assert native_clone.posted_at is not None
+    assert native_clone.apply_url is None
+    clone = with_synthetic_direct_application(native_clone)
     match = JobMatch(
         job_id=prior.id, client_id=CLIENT, decision="strong_match",
         evaluated_at=NOW, matcher_version="workable-repost-review-fixture",
@@ -86,6 +109,8 @@ def test_workable_repost_review_authenticates_finalized_item_without_changing_de
     )
     batch = prepare_daily_batch(repository=repo, request=request_data)
     assert batch.selected_count == 1
+    frozen = DailyBatchStore(repo).export_rows(batch.batch_id)
+    assert frozen[0]["Job Link"] == _DIRECT_APPLICATION_EVIDENCE[("flosum", CODE)]
 
     def assess(**changes):
         values = {
@@ -104,6 +129,7 @@ def test_workable_repost_review_authenticates_finalized_item_without_changing_de
             return assess_workable_repost(connection, **(values | changes))
 
     assert assess() == "no_confirmed_receipt"
+    assert assess(candidate=native_clone) == "insufficient_candidate_evidence"
 
     sheet.uncertain = True
     finalize_args = {"repository": repo, "batch_id": batch.batch_id, "sheets_gateway": sheet}
@@ -113,12 +139,13 @@ def test_workable_repost_review_authenticates_finalized_item_without_changing_de
 
     # A thin later observation removes the original job's semantic key from
     # inventory. The separate batch evidence must still authenticate the snapshot.
-    overwritten = posting(CODE, created="2026-12-10")
+    overwritten = with_synthetic_direct_application(posting(CODE, created="2026-12-10"))
     repo.upsert_jobs([overwritten])
     repo.upsert_jobs([clone])
     assert repo.delivery_group_id(prior.id) != repo.delivery_group_id(clone.id)
     assert not repo.is_exported(clone.id, CLIENT, destination.logical_uri)
     assert assess() == "review_exact_repost"
+    assert assess(candidate=native_clone) == "insufficient_candidate_evidence"
     assert assess(prior_job=None) == "no_prior_snapshot"
     assert assess(prior_match=None) == "no_prior_snapshot"
     assert assess(prior_job=prior.model_copy(update={"title": "Different"})) == (
@@ -143,7 +170,9 @@ def test_workable_repost_review_authenticates_finalized_item_without_changing_de
     assert assess(candidate=clone.model_copy(update={"region": "US-CA"})) == (
         "different_posting_evidence"
     )
-    near_clone = posting("AB12345678", description=DESCRIPTION.replace("durable", "reliable", 1))
+    near_clone = with_synthetic_direct_application(
+        posting("AB12345678", description=DESCRIPTION.replace("durable", "reliable", 1))
+    )
     assert assess(candidate=near_clone) == "different_posting_evidence"
     assert assess(candidate=clone.model_copy(update={"posted_at": NOW + timedelta(seconds=1)})) == (
         "insufficient_candidate_evidence"
@@ -151,6 +180,8 @@ def test_workable_repost_review_authenticates_finalized_item_without_changing_de
 
     assert sheet.append_calls == 1
     assert len(sheet.values) == 2
+    assert sheet.values[1][SHEET_COLUMNS.index("Job Link")] == frozen[0]["Job Link"]
+    assert DailyBatchStore(repo).export_rows(batch.batch_id) == frozen
     assert not repo.is_exported(clone.id, CLIENT, destination.logical_uri)
     with repo.connect() as connection:
         assert connection.execute("SELECT COUNT(*) AS n FROM exports").fetchone()["n"] == 1

@@ -9,9 +9,17 @@ on:
         required: true
         type: string
       batch_id:
-        description: Prepared batch ID
-        required: true
+        description: Prepared batch ID (batch evidence only)
+        required: false
         type: string
+      evidence_kind:
+        description: Evidence to read; deferred evidence is read-only
+        required: false
+        type: choice
+        default: batch
+        options:
+          - batch
+          - deferred
       control_request_id:
         description: Opaque correlation ID from the operator interface
         required: true
@@ -37,6 +45,9 @@ jobs:
       NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
       JOBSIFT_PROFILE_CONTROL_ID: ${{ inputs.profile_id }}
       JOBSIFT_REVIEW_BATCH_ID: ${{ inputs.batch_id }}
+      JOBSIFT_REVIEW_EVIDENCE_KIND: ${{ inputs.evidence_kind }}
+      JOBSIFT_DEFERRED_REVIEW_READ_ENABLED: ${{ vars.JOBSIFT_DEFERRED_REVIEW_READ_ENABLED }}
+      JOBSIFT_REVIEW_REQUEST_ID: ${{ inputs.control_request_id }}
 
     steps:
       - uses: actions/checkout@v4
@@ -49,7 +60,9 @@ jobs:
       - name: Install JobSift
         run: python -m pip install -e '.[postgres]'
 
-      - name: Emit authoritative review evidence
+      - name: Emit encrypted review evidence only
+        env:
+          JOBSIFT_PROVISIONING_KEY: ${{ secrets.JOBSIFT_PROVISIONING_KEY }}
         run: |
           test -n "$NEON_DATABASE_URL" || { echo "Missing NEON_DATABASE_URL secret"; exit 1; }
           python -m job_scout.review_snapshot

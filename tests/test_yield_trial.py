@@ -1,43 +1,102 @@
-from unittest import TestCase
+from copy import deepcopy
+from datetime import datetime, timedelta
 
-from job_scout.yield_trial import METRICS, summarize
+import pytest
+from test_delivery_delta import captured  # noqa: F401 - pytest fixture registration
+
+from job_scout.yield_trial import summarize
 
 
-class TestTrial(TestCase):
-    def setUp(self):
-        self.report = {
-            "fan_in": {
-                "run_id": "a",
-                "replayed": False,
-                "collection_started_at": "2026-12-14T01:00:00Z",
-                "collection_completed_at": "2026-12-14T01:00:30Z",
-                "metrics": dict(dict.fromkeys(METRICS, 1), targets_attempted=3),
-            }
+def fixture(capture):
+    at = datetime.fromisoformat(capture["before"]["captured_at"])
+    end = datetime.fromisoformat(capture["after"]["captured_at"])
+    started = at + (end - at) / 3
+    completed = at + (end - at) / 2
+    run = {
+        "fan_in": {
+            "fan_in_version": "artifact-fan-in-v1", "run_id": "fixture-original",
+            "inventory_plan_id": "fixture", "registry_id": "fixture", "registry_sha256": "a" * 64,
+            "shard_manifest_sha256": "b" * 64, "artifact_set_sha256": "c" * 64,
+            "collection_started_at": started.isoformat(),
+            "collection_completed_at": completed.isoformat(),
+            "persisted_at": completed.isoformat(), "status": "partial", "replayed": False,
+            "local_authorization_holds": 2,
+            "metrics": {
+                "targets_attempted": 3, "targets_succeeded": 1, "targets_partial": 1, "targets_failed": 1,
+                **dict.fromkeys((
+                    "raw_postings_received", "normalized_job_records", "unique_normalized_jobs",
+                    "duplicate_job_records_suppressed", "postings_with_trustworthy_timestamps",
+                    "postings_at_most_24h_old_at_collection", "inventory_memberships",
+                    "target_runtime_p50_ms", "target_runtime_p95_ms",
+                ), 0),
+            },
         }
+    }
+    return {
+        "window_start": at.isoformat(), "window_end": end.isoformat(), "runs": [run],
+        "regional_captures": {"US": capture},
+    }
 
-    def test_unknown_is_not_zero(self):
-        result = summarize([self.report])
-        self.assertEqual(result["collection_seconds"], 30)
-        for key in ("unique_added", "verified_new", "db_transfer_bytes", "verified_per_100_checks"):
-            self.assertIsNone(result[key])
 
-    def test_unique_intersection_with_shared_region(self):
-        url = "https://example.org/job"
-        result = summarize(
-            [self.report], {"new_links": [url, url, url + "2"]}, {url: "both", url + "3": "US"}, 40
-        )
-        self.assertEqual(result["verified_new"], 1)
-        self.assertEqual(result["unverified_added"], 1)
-        self.assertEqual(result["by_region"], {"US": 0, "Europe": 0, "both": 1})
-        self.assertEqual(result["verified_per_100_checks"], 33.3333)
+def test_accounting_reuses_exact_receipt_and_only_known_cost(captured):  # noqa: F811
+    capture, _ = captured
+    evidence = fixture(capture)
+    report = summarize(evidence)
+    assert report["board_checks"] == {
+        "targets_attempted": 3, "targets_succeeded": 1, "targets_partial": 1, "targets_failed": 1,
+    }
+    assert report["local_authorization_holds"] == 2
+    assert report["confirmed_new_by_registered_tab"] == {"US": 1, "Europe": None}
+    assert report["summed_collection_seconds"] > 0
+    assert report["recorded_ats_requests"] is None
+    assert report["summed_recorded_workflow_seconds"] is None
+    assert report["per_board_delivery_attribution"] is None
+    assert "https://" not in repr(report)
 
-    def test_bad_receipts(self):
-        with self.assertRaises(ValueError):
-            summarize([self.report] * 2)
-        self.report["fan_in"]["replayed"] = True
-        with self.assertRaises(ValueError):
-            summarize([self.report])
-        self.report["fan_in"]["replayed"] = False
-        self.report["fan_in"]["metrics"]["targets_failed"] = 0
-        with self.assertRaises(ValueError):
-            summarize([self.report])
+    evidence["runs"] = []
+    missing = summarize(evidence)
+    assert missing["board_checks"] is None
+
+
+def test_bound_optional_complete_cost_and_no_double_count(captured):  # noqa: F811
+    capture, _ = captured
+    evidence = fixture(capture)
+    row = evidence["runs"][0]
+    row["cost"] = {
+        "run_id": "fixture-original", "artifact_set_sha256": "c" * 64,
+        "requests": {"count": 10, "complete": True, "basis": "logical_ats_calls_including_retries"},
+        "workflow": {
+            "id": 42, "attempt": 1, "status": "completed",
+            "started_at": evidence["window_start"], "completed_at": evidence["window_end"],
+        },
+    }
+    report = summarize(evidence)
+    assert report["recorded_ats_requests"] == 10
+    assert report["summed_recorded_workflow_seconds"] >= report["summed_collection_seconds"]
+    row["cost"]["requests"]["complete"] = False
+    assert summarize(evidence)["recorded_ats_requests"] is None
+    evidence["runs"].append(deepcopy(row))
+    with pytest.raises(ValueError, match="distinct"):
+        summarize(evidence)
+
+
+def test_wrong_scope_tampering_and_invalid_cost_are_refused(captured):  # noqa: F811
+    capture, _ = captured
+    evidence = fixture(capture)
+    wrong = deepcopy(evidence)
+    wrong["regional_captures"] = {"Europe": capture}
+    with pytest.raises(ValueError, match="registration"):
+        summarize(wrong)
+    wrong = deepcopy(evidence)
+    wrong["regional_captures"]["US"]["receipts"][0]["export_after_sha256"] = "f" * 64
+    with pytest.raises(ValueError):
+        summarize(wrong)
+    wrong = deepcopy(evidence)
+    wrong["runs"][0]["cost"] = {"run_id": "wrong", "artifact_set_sha256": "c" * 64}
+    with pytest.raises(ValueError, match="provenance"):
+        summarize(wrong)
+    wrong = deepcopy(evidence)
+    too_late = datetime.fromisoformat(evidence["window_end"]) + timedelta(seconds=1)
+    wrong["runs"][0]["fan_in"]["collection_completed_at"] = too_late.isoformat()
+    with pytest.raises(ValueError, match="inside"):
+        summarize(wrong)

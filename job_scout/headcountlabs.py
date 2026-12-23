@@ -1,0 +1,1404 @@
+"""Role-first job discovery via the Headcount Labs REST API (free plan, default-off).
+
+This module discovers candidate employer/ATS postings from Headcount Labs and passes
+individual leads to the supplied production job verifier. Canonical ATS board
+coordinates remain secondary fallback evidence for the existing admission queue. It never treats Headcount Labs timestamps (``source_posted_at``,
+``first_seen_at``, ``job_first_seen_at``, ``last_completed_fetch_at``, ``curated_at``,
+or ``job_updated_at``) as proof of employer publication.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from collections import Counter
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote, urlsplit
+
+import httpx
+
+from job_scout.europe_brief_policy import EUROPE_REGION_COUNTRIES, explicit_europe_countries
+from job_scout.search_brief import SearchBrief, load_search_brief
+from job_scout.storage.source_discovery import SourceDiscoveryStore
+
+HEADCOUNTLABS_API_BASE = "https://api.headcountlabs.com"
+HEADCOUNTLABS_DISCOVERY_SOURCE = "headcountlabs"
+HEADCOUNTLABS_ATTRIBUTION = "Data discovered via Headcount Labs (ODbL 1.0)"
+HEADCOUNTLABS_USER_AGENT = "JobSift-SourceDiscovery/1.0 (+https://github.com/NicoCipher/JobSift)"
+
+FREE_TIER_RECORD_ALLOWANCE = 100_000
+MONTHLY_RECORD_CAP = 90_000
+DAILY_REQUEST_CAP = 1_000
+MIN_REQUEST_INTERVAL_SECONDS = 1.0
+DEFAULT_COOLDOWN_SECONDS = 60
+MAX_COOLDOWN_SECONDS = 86_400
+MAX_COUNTRIES_PER_QUERY = 10
+MAX_JOBS_PAGE_LIMIT = 250
+MAX_TITLE_ADVANCED_LENGTH = 200  # stricter published Boolean query-language contract
+
+BUDGET_CURSOR_ID = "__budget__"
+COOLDOWN_CURSOR_ID = "__cooldown__"
+DEFAULT_US_BRIEF_PATH = Path("config/search_briefs/taiwo_software_remote_us_v3.json")
+
+# Headcount Labs country filter expects exact two-letter ISO codes (max 10 per call).
+US_REGION_COUNTRIES: tuple[str, ...] = ("US",)
+
+# Narrow software-role title filter for pre-filtering Headcount Labs volume without
+# broad slow q= searches. Official matching still runs deterministically on ATS data.
+DEFAULT_SOFTWARE_TITLE_QUERY = (
+    '("software" OR "backend" OR "frontend" OR "full stack" OR "fullstack" OR '
+    '"application" OR "web" OR "mobile" OR "ios" OR "android" OR "platform") '
+    'AND ("engineer" OR "developer")'
+)
+
+_KEY_PLACEHOLDER_RE = re.compile(r"^\$\{.+\}$")
+_UNAVAILABLE_CHECK_RESULTS = frozenset({"closed", "broken"})
+_COUNTRY_NAME_TO_ISO: dict[str, str] = {
+    "united states": "US",
+    "usa": "US",
+    "us": "US",
+    "austria": "AT",
+    "belgium": "BE",
+    "bulgaria": "BG",
+    "croatia": "HR",
+    "cyprus": "CY",
+    "czechia": "CZ",
+    "czech republic": "CZ",
+    "denmark": "DK",
+    "estonia": "EE",
+    "finland": "FI",
+    "france": "FR",
+    "germany": "DE",
+    "greece": "GR",
+    "hungary": "HU",
+    "iceland": "IS",
+    "ireland": "IE",
+    "italy": "IT",
+    "latvia": "LV",
+    "lithuania": "LT",
+    "luxembourg": "LU",
+    "malta": "MT",
+    "netherlands": "NL",
+    "norway": "NO",
+    "poland": "PL",
+    "portugal": "PT",
+    "romania": "RO",
+    "serbia": "RS",
+    "slovakia": "SK",
+    "slovenia": "SI",
+    "spain": "ES",
+    "sweden": "SE",
+    "switzerland": "CH",
+    "ukraine": "UA",
+    "united kingdom": "GB",
+    "uk": "GB",
+}
+
+
+class HeadcountLabsStopError(RuntimeError):
+    """Raised when Headcount Labs discovery must halt safely without retrying."""
+
+    def __init__(
+        self,
+        reason: str,
+        message: str,
+        *,
+        http_status: int | None = None,
+        code: str | None = None,
+        limit_scope: str | None = None,
+        retry_after_seconds: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.http_status = http_status
+        self.code = code
+        self.limit_scope = limit_scope
+        self.retry_after_seconds = retry_after_seconds
+
+
+@dataclass(frozen=True)
+class HeadcountLabsLead:
+    """Normalized role-first lead extracted from one Headcount Labs job record."""
+
+    job_id: str
+    region: str
+    employer_name: str
+    title: str
+    source_platform: str
+    discovered_url: str | None
+    ats_candidate: dict[str, Any] | None
+    rejection_reason: str | None
+    attribution: str = HEADCOUNTLABS_ATTRIBUTION
+    provider_posting_id: str | None = None
+    external_path: str | None = None
+    source_url_field: str | None = None
+    source_posting_evidence: dict[str, Any] = field(default_factory=dict)
+    private_review_url: str | None = field(default=None, repr=False)
+
+
+def is_enabled(explicit: bool | None = None) -> bool:
+    """Headcount Labs discovery is strictly opt-in and defaults off."""
+    if explicit is True:
+        return True
+    if explicit is False:
+        return False
+    return os.environ.get("JOBSIFT_HEADCOUNTLABS_ENABLED", "").strip().lower() == "true"
+
+
+def resolve_api_key(explicit: str | None = None) -> str | None:
+    """Return a validated API key without ever returning placeholders or logging it."""
+    raw = explicit if explicit is not None else os.environ.get("HEADCOUNTLABS_API_KEY", "")
+    key = raw.strip()
+    if not key or _KEY_PLACEHOLDER_RE.fullmatch(key):
+        return None
+    if any(ch.isspace() for ch in key):
+        return None
+    return key
+
+
+def unwrap_field(value: Any) -> Any:
+    """Unwrap Headcount Labs ``{state, value}`` envelopes without inventing unknowns."""
+    if isinstance(value, dict) and isinstance(value.get("state"), str):
+        if value.get("state") in {"known", "derived"}:
+            return value.get("value")
+        return None
+    return value
+
+
+def _utc_month_key(now: datetime) -> str:
+    aware = now.astimezone(UTC)
+    return f"{aware.year:04d}-{aware.month:02d}"
+
+
+def _utc_usage_window(now: datetime) -> tuple[str, str]:
+    """Return inclusive UTC month start and exclusive tomorrow UTC (<= 31 days)."""
+    aware = now.astimezone(UTC)
+    month_start = datetime(aware.year, aware.month, 1, tzinfo=UTC)
+    tomorrow_start = datetime(aware.year, aware.month, aware.day, tzinfo=UTC) + timedelta(days=1)
+    max_to = month_start + timedelta(days=31)
+    window_end = min(tomorrow_start, max_to)
+    return (
+        month_start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        window_end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    )
+
+
+def _chunk_countries(countries: Sequence[str], size: int = MAX_COUNTRIES_PER_QUERY) -> tuple[tuple[str, ...], ...]:
+    cleaned = tuple(code.strip().upper() for code in countries if code.strip())
+    return tuple(cleaned[idx : idx + size] for idx in range(0, len(cleaned), size))
+
+
+def _countries_from_brief(brief: SearchBrief | None, fallback: tuple[str, ...]) -> tuple[str, ...]:
+    if brief is None or not brief.target_market.countries:
+        return fallback
+    codes: list[str] = []
+    for name in brief.target_market.countries:
+        normalized = name.strip().casefold()
+        iso = _COUNTRY_NAME_TO_ISO.get(normalized)
+        if iso is None and len(normalized) == 2 and normalized.isalpha():
+            iso = normalized.upper()
+        if iso and iso not in codes:
+            codes.append(iso)
+    return tuple(codes) if codes else fallback
+
+
+def build_title_advanced(brief: SearchBrief | None = None) -> str:
+    """Honor the stricter 200-character Boolean language contract.
+
+    Discovery may broaden a title query but the authoritative matcher always
+    applies the full SearchBrief to the employer's official posting.
+    """
+    if brief is None or not brief.target_roles:
+        return DEFAULT_SOFTWARE_TITLE_QUERY
+
+    def phrase(value: str) -> str:
+        return " ".join(value.replace('"', " ").replace("\\", " ").split()).casefold()
+
+    def group(values: Iterable[str]) -> str:
+        return "(" + " OR ".join(f'"{value}"' for value in dict.fromkeys(values)) + ")"
+
+    roles = list(dict.fromkeys(phrase(role) for role in brief.target_roles if phrase(role)))
+    if not roles:
+        return DEFAULT_SOFTWARE_TITLE_QUERY
+    exact = group(roles)
+    if len(exact) <= MAX_TITLE_ADVANCED_LENGTH:
+        return exact
+
+    # Software-role briefs share a suffix. Factor the common suffix out of the
+    # OR list rather than silently dropping any configured role phrase.
+    parts = [role.rsplit(" ", 1) for role in roles]
+    if all(len(part) == 2 and part[1] in {"engineer", "developer"} for part in parts):
+        compact = group(part[0] for part in parts) + " AND " + group(part[1] for part in parts)
+        if len(compact) <= MAX_TITLE_ADVANCED_LENGTH:
+            return compact
+
+    # For a different long brief, choose a word cover: every configured role
+    # must still satisfy at least one positive word. This broadens discovery,
+    # not delivery eligibility. If no bounded cover exists, fail explicitly.
+    remaining = [set(re.findall(r"[a-z0-9_-]+", role)) for role in roles]
+    selected = []
+    while remaining:
+        candidates = set().union(*remaining)
+        if not candidates:
+            raise ValueError("Headcount role cannot be represented by a positive title word")
+        token = max(candidates, key=lambda word: (sum(word in row for row in remaining), len(word), word))
+        selected.append(token)
+        remaining = [row for row in remaining if token not in row]
+    compact = group(selected)
+    if len(compact) > MAX_TITLE_ADVANCED_LENGTH:
+        raise ValueError("Headcount title brief requires more than one bounded query")
+    return compact
+
+
+def _parse_retry_after(raw: str | None, now: datetime) -> int:
+    if raw is None or not raw.strip():
+        return DEFAULT_COOLDOWN_SECONDS
+    text = raw.strip()
+    if text.isdigit():
+        return min(max(int(text), 1), MAX_COOLDOWN_SECONDS)
+    try:
+        dt = parsedate_to_datetime(text)
+    except (TypeError, ValueError):
+        return DEFAULT_COOLDOWN_SECONDS
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    delta = int((dt.astimezone(UTC) - now.astimezone(UTC)).total_seconds())
+    return min(max(delta, 1), MAX_COOLDOWN_SECONDS)
+
+
+def _safe_int_header(headers: httpx.Headers, name: str) -> int | None:
+    raw = headers.get(name)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        return None
+    return value if value >= 0 else None
+
+
+def _default_candidate_extractor(url: str) -> dict[str, Any] | None:
+    from job_scout.source_discovery import candidate_from_url
+
+    return candidate_from_url(url)
+
+
+def _record_countries(record: dict[str, Any]) -> set[str]:
+    locs = unwrap_field(record.get("locations"))
+    if not isinstance(locs, list):
+        return set()
+    countries: set[str] = set()
+    for raw_loc in locs:
+        loc = unwrap_field(raw_loc)
+        if not isinstance(loc, dict):
+            continue
+        code = loc.get("country")
+        if isinstance(code, str) and code.strip():
+            countries.add(code.strip().upper())
+    return countries
+
+
+def _record_matches_title(title: str, brief: SearchBrief | None) -> bool:
+    if not title:
+        return False
+    lowered = title.casefold()
+    if brief is not None and brief.target_roles:
+        role_hits = any(role.casefold() in lowered for role in brief.target_roles if role.strip())
+        if not role_hits:
+            # Accept core software-engineering stems so narrower title variants still flow
+            # to authoritative ATS matching.
+            role_hits = any(
+                stem in lowered
+                for stem in (
+                    "software engineer",
+                    "software developer",
+                    "backend",
+                    "frontend",
+                    "full stack",
+                    "fullstack",
+                    "application developer",
+                    "web developer",
+                    "mobile engineer",
+                    "ios engineer",
+                    "android engineer",
+                    "platform engineer",
+                )
+            )
+        return role_hits
+    return any(
+        stem in lowered
+        for stem in (
+            "software engineer",
+            "software developer",
+            "backend",
+            "frontend",
+            "full stack",
+            "fullstack",
+            "application developer",
+            "web developer",
+            "mobile engineer",
+            "ios engineer",
+            "android engineer",
+            "platform engineer",
+        )
+    )
+
+
+def _workable_candidate(url: str) -> dict[str, Any] | None:
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "").casefold()
+    if parsed.scheme not in {"http", "https"} or host != "apply.workable.com":
+        return None
+    parts = [unquote(seg) for seg in parsed.path.split("/") if seg]
+    if len(parts) >= 3 and parts[1] == "j" and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", parts[0]) and re.fullmatch(r"[A-Za-z0-9]+", parts[2]):
+        board = parts[0].casefold()
+        return {
+            "target_identity": f"workable:{board}",
+            "source": "workable",
+            "coordinates": {"board": board},
+            "company_hint": board,
+        }
+    return None
+
+
+def extract_posting_coordinates(
+    url: str,
+    ats_candidate: dict[str, Any],
+    *,
+    source_posting_id: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Extract exact provider posting ID and optional Workday external_path from an official ATS URL."""
+    parsed = urlsplit(url)
+    parts = [unquote(seg) for seg in parsed.path.split("/") if seg]
+    source = str(ats_candidate.get("source") or "")
+    posting_id: str | None = source_posting_id.strip() if isinstance(source_posting_id, str) and source_posting_id.strip() else None
+    external_path: str | None = None
+
+    if source == "greenhouse":
+        if len(parts) >= 3 and parts[1] == "jobs" and parts[2].isdigit():
+            posting_id = str(int(parts[2]))
+    elif source == "smartrecruiters":
+        if len(parts) >= 2:
+            token = parts[1].split("-", 1)[0]
+            if token.isdigit():
+                posting_id = token
+    elif source in {"ashby", "lever"}:
+        if len(parts) >= 2 and parts[1].strip():
+            posting_id = parts[1].strip()
+    elif source == "workable":
+        if len(parts) >= 3 and parts[1] == "j" and parts[2].strip():
+            posting_id = parts[2].strip()
+    elif source == "workday":
+        raw_path = parsed.path.removesuffix("/apply")
+        job_idx = raw_path.find("/job/")
+        if job_idx != -1:
+            candidate_path = raw_path[job_idx:]
+            if candidate_path.startswith("/job/") and "?" not in candidate_path and "#" not in candidate_path:
+                external_path = candidate_path
+                tail = unquote(candidate_path.rsplit("/", 1)[-1])
+                if posting_id is None and "_" in tail:
+                    posting_id = tail.rsplit("_", 1)[-1].strip() or None
+    return posting_id, external_path
+
+
+def _posting_evidence(
+    record: dict[str, Any],
+    posting: dict[str, Any] | None,
+    *,
+    url: str | None,
+    url_field: str | None,
+) -> dict[str, Any]:
+    """Capture non-authoritative discovery metadata without treating it as publication proof."""
+    evidence: dict[str, Any] = {
+        "headcountlabs_job_id": str(record.get("job_id") or "").strip(),
+        "attribution": HEADCOUNTLABS_ATTRIBUTION,
+        "discovered_url": url,
+        "source_url_field": url_field,
+        "authoritative_publication_proof": False,
+        "observed_country_codes": sorted(
+            code for code in _record_countries(record) if re.fullmatch(r"[A-Z]{2}", code)
+        )[:40],
+        "observed_work_arrangement": (
+            arrangement if isinstance(arrangement := unwrap_field(record.get("work_arrangement")), str)
+            and arrangement in {"remote", "hybrid", "onsite", "on_site"} else None
+        ),
+    }
+    if posting is not None and posting.get("source") == "ashby":
+        # A contradictory index observation must not be silently downgraded
+        # to "acceptance unknown" in an optional private Review handoff.
+        siblings = record.get("postings")
+        if isinstance(siblings, list):
+            for sibling in siblings:
+                if not isinstance(sibling, dict) or sibling.get("source") != "ashby":
+                    continue
+                if sibling is not posting:
+                    # Other Ashby vacancies in a mixed record do not withdraw
+                    # this vacancy. Compare the exact tenant/path, not board or index ID.
+                    def coordinates(value):
+                        for name in ("application_url", "posting_url"):
+                            candidate = unwrap_field(value.get(name))
+                            if isinstance(candidate, str) and len(candidate) <= 2048:
+                                try:
+                                    parsed = urlsplit(candidate)
+                                except ValueError:
+                                    continue
+                                if parsed.scheme == "https" and parsed.netloc == "jobs.ashbyhq.com":
+                                    return parsed.path.removesuffix("/application")
+                        return None
+
+                    original = coordinates(posting)
+                    if original is None or original != coordinates(sibling):
+                        continue
+                status = sibling.get("posting_status")
+                check = sibling.get("latest_application_check")
+                result = check.get("result") if isinstance(check, dict) else None
+                if (isinstance(status, str) and status != "listed") or (
+                    isinstance(result, str) and result in _UNAVAILABLE_CHECK_RESULTS
+                ):
+                    evidence["known_index_contradiction"] = True
+                    break
+    if posting is not None:
+        evidence.update(
+            {
+                "source_platform": str(posting.get("source") or "unknown"),
+                "source_posting_id": posting.get("source_posting_id"),
+                "posting_status": posting.get("posting_status"),
+                "source_posted_at": posting.get("source_posted_at"),
+                "first_seen_at": posting.get("first_seen_at"),
+                "last_completed_fetch_at": posting.get("last_completed_fetch_at"),
+                "latest_application_check": posting.get("latest_application_check"),
+            }
+        )
+    return evidence
+
+
+def extract_headcountlabs_lead(
+    record: dict[str, Any],
+    *,
+    region: str,
+    allowed_countries: set[str],
+    brief: SearchBrief | None = None,
+    candidate_extractor: Callable[[str], dict[str, Any] | None] | None = None,
+) -> HeadcountLabsLead:
+    """Validate and extract exact job-level ATS lead coordinates from one Headcount Labs job.
+
+    Headcount Labs timestamps are intentionally ignored as proof of publication age;
+    only the official employer ATS endpoint may establish the 72-hour window.
+    """
+    extractor = candidate_extractor or _default_candidate_extractor
+    job_id = str(record.get("job_id") or "").strip()
+    employer_name = str(unwrap_field(record.get("employer_name")) or "").strip()
+    title = str(unwrap_field(record.get("title")) or "").strip()
+    postings = record.get("postings") if isinstance(record.get("postings"), list) else []
+    first_posting = postings[0] if postings and isinstance(postings[0], dict) else None
+    first_source = str(first_posting.get("source") or "unknown") if first_posting else "unknown"
+
+    def reject(reason: str, url: str | None = None) -> HeadcountLabsLead:
+        private_url = None
+        if first_posting and first_source == "ashby":
+            for name in ("application_url", "posting_url"):
+                value = unwrap_field(first_posting.get(name))
+                if isinstance(value, str) and 1 <= len(value) <= 2048:
+                    private_url = value.strip()
+                    break
+        return HeadcountLabsLead(
+            job_id=job_id,
+            region=region,
+            employer_name=employer_name,
+            title=title,
+            source_platform=first_source,
+            discovered_url=url,
+            ats_candidate=None,
+            rejection_reason=reason,
+            private_review_url=private_url,
+            source_posting_evidence=_posting_evidence(record, first_posting, url=url, url_field=None),
+        )
+
+    currentness = record.get("currentness")
+    if isinstance(currentness, str) and currentness != "current":
+        return reject("not_current")
+    if record.get("stale") is True:
+        return reject("stale_index_record")
+
+    arrangement = unwrap_field(record.get("work_arrangement"))
+    if arrangement != "remote":
+        return reject("wrong_work_mode")
+
+    countries = _record_countries(record)
+    if allowed_countries and not (countries & allowed_countries):
+        return reject("wrong_region")
+
+    if not _record_matches_title(title, brief):
+        return reject("role_miss")
+
+    if not postings:
+        return reject("missing_url")
+
+    saw_listed = False
+    saw_closed_check = False
+    saw_url: str | None = None
+    for posting in postings:
+        if not isinstance(posting, dict):
+            continue
+        status = posting.get("posting_status")
+        if isinstance(status, str) and status != "listed":
+            continue
+        saw_listed = True
+        check = posting.get("latest_application_check")
+        if isinstance(check, dict) and check.get("result") in _UNAVAILABLE_CHECK_RESULTS:
+            saw_closed_check = True
+            continue
+        source_platform = str(posting.get("source") or "unknown")
+        raw_posting_id = posting.get("source_posting_id")
+        source_posting_id = raw_posting_id.strip() if isinstance(raw_posting_id, str) and raw_posting_id.strip() else None
+        for url_field in ("application_url", "posting_url"):
+            raw_url = unwrap_field(posting.get(url_field))
+            if not isinstance(raw_url, str) or not raw_url.strip():
+                continue
+            url = raw_url.strip()
+            if saw_url is None:
+                saw_url = url
+            candidate = extractor(url) or _workable_candidate(url)
+            if candidate is not None:
+                provider_posting_id, external_path = extract_posting_coordinates(
+                    url,
+                    candidate,
+                    source_posting_id=source_posting_id,
+                )
+                return HeadcountLabsLead(
+                    job_id=job_id,
+                    region=region,
+                    employer_name=employer_name,
+                    title=title,
+                    source_platform=source_platform,
+                    discovered_url=url,
+                    ats_candidate=candidate,
+                    rejection_reason=None,
+                    provider_posting_id=provider_posting_id,
+                    external_path=external_path,
+                    source_url_field=url_field,
+                    source_posting_evidence=_posting_evidence(
+                        record,
+                        posting,
+                        url=url,
+                        url_field=url_field,
+                    ),
+                )
+
+    if not saw_listed:
+        return reject("posting_not_listed")
+    if saw_closed_check and saw_url is None:
+        return reject("closed_application")
+    if saw_url is None:
+        return reject("missing_url")
+    return reject("unsupported_source", url=saw_url)
+
+
+def load_us_brief(path: Path = DEFAULT_US_BRIEF_PATH) -> SearchBrief | None:
+    if not path.exists():
+        return None
+    return load_search_brief(path)
+
+
+class HeadcountLabsDiscovery:
+    """Bounded, quota-guarded, incremental discovery against Headcount Labs REST API."""
+
+    def __init__(
+        self,
+        client: httpx.Client,
+        store: SourceDiscoveryStore,
+        *,
+        api_key: str | None = None,
+        enabled: bool | None = None,
+        monthly_record_cap: int = MONTHLY_RECORD_CAP,
+        free_allowance: int = FREE_TIER_RECORD_ALLOWANCE,
+        max_records_per_run: int = 500,
+        max_requests_per_run: int = 40,
+        delay_seconds: float = MIN_REQUEST_INTERVAL_SECONDS,
+        us_brief: SearchBrief | None = None,
+        eu_brief: SearchBrief | None = None,
+        allow_unconfigured_europe: bool = True,
+        candidate_extractor: Callable[[str], dict[str, Any] | None] | None = None,
+        lead_handler: Callable[[Sequence[HeadcountLabsLead], SearchBrief | None, datetime], dict[str, int]] | None = None,
+        clock: Callable[[], datetime] | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        if monthly_record_cap < 1 or monthly_record_cap > free_allowance:
+            raise ValueError("monthly_record_cap must be between 1 and free_allowance")
+        if max_records_per_run < 1:
+            raise ValueError("max_records_per_run must be positive")
+        if max_requests_per_run < 1:
+            raise ValueError("max_requests_per_run must be positive")
+        self.client = client
+        self.store = store
+        self._api_key = resolve_api_key(api_key)
+        self.enabled = is_enabled(enabled)
+        self.monthly_record_cap = monthly_record_cap
+        self.free_allowance = free_allowance
+        self.max_records_per_run = max_records_per_run
+        self.max_requests_per_run = max_requests_per_run
+        self.delay_seconds = max(delay_seconds, 0.0)
+        self.us_brief = us_brief if us_brief is not None else load_us_brief()
+        self.eu_brief = eu_brief
+        self.eu_countries = (
+            _countries_from_brief(eu_brief, EUROPE_REGION_COUNTRIES)
+            if allow_unconfigured_europe else explicit_europe_countries(eu_brief)
+        )
+        self.candidate_extractor = candidate_extractor or _default_candidate_extractor
+        self.lead_handler = lead_handler
+        self._clock = clock or (lambda: datetime.now(UTC))
+        self._sleep = sleep_fn
+        self._requests_sent = 0
+        self._records_consumed = 0
+        self._last_request_monotonic: float | None = None
+
+    def _headers(self) -> dict[str, str]:
+        assert self._api_key is not None
+        return {
+            "Authorization": f"Bearer {self._api_key}",
+            "Accept": "application/json",
+            "User-Agent": HEADCOUNTLABS_USER_AGENT,
+        }
+
+    # --- Cursor-backed state (reuses existing source_discovery_cursors table) ---
+
+    def _get_json_cursor(self, query_id: str) -> dict[str, Any] | None:
+        row = self.store.get_cursor(
+            discovery_source=HEADCOUNTLABS_DISCOVERY_SOURCE,
+            query_id=query_id,
+        )
+        if row is None:
+            return None
+        try:
+            payload = json.loads(row["crawl_id"])
+        except (TypeError, ValueError):
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    def _set_json_cursor(
+        self,
+        query_id: str,
+        payload: dict[str, Any],
+        *,
+        page: int = 0,
+        pages: int = 1,
+        updated_at: datetime,
+    ) -> None:
+        safe_page = max(int(page), 0)
+        safe_pages = max(int(pages), safe_page + 1, 1)
+        self.store.set_cursor(
+            discovery_source=HEADCOUNTLABS_DISCOVERY_SOURCE,
+            query_id=query_id,
+            crawl_id=json.dumps(payload, sort_keys=True, separators=(",", ":")),
+            page=safe_page,
+            pages=safe_pages,
+            updated_at=updated_at,
+        )
+
+    def _get_cooldown_until(self, now: datetime) -> dict[str, Any] | None:
+        data = self._get_json_cursor(COOLDOWN_CURSOR_ID)
+        if not data:
+            return None
+        raw_until = data.get("until")
+        if not isinstance(raw_until, str):
+            return None
+        try:
+            until = datetime.fromisoformat(raw_until)
+        except ValueError:
+            return None
+        if until.tzinfo is None:
+            until = until.replace(tzinfo=UTC)
+        if now.astimezone(UTC) < until.astimezone(UTC):
+            return data
+        return None
+
+    def _set_cooldown(
+        self,
+        *,
+        now: datetime,
+        retry_after_seconds: int,
+        code: str,
+        limit_scope: str | None,
+    ) -> dict[str, Any]:
+        until = now.astimezone(UTC) + timedelta(seconds=retry_after_seconds)
+        state = {
+            "until": until.isoformat(),
+            "code": code,
+            "limit_scope": limit_scope,
+            "retry_after_seconds": retry_after_seconds,
+        }
+        self._set_json_cursor(COOLDOWN_CURSOR_ID, state, updated_at=now)
+        return state
+
+    def _get_persisted_month_usage(self, now: datetime) -> int:
+        month_key = _utc_month_key(now)
+        row = self.store.get_cursor(
+            discovery_source=HEADCOUNTLABS_DISCOVERY_SOURCE,
+            query_id=BUDGET_CURSOR_ID,
+        )
+        if row is None or row["crawl_id"] != month_key:
+            return 0
+        return max(int(row["page"]), 0)
+
+    def _persist_month_usage(self, now: datetime, used: int) -> None:
+        month_key = _utc_month_key(now)
+        safe_used = max(int(used), 0)
+        safe_pages = max(self.monthly_record_cap + 1, safe_used + 1)
+        self.store.set_cursor(
+            discovery_source=HEADCOUNTLABS_DISCOVERY_SOURCE,
+            query_id=BUDGET_CURSOR_ID,
+            crawl_id=month_key,
+            page=safe_used,
+            pages=safe_pages,
+            updated_at=now,
+        )
+
+    # --- HTTP & quota/rate-limit enforcement ---
+
+    def _throttle(self) -> None:
+        if self.delay_seconds <= 0:
+            return
+        now_mono = time.monotonic()
+        if self._last_request_monotonic is not None:
+            elapsed = now_mono - self._last_request_monotonic
+            remaining = self.delay_seconds - elapsed
+            if remaining > 0:
+                self._sleep(remaining)
+        self._last_request_monotonic = time.monotonic()
+
+    def _request_json(
+        self,
+        path: str,
+        *,
+        params: dict[str, Any] | None,
+        now: datetime,
+        expect_records: bool,
+        known_used: int,
+    ) -> tuple[dict[str, Any], int]:
+        """Send one authenticated GET request and enforce quota/rate limits."""
+        if self._requests_sent >= self.max_requests_per_run:
+            raise HeadcountLabsStopError(
+                "run_request_cap",
+                "Headcount Labs per-run request cap reached",
+            )
+        self._throttle()
+        self._requests_sent += 1
+        url = f"{HEADCOUNTLABS_API_BASE}{path}"
+        try:
+            response = self.client.get(url, params=params, headers=self._headers())
+        except httpx.RequestError as exc:
+            raise HeadcountLabsStopError(
+                "network_error",
+                f"Headcount Labs transport failure: {type(exc).__name__}",
+            ) from exc
+
+        status = response.status_code
+        body: Any = None
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+
+        error_obj = body.get("error") if isinstance(body, dict) and isinstance(body.get("error"), dict) else {}
+        error_code = str(error_obj.get("code") or "") or None
+        limit_scope = str(error_obj.get("limit_scope") or "") or None
+
+        daily_remaining = _safe_int_header(response.headers, "X-Data-Requests-Remaining")
+        if daily_remaining == 0 and status != 429:
+            self._set_cooldown(
+                now=now,
+                retry_after_seconds=3600,
+                code="daily_request_cap",
+                limit_scope="day",
+            )
+
+        if status == 401:
+            raise HeadcountLabsStopError(
+                "auth_failed",
+                f"Headcount Labs rejected API credentials ({error_code or 'HTTP 401'})",
+                http_status=401,
+                code=error_code,
+            )
+        if status == 402:
+            raise HeadcountLabsStopError(
+                "card_required",
+                "Headcount Labs requires payment enrollment; stopping on free-tier-only policy",
+                http_status=402,
+                code=error_code,
+            )
+        if status == 403:
+            raise HeadcountLabsStopError(
+                "insufficient_scope",
+                f"Headcount Labs API key lacks scope ({error_code or 'HTTP 403'})",
+                http_status=403,
+                code=error_code,
+            )
+        if status == 429:
+            retry_after = _parse_retry_after(response.headers.get("Retry-After"), now)
+            self._set_cooldown(
+                now=now,
+                retry_after_seconds=retry_after,
+                code=error_code or "rate_limited",
+                limit_scope=limit_scope,
+            )
+            reason = (
+                "quota_exhausted"
+                if error_code == "data_limit_exceeded"
+                or limit_scope in {"free_records", "overage", "spend_cap"}
+                else "rate_limited"
+            )
+            raise HeadcountLabsStopError(
+                reason,
+                f"Headcount Labs returned HTTP 429 ({error_code or 'rate_limited'}, scope={limit_scope})",
+                http_status=429,
+                code=error_code,
+                limit_scope=limit_scope,
+                retry_after_seconds=retry_after,
+            )
+        if status == 400:
+            detail = str(error_obj.get("message") or "")
+            if self._api_key:
+                detail = detail.replace(self._api_key, "[redacted]")
+            detail = re.sub(r"(?i)(?:jc_live_|ar_live_)[A-Za-z0-9_.-]+", "[redacted]", detail)
+            detail = re.sub(r"(?i)Bearer\s+[^\s,;]+", "Bearer [redacted]", detail)
+            detail = " ".join(detail.split())[:240]
+            raise HeadcountLabsStopError(
+                "invalid_request",
+                f"Headcount Labs rejected request ({error_code or 'HTTP 400'})"
+                + (f": {detail}" if detail else ""),
+                http_status=400,
+                code=error_code,
+            )
+        if status in {503, 504}:
+            retry_after = _parse_retry_after(response.headers.get("Retry-After"), now)
+            raise HeadcountLabsStopError(
+                "query_too_broad" if error_code == "query_too_broad" else "service_unavailable",
+                f"Headcount Labs returned HTTP {status} ({error_code or 'unavailable'})",
+                http_status=status,
+                code=error_code,
+                retry_after_seconds=None if error_code == "query_too_broad" else retry_after,
+            )
+        if status != 200 or not isinstance(body, dict):
+            raise HeadcountLabsStopError(
+                "malformed_response",
+                f"Headcount Labs returned unexpected HTTP {status}",
+                http_status=status,
+                code=error_code,
+            )
+
+        updated_used = known_used
+        if expect_records:
+            charged = _safe_int_header(response.headers, "X-Data-Records-Charged")
+            if charged is None:
+                items = body.get("data")
+                charged = len(items) if isinstance(items, list) else 0
+            self._records_consumed += charged
+            updated_used = max(updated_used + charged, known_used)
+
+        header_used = _safe_int_header(response.headers, "X-Data-Records-Used")
+        if header_used is not None:
+            updated_used = max(updated_used, header_used)
+
+        header_remaining = _safe_int_header(response.headers, "X-Data-Records-Remaining")
+        if header_remaining is not None:
+            header_limit = _safe_int_header(response.headers, "X-Data-Records-Limit") or self.free_allowance
+            implied_used = max(header_limit - header_remaining, 0)
+            # Reserve the safety buffer between monthly_record_cap and free_allowance.
+            buffer = max(self.free_allowance - self.monthly_record_cap, 0)
+            if header_limit >= self.free_allowance and header_remaining <= buffer:
+                updated_used = max(updated_used, self.monthly_record_cap)
+            elif header_limit <= self.monthly_record_cap:
+                updated_used = max(updated_used, implied_used)
+
+        self._persist_month_usage(now, updated_used)
+        return body, updated_used
+
+    def _preflight_usage(self, now: datetime) -> int:
+        """Check free ``GET /v1/usage/analytics`` before requesting any job records."""
+        persisted_used = self._get_persisted_month_usage(now)
+        if persisted_used >= self.monthly_record_cap:
+            raise HeadcountLabsStopError(
+                "quota_exhausted",
+                f"Persisted Headcount Labs monthly usage ({persisted_used}) reached cap ({self.monthly_record_cap})",
+            )
+        from_ts, to_ts = _utc_usage_window(now)
+        body, _ = self._request_json(
+            "/v1/usage/analytics",
+            params={"from": from_ts, "to": to_ts},
+            now=now,
+            expect_records=False,
+            known_used=persisted_used,
+        )
+        rows = body.get("data")
+        if not isinstance(rows, list):
+            raise HeadcountLabsStopError(
+                "usage_unavailable",
+                "Headcount Labs usage analytics response lacks data list",
+            )
+        server_used = 0
+        for row in rows:
+            if not isinstance(row, dict):
+                raise HeadcountLabsStopError(
+                    "usage_unavailable",
+                    "Headcount Labs usage analytics row is malformed",
+                )
+            returned = row.get("returned_records")
+            if not isinstance(returned, int) or returned < 0:
+                raise HeadcountLabsStopError(
+                    "usage_unavailable",
+                    "Headcount Labs usage analytics returned_records missing or invalid",
+                )
+            server_used += returned
+        effective_used = max(server_used, persisted_used)
+        self._persist_month_usage(now, effective_used)
+        if effective_used >= self.monthly_record_cap:
+            raise HeadcountLabsStopError(
+                "quota_exhausted",
+                f"Headcount Labs monthly usage ({effective_used}) reached cap ({self.monthly_record_cap})",
+            )
+        return effective_used
+
+    # --- Public discovery & shared extraction ---
+
+    def ingest_records(
+        self,
+        records: Iterable[dict[str, Any]],
+        *,
+        region: str,
+        allowed_countries: set[str],
+        brief: SearchBrief | None,
+        base_target_identities: set[str],
+        observed_at: datetime,
+        query_id: str,
+        snapshot_id: str,
+        queue_board_fallback: bool = True,
+    ) -> dict[str, Any]:
+        """Extract job-level leads and optionally queue secondary board fallback evidence."""
+        failures: Counter[str] = Counter()
+        source_counts: Counter[str] = Counter()
+        pending_observations: list[dict[str, Any]] = []
+        seen_identities: set[str] = set()
+        raw_leads = 0
+        canonical_ats_leads = 0
+        single_posting_verifiable = 0
+        deferred_no_single_posting_api = 0
+        deferred_missing_posting_id = 0
+        already_in_frozen_registry = 0
+        duplicates_suppressed = 0
+        leads: list[HeadcountLabsLead] = []
+        board_store_sources = {"greenhouse", "ashby", "lever", "smartrecruiters", "workday"}
+
+        for record in records:
+            raw_leads += 1
+            lead = extract_headcountlabs_lead(
+                record,
+                region=region,
+                allowed_countries=allowed_countries,
+                brief=brief,
+                candidate_extractor=self.candidate_extractor,
+            )
+            leads.append(lead)
+            if lead.rejection_reason is not None or lead.ats_candidate is None:
+                failures[lead.rejection_reason or "unknown"] += 1
+                continue
+            canonical_ats_leads += 1
+            candidate = lead.ats_candidate
+            source = str(candidate["source"])
+            identity = candidate["target_identity"]
+            source_counts[source] += 1
+
+            if (
+                source in {"greenhouse", "smartrecruiters", "workable", "lever"} and lead.provider_posting_id
+            ) or (source == "workday" and lead.external_path):
+                single_posting_verifiable += 1
+            elif source == "ashby":
+                deferred_no_single_posting_api += 1
+            else:
+                deferred_missing_posting_id += 1
+
+            if identity in seen_identities:
+                duplicates_suppressed += 1
+                continue
+            seen_identities.add(identity)
+            if identity in base_target_identities:
+                already_in_frozen_registry += 1
+                continue
+            if queue_board_fallback and source in board_store_sources:
+                pending_observations.append(
+                    {
+                        **candidate,
+                        "discovery_source": HEADCOUNTLABS_DISCOVERY_SOURCE,
+                        "crawl_id": snapshot_id,
+                        "query_id": query_id,
+                        # Store observation date, NEVER claim Headcount Labs date as employer publication.
+                        "captured_at": observed_at.astimezone(UTC).strftime("%Y%m%d%H%M%S"),
+                        "discovered_url": lead.discovered_url or "",
+                        "observed_at": observed_at,
+                    }
+                )
+
+        new_targets, evidence_rows = (
+            self.store.observe_candidates(pending_observations) if pending_observations else (0, 0)
+        )
+        return {
+            "raw_leads": raw_leads,
+            "canonical_ats_leads": canonical_ats_leads,
+            "single_posting_verifiable": single_posting_verifiable,
+            "deferred_no_single_posting_api": deferred_no_single_posting_api,
+            "deferred_missing_posting_id": deferred_missing_posting_id,
+            "verified_jobs": 0,
+            "board_queue_mode": "secondary_board_fallback" if queue_board_fallback else "disabled",
+            "unique_targets_seen": len(seen_identities),
+            "already_in_frozen_registry": already_in_frozen_registry,
+            "duplicates_suppressed": duplicates_suppressed,
+            "new_targets": new_targets,
+            "evidence_rows_inserted": evidence_rows,
+            "supported_urls_by_source": dict(sorted(source_counts.items())),
+            "failures_by_reason": dict(sorted(failures.items())),
+            "_leads": leads,
+        }
+
+    def _discover_region(
+        self,
+        *,
+        region: str,
+        countries: tuple[str, ...],
+        brief: SearchBrief | None,
+        base_target_identities: set[str],
+        now: datetime,
+        month_used: int,
+        remaining_run_records: int,
+    ) -> tuple[dict[str, Any], int, int]:
+        """Page a role-filtered search instead of consuming the global changes feed.
+
+        Headcount list cursors bind filters, sort, limit and snapshot. Preserve those
+        arguments across runs; only move the watermark after every chunk completes.
+        Older unfiltered changes cursors are deliberately reseeded once.
+        """
+        query_id = f"region:{region}"
+        chunks = list(_chunk_countries(countries))
+        state = self._get_json_cursor(query_id) or {}
+        started = now
+        previous = None
+        chunk_index = 0
+        cursor = None
+        page_limit = None
+        expected_scope = {"countries": list(countries), "title": build_title_advanced(brief)}
+        if state.get("mode") == "filtered-list-v1" and state.get("scope") == expected_scope:
+            try:
+                if state.get("complete"):
+                    previous = datetime.fromisoformat(state["started_at"]).astimezone(UTC)
+                else:
+                    started = datetime.fromisoformat(state["started_at"]).astimezone(UTC)
+                    raw_previous = state.get("previous_started_at")
+                    previous = datetime.fromisoformat(raw_previous).astimezone(UTC) if raw_previous else None
+                    chunk_index = int(state["chunk"])
+                    cursor = state.get("cursor")
+                    page_limit = state.get("page_limit")
+                    if not 0 <= chunk_index < len(chunks):
+                        raise ValueError("invalid chunk")
+                    if cursor and (not isinstance(cursor, str) or not isinstance(page_limit, int)
+                                   or not 1 <= page_limit <= MAX_JOBS_PAGE_LIMIT):
+                        raise ValueError("invalid page cursor")
+            except (ValueError, TypeError, KeyError):
+                started, previous, chunk_index, cursor, page_limit = now, None, 0, None, None
+        # A very old search is no longer useful within the delivery freshness
+        # window. Reseed recent listings rather than resurrecting an expired cursor.
+        if started > now or now - started > timedelta(hours=72) or (
+            previous is not None and (previous > started or now - previous > timedelta(hours=72))
+        ):
+            started, previous, chunk_index, cursor, page_limit = now, None, 0, None, None
+
+        totals: Counter[str] = Counter()
+        failures: Counter[str] = Counter()
+        sources: Counter[str] = Counter()
+        consumed = 0
+        snapshot_id = f"hcl-{region}-{started.strftime('%Y%m%dT%H%M%S')}"
+        stopped = None
+
+        def save_position(complete: bool = False) -> None:
+            self._set_json_cursor(query_id, {
+                "mode": "filtered-list-v1",
+                "scope": expected_scope,
+                "started_at": started.isoformat(),
+                "previous_started_at": previous.isoformat() if previous else None,
+                "chunk": chunk_index,
+                "cursor": cursor,
+                "page_limit": page_limit,
+                "complete": complete,
+            }, updated_at=now)
+
+        # This marks progress after each ingested page, never before persistence.
+        # A failed page will be replayed under the ordinary quota safeguards.
+        while chunk_index < len(chunks):
+            budget = min(remaining_run_records, self.monthly_record_cap - month_used, MAX_JOBS_PAGE_LIMIT)
+            if budget < 1 or (cursor and page_limit and page_limit > budget):
+                stopped = "quota_or_run_record_cap"
+                break
+            country_chunk = chunks[chunk_index]
+            filters: dict[str, Any] = {
+                "country": ",".join(country_chunk),
+                "work_arrangement": "remote",
+                "currentness": "current",
+                "stale": "false",
+                "has_application_url": "true",
+                "title_advanced": expected_scope["title"],
+                "posted_since": (started - timedelta(hours=84)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+            if previous is not None:
+                filters["updated_since"] = (previous - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            try:
+                if not cursor:
+                    count, month_used = self._request_json(
+                        "/v1/jobs/count", params=filters, now=now, expect_records=False, known_used=month_used
+                    )
+                    count_value = count.get("count")
+                    if type(count_value) is not int or count_value < 0:
+                        raise HeadcountLabsStopError("malformed_response", "Headcount Labs count response invalid")
+                    if not count_value:
+                        chunk_index += 1
+                        page_limit = None
+                        save_position(complete=chunk_index == len(chunks))
+                        continue
+                    page_limit = min(budget, count_value)
+                params = {**filters, "sort": "updated", "limit": page_limit}
+                if cursor:
+                    params["cursor"] = cursor
+                body, month_used = self._request_json(
+                    "/v1/jobs", params=params, now=now, expect_records=True, known_used=month_used
+                )
+            except HeadcountLabsStopError as exc:
+                if cursor and exc.reason == "invalid_request":
+                    # Expired cursor: restart this exact chunk, not the next one.
+                    cursor, page_limit = None, None
+                    save_position()
+                if not consumed:
+                    raise
+                stopped = exc.reason
+                failures[exc.reason] += 1
+                break
+            page = body.get("data")
+            if not isinstance(page, list) or (page_limit is not None and len(page) > page_limit):
+                raise HeadcountLabsStopError("malformed_response", "Headcount Labs list page invalid")
+            consumed += len(page)
+            remaining_run_records = max(remaining_run_records - len(page), 0)
+            if isinstance(body.get("snapshot_watermark"), str):
+                snapshot_id = body["snapshot_watermark"]
+            ingested = self.ingest_records(
+                (item for item in page if isinstance(item, dict)),
+                region=region, allowed_countries=set(countries), brief=brief,
+                base_target_identities=base_target_identities, observed_at=now,
+                query_id=query_id, snapshot_id=snapshot_id,
+            )
+            leads = ingested.pop("_leads", [])
+            if self.lead_handler is not None:
+                ingested.update(self.lead_handler(leads, brief, now))
+            failures.update(ingested.pop("failures_by_reason", {}))
+            sources.update(ingested.pop("supported_urls_by_source", {}))
+            totals.update({k: v for k, v in ingested.items() if type(v) is int})
+            # An employer transport failure holds the page for retry. No lost
+            # job because a cursor advanced through an incomplete verification.
+            if ingested.get("retry_required"):
+                stopped = "employer_verification_pending"
+                break
+            new_cursor = body.get("next_cursor")
+            if body.get("has_more") is True and not isinstance(new_cursor, str):
+                raise HeadcountLabsStopError("malformed_response", "Headcount Labs omitted continuation cursor")
+            if isinstance(new_cursor, str) and new_cursor:
+                if new_cursor == cursor:
+                    raise HeadcountLabsStopError("malformed_response", "Headcount Labs repeated continuation cursor")
+                cursor = new_cursor
+            else:
+                chunk_index += 1
+                cursor, page_limit = None, None
+            save_position(complete=chunk_index == len(chunks))
+
+        report: dict[str, Any] = {
+            **{key: totals[key] for key in (
+                "raw_leads", "canonical_ats_leads", "single_posting_verifiable",
+                "deferred_no_single_posting_api", "deferred_missing_posting_id",
+                "new_targets", "evidence_rows_inserted", "duplicates_suppressed",
+                "already_in_frozen_registry", "verified_jobs", "employer_requests_sent",
+                "persisted_jobs", "retry_required", "rejected_freshness",
+                "rejected_brief", "duplicate_leads", "deferred_unadmitted",
+                "deferred_provider", "held_newer_observation", "deferred_or_closed",
+            )},
+            "region": region, "mode": "filtered_list",
+            "countries_queried": list(countries), "records_consumed": consumed,
+            "board_queue_mode": "secondary_board_fallback",
+            "failures_by_reason": dict(sorted(failures.items())),
+            "supported_urls_by_source": dict(sorted(sources.items())),
+        }
+        if stopped:
+            report["stopped_reason"] = stopped
+        return report, month_used, remaining_run_records
+
+    def discover(
+        self,
+        *,
+        base_target_identities: set[str],
+        observed_at: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Run guarded US and Europe Headcount Labs discovery without breaking other sources."""
+        now = (observed_at or self._clock()).astimezone(UTC)
+        base_report: dict[str, Any] = {
+            "source": HEADCOUNTLABS_DISCOVERY_SOURCE,
+            "attribution": HEADCOUNTLABS_ATTRIBUTION,
+            "monthly_record_cap": self.monthly_record_cap,
+            "free_allowance": self.free_allowance,
+            "europe_profile_status": (
+                "no_authorized_active_europe_profile"
+                if not self.eu_countries else
+                "discovery_only_no_production_profile_on_main"
+                if self.eu_brief is None
+                else "configured_brief_discovery_only"
+            ),
+            "records_consumed": 0,
+            "requests_sent": 0,
+            "raw_leads": 0,
+            "canonical_ats_leads": 0,
+            "single_posting_verifiable": 0,
+            "deferred_no_single_posting_api": 0,
+            "deferred_missing_posting_id": 0,
+            "verified_jobs": 0,
+            "employer_requests_sent": 0,
+            "persisted_jobs": 0,
+            "job_level_routing": self.lead_handler is not None,
+            "board_queue_mode": "secondary_board_fallback",
+            "new_targets": 0,
+            "evidence_rows_inserted": 0,
+            "duplicates_suppressed": 0,
+            "already_in_frozen_registry": 0,
+            "failures_by_reason": {},
+            "regions": {},
+        }
+        if not self.enabled:
+            return {**base_report, "status": "disabled"}
+        if self._api_key is None:
+            return {
+                **base_report,
+                "status": "skipped",
+                "reason": "missing_api_key",
+            }
+
+        cooldown = self._get_cooldown_until(now)
+        if cooldown is not None:
+            return {
+                **base_report,
+                "status": "cooldown",
+                "reason": cooldown.get("code") or "rate_limited",
+                "cooldown_until": cooldown.get("until"),
+                "limit_scope": cooldown.get("limit_scope"),
+            }
+
+        try:
+            month_used = self._preflight_usage(now)
+        except HeadcountLabsStopError as exc:
+            return {
+                **base_report,
+                "status": "stopped",
+                "reason": exc.reason,
+                "error": str(exc),
+                "http_status": exc.http_status,
+                "requests_sent": self._requests_sent,
+                "retry_after_seconds": exc.retry_after_seconds,
+            }
+
+        remaining_run_records = min(
+            self.max_records_per_run,
+            max(self.monthly_record_cap - month_used, 0),
+        )
+        totals_failures: Counter[str] = Counter()
+        totals_sources: Counter[str] = Counter()
+        stop_error: HeadcountLabsStopError | None = None
+
+        region_specs = (
+            ("us", _countries_from_brief(self.us_brief, US_REGION_COUNTRIES), self.us_brief),
+            ("eu", self.eu_countries, self.eu_brief),
+        )
+        for region, countries, brief in region_specs:
+            if region == "eu" and not countries:
+                base_report["regions"][region] = {
+                    "region": region,
+                    "status": "skipped",
+                    "reason": "no_authorized_active_europe_profile",
+                }
+                continue
+            if remaining_run_records < 1 or month_used >= self.monthly_record_cap:
+                base_report["regions"][region] = {
+                    "region": region,
+                    "status": "skipped",
+                    "reason": (
+                        "quota_exhausted"
+                        if month_used >= self.monthly_record_cap
+                        else "run_record_cap"
+                    ),
+                }
+                continue
+            try:
+                region_report, month_used, remaining_run_records = self._discover_region(
+                    region=region,
+                    countries=countries,
+                    brief=brief,
+                    base_target_identities=base_target_identities,
+                    now=now,
+                    month_used=month_used,
+                    remaining_run_records=remaining_run_records,
+                )
+            except HeadcountLabsStopError as exc:
+                stop_error = exc
+                base_report["regions"][region] = {
+                    "region": region,
+                    "status": "stopped",
+                    "reason": exc.reason,
+                    "error": str(exc),
+                }
+                totals_failures[exc.reason] += 1
+                break
+
+            base_report["regions"][region] = {"status": "partial" if region_report.get("stopped_reason") else "success", **region_report}
+            base_report["raw_leads"] += region_report["raw_leads"]
+            base_report["canonical_ats_leads"] += region_report["canonical_ats_leads"]
+            base_report["single_posting_verifiable"] += region_report.get("single_posting_verifiable", 0)
+            base_report["deferred_no_single_posting_api"] += region_report.get("deferred_no_single_posting_api", 0)
+            base_report["deferred_missing_posting_id"] += region_report.get("deferred_missing_posting_id", 0)
+            base_report["verified_jobs"] += region_report.get("verified_jobs", 0)
+            base_report["employer_requests_sent"] += region_report.get("employer_requests_sent", 0)
+            base_report["persisted_jobs"] += region_report.get("persisted_jobs", 0)
+            for key in ("retry_required", "rejected_freshness", "rejected_brief",
+                        "duplicate_leads", "deferred_unadmitted", "deferred_provider",
+                        "held_newer_observation", "deferred_or_closed"):
+                base_report[key] = base_report.get(key, 0) + region_report.get(key, 0)
+            base_report["new_targets"] += region_report["new_targets"]
+            base_report["evidence_rows_inserted"] += region_report["evidence_rows_inserted"]
+            base_report["duplicates_suppressed"] += region_report["duplicates_suppressed"]
+            base_report["already_in_frozen_registry"] += region_report["already_in_frozen_registry"]
+            totals_failures.update(region_report["failures_by_reason"])
+            totals_sources.update(region_report["supported_urls_by_source"])
+
+        base_report["records_consumed"] = self._records_consumed
+        base_report["requests_sent"] = self._requests_sent
+        base_report["monthly_records_used"] = month_used
+        base_report["monthly_records_remaining_in_cap"] = max(self.monthly_record_cap - month_used, 0)
+        base_report["supported_urls_by_source"] = dict(sorted(totals_sources.items()))
+        base_report["failures_by_reason"] = dict(sorted(totals_failures.items()))
+        if stop_error is not None:
+            base_report["status"] = "partial" if base_report["raw_leads"] > 0 else "stopped"
+            base_report["reason"] = stop_error.reason
+            base_report["error"] = str(stop_error)
+            base_report["http_status"] = stop_error.http_status
+            if stop_error.retry_after_seconds is not None:
+                base_report["retry_after_seconds"] = stop_error.retry_after_seconds
+        else:
+            base_report["status"] = (
+                "partial" if any(r.get("status") == "partial" for r in base_report["regions"].values())
+                else "success"
+            )
+        return base_report

@@ -21,7 +21,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def test_yield_projection_preserves_rank_inputs_and_avoids_html_transfer(migration_database, monkeypatch):
+def test_yield_projection_preserves_rank_inputs_and_avoids_unused_payload_transfer(migration_database, monkeypatch):
     repo = PostgresRepository(migration_database)
     store = InventoryRunStore(repo)
     registry = _small_greenhouse_registry(1)
@@ -36,7 +36,7 @@ def test_yield_projection_preserves_rank_inputs_and_avoids_html_transfer(migrati
             posted_at=observed - timedelta(hours=age),
         ).model_copy(update={
             "description_html": "<p>" + "A" * 16_000 + "</p>",
-            "raw_metadata": {"provider_value": "retained"},
+            "raw_metadata": {"provider_value": "retained" * 4_000, "nested": {"description": "unused"}},
         })
         for job_id, country, age in [
             ("fresh", "United States", 2),
@@ -76,7 +76,27 @@ def test_yield_projection_preserves_rank_inputs_and_avoids_html_transfer(migrati
     for row in lean:
         clean = json.loads(row["payload_json"])
         assert "description_html" not in clean
-        assert clean["raw_metadata"] == {"provider_value": "retained"}
+        assert "raw_metadata" not in clean
+    for row in full:
+        assert json.loads(row["payload_json"])["raw_metadata"]["provider_value"] == "retained" * 4_000
+
+    # Preserve failures rather than silently replacing invalid metadata with {}.
+    for invalid in (None, ["invalid"], "invalid", 17):
+        bad = jobs[0].model_dump(mode="json")
+        bad["raw_metadata"] = invalid
+        with repo.connect() as c:
+            c.execute("UPDATE jobs SET payload_json=? WHERE id='fresh'", (json.dumps(bad),))
+            projected = c.execute(lane._POSTGRES_YIELD_PAYLOAD_SQL, (at,)).fetchall()
+        assert json.loads(projected[0]["payload_json"])["raw_metadata"] == invalid
+        with pytest.raises(ValidationError, match="raw_metadata"):
+            signals()
+
+    # Absent metadata retains Job's original default and matching behavior.
+    bad = jobs[0].model_dump(mode="json")
+    del bad["raw_metadata"]
+    with repo.connect() as c:
+        c.execute("UPDATE jobs SET payload_json=? WHERE id='fresh'", (json.dumps(bad),))
+    assert signals() == baseline
 
     bad = jobs[0].model_dump(mode="json")
     bad["raw_metadata"]["provider_value"] = "before\x00after"

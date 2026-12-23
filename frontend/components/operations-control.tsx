@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { UiIcon } from "@/components/ui-icon";
@@ -931,6 +932,9 @@ export function OperationsControl({
                   </div>
                 ) : null}
                 <div className="operator-decision-actions">
+                  {!profile.recovery_required ? (
+                    <Link className="secondary-link" href="/review">Open full Review</Link>
+                  ) : null}
                   <button
                     type="button"
                     disabled={

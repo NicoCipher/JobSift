@@ -86,7 +86,7 @@ type ProfileSnapshot = {
   selection_eligible_postings: number | null;
   stale_posting_suppressed_groups: number | null;
   company_cap_suppressed_groups: number | null;
-  pending_items: PendingItem[];
+  preview_ciphertext: string | null;
   pending_items_truncated: boolean;
   recovery_required: boolean;
   client_funnel: FunnelSnapshot | null;
@@ -271,26 +271,6 @@ function authoritativeProfile(value: unknown): ProfileSnapshot | null {
       ? (pending.counts as Record<string, unknown>)
       : {};
   const batchId = validBatchId(pending?.batch_id) ? pending.batch_id : null;
-  const preview = Array.isArray(pending?.preview)
-    ? pending.preview.flatMap((value): PendingItem[] => {
-        if (!value || typeof value !== "object") return [];
-        const item = value as Record<string, unknown>;
-        const ordinal = integer(item.ordinal);
-        if (ordinal === null || ordinal < 1) return [];
-        const rawLink = textValue(item.link, 2048);
-        const link =
-          rawLink && /^https?:\/\//i.test(rawLink) ? rawLink : null;
-        return [
-          {
-            ordinal,
-            title: textValue(item.title, 240) ?? "Untitled job",
-            company: textValue(item.company, 240) ?? "Company not reported",
-            link,
-            platform: textValue(item.platform, 80) ?? "Source not reported",
-          },
-        ];
-      })
-    : [];
   return {
     action: batchId
       ? pending?.recovery_required === true
@@ -314,7 +294,8 @@ function authoritativeProfile(value: unknown): ProfileSnapshot | null {
     selection_eligible_postings: integer(counts.selection_eligible_postings),
     stale_posting_suppressed_groups: integer(counts.stale_posting_suppressed_groups),
     company_cap_suppressed_groups: integer(counts.company_cap_suppressed_groups),
-    pending_items: preview,
+    preview_ciphertext: typeof pending?.preview_ciphertext === "string" &&
+      pending.preview_ciphertext.length <= 1_000_000 ? pending.preview_ciphertext : null,
     pending_items_truncated: pending?.preview_truncated === true,
     recovery_required: pending?.recovery_required === true,
     client_funnel: null,
@@ -324,6 +305,35 @@ function authoritativeProfile(value: unknown): ProfileSnapshot | null {
     sheet_ciphertext: textValue(source.sheet_ciphertext, 6000),
     control_capability: null,
   };
+}
+
+function privatePreview(profile: ProfileSnapshot, key: string): PendingItem[] {
+  if (!key || !profile.batch_id || !profile.preview_ciphertext) return [];
+  const payload = decryptProvisioningPayload(
+    key, profile.preview_ciphertext,
+    `jobsift-operator-preview-v1:${profile.profile_id}:${profile.batch_id}`,
+  );
+  if (!payload) return [];
+  try {
+    const parsed: unknown = JSON.parse(payload);
+    if (!Array.isArray(parsed) || parsed.length > 50) return [];
+    return parsed.flatMap((value): PendingItem[] => {
+      if (!value || typeof value !== "object") return [];
+      const item = value as Record<string, unknown>;
+      const ordinal = integer(item.ordinal);
+      if (ordinal === null || ordinal < 1) return [];
+      const link = textValue(item.link, 2048);
+      return [{
+        ordinal,
+        title: textValue(item.title, 240) ?? "Untitled job",
+        company: textValue(item.company, 240) ?? "Company not reported",
+        link: link && /^https?:\/\//i.test(link) ? link : null,
+        platform: textValue(item.platform, 80) ?? "Source not reported",
+      }];
+    });
+  } catch {
+    return [];
+  }
 }
 
 type AuthoritativeState = {
@@ -810,7 +820,9 @@ export async function GET(request: NextRequest) {
     );
     const provisioningKey = process.env.JOBSIFT_PROVISIONING_KEY?.trim() ?? "";
     const profilesWithCapabilities = operatorSnapshot.profiles.map((profile) => {
-      const { sheet_ciphertext: sheetCiphertext, ...safeProfile } = profile;
+      const { sheet_ciphertext: sheetCiphertext, preview_ciphertext: _preview, ...safeProfile } = profile;
+      const pendingItems = privatePreview(profile, provisioningKey);
+      void _preview;
       let sheetUrl: string | null = null;
       if (profile.operator_managed && provisioningKey && sheetCiphertext) {
         const plaintext = decryptProvisioningPayload(
@@ -841,6 +853,8 @@ export async function GET(request: NextRequest) {
       }
       return {
         ...safeProfile,
+        pending_items: pendingItems,
+        pending_items_truncated: pendingItems.length > 0 && profile.pending_items_truncated,
         control_capability: profile.operator_managed
           ? issueOperatorCapability(token, profile.profile_id)
           : null,
