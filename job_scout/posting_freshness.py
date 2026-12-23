@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from typing import Literal
+from uuid import UUID
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 from job_scout.domain.models import Job, UnknownEligibilityPolicy
 
@@ -50,6 +51,16 @@ class OriginalPublicationProof(BaseModel):
     evidence_ref: str = Field(min_length=1, max_length=1024)
     original_at: AwareDatetime
     verified_at: AwareDatetime
+    # Optional on the wire so historical receipts still deserialize. It is
+    # required for a new positive match against SmartRecruiters.
+    provider_posting_uuid: UUID | None = None
+
+    @model_serializer(mode="wrap")
+    def preserve_legacy_serialization(self, handler):
+        serialized = handler(self)
+        if self.provider_posting_uuid is None:
+            serialized.pop("provider_posting_uuid", None)
+        return serialized
 
     @model_validator(mode="after")
     def valid_authority_and_order(self) -> OriginalPublicationProof:
@@ -57,10 +68,14 @@ class OriginalPublicationProof(BaseModel):
             raise ValueError("verification cannot predate original publication")
         if self.authority == "greenhouse_direct_first_published" and self.source != "greenhouse":
             raise ValueError("Greenhouse direct field cannot prove another provider's posting")
+        if self.provider_posting_uuid is not None and (
+            self.source != "smartrecruiters" or self.provider_posting_uuid.int == 0
+        ):
+            raise ValueError("posting UUID requires a non-nil SmartRecruiters posting identity")
         return self
 
     def matches(self, job: Job) -> bool:
-        return (
+        identity_matches = (
             self.job_id,
             self.source,
             self.board,
@@ -75,6 +90,15 @@ class OriginalPublicationProof(BaseModel):
             str(job.canonical_url),
             job.content_fingerprint,
         )
+        if not identity_matches or self.source != "smartrecruiters":
+            return identity_matches
+
+        current_uuid = job.raw_metadata.get("posting_uuid")
+        if self.provider_posting_uuid is None or type(current_uuid) is not str:
+            return False
+        # A canonical match binds caller-verified proof to the current
+        # provider observation; it does not create first-publication proof.
+        return current_uuid.casefold() == str(self.provider_posting_uuid)
 
 
 def delivery_posting_freshness_disposition(

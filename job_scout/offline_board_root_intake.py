@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import Literal
 from urllib.parse import urlsplit
 
-Source = Literal["greenhouse", "lever", "ashby", "smartrecruiters"]
+Source = Literal["greenhouse", "lever"]
 Instance = Literal["global", "eu"]
 RegistryStatus = Literal["unlisted", "static", "admitted", "static_and_admitted"]
 Disposition = Literal[
@@ -23,8 +23,6 @@ Disposition = Literal[
 Rejection = Literal["invalid_url", "unsupported_host", "not_board_root"]
 
 _HOSTS: dict[str, tuple[Source, Instance]] = {
-    "jobs.ashbyhq.com": ("ashby", "global"),
-    "jobs.smartrecruiters.com": ("smartrecruiters", "global"),
     "boards.greenhouse.io": ("greenhouse", "global"),
     "job-boards.greenhouse.io": ("greenhouse", "global"),
     "boards.eu.greenhouse.io": ("greenhouse", "eu"),
@@ -33,8 +31,6 @@ _HOSTS: dict[str, tuple[Source, Instance]] = {
     "jobs.eu.lever.co": ("lever", "eu"),
 }
 _CANONICAL_HOSTS: dict[tuple[Source, Instance], str] = {
-    ("ashby", "global"): "jobs.ashbyhq.com",
-    ("smartrecruiters", "global"): "jobs.smartrecruiters.com",
     ("greenhouse", "global"): "job-boards.greenhouse.io",
     ("greenhouse", "eu"): "job-boards.eu.greenhouse.io",
     ("lever", "global"): "jobs.lever.co",
@@ -57,8 +53,6 @@ class BoardRoot:
         # equality as proof that a European route is the global board.
         if self.source == "greenhouse":
             return f"greenhouse:{self.token}"
-        if self.source in {"ashby", "smartrecruiters"}:
-            return f"{self.source}:{self.token}"
         return f"lever:{self.instance}:{self.token}"
 
     @property
@@ -80,7 +74,7 @@ class BoardIntake:
     rejected: dict[Rejection, int]
 
 
-def _parse_url(url: str, *, extended: bool) -> tuple[BoardRoot, None] | tuple[None, Rejection]:
+def _parse_url(url: str) -> tuple[BoardRoot, None] | tuple[None, Rejection]:
     # urlsplit is permissive about whitespace, controls and credentials; this
     # is intentionally a narrower HTTPS, exact-authority-only intake.
     if (
@@ -98,17 +92,12 @@ def _parse_url(url: str, *, extended: bool) -> tuple[BoardRoot, None] | tuple[No
     if parsed.scheme != "https" or not parsed.netloc or "@" in parsed.netloc:
         return None, "invalid_url"
     provider = _HOSTS.get(parsed.netloc.lower())
-    if provider is None or (not extended and provider[0] in {"ashby", "smartrecruiters"}):
+    if provider is None:
         return None, "unsupported_host"
     path = _PATH.fullmatch(parsed.path)
     if path is None:
         return None, "not_board_root"
-    token = path[1]
-    if provider[0] == "smartrecruiters":
-        if "." in token:
-            return None, "not_board_root"
-        token = token.casefold()
-    return BoardRoot(*provider, token), None
+    return BoardRoot(*provider, path[1]), None
 
 
 def _membership(
@@ -124,7 +113,6 @@ def intake_board_roots(
     *,
     static_identities: AbstractSet[str],
     admitted_identities: AbstractSet[str],
-    extended: bool = False,
 ) -> BoardIntake:
     """Deduplicate explicit board roots and compare supplied canonical ID sets.
 
@@ -135,7 +123,7 @@ def intake_board_roots(
     roots: Counter[BoardRoot] = Counter()
     rejected: Counter[Rejection] = Counter()
     for url in urls:
-        root, rejection = _parse_url(url, extended=extended)
+        root, rejection = _parse_url(url)
         if root is None:
             rejected[rejection] += 1
         else:
@@ -170,40 +158,3 @@ def intake_board_roots(
         seeds.append(BoardSeed(root, roots[root], registry_status, disposition))
 
     return BoardIntake(tuple(seeds), dict(sorted(rejected.items())))
-
-
-def discover_board_roots(
-    urls: Iterable[str],
-    *,
-    static_identities: AbstractSet[str],
-    admitted_identities: AbstractSet[str],
-) -> BoardIntake:
-    """Combine explicit roots and observed hosted postings for offline review.
-
-    Only promote a posting to a seed when the historical parser independently
-    derives exactly the identity of its literal first path segment.
-    """
-    from job_scout.target_universe import HistoricalLink, derive_link
-
-    def as_root(url: str) -> str:
-        _, reason = _parse_url(url, extended=True)
-        if reason != "not_board_root":
-            return url
-        parsed = urlsplit(url)
-        segment = parsed.path.removeprefix("/").partition("/")[0]
-        candidate = f"https://{parsed.netloc}/{segment}"
-        root, _ = _parse_url(candidate, extended=True)
-        if root is None:
-            return url
-        try:
-            parsed_job = derive_link(HistoricalLink(sheet="offline", row=1, order=0, url=url))
-        except ValueError:
-            return url
-        return candidate if parsed_job.identity == root.registry_identity else url
-
-    return intake_board_roots(
-        (as_root(url) for url in urls),
-        static_identities=static_identities,
-        admitted_identities=admitted_identities,
-        extended=True,
-    )

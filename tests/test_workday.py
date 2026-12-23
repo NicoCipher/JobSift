@@ -143,10 +143,15 @@ def test_live_detail_shapes_without_external_path_normalize(
     info["jobReqId"] = provider_id
     path = "/job/United-States---Remote/Technical-Support-Representative--US-_3100"
 
-    job = WorkdayCollector(delay=0)._normalize(body, TARGET, CONFIG, path)
+    # Bind the archived payload to its actual coordinates, not the unrelated Acme fixture.
+    captured = WorkdayTargetConfig(
+        host="bigcommerce.wd12.myworkdayjobs.com", tenant="bigcommerce", site="Commerce",
+    )
+    target = SourceTarget(board_id=captured.board_id, company="BigCommerce", workday=captured)
+    job = WorkdayCollector(delay=0)._normalize(body, target, captured, path)
 
     assert job.source_job_id == provider_id
-    assert job.source_board_id == CONFIG.board_id
+    assert job.source_board_id == captured.board_id
     assert str(job.job_url) == info["externalUrl"]
     assert job.apply_url is None and job.updated_at is None
     assert job.remote_status is remote
@@ -762,3 +767,21 @@ def test_new_detail_throttle_scope_does_not_pace_unobserved_or_listing_only_boar
     ]:
         config = WorkdayTargetConfig(host=host, tenant=tenant, site=site)
         assert WorkdayCollector._detail_pacing(config.board_id) is None
+
+
+@pytest.mark.parametrize("external", [
+    "https://acme.wd1.myworkdayjobs.com/External",
+    "https://acme.wd1.myworkdayjobs.com/External/job/Austin/Different_R-78",
+    "https://acme.wd1.myworkdayjobs.com/Other/job/Austin/Engineer_R-77",
+    "https://acme.wd1.myworkdayjobs.com/wday/cxs/acme/External/job/Austin/Engineer_R-77",
+    "https://other.wd1.myworkdayjobs.com/External/job/Austin/Engineer_R-77",
+    "https://acme.wd1.myworkdayjobs.com/External/job/Austin%2FEngineer_R-77",
+])
+def test_detail_rejects_nonvacancy_or_unbound_external_link(external):
+    path = "/job/Austin/Engineer_R-77"
+    payload = detail(path)
+    payload["jobPostingInfo"]["externalUrl"] = external
+    with client_for_pages({}, {path: payload}) as client:
+        result = WorkdayCollector(client, delay=0).hydrate_paths(TARGET, [path])
+    assert result.status is CollectionStatus.PARTIAL
+    assert result.jobs == []
