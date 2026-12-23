@@ -3,6 +3,14 @@ name: Configure Client Delivery Profile
 on:
   workflow_dispatch:
     inputs:
+      registration_scope:
+        description: Standard configuration or paused paired-Europe setup
+        required: true
+        default: existing
+        type: choice
+        options:
+          - existing
+          - paired_europe
       plan:
         description: Registered sourcing-plan file
         required: true
@@ -52,7 +60,6 @@ jobs:
       JOBSIFT_PERSISTENCE_BACKEND: postgres
       NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
       GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
-      JOBSIFT_CLIENT_SHEET_REGISTRATION_JSON: ${{ secrets.JOBSIFT_CLIENT_SHEET_REGISTRATION_JSON }}
       JOBSIFT_PROVISIONING_KEY: ${{ secrets.JOBSIFT_PROVISIONING_KEY }}
 
     steps:
@@ -70,35 +77,80 @@ jobs:
         run: |
           test -n "$NEON_DATABASE_URL" || { echo "Missing NEON_DATABASE_URL secret"; exit 1; }
           test -n "$GOOGLE_SERVICE_ACCOUNT_JSON" || { echo "Missing GOOGLE_SERVICE_ACCOUNT_JSON secret"; exit 1; }
-          test -n "$JOBSIFT_CLIENT_SHEET_REGISTRATION_JSON" || {
-            echo "Missing JOBSIFT_CLIENT_SHEET_REGISTRATION_JSON secret"
-            exit 1
-          }
 
-      - name: Write private registration context
-        run: |
-          printf '%s' "$GOOGLE_SERVICE_ACCOUNT_JSON" > "$RUNNER_TEMP/google-service-account.json"
-          chmod 600 "$RUNNER_TEMP/google-service-account.json"
-          printf '%s' "$JOBSIFT_CLIENT_SHEET_REGISTRATION_JSON" > "$RUNNER_TEMP/client-sheet-registration.json"
-          chmod 600 "$RUNNER_TEMP/client-sheet-registration.json"
-          echo "GOOGLE_APPLICATION_CREDENTIALS=$RUNNER_TEMP/google-service-account.json" >> "$GITHUB_ENV"
-
-      - name: Register or refresh client Sheet destination
-        run: |
-          job-scout destination register-google-sheet-file \
-            --database "$JOBSIFT_DATABASE" \
-            --registration-file "$RUNNER_TEMP/client-sheet-registration.json" \
-            > "$RUNNER_TEMP/client-sheet-registration-result.json"
-          echo "Client Sheet destination verified."
-
-      - name: Configure delivery profile
+      - name: Write standard private registration context
+        if: ${{ inputs.registration_scope != 'paired_europe' }}
         env:
+          PRIVATE_REGISTRATION: ${{ secrets.JOBSIFT_CLIENT_SHEET_REGISTRATION_JSON }}
+        run: |
+          test -n "$PRIVATE_REGISTRATION" || { echo "Missing standard registration secret"; exit 1; }
+          umask 077
+          printf '%s' "$PRIVATE_REGISTRATION" > "$RUNNER_TEMP/client-sheet-registration.json"
+          python - "$RUNNER_TEMP/client-sheet-registration.json" <<'PYTHON'
+          import json
+          import sys
+          from pathlib import Path
+          from job_scout.europe_profile_preflight import EUROPE_CLIENT_ID
+
+          try:
+              value = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+              client_id = str(value["client_id"]).strip()
+          except (OSError, ValueError, KeyError, TypeError):
+              raise SystemExit("Invalid standard registration payload.") from None
+          if client_id == EUROPE_CLIENT_ID:
+              raise SystemExit("The paired Europe ID requires the explicit paired_europe path.")
+          PYTHON
+
+      - name: Preflight paired Europe before destination access
+        id: europe_preflight
+        if: ${{ inputs.registration_scope == 'paired_europe' }}
+        env:
+          PRIVATE_REGISTRATION: ${{ secrets.JOBSIFT_EUROPE_SHEET_REGISTRATION_JSON }}
           CONTROL_PLAN: ${{ inputs.plan }}
           CONTROL_DAILY_QUOTA: ${{ inputs.daily_quota }}
           CONTROL_STATUS: ${{ inputs.status }}
           CONTROL_DELIVERY_MODE: ${{ inputs.delivery_mode }}
           CONTROL_TIMEZONE: ${{ inputs.timezone }}
         run: |
+          test -n "$PRIVATE_REGISTRATION" || { echo "Missing paired Europe registration secret"; exit 1; }
+          umask 077
+          printf '%s' "$PRIVATE_REGISTRATION" > "$RUNNER_TEMP/client-sheet-registration.json"
+          python -m job_scout.europe_profile_preflight \
+            --registration-file "$RUNNER_TEMP/client-sheet-registration.json" \
+            --plan "$CONTROL_PLAN" --daily-quota "$CONTROL_DAILY_QUOTA" \
+            --status "$CONTROL_STATUS" --delivery-mode "$CONTROL_DELIVERY_MODE" \
+            --timezone "$CONTROL_TIMEZONE"
+
+      - name: Write private service account context
+        run: |
+          umask 077
+          printf '%s' "$GOOGLE_SERVICE_ACCOUNT_JSON" > "$RUNNER_TEMP/google-service-account.json"
+          echo "GOOGLE_APPLICATION_CREDENTIALS=$RUNNER_TEMP/google-service-account.json" >> "$GITHUB_ENV"
+
+      - name: Register or refresh client Sheet destination
+        env:
+          CONTROL_SCOPE: ${{ inputs.registration_scope }}
+        run: |
+          sheet_args=()
+          if [ "$CONTROL_SCOPE" = "paired_europe" ]; then sheet_args+=(--existing-only); fi
+          job-scout destination register-google-sheet-file \
+            --database "$JOBSIFT_DATABASE" \
+            --registration-file "$RUNNER_TEMP/client-sheet-registration.json" \
+            "${sheet_args[@]}" \
+            > "$RUNNER_TEMP/client-sheet-registration-result.json"
+          echo "Client Sheet destination verified."
+
+      - name: Configure delivery profile
+        env:
+          CONTROL_SCOPE: ${{ inputs.registration_scope }}
+          CONTROL_PLAN: ${{ inputs.plan }}
+          CONTROL_DAILY_QUOTA: ${{ inputs.daily_quota }}
+          CONTROL_STATUS: ${{ inputs.status }}
+          CONTROL_DELIVERY_MODE: ${{ inputs.delivery_mode }}
+          CONTROL_TIMEZONE: ${{ inputs.timezone }}
+        run: |
+          profile_args=()
+          if [ "$CONTROL_SCOPE" != "paired_europe" ]; then profile_args+=(--reconcile); fi
           python -m job_scout.cli delivery-profile set-from-registration \
             --database "$JOBSIFT_DATABASE" \
             --registration-file "$RUNNER_TEMP/client-sheet-registration.json" \
@@ -107,8 +159,8 @@ jobs:
             --status "$CONTROL_STATUS" \
             --delivery-mode "$CONTROL_DELIVERY_MODE" \
             --timezone "$CONTROL_TIMEZONE" \
-            --reconcile
+            "${profile_args[@]}"
 
       - name: Emit authoritative operator state
-        if: ${{ always() }}
+        if: ${{ always() && (inputs.registration_scope != 'paired_europe' || steps.europe_preflight.outcome == 'success') }}
         run: python -m job_scout.operator_snapshot
