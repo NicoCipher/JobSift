@@ -1310,6 +1310,21 @@ def test_runtime_warm_greenhouse_reads_only_changed_details(tmp_path, monkeypatc
     assert InventoryRunStore(repo).job_ids(warm.run_id) == InventoryRunStore(repo).job_ids(baseline.run_id)
     with repo.connect() as c:
         before = c.execute("SELECT source_job_id,payload_json FROM jobs ORDER BY source_job_id").fetchall()
+    # A malformed warm index must not reuse the previously active row or
+    # advance the board checkpoint/close another row that disappeared.
+    saved_board = IncrementalCheckpointStore.load(checkpoint_path).get("greenhouse", "a")
+    saved_first, saved_last = items[1].copy(), items.pop(8)
+    items[1]["absolute_url"] = "https://boards.greenhouse.io/a/jobs/2"
+    requests.clear()
+    conflicted, _ = run(datetime.now(UTC))
+    assert conflicted.status == "partial"
+    assert [(path, content) for path, content, _ in requests if "/boards/a/" in path] == [
+        ("/v1/boards/a/jobs", "false"),
+    ]
+    assert IncrementalCheckpointStore.load(checkpoint_path).get("greenhouse", "a") == saved_board
+    with repo.connect() as c:
+        assert c.execute("SELECT lifecycle FROM jobs WHERE source_job_id='8'").fetchone()["lifecycle"] != "closed"
+    items[1], items[8] = saved_first, saved_last
     requests.clear()
     items[1]["updated_at"] = (initial + timedelta(minutes=1)).isoformat()
     items[1]["content"] = "<p>Changed description, same publication date.</p>"
@@ -1519,7 +1534,8 @@ def test_greenhouse_date_less_light_probe_is_not_repeated_after_committed_full_c
     # publication for this replay; the simulated skinny response follows
     # Greenhouse's public List Jobs example, which omits first_published.
     jobs = [
-        {**row, "first_published": initial.isoformat(), "updated_at": initial.isoformat()}
+        {**row, "absolute_url": f"https://boards.greenhouse.io/a/jobs/{row['id']}",
+         "first_published": initial.isoformat(), "updated_at": initial.isoformat()}
         for row in fixture["jobs"]
     ]
     calls = []

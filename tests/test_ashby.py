@@ -550,18 +550,26 @@ def test_application_is_bound_to_official_vacancy_and_current_source_identity():
                      applyUrl=VACANCY + "/application/?ref=fixture")
     assert str(job.apply_url) == VACANCY + "/application"
     assert normalized(
-        id="c616dcc4-db26-430d-9c47-3b6b776e4fa3",
+        id="opaque-provider-id",
         applyUrl=VACANCY + "/application",
     ).apply_url is None
     assert normalized(jobUrl="https://example.org/vacancy/1").apply_url is None
 
 
-@pytest.mark.parametrize("legacy_frozen", [False, True])
+@pytest.mark.parametrize("legacy_frozen", [None, "apply", "vacancy"])
 def test_ashby_sheet_link_fallback_and_exact_lost_append_recovery(tmp_path, legacy_frozen):
     synthetic_wrong_link = f"https://jobs.ashbyhq.com/other/{PROVIDER_ID}/application"
     posting = normalized(applyUrl=synthetic_wrong_link)
-    stored = posting.model_copy(update={"apply_url": HttpUrl(synthetic_wrong_link)}) if legacy_frozen else posting
-    expected = synthetic_wrong_link if legacy_frozen else VACANCY
+    stored, expected = posting, VACANCY
+    if legacy_frozen == "apply":
+        stored = posting.model_copy(update={"apply_url": HttpUrl(synthetic_wrong_link)})
+        expected = synthetic_wrong_link
+    elif legacy_frozen == "vacancy":
+        expected = f"https://jobs.ashbyhq.com/other/{PROVIDER_ID}"
+        # Reconstruct a row frozen before native vacancy conflicts were quarantined.
+        stored = posting.model_copy(update={
+            "job_url": HttpUrl(expected), "canonical_url": HttpUrl(expected),
+        })
     repo = SQLiteRepository(tmp_path / "ashby-sheet.sqlite")
     sheet = FakeClientSheet()
     destination = register(repo, sheet)
@@ -580,3 +588,29 @@ def test_ashby_sheet_link_fallback_and_exact_lost_append_recovery(tmp_path, lega
     assert DailyBatchStore(repo).export_rows(batch.batch_id) == frozen
     assert sheet.append_calls == 1
     assert sheet.values[1][sheet.values[0].index("URL")] == expected
+
+
+@pytest.mark.parametrize("conflict", ["board", "uuid"])
+def test_native_ashby_feed_quarantines_conflicting_hosted_vacancy(conflict):
+    examples = json.loads(
+        (Path(__file__).parent / "fixtures/ashby_audit_examples.json").read_text()
+    )
+    original, other = examples[:2]
+    good = original["job"]
+    if conflict == "board":
+        wrong_url = f"https://jobs.ashbyhq.com/{other['board']}/{good['id']}"
+    else:
+        wrong_url = f"https://jobs.ashbyhq.com/{original['board']}/{other['job']['id']}"
+    bad = {**good, "jobUrl": wrong_url}
+    source = AshbyCollector(httpx.Client(transport=httpx.MockTransport(
+        lambda request: httpx.Response(
+            200, json={"jobs": [good, bad]}, headers={"etag": '"complete-etag"'}
+        )
+    )))
+    result = source.collect(SourceTarget(board_id=original["board"], company=original["board"]))
+    assert result.status == "partial" and result.raw_postings_received == 2
+    assert "full_board_etag" not in source.last_counts
+    assert len(result.jobs) == len(result.errors) == 1
+    assert "contradicts" in result.errors[0] and wrong_url not in result.errors[0]
+    assert export_row(result.jobs[0])["Job Link"] == good["applyUrl"]
+    assert str(result.jobs[0].canonical_url) == good["jobUrl"]

@@ -133,9 +133,14 @@ def test_normal_registered_prepare_preserves_strict_match_freshness_cap_and_pair
     fake_sheet = Sheet("europe-matcher")
     dest = destination(repo, EU.client_id, fake_sheet)
     eligible = [collect(position) for position in POSITIONS]
-    duplicate = collect(9990001001, alias_of=8977395002)
+    # Model legacy stored alias evidence, which the current collector now correctly
+    # refuses to acquire as a conflicting official hosted URL. Keep the existing
+    # history/deduplication test at the repository boundary.
+    duplicate = collect(9990001001, alias_of=8977395002, unique_url=True).model_copy(update={
+        "job_url": eligible[0].job_url, "canonical_url": eligible[0].canonical_url,
+    })
     # Separate provider identities, distinct roles and controlled timestamps prevent
-    # unrelated grouping. The deliberate alias, by contrast, shares the exact URL.
+    # unrelated grouping. The deliberate legacy alias shares the exact URL.
     controls = [
         collect(9990001002, alias_of=8977372002, title="Software Engineer, CI Cache",
                 published=NOW - timedelta(hours=72, seconds=1), unique_url=True),

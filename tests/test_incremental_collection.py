@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 import httpx
 import pytest
 
-from job_scout.collectors.greenhouse import GreenhouseCollector
+from job_scout.collectors.greenhouse import GreenhouseCollector, _GreenhouseJob
 from job_scout.collectors.smartrecruiters import SmartRecruitersCollector
 from job_scout.domain.models import CollectionStatus, Job, SourceTarget
 from job_scout.incremental_collection import (
@@ -56,6 +56,97 @@ def smartrecruiters_posting(
     if released_date is not None:
         payload["releasedDate"] = released_date
     return payload
+
+
+
+@pytest.mark.parametrize("wrong_url", [
+    "https://boards.greenhouse.io/acme/jobs/102",
+    "https://boards.eu.greenhouse.io/other/jobs/101",
+    "https://job-boards.greenhouse.io/acme/jobs/101?gh_jid=102",
+])
+def test_native_greenhouse_bulk_rejects_contradictory_hosted_url_without_losing_valid_sibling(wrong_url):
+    jobs = [greenhouse_job(101, first_published=datetime.now(UTC).isoformat()) | {"absolute_url": wrong_url},
+            greenhouse_job(202, first_published=datetime.now(UTC).isoformat())]
+    calls = []
+
+    def handler(request):
+        calls.append(str(request.url))
+        return httpx.Response(200, json={"jobs": jobs, "meta": {"total": 2}})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = GreenhouseCollector(client).collect(target())
+    assert result.status == CollectionStatus.PARTIAL
+    assert [job.source_job_id for job in result.jobs] == ["202"]
+    assert len(calls) == 1
+    assert "Greenhouse hosted URL posting mismatch" in result.errors[0]
+
+
+@pytest.mark.parametrize("stale", [True, False])
+def test_native_greenhouse_rejects_conflicts_before_incremental_bulk_suppression(stale):
+    stamp = datetime.now(UTC) - timedelta(days=5) if stale else None
+    row = greenhouse_job(101, first_published=stamp.isoformat() if stamp else None)
+    row["absolute_url"] = "https://boards.greenhouse.io/wrong/jobs/101"
+    state = IncrementalTargetState(source="greenhouse", board_id="acme", known_source_job_ids=["101"])
+    calls = []
+
+    def handler(request):
+        calls.append(str(request.url))
+        return httpx.Response(200, json={"jobs": [row], "meta": {"total": 1}})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        collector = GreenhouseCollector(client, incremental_states=[state])
+        result = collector.collect(target())
+    assert result.status == CollectionStatus.PARTIAL
+    assert not result.jobs and len(calls) == 1
+    assert not collector.last_retained_revisions
+    assert collector.last_counts["suppressed_known_unknown_age"] == 0
+    assert collector.last_counts["suppressed_known_stale"] == 0
+
+
+@pytest.mark.parametrize("stale", [True, False])
+def test_native_greenhouse_warm_index_checks_contradiction_before_retaining_revision(stale):
+    stamp = datetime.now(UTC) - timedelta(days=5 if stale else 0)
+    row = greenhouse_job(101, first_published=stamp.isoformat())
+    row["absolute_url"] = "https://boards.greenhouse.io/acme/jobs/102"
+    revision = GreenhouseCollector._revision(_GreenhouseJob.model_validate(row))
+    assert revision
+    state = IncrementalTargetState(
+        source="greenhouse", board_id="acme", known_source_job_ids=["101"],
+        active_posted_at_by_source_job_id={"101": stamp}, provider_revisions={"101": revision},
+    )
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.params.get("content"))
+        return httpx.Response(200, json={"jobs": [row], "meta": {"total": 1}})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        collector = GreenhouseCollector(client, incremental_states=[state])
+        result = collector.collect(target())
+    assert result.status == CollectionStatus.PARSE_FAILURE
+    assert not result.jobs and calls == ["false"]
+    assert not collector.last_retained_revisions
+
+
+def test_native_greenhouse_detail_conflict_retains_valid_unknown_age_index_placeholder():
+    row = greenhouse_job(101)
+    detail = row | {"absolute_url": "https://boards.greenhouse.io/acme/jobs/102",
+                    "first_published": datetime.now(UTC).isoformat()}
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        if request.url.path.endswith("/101"):
+            return httpx.Response(200, json=detail)
+        return httpx.Response(200, json={"jobs": [row], "meta": {"total": 1}})
+
+    state = IncrementalTargetState(source="greenhouse", board_id="acme")
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = GreenhouseCollector(client, incremental_states=[state]).collect(target())
+    assert result.status == CollectionStatus.PARTIAL
+    assert len(result.jobs) == 1 and result.jobs[0].posted_at is None
+    assert str(result.jobs[0].canonical_url) == row["absolute_url"]
+    assert calls == ["/v1/boards/acme/jobs", "/v1/boards/acme/jobs/101"]
 
 
 def test_greenhouse_incremental_hydrates_new_unknown_age_posting_once() -> None:

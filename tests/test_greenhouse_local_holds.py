@@ -206,10 +206,11 @@ def test_inventory_continues_but_hold_is_never_provider_evidence_or_complete(all
 
     def jobs(board):
         assert board in boards
+        posting_id = boards.index(board) + 1
         return [{
-            "id": boards.index(board) + 1,
+            "id": posting_id,
             "title": "Synthetic engineer",
-            "absolute_url": f"https://job-boards.greenhouse.io/{board}/jobs/1",
+            "absolute_url": f"https://job-boards.greenhouse.io/{board}/jobs/{posting_id}",
             "first_published": (NOW - timedelta(days=1)).isoformat(),
         }]
 

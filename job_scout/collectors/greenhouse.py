@@ -4,6 +4,7 @@ import re
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, ValidationError
@@ -15,6 +16,7 @@ from job_scout.domain.models import (
     Job,
     SourceTarget,
 )
+from job_scout.greenhouse_request import _HOSTED as _GREENHOUSE_HOSTED
 from job_scout.greenhouse_request import greenhouse_request
 from job_scout.incremental_collection import IncrementalTargetState
 from job_scout.incremental_funnel import greenhouse_index_revision, select_index_details
@@ -31,6 +33,22 @@ _DEADLINE_TIME = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
     r"(?:\.[0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
 )
+
+
+def _greenhouse_hosted_url_conflicts(url: str, board: str, post_id: int) -> bool:
+    """Recognize contradictory conventional hosted coordinates, not custom URL proof."""
+    parsed = urlsplit(url)
+    if parsed.hostname not in _GREENHOUSE_HOSTED:
+        return False
+    parts = [unquote(part) for part in parsed.path.strip("/").split("/")]
+    if len(parts) != 3 or parts[1] != "jobs" or not parts[2].isascii() or not parts[2].isdigit():
+        return False
+    expected = str(post_id)
+    return (
+        parts[0].casefold() != board.casefold()
+        or parts[2] != expected
+        or any(value != expected for value in parse_qs(parsed.query, keep_blank_values=True).get("gh_jid", ()))
+    )
 
 
 class _Location(BaseModel):
@@ -191,6 +209,7 @@ class GreenhouseCollector:
                         jobs.append(self._normalize(item, target))
                         continue
 
+                    self._validate_hosted_coordinates(item, board)
                     previous_posted_at = active_posted.get(source_job_id)
                     if item.first_published is None and previous_posted_at is not None:
                         item = item.model_copy(update={"first_published": previous_posted_at})
@@ -282,6 +301,7 @@ class GreenhouseCollector:
                             raise ValueError(
                                 "hydrated posting id does not match indexed posting"
                             )
+                        self._validate_hosted_coordinates(detail, board)
                     except (ValueError, ValidationError) as exc:
                         # A provider row that consistently returns HTTP 200 but an
                         # unusable detail payload is terminal for freshness
@@ -379,6 +399,11 @@ class GreenhouseCollector:
         if type(total) is not int or total != len(indexed) or total != len(payload.jobs):
             # A missing/duplicate/paginated list cannot close any posting.
             return None
+        try:
+            for item in indexed.values():
+                self._validate_hosted_coordinates(item, target.board_id.strip())
+        except ValueError as exc:
+            return self._failure(target, CollectionStatus.PARSE_FAILURE, f"lightweight index rejected: {exc}")
         known = set(state.known_source_job_ids)
         stale = {
             str(pid) for pid, item in indexed.items()
@@ -499,7 +524,13 @@ class GreenhouseCollector:
     ) -> CollectionResult:
         return CollectionResult(source=self.source, target=target, status=status, errors=[message])
 
+    @staticmethod
+    def _validate_hosted_coordinates(item: _GreenhouseJob, board: str) -> None:
+        if _greenhouse_hosted_url_conflicts(str(item.absolute_url), board, item.id):
+            raise ValueError("Greenhouse hosted URL posting mismatch")
+
     def _normalize(self, item: _GreenhouseJob, target: SourceTarget) -> Job:
+        self._validate_hosted_coordinates(item, target.board_id.strip())
         text = html_to_text(item.content)
         canonical = canonicalize_url(str(item.absolute_url))
         location = item.location.name if item.location else None
