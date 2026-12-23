@@ -7,16 +7,22 @@ from pathlib import Path
 
 import httpx
 import pytest
+from pydantic import HttpUrl
+from test_client_sheet_destinations import FakeClientSheet, prepared, register
 
 from job_scout import cli
 from job_scout.collectors.ashby import AshbyCollector
 from job_scout.collectors.greenhouse import GreenhouseCollector
 from job_scout.domain.models import JobLifecycle, SearchBrief, SourceTarget
+from job_scout.export.csv_exporter import export_row
+from job_scout.orchestration.daily_batch import finalize_daily_batch
 from job_scout.orchestration.pipeline import run_pipeline
+from job_scout.storage.daily_batches import DailyBatchStore
 from job_scout.storage.sqlite import SQLiteRepository
 
 TARGET = SourceTarget(board_id="acme", company="Acme", employer_id="acme")
 PROVIDER_ID = "af12c78b-61dd-4e30-8ca7-5d8b34bfc253"
+VACANCY = f"https://jobs.ashbyhq.com/acme/{PROVIDER_ID}"
 
 
 def raw_job(**changes):
@@ -77,6 +83,7 @@ def test_valid_public_board_and_identity():
     assert job.raw_metadata["team"] == "Customer Engineering"
     assert job.posted_at.isoformat() == "2026-09-03T12:00:00+00:00"
     assert job.updated_at is None
+    assert str(job.apply_url) == VACANCY + "/application"
 
 
 @pytest.mark.parametrize("provider_id", [None, "", "  ", {}, False])
@@ -415,6 +422,7 @@ def test_preserved_audit_examples_ingest():
         )
         result = source.collect(SourceTarget(board_id=example["board"], company=example["board"]))
         assert result.status == "success" and len(result.jobs) == 1
+        assert result.jobs[0].apply_url is not None
     assert result.jobs[0].remote_status == "hybrid"
 
 
@@ -514,3 +522,61 @@ def test_frozen_matcher_dedupe_and_brief_bytes_unchanged():
     for name, expected_hash in expected.items():
         data = Path(name).read_bytes()
         assert hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest() == expected_hash
+
+
+@pytest.mark.parametrize("apply_url", [
+    None,
+    "https://jobs.ashbyhq.com/acme",
+    VACANCY,
+    VACANCY + "/nondocumented-application",
+    "https://jobs.ashbyhq.com/acme/af12-c78b61dd-4e30-8ca7-5d8b34bfc253/application",
+    "https://jobs.ashbyhq.com/acme/c616dcc4-db26-430d-9c47-3b6b776e4fa3/application",
+    f"https://jobs.ashbyhq.com/other/{PROVIDER_ID}/application",
+    f"https://example.org/acme/{PROVIDER_ID}/application",
+    f"https://jobs.ashbyhq.com:444/acme/{PROVIDER_ID}/application",
+    f"https://name@jobs.ashbyhq.com/acme/{PROVIDER_ID}/application",
+    f"http://jobs.ashbyhq.com/acme/{PROVIDER_ID}/application",
+])
+def test_unbound_application_falls_back_to_exact_provider_vacancy(apply_url):
+    job = normalized(applyUrl=apply_url)
+    assert job.apply_url is None
+    assert job.canonical_url == HttpUrl(VACANCY)
+    assert export_row(job)["Job Link"] == VACANCY
+    assert job.posted_at.isoformat() == "2026-09-03T12:00:00+00:00"
+
+
+def test_application_is_bound_to_official_vacancy_and_current_source_identity():
+    job = normalized(jobUrl=VACANCY + "/?utm_source=fixture",
+                     applyUrl=VACANCY + "/application/?ref=fixture")
+    assert str(job.apply_url) == VACANCY + "/application"
+    assert normalized(
+        id="c616dcc4-db26-430d-9c47-3b6b776e4fa3",
+        applyUrl=VACANCY + "/application",
+    ).apply_url is None
+    assert normalized(jobUrl="https://example.org/vacancy/1").apply_url is None
+
+
+@pytest.mark.parametrize("legacy_frozen", [False, True])
+def test_ashby_sheet_link_fallback_and_exact_lost_append_recovery(tmp_path, legacy_frozen):
+    synthetic_wrong_link = f"https://jobs.ashbyhq.com/other/{PROVIDER_ID}/application"
+    posting = normalized(applyUrl=synthetic_wrong_link)
+    stored = posting.model_copy(update={"apply_url": HttpUrl(synthetic_wrong_link)}) if legacy_frozen else posting
+    expected = synthetic_wrong_link if legacy_frozen else VACANCY
+    repo = SQLiteRepository(tmp_path / "ashby-sheet.sqlite")
+    sheet = FakeClientSheet()
+    destination = register(repo, sheet)
+    batch = prepared(repo, destination, posting=stored)
+    assert batch.selected_count == 1
+    frozen = DailyBatchStore(repo).export_rows(batch.batch_id)
+    assert frozen[0]["Job Link"] == expected
+
+    sheet.uncertain = True
+    args = {"repository": repo, "batch_id": batch.batch_id, "sheets_gateway": sheet}
+    assert finalize_daily_batch(**args).status == "failed"
+    if legacy_frozen:
+        repo.upsert_job(posting)
+    assert finalize_daily_batch(**args, reconcile_only=True).status == "delivered"
+    assert finalize_daily_batch(**args).status == "delivered"
+    assert DailyBatchStore(repo).export_rows(batch.batch_id) == frozen
+    assert sheet.append_calls == 1
+    assert sheet.values[1][sheet.values[0].index("URL")] == expected
