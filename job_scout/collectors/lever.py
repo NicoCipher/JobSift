@@ -9,7 +9,7 @@ import time
 import uuid
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, ValidationError
@@ -25,6 +25,7 @@ from job_scout.domain.models import (
 )
 from job_scout.incremental_funnel import matches_board_not_modified, strong_board_etag
 from job_scout.matching.attendance import (
+    _LEVER_PUBLIC_HOSTS,
     LEVER_PUBLIC_ATTENDANCE_KEY,
     exact_lever_public_posting,
     lever_public_requirements_show_attendance,
@@ -253,6 +254,35 @@ class LeverCollector:
             json.dumps(page, sort_keys=True, separators=(",", ":"), default=str).encode()
         ).hexdigest()
 
+    @staticmethod
+    def _hosted_link_matches(url: str, config: LeverTargetConfig, provider_id: str) -> bool | None:
+        """Recognized official UUID coordinates only; opaque employer URLs stay unknown."""
+        try:
+            expected = uuid.UUID(provider_id)
+        except ValueError:
+            return None
+        if not expected.int or str(expected) != provider_id.casefold():
+            return None
+        parsed = urlsplit(url)
+        if parsed.hostname not in _LEVER_PUBLIC_HOSTS.values():
+            return None
+        parts = [unquote(part) for part in parsed.path.strip("/").split("/")]
+        if len(parts) not in {2, 3} or (len(parts) == 3 and parts[2] != "apply"):
+            return None
+        try:
+            actual = uuid.UUID(parts[1])
+        except ValueError:
+            return None
+        if not actual.int or str(actual) != parts[1].casefold():
+            return None
+        if (parsed.hostname != _LEVER_PUBLIC_HOSTS[config.instance]
+            or parts[0] != config.site or actual != expected):
+            return False
+        if (parsed.scheme != "https" or parsed.port not in {None, 443}
+            or parsed.username is not None or parsed.password is not None):
+            return None
+        return True
+
     def _normalize(self, item: _LeverJob, target: SourceTarget, config: LeverTargetConfig) -> Job:
         provider_id = self._provider_id(item.id)
         description = self._description(item)
@@ -264,8 +294,12 @@ class LeverCollector:
         remote_status = _WORKPLACE_TYPES.get(
             (item.workplaceType or "").strip().casefold(), RemoteStatus.UNKNOWN
         )
+        hosted_match = self._hosted_link_matches(str(item.hostedUrl), config, provider_id)
+        apply_match = self._hosted_link_matches(str(item.applyUrl), config, provider_id)
+        if hosted_match is False or (apply_match is False and hosted_match is not True):
+            raise ValueError("Lever URL contradicts the requested posting identity")
         job_url = canonicalize_url(str(item.hostedUrl))
-        apply_url = canonicalize_url(str(item.applyUrl))
+        apply_url = None if apply_match is False else canonicalize_url(str(item.applyUrl))
         raw_metadata = {
             "instance": config.instance,
             "site": config.site,
