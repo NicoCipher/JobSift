@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from datetime import datetime
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from urllib.parse import unquote
 
 import httpx
@@ -33,8 +35,35 @@ def _safe_path(path: object) -> bool:
     return True
 
 
+def workday_defer_until(hint: str | None, observed_at: datetime) -> datetime:
+    """Keep the one-hour floor, and never shorten a valid server cooldown."""
+    if observed_at.utcoffset() is None:
+        raise ValueError("Workday cooldown requires a timezone")
+    ceiling = datetime.max.replace(tzinfo=UTC)
+    try:
+        observed_at = observed_at.astimezone(UTC)
+        default = observed_at + timedelta(hours=1)
+    except OverflowError:
+        return ceiling
+    value = (hint or "").strip()
+    if value.isascii() and value.isdecimal():
+        digits = value.lstrip("0") or "0"
+        if len(digits) > 8:
+            return ceiling
+        try:
+            return max(default, observed_at + timedelta(seconds=int(digits)))
+        except OverflowError:
+            return ceiling
+    try:
+        defer = parsedate_to_datetime(value)
+        return max(default, defer.astimezone(UTC)) if defer.utcoffset() is not None else default
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
 def collect_workday_list_only(
     target: SourceTarget, client: httpx.Client, *, observed_at: datetime,
+    on_defer: Callable[[datetime], None] | None = None,
 ) -> CollectionResult:
     """Return a first-page observation, not active, eligible or fresh-vacancy proof."""
     def result(status, *, message, jobs=(), raw=None):
@@ -59,6 +88,8 @@ def collect_workday_list_only(
             headers={"Accept": "application/json", "Accept-Encoding": "identity"},
         ) as reply:
             if reply.status_code == 429 or "retry-after" in reply.headers:
+                if on_defer is not None:
+                    on_defer(workday_defer_until(reply.headers.get("Retry-After"), observed_at))
                 return result(CollectionStatus.RATE_LIMITED, message="Workday deferred; no retry")
             if reply.status_code != 200 or str(reply.url) != url:
                 return result(CollectionStatus.PROVIDER_ERROR, message="unexpected Workday reply")

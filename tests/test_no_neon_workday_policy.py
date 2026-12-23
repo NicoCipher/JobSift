@@ -1,7 +1,7 @@
 """No-network, one-request fixtures for the manual Workday review lane."""
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -107,3 +107,42 @@ def test_oversize_reply_never_parsed():
     assert result.status is CollectionStatus.PARSE_FAILURE
     assert not result.jobs
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize(("status", "value", "hours"), [
+    (429, None, 1),
+    (429, "invalid", 1),
+    (429, "30", 1),
+    (429, "7200", 2),
+    (503, "Fri, 18 Dec 2026 03:00:00 GMT", 3),
+    (429, "Thu, 17 Dec 2026 23:00:00 GMT", 1),
+])
+def test_manual_runtime_reports_cooldown_without_retry(status, value, hours):
+    from job_scout.production_registry import ProductionTarget
+    from job_scout.search_brief import load_search_brief
+    from validation.no_neon_discovery.search import BRIEF, collect_review
+
+    target = ProductionTarget(
+        target_identity=f"workday:{CONFIG.board_id}", source="workday",
+        coordinates={"host": CONFIG.host, "tenant": CONFIG.tenant, "site": CONFIG.site},
+        company_hint="Fixture",
+    )
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        return httpx.Response(status, headers={"Retry-After": value} if value else {})
+
+    report = collect_review(
+        target, load_search_brief(BRIEF), NOW, lambda: httpx.MockTransport(handle),
+    )
+    assert report["status"] == "rate_limited"
+    assert report["requests"] == len(calls) == 1
+    assert report["retry_not_before"] == (NOW + timedelta(hours=hours)).isoformat()
+    assert report["review_only"] == []
+
+
+def test_oversized_valid_delay_never_wraps_to_a_shorter_cooldown():
+    from validation.no_neon_discovery.workday_policy import workday_defer_until
+
+    assert workday_defer_until("999999999999", NOW) == datetime.max.replace(tzinfo=UTC)
