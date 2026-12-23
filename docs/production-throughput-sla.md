@@ -19,7 +19,8 @@ SearchBrief, freshness rule, dedupe/history rules, and employer-delivery policy.
 For the current remote-US software client:
 
 - a posting must have trustworthy posting-time evidence;
-- the posting must be no more than **24 hours old at evaluation time**;
+- the posting must be no more than **72 hours old at evaluation time**, using the
+  employer’s authoritative original publication or genuine repost evidence;
 - unknown posting age fails closed and is not automatically deliverable;
 - sorting newer jobs first is not a substitute for the freshness gate.
 
