@@ -9,7 +9,9 @@ export function validReviewKey(raw: string): boolean {
     Buffer.from(raw, "base64url").toString("base64url") === raw;
 }
 
-export async function readSealedReview(response: Response, requestId: string, key: string): Promise<unknown> {
+export async function readSealedReview(
+  response: Response, requestId: string, key: string, kind: "batch" | "deferred" = "batch",
+): Promise<unknown> {
   const reader = response.body?.getReader();
   if (!reader) throw new Error("Review evidence unavailable.");
   let log = "";
@@ -20,7 +22,7 @@ export async function readSealedReview(response: Response, requestId: string, ke
       const next = await reader.read();
       if (next.done) break;
       bytes += next.value.byteLength;
-      if (bytes > maxLogBytes) throw new Error("Review evidence exceeds its transport limit.");
+      if (bytes > (kind === "deferred" ? 256 * 1024 : maxLogBytes)) throw new Error("Review evidence exceeds its transport limit.");
       log += decoder.decode(next.value, { stream: true });
     }
     log += decoder.decode();
@@ -44,9 +46,10 @@ export async function readSealedReview(response: Response, requestId: string, ke
     chunks.push(chunk);
   }
   if (!total || chunks.length !== total) throw new Error("Incomplete review evidence.");
-  const plain = decryptProvisioningPayload(key, chunks.join(""), "jobsift-client-review-v1:" + requestId);
+  const context = kind === "deferred" ? "jobsift-client-deferred-review-v1:" : "jobsift-client-review-v1:";
+  const plain = decryptProvisioningPayload(key, chunks.join(""), context + requestId);
   if (!plain) throw new Error("Review evidence could not be authenticated.");
   const evidence = JSON.parse(plain);
-  if (evidence?.schema_version !== "operator-review-v1") throw new Error("Invalid review evidence.");
+  if (evidence?.schema_version !== (kind === "deferred" ? "operator-deferred-review-v1" : "operator-review-v1")) throw new Error("Invalid review evidence.");
   return evidence;
 }

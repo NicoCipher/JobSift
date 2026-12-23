@@ -8,6 +8,7 @@ import re
 from datetime import UTC, datetime
 from pathlib import Path
 
+from job_scout.deferred_review_store import DeferredReviewStore
 from job_scout.delivery_profiles import (
     ClientDeliveryProfileStore,
     delivery_profile_control_id,
@@ -222,20 +223,44 @@ def review_snapshot(repository, *, profile_id: str, batch_id: str) -> dict[str, 
     }
 
 
+
+def deferred_review_snapshot(
+    repository, *, profile_id: str, key: bytes, as_of: datetime,
+) -> dict[str, object]:
+    """Read-only owner view; never constructs an order, batch, or release control."""
+    items = DeferredReviewStore(repository, profile_id=profile_id, key=key).read(as_of=as_of)
+    return {
+        "schema_version": "operator-deferred-review-v1",
+        "profile_id": profile_id,
+        "items": [
+            {
+                "title": item.title,
+                "company": item.employer,
+                "application_link": item.canonical_url,
+                "expires_at": item.expires_at.isoformat(),
+            }
+            for item in items
+        ],
+    }
+
+
 _REQUEST_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 _REVIEW_CONTEXT = "jobsift-client-review-v1:"
 _MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024
 _CHUNK_CHARS = 8192
 
 
-def sealed_review_log(payload: dict[str, object], *, request_id: str, key: bytes) -> tuple[str, ...]:
+def sealed_review_log(
+    payload: dict[str, object], *, request_id: str, key: bytes, deferred: bool = False,
+) -> tuple[str, ...]:
     """Emit only encrypted review evidence, bound to this review request."""
     if _REQUEST_ID.fullmatch(request_id) is None:
         raise ValueError("Invalid review request ID.")
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     if len(encoded) > _MAX_SNAPSHOT_BYTES:
         raise ValueError("Review evidence exceeds its transport limit.")
-    envelope = seal_evidence(key, encoded, context=_REVIEW_CONTEXT + request_id)
+    context = "jobsift-client-deferred-review-v1:" if deferred else _REVIEW_CONTEXT
+    envelope = seal_evidence(key, encoded, context=context + request_id)
     chunks = [envelope[i:i + _CHUNK_CHARS] for i in range(0, len(envelope), _CHUNK_CHARS)]
     return tuple(
         f"JOBSIFT_SEALED_REVIEW={request_id}:{i + 1}/{len(chunks)}:{chunk}"
@@ -247,15 +272,26 @@ def main() -> None:
     profile_id = os.getenv("JOBSIFT_PROFILE_CONTROL_ID", "").strip()
     batch_id = os.getenv("JOBSIFT_REVIEW_BATCH_ID", "").strip()
     request_id = os.getenv("JOBSIFT_REVIEW_REQUEST_ID", "").strip().lower()
-    if not profile_id or not batch_id or _REQUEST_ID.fullmatch(request_id) is None:
-        raise SystemExit("profile, batch and review request identifiers are required")
+    kind = os.getenv("JOBSIFT_REVIEW_EVIDENCE_KIND", "") or "batch"
+    if (
+        not profile_id or _REQUEST_ID.fullmatch(request_id) is None
+        or kind not in {"batch", "deferred"} or (kind == "batch") != bool(batch_id)
+        or (kind == "deferred" and os.getenv("JOBSIFT_DEFERRED_REVIEW_READ_ENABLED") != "1")
+    ):
+        raise SystemExit("This Review request is not authorized.")
     key = transport_key(os.getenv("JOBSIFT_PROVISIONING_KEY", "").strip())
     if key is None:
         raise SystemExit("Secure review transport is not configured.")
     try:
-        repository = create_repository(Path(os.getenv("JOBSIFT_DATABASE", "/tmp/jobsift.sqlite3")))
-        payload = review_snapshot(repository, profile_id=profile_id, batch_id=batch_id)
-        lines = sealed_review_log(payload, request_id=request_id, key=key)
+        repository = create_repository(
+            Path(os.getenv("JOBSIFT_DATABASE", "/tmp/jobsift.sqlite3")),
+            initialized_only=True,
+        ) if kind == "deferred" else create_repository(Path(os.getenv("JOBSIFT_DATABASE", "/tmp/jobsift.sqlite3")))
+        payload = (
+            deferred_review_snapshot(repository, profile_id=profile_id, key=key, as_of=datetime.now(UTC))
+            if kind == "deferred" else review_snapshot(repository, profile_id=profile_id, batch_id=batch_id)
+        )
+        lines = sealed_review_log(payload, request_id=request_id, key=key, deferred=kind == "deferred")
     except Exception:  # noqa: BLE001 - do not echo private backend errors to a public log
         # Actions logs are public; even internal errors may include row values.
         raise SystemExit("JobSift could not read and protect review evidence.") from None

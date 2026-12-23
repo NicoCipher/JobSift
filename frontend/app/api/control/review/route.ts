@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { ownerApiGuard } from "../../../../lib/owner-auth";
+import { isOwner, ownerApiGuard, validOwnerLoginOrigin } from "../../../../lib/owner-auth";
 import { NextRequest, NextResponse } from "next/server";
 import { readSealedReview, validReviewKey } from "../../../../lib/review-transport";
 import { validBatchId, validGenerationId } from "../../../../lib/control-validation";
+import { deferredReviewEnabled, deferredReviewTicketProfile, issueDeferredReviewTicket } from "../../../../lib/deferred-review";
 import { verifyOperatorCapability } from "../../../../lib/operator-capability";
 import { configuredOperatorProfilesRaw, isOperatorProfileAllowed } from "../../../../lib/operator-profiles";
 
@@ -189,6 +190,26 @@ function sanitizeReview(raw: unknown): ReviewSnapshot | null {
   };
 }
 
+function sanitizeDeferred(raw: unknown, profile: string) {
+  if (!raw || typeof raw !== "object") return null;
+  const value = raw as Record<string, unknown>;
+  if (value.schema_version !== "operator-deferred-review-v1" || value.profile_id !== profile ||
+    !Array.isArray(value.items) || value.items.length > 40) return null;
+  const now = Date.now();
+  const items = [];
+  for (const item of value.items) {
+    const applicationLink = cleanString(item?.application_link, 220);
+    const expires = Date.parse(cleanString(item?.expires_at, 40));
+    if (!/^https:\/\/jobs\.ashbyhq\.com\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\/[a-f0-9-]{36}$/.test(applicationLink)
+      || !Number.isFinite(expires)) return null;
+    if (expires > now) items.push({
+      title: cleanString(item?.title, 160), company: cleanString(item?.company, 160),
+      application_link: applicationLink, expires_at: new Date(expires).toISOString(),
+    });
+  }
+  return { profile_id: profile, items };
+}
+
 async function github(path: string, init?: RequestInit) {
   const token = githubToken();
   if (!token) throw new Error("CONTROL_NOT_CONFIGURED");
@@ -209,23 +230,35 @@ async function github(path: string, init?: RequestInit) {
 export async function POST(request: NextRequest) {
   const ownerDenied = ownerApiGuard(request);
   if (ownerDenied) return ownerDenied;
-  if (!sameOrigin(request)) {
-    return noStore(
-      { error: { code: "FORBIDDEN", message: "Cross-origin review requests are not allowed." } },
-      403,
-    );
-  }
-  if (!githubToken() || !validReviewKey(reviewKey())) return unavailable();
+  const legacyOrigin = sameOrigin(request);
+  const deferredOrigin = validOwnerLoginOrigin(request);
+  const denyOrigin = () => noStore(
+    { error: { code: "FORBIDDEN", message: "Cross-origin review requests are not allowed." } },
+    403,
+  );
+  if (!legacyOrigin && !deferredOrigin) return denyOrigin();
+  const configured = githubToken() && validReviewKey(reviewKey());
+  // Preserve the established batch route's origin and error ordering.
+  if (legacyOrigin && !configured) return unavailable();
   if (!request.headers.get("content-type")?.startsWith("application/json")) {
-    return invalid("Expected a JSON review request.");
+    return legacyOrigin ? invalid("Expected a JSON review request.") : denyOrigin();
   }
 
   let body: Record<string, unknown>;
   try {
-    body = (await request.json()) as Record<string, unknown>;
+    const value = await request.json();
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      return legacyOrigin ? invalid("Invalid JSON review request.") : denyOrigin();
+    }
+    body = value as Record<string, unknown>;
   } catch {
-    return invalid("Invalid JSON review request.");
+    return legacyOrigin ? invalid("Invalid JSON review request.") : denyOrigin();
   }
+
+  const kind = body.evidence_kind ?? "batch";
+  if (!(kind === "deferred" ? deferredOrigin : legacyOrigin)) return denyOrigin();
+  if (kind !== "batch" && kind !== "deferred") return invalid("Unknown Review evidence kind.");
+  if (kind === "deferred" && (!configured || !deferredReviewEnabled() || !isOwner(request))) return unavailable();
 
   const profileId = cleanString(body.profile_id, 64).toLowerCase();
   const batchId = cleanString(body.batch_id, 160);
@@ -242,7 +275,9 @@ export async function POST(request: NextRequest) {
       403,
     );
   }
-  if (!validBatchId(batchId)) return invalid("A valid prepared review batch is required.");
+  if (kind === "deferred" ? Boolean(batchId) : !validBatchId(batchId)) {
+    return invalid(kind === "deferred" ? "Deferred evidence cannot reference a batch." : "A valid prepared review batch is required.");
+  }
 
   const controlRequestId = randomUUID();
   const response = await github(`/actions/workflows/${workflow}/dispatches`, {
@@ -252,7 +287,7 @@ export async function POST(request: NextRequest) {
       ref: "main",
       inputs: {
         profile_id: profileId,
-        batch_id: batchId,
+        ...(kind === "deferred" ? { evidence_kind: kind } : { batch_id: batchId }),
         control_request_id: controlRequestId,
       },
     }),
@@ -269,7 +304,9 @@ export async function POST(request: NextRequest) {
     );
   }
   return noStore(
-    { data: { state: "queued", control_request_id: controlRequestId } },
+    { data: { state: "queued", control_request_id: controlRequestId,
+      ...(kind === "deferred" ? { deferred_ticket: issueDeferredReviewTicket(reviewKey(), controlRequestId, profileId) } : {}),
+    } },
     202,
   );
 }
@@ -282,6 +319,17 @@ export async function GET(request: NextRequest) {
     request.nextUrl.searchParams.get("control_request_id")?.trim().toLowerCase() ?? "";
   if (!validControlRequestId(controlRequestId)) {
     return invalid("A valid review request ID is required.");
+  }
+
+  const kind = request.nextUrl.searchParams.get("evidence_kind") ?? "batch";
+  if (kind !== "batch" && kind !== "deferred") return invalid("Unknown Review evidence kind.");
+  let deferredProfile = null;
+  if (kind === "deferred") {
+    if (!deferredReviewEnabled() || !isOwner(request)) return unavailable();
+    deferredProfile = deferredReviewTicketProfile(
+      reviewKey(), controlRequestId, request.headers.get("x-jobsift-deferred-ticket") ?? "",
+    );
+    if (!deferredProfile) return noStore({ error: { code: "FORBIDDEN", message: "This Review read is not authorized." } }, 403);
   }
 
   try {
@@ -302,7 +350,7 @@ export async function GET(request: NextRequest) {
       return noStore({
         data: {
           state: "failed",
-          message: "JobSift could not verify this review batch. Refresh client state before retrying.",
+          message: kind === "deferred" ? "JobSift could not load unverified candidates. Refresh client state before retrying." : "JobSift could not verify this review batch. Refresh client state before retrying.",
         },
       });
     }
@@ -317,7 +365,12 @@ export async function GET(request: NextRequest) {
 
     const logsResponse = await github(`/actions/jobs/${reviewJob.id}/logs`);
     if (!logsResponse.ok) throw new Error("logs");
-    const evidence = await readSealedReview(logsResponse, controlRequestId, reviewKey());
+    const evidence = await readSealedReview(logsResponse, controlRequestId, reviewKey(), kind);
+    if (deferredProfile) {
+      const deferred = sanitizeDeferred(evidence, deferredProfile);
+      if (!deferred) throw new Error("invalid deferred evidence");
+      return noStore({ data: { state: "ready", deferred } });
+    }
     const review = sanitizeReview(evidence);
     if (!review) throw new Error("invalid review evidence");
 
