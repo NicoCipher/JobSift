@@ -40,6 +40,7 @@ DEFAULT_COOLDOWN_SECONDS = 60
 MAX_COOLDOWN_SECONDS = 86_400
 MAX_COUNTRIES_PER_QUERY = 10
 MAX_JOBS_PAGE_LIMIT = 250
+MAX_TITLE_ADVANCED_LENGTH = 400  # official /v1/jobs and /v1/jobs/count OpenAPI
 
 BUDGET_CURSOR_ID = "__budget__"
 COOLDOWN_CURSOR_ID = "__cooldown__"
@@ -61,8 +62,7 @@ DEFAULT_SOFTWARE_TITLE_QUERY = (
     '"backend developer" OR "frontend engineer" OR "frontend developer" OR '
     '"full stack" OR "fullstack" OR "application developer" OR "web developer" OR '
     '"mobile engineer" OR "ios engineer" OR "android engineer" OR "platform engineer") '
-    'AND NOT ("engineering manager" OR "director of engineering" OR "product manager" '
-    'OR "solutions engineer" OR "sales engineer" OR "support engineer")'
+    'AND NOT ("engineering manager" OR "director of engineering" OR "product manager")'
 )
 
 _KEY_PLACEHOLDER_RE = re.compile(r"^\$\{.+\}$")
@@ -216,23 +216,32 @@ def _countries_from_brief(brief: SearchBrief | None, fallback: tuple[str, ...]) 
 
 
 def build_title_advanced(brief: SearchBrief | None = None) -> str:
-    """Build a bounded boolean ``title_advanced`` query from a SearchBrief."""
+    """Build a supported <=400-character Boolean role filter.
+
+    Exclusions here are optional search narrowing only. The authoritative
+    matcher always applies the complete brief after official ATS verification.
+    """
     if brief is None or not brief.target_roles:
         return DEFAULT_SOFTWARE_TITLE_QUERY
-    roles = [f'"{role.strip()}"' for role in brief.target_roles if role.strip()]
+
+    def phrase(value: str) -> str:
+        return " ".join(value.replace('"', " ").replace("\\", " ").split())
+
+    roles = list(dict.fromkeys(phrase(role) for role in brief.target_roles if phrase(role)))
     if not roles:
         return DEFAULT_SOFTWARE_TITLE_QUERY
-    expr = "(" + " OR ".join(roles) + ")"
-    excluded = [
-        f'"{title.strip()}"'
-        for title in brief.excluded_titles[:8]
-        if title.strip()
-    ]
-    if excluded:
-        expr += " AND NOT (" + " OR ".join(excluded) + ")"
-    # API caps text filter lengths; keep well under limits.
-    if len(expr) > 480:
+    expr = "(" + " OR ".join(f'"{role}"' for role in roles) + ")"
+    if len(expr) > MAX_TITLE_ADVANCED_LENGTH:
         return DEFAULT_SOFTWARE_TITLE_QUERY
+    exclusions: list[str] = []
+    for title in brief.excluded_titles:
+        if not phrase(title):
+            continue
+        proposed = exclusions + [f'"{phrase(title)}"']
+        if len(expr + " AND NOT (" + " OR ".join(proposed) + ")") <= MAX_TITLE_ADVANCED_LENGTH:
+            exclusions = proposed
+    if exclusions:
+        expr += " AND NOT (" + " OR ".join(exclusions) + ")"
     return expr
 
 

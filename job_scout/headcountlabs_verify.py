@@ -952,7 +952,7 @@ def run_live_job_level_check(
 
             report: dict[str, Any] = {
                 "mode": "headcountlabs_live_job_check",
-                "status": "stopped" if stop_reason and not collected_leads else "success",
+                "status": ("partial" if collected_leads else "stopped") if stop_reason else "success",
                 "stop_reason": stop_reason,
                 "stop_http_status": stop_http,
                 "production_writes": False,
