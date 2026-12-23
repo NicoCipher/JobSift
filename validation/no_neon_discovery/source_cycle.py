@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
+from job_scout.greenhouse_request import GreenhouseAttemptDenied
 from validation.no_neon_discovery.board_history import STATUSES, VerifiedJobEvidence
 from validation.no_neon_discovery.board_plan import PROVIDERS, plan_with_request_budget
 
@@ -65,7 +66,16 @@ def run_source_cycle(
     results = []
     for board in plan.boards:
         ceiling = per_board_request_cost[board.source]
-        result = readers[board.source](board.identity, ceiling)
+        try:
+            result = readers[board.source](board.identity, ceiling)
+        except GreenhouseAttemptDenied as hold:
+            # Do not write a failed/empty provider observation, change board
+            # eligibility, or retry a locally blocked/possibly burned claim.
+            results.append({
+                "board": board.identity, "status": "local_authorization_hold",
+                "hold_phase": hold.phase.value, "requests": 0, "verified_observed": 0,
+            })
+            continue
         if (
             not isinstance(result, BoardRead) or type(result.requests) is not int
             or not 1 <= result.requests <= ceiling or result.status not in STATUSES
