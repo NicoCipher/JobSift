@@ -61,7 +61,7 @@ jobs:
           print(f"- API requests sent: {r.get('api_requests_sent', 0)}")
           print(f"- API records consumed: {r.get('api_records_consumed', 0)}")
           print(f"- Monthly records used / cap: {r.get('monthly_records_used', 'unknown')} / {r.get('monthly_record_cap', 90000)}")
-          print(f"- Provider free counts (US remote software): {r.get('provider_counts_us_remote_software', {})}")
+          print(f"- Role-first free count (US remote software, all sources): {r.get('provider_counts_us_remote_software', {})}")
           print(f"- Employer single-posting requests sent: {r.get('employer_requests_sent', 0)}")
           print(f"- Raw indexed leads: {r.get('raw_indexed_leads', 0)}")
           print(f"- Verified at employer: {r.get('verified_at_employer', 0)}")

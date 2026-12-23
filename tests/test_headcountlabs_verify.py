@@ -364,8 +364,10 @@ def test_live_check_cli_flow_and_secondary_board_fallback_summary(tmp_path: Path
                 },
             )
         if request.url.path == "/v1/jobs/count":
-            src = request.url.params.get("source")
-            cnt = 1 if src == "greenhouse" or (src is None and request.url.params.get("country") == "US") else 0
+            # Provider explicitly prohibits source+title_advanced counts.
+            assert "source" not in request.url.params
+            assert len(request.url.params["title_advanced"]) <= 200
+            cnt = 1 if request.url.params.get("country") == "US" else 0
             return httpx.Response(200, json={"count": cnt})
         if request.url.path == "/v1/jobs":
             return httpx.Response(
@@ -403,6 +405,7 @@ def test_live_check_cli_flow_and_secondary_board_fallback_summary(tmp_path: Path
     assert report["status"] == "success"
     assert report["production_writes"] is False
     assert report["api_records_consumed"] == 1
+    assert report["provider_counts_us_remote_software"] == {"all_sources": 1}
     assert report["employer_requests_sent"] == 1
     assert report["eligible_review_count"] == 1
     assert report["repeat_control_selected"] == 0
