@@ -1,6 +1,7 @@
 """Independent release controls for newly staged ATS inventory."""
 
 import os
+from urllib.parse import urlsplit
 
 from job_scout.history import source_identity
 
@@ -38,8 +39,22 @@ def known_duplicate_or_stale_posting(source: str, board: str | None, posting_id:
     )
 
 
+_GREENHOUSE_LEGACY_EXPORT_HOSTS = {
+    "boards.greenhouse.io": "job-boards.greenhouse.io",
+    "boards.eu.greenhouse.io": "job-boards.eu.greenhouse.io",
+}
+
+
 def known_duplicate_or_stale_export_link(url: str) -> bool:
     try:
+        parsed = urlsplit(url)
+        canonical_host = _GREENHOUSE_LEGACY_EXPORT_HOSTS.get(parsed.hostname or "")
+        if canonical_host is not None:
+            # This compatibility rule is deliberately local to the frozen
+            # link fence. Credentials and ports do not identify a public host.
+            if parsed.scheme not in {"http", "https"} or parsed.netloc.casefold() != parsed.hostname:
+                return False
+            url = parsed._replace(netloc=canonical_host).geturl()
         source, board, posting_id = source_identity(url)
     except ValueError:
         return False

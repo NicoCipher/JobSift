@@ -1292,8 +1292,14 @@ def test_historical_replay_separates_journal_time_and_destination(repo, tmp_path
         assert previous["direct_import"] == late["direct_import"] == 1
 
 
-def _known_kalepa_posting(number="6296297004", board="kalepa"):
-    link = f"https://job-boards.greenhouse.io/{board}/jobs/{number}"
+_OFFICIAL_GREENHOUSE_EXPORT_HOSTS = (
+    "job-boards.greenhouse.io", "job-boards.eu.greenhouse.io",
+    "boards.greenhouse.io", "boards.eu.greenhouse.io",
+)
+
+
+def _known_kalepa_posting(number="6296297004", board="kalepa", host="job-boards.greenhouse.io"):
+    link = f"https://{host}/{board}/jobs/{number}"
     return posting(
         number + board, source_job_id=number, source_board_id=board,
         company=board, canonical_url=link, job_url=link, posted_at=NOW,
@@ -1314,8 +1320,9 @@ def test_known_kalepa_repost_is_not_selected_and_other_boards_are_unchanged(repo
     assert {row["Job Link"] for row in rows(path)} == {str(j.job_url) for j in [unrelated, new_kalepa]}
 
 
-def test_prepared_kalepa_repost_is_blocked_before_first_append(repo, tmp_path, monkeypatch):
-    stale = _known_kalepa_posting()
+@pytest.mark.parametrize("host", _OFFICIAL_GREENHOUSE_EXPORT_HOSTS)
+def test_prepared_kalepa_repost_is_blocked_before_first_append(repo, tmp_path, monkeypatch, host):
+    stale = _known_kalepa_posting(host=host)
     fresh = posting(120, posted_at=NOW)
     jobs = [stale, fresh]
     seed(repo, jobs)
@@ -1332,8 +1339,9 @@ def test_prepared_kalepa_repost_is_blocked_before_first_append(repo, tmp_path, m
     assert not path.exists()
 
 
-def test_previously_sent_kalepa_repost_can_be_reconciled_but_not_resent(repo, tmp_path, monkeypatch):
-    job = _known_kalepa_posting()
+@pytest.mark.parametrize("host", _OFFICIAL_GREENHOUSE_EXPORT_HOSTS)
+def test_previously_sent_kalepa_repost_can_be_reconciled_but_not_resent(repo, tmp_path, monkeypatch, host):
+    job = _known_kalepa_posting(host=host)
     path = tmp_path / "after-lost-reply.csv"
     seed(repo, [job])
     real = batches.publish_csv
@@ -1357,3 +1365,29 @@ def test_previously_sent_kalepa_repost_can_be_reconciled_but_not_resent(repo, tm
     recovered = finalize(repo, prepared)
     assert recovered.status == "delivered"
     assert len(rows(path)) == 1
+
+
+@pytest.mark.parametrize("host", _OFFICIAL_GREENHOUSE_EXPORT_HOSTS)
+@pytest.mark.parametrize("number", (
+    "6111232004", "6296091004", "6296097004", "6296273004",
+    "6238099004", "6296283004", "6296297004", "6296307004",
+))
+def test_frozen_export_link_fence_holds_only_known_kalepa_ids(host, number):
+    from job_scout.provider_delivery_policy import known_duplicate_or_stale_export_link
+
+    assert known_duplicate_or_stale_export_link(f"https://{host}/kalepa/jobs/{number}/?ref=old")
+    assert not known_duplicate_or_stale_export_link(f"https://{host}/another-board/jobs/{number}")
+    assert not known_duplicate_or_stale_export_link(f"https://{host}/kalepa/jobs/9991234")
+
+
+@pytest.mark.parametrize("origin", (
+    "ftp://boards.greenhouse.io",
+    "https://user@boards.eu.greenhouse.io",
+    "https://boards.greenhouse.io:443",
+    "https://boards.greenhouse.io:bad",
+    "https://boards.greenhouse.io.example.org",
+))
+def test_frozen_export_link_fence_does_not_treat_other_urls_as_public_legacy_hosts(origin):
+    from job_scout.provider_delivery_policy import known_duplicate_or_stale_export_link
+
+    assert not known_duplicate_or_stale_export_link(f"{origin}/kalepa/jobs/6296297004")
