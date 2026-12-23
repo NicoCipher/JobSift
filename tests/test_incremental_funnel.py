@@ -158,7 +158,7 @@ def test_per_provider_incremental_matrix(provider: str, tmp_path: Path) -> None:
     )
     assert d_edit.edited_not_repost_ids == ("p1",)
     assert d_edit.republished_ids == ()
-    assert d_edit.storage_writes_needed == 0
+    assert d_edit.storage_writes_needed == (0 if contract.activation_tier == "review_only" else 1)
 
     # 4. Partial / failed fetch NEVER closes active postings.
     d_partial = funnel2.apply_board_observation(
@@ -349,7 +349,7 @@ def test_before_after_workload_replay_proves_quantified_savings() -> None:
                     after_http_bytes += len(delta.detail_ids_to_fetch) * detail_bytes_per_job
             after_neon_writes += delta.storage_writes_needed
             after_neon_bytes_written += (
-                (len(delta.new_ids) + len(delta.republished_ids)) * detail_bytes_per_job
+                (len(delta.new_ids) + len(delta.republished_ids) + len(delta.edited_not_repost_ids)) * detail_bytes_per_job
                 + len(delta.closed_ids) * 140
             )
             after_generic_edit_reposts += len(delta.edited_not_repost_ids) and len(delta.republished_ids)
@@ -361,7 +361,7 @@ def test_before_after_workload_replay_proves_quantified_savings() -> None:
     assert after_qualified_r3 == before_qualified_r3 == 10
     assert after_closed_r3 == before_closed_r3 == 5
     assert after_generic_edit_reposts == 0
-    assert after_neon_writes == 15  # vs 600 (97.5% fewer writes!)
+    assert after_neon_writes == 20  # including edits that can affect eligibility
     assert before_neon_writes == 600
     assert after_http_bytes < before_http_bytes * 0.25
     assert after_neon_bytes_written < before_neon_bytes_written * 0.05

@@ -175,6 +175,14 @@ jobs:
           if-no-files-found: error
           retention-days: 2
 
+      - name: Restore incremental employer checkpoint
+        if: ${{ steps.schedule.outputs.should_run == 'true' && github.ref == 'refs/heads/main' && vars.JOBSIFT_INCREMENTAL_FUNNEL_ENABLED == 'true' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: refresh-plan/incremental-checkpoint.json
+          key: jobsift-incremental-main-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: jobsift-incremental-main-v1-
+
       - name: Build rotating refresh cohort
         if: ${{ steps.schedule.outputs.should_run == 'true' }}
         env:
@@ -191,8 +199,12 @@ jobs:
           REPEAT_INVALID_ONCE: ${{ vars.JOBSIFT_REPEAT_INVALID_ONCE }}
           JOBSIFT_REPEAT_INVALID_BUDGET: ${{ vars.JOBSIFT_REPEAT_INVALID_BUDGET }}
           JOBSIFT_PILOT_WORKABLE_ENABLED: ${{ vars.JOBSIFT_WORKABLE_CANARY_ENABLED }}
+          INCREMENTAL_FUNNEL_ENABLED: ${{ vars.JOBSIFT_INCREMENTAL_FUNNEL_ENABLED }}
         run: |
           defer_args=(--defer-recent-hpe-failure)
+          if [ "$GITHUB_REF" = refs/heads/main ] && [ "${INCREMENTAL_FUNNEL_ENABLED:-false}" = true ]; then
+            defer_args+=(--incremental-checkpoint refresh-plan/incremental-checkpoint.json)
+          fi
           if [ "$REFRESH_MODE" = scheduled ] && [ -n "$REPEAT_INVALID_ONCE" ]; then
             defer_args+=(--repeat-invalid-pilot-spec "$REPEAT_INVALID_ONCE")
           elif [ "$REFRESH_MODE" = manual ] && [ "$CYPHER_RANKED" = true ]; then
@@ -350,12 +362,18 @@ jobs:
             --repo-root .
 
       - name: Persist shared inventory
+        id: persist_inventory
         env:
           REFRESH_MODE: ${{ needs.plan.outputs.mode }}
+          INCREMENTAL_FUNNEL_ENABLED: ${{ vars.JOBSIFT_INCREMENTAL_FUNNEL_ENABLED }}
         run: |
           mkdir -p refresh-result
           started=$SECONDS
           defer_args=()
+          if [ "$GITHUB_REF" = refs/heads/main ] && [ "${INCREMENTAL_FUNNEL_ENABLED:-false}" = true ]; then
+            test -f refresh-plan/incremental-checkpoint.json
+            defer_args+=(--incremental-checkpoint refresh-plan/incremental-checkpoint.json)
+          fi
           if [ "$REFRESH_MODE" = scheduled ]; then
             defer_args+=(--allow-hpe-deferral)
           fi
@@ -370,6 +388,19 @@ jobs:
             --skip-retention \
             --output refresh-result/report.json
           echo "Persist shared inventory: $((SECONDS - started))s" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save committed incremental employer checkpoint
+        continue-on-error: true
+        id: save_incremental_checkpoint
+        if: ${{ steps.persist_inventory.outcome == 'success' && github.ref == 'refs/heads/main' && vars.JOBSIFT_INCREMENTAL_FUNNEL_ENABLED == 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: refresh-plan/incremental-checkpoint.json
+          key: jobsift-incremental-main-v1-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Report checkpoint cache failure
+        if: ${{ steps.save_incremental_checkpoint.outcome == 'failure' }}
+        run: echo '::warning::Incremental checkpoint not cached; next eligible refresh will bootstrap missing state.'
 
       # A successful inventory cohort stays complete even if Sheets is
       # unavailable. Delivery retries reuse the existing profile batch journal

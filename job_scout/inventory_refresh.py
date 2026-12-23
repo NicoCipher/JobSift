@@ -26,6 +26,7 @@ from job_scout.incremental_collection import (
     IncrementalTargetState,
     snapshot_incremental_target_state,
 )
+from job_scout.incremental_funnel import IncrementalCheckpointStore
 from job_scout.production_registry import (
     PROVIDERS,
     CollectionShardManifest,
@@ -1431,6 +1432,7 @@ def main() -> None:
     plan.add_argument("--registry", type=Path, required=True)
     plan.add_argument("--cohort", type=int, required=True)
     plan.add_argument("--output-dir", type=Path, required=True)
+    plan.add_argument("--incremental-checkpoint", type=Path)
     plan.add_argument("--database", type=Path, required=True)
     plan.add_argument("--plan-dir", type=Path, default=Path("config/sourcing_plans"))
     plan.add_argument("--repo-root", type=Path, default=Path("."))
@@ -1507,6 +1509,7 @@ def main() -> None:
     fan_in.add_argument("--artifacts-dir", type=Path, required=True)
     fan_in.add_argument("--database", type=Path, required=True)
     fan_in.add_argument("--output", type=Path, required=True)
+    fan_in.add_argument("--incremental-checkpoint", type=Path)
     fan_in.add_argument("--retention-hours", type=int, default=72)
     fan_in.add_argument("--skip-retention", action="store_true")
     fan_in.add_argument("--allow-hpe-deferral", action="store_true")
@@ -1673,10 +1676,20 @@ def main() -> None:
                 repository=planning_repository,
                 briefs=loaded_workday_briefs,
             )
+            checkpoint = None
+            checkpoint_metrics = {}
+            if args.incremental_checkpoint is not None:
+                checkpoint = IncrementalCheckpointStore.load(args.incremental_checkpoint)
             incremental_target_state = snapshot_incremental_target_state(
                 planning_repository,
                 registry,
+                **({"checkpoint": checkpoint, "metrics": checkpoint_metrics}
+                   if checkpoint is not None else {}),
             )
+            if checkpoint is not None:
+                checkpoint.save_atomic(args.incremental_checkpoint)
+                print(json.dumps({"event": "incremental_planning_checkpoint", **checkpoint_metrics}),
+                      flush=True)
             selection_state = load_target_selection_state(
                 planning_repository,
                 registry,
@@ -2047,6 +2060,8 @@ def main() -> None:
             payload_retention_hours=args.retention_hours,
             invalidated_identities=invalidated_identities,
             allow_hpe_deferral=args.allow_hpe_deferral,
+            **({"checkpoint_path": args.incremental_checkpoint}
+               if args.incremental_checkpoint is not None else {}),
         )
         fan_in_seconds = time.perf_counter() - fan_in_started
         print(

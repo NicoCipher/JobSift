@@ -397,20 +397,23 @@ class InventoryRunStore:
         memberships: Iterable[tuple[str, Job]],
         stale_jobs: Iterable[Job] = (),
         invalidated_identities: Iterable[tuple[str, str, str]] = (),
+        checkpoint_invalidations: Iterable[tuple[tuple[str, str, str], datetime]] = (),
         target_observations: Iterable[
             tuple[str, str, str, datetime, datetime, int, int, int, int, int]
         ] = (),
         pruned_at: datetime | None = None,
         status: str,
         completed_at: datetime,
-    ) -> None:
-        """Persist one validated fan-in payload and finish its running receipt atomically."""
+    ) -> set[tuple[str, str, str]]:
+        """Persist one fan-in atomically; return checkpoint closures held as stale."""
         if status not in {"success", "partial", "failure"}:
             raise ValueError("invalid inventory run status")
         job_values = list(jobs)
         membership_values = list(memberships)
         stale_values = list(stale_jobs)
         invalidation_values = list(dict.fromkeys(invalidated_identities))
+        checkpoint_values = list(checkpoint_invalidations)
+        held_checkpoint = set()
         observation_values = list(target_observations)
         now = datetime.now(UTC).isoformat()
         with self.repository.connect() as connection:
@@ -420,6 +423,26 @@ class InventoryRunStore:
                 stale_values,
                 pruned_at=pruned_at,
             )
+            # A separate job-first observation may have refreshed a vacancy
+            # since our board snapshot. Hold the older closure under the same
+            # writer lock; never invalidate a newer known-active observation.
+            for identity, cutoff in checkpoint_values:
+                row = connection.execute(
+                    "SELECT last_seen_at FROM jobs WHERE source=? AND source_board_id=? AND source_job_id=?",
+                    identity,
+                ).fetchone()
+                if row is None:
+                    continue
+                try:
+                    seen = datetime.fromisoformat(row["last_seen_at"])
+                    if seen.utcoffset() is None or cutoff.utcoffset() is None or seen > cutoff:
+                        held_checkpoint.add(identity)
+                        continue
+                except (TypeError, ValueError):
+                    held_checkpoint.add(identity)
+                    continue
+                if identity not in invalidation_values:
+                    invalidation_values.append(identity)
             if invalidation_values:
                 self.repository._compact_invalidated_identities_in_connection(
                     connection,
@@ -538,6 +561,7 @@ class InventoryRunStore:
             ).rowcount
             if updated != 1:
                 raise ValueError("running inventory run not found")
+        return held_checkpoint
 
     def finish(
         self,
