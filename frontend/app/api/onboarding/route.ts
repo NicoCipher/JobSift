@@ -602,6 +602,7 @@ export async function GET(request: NextRequest) {
 
   let stage = "workflow_lookup";
   let runId: number | null = null;
+  let healthTimeout: ((workerRequestId?: string) => NextResponse) | undefined;
   try {
     const runsResponse = await github(
       "/actions/runs?event=workflow_dispatch&per_page=100",
@@ -651,6 +652,27 @@ export async function GET(request: NextRequest) {
         200,
         controlRequestId,
       );
+    }
+
+    if (
+      run.display_title === healthTitlePrefix + controlRequestId &&
+      run.conclusion === "timed_out" && Number.isSafeInteger(run.id) && run.id > 0
+    ) {
+      // Actions can time out before the worker emits anything. Do not apply
+      // this fallback to provisioning: a mutation may already have committed.
+      healthTimeout = (workerRequestId) => response({
+        data: {
+          state: "failed",
+          operation: "health_check",
+          code: "HEALTH_WORKFLOW_TIMED_OUT",
+          stage: "workflow_timeout",
+          message: "The backend check timed out before health could be verified.",
+          request_id: workerRequestId ?? null,
+          control_request_id: controlRequestId,
+          conclusion: "timed_out",
+          ...runMeta,
+        },
+      }, 200, controlRequestId);
     }
 
     stage = "job_lookup";
@@ -735,6 +757,13 @@ export async function GET(request: NextRequest) {
     const traceRequestId = clean(workflowTrace?.request_id, 36);
     const operation = clean(error?.operation, 32) || clean(workflowTrace?.operation, 32);
     const failedStage = clean(workflowTrace?.failed_stage, 64);
+    if (healthTimeout && !error && !failedStage) {
+      return healthTimeout(
+        traceControlId === controlRequestId && validRequestId(traceRequestId)
+          ? traceRequestId
+          : undefined,
+      );
+    }
     const failureStage = error
       ? "worker_execution"
       : failedStage
@@ -777,6 +806,9 @@ export async function GET(request: NextRequest) {
       controlRequestId,
     );
   } catch {
+    if (healthTimeout && (stage === "job_lookup" || stage === "workflow_logs")) {
+      return healthTimeout();
+    }
     console.error("[JobSift onboarding] status lookup failed", {
       trace_id: controlRequestId,
       workflow_run_id: runId,
