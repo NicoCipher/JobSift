@@ -121,6 +121,11 @@ def main() -> None:
     )
     destination_register_file.add_argument("--database", default="jobs.sqlite3")
     destination_register_file.add_argument(
+        "--existing-only",
+        action="store_true",
+        help="Verify an existing worksheet and headers without creating or seeding them",
+    )
+    destination_register_file.add_argument(
         "--registration-file",
         required=True,
         type=Path,
@@ -330,7 +335,7 @@ def main() -> None:
                     if source not in DELIVERY_FIELDS:
                         parser.error(f"unsupported JobSift field in mapping: {source}")
                 gateway = GoogleSheetsGateway()
-                if hasattr(gateway, "ensure_client_sheet"):
+                if not args.existing_only and hasattr(gateway, "ensure_client_sheet"):
                     gateway.ensure_client_sheet(
                         spreadsheet_id_from_value(registration.spreadsheet),
                         registration.tab,

@@ -8,9 +8,11 @@ storage factory when NEON_DATABASE_URL is configured.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
+from collections import Counter
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -371,7 +373,8 @@ class PostgresRepository(SQLiteRepository):
         for chunk in _chunks(identities):
             placeholders = ",".join("(?,?,?)" for _ in chunk)
             rows = connection.execute(
-                "SELECT id,source,source_board_id,source_job_id,content_fingerprint "
+                "SELECT id,source,source_board_id,source_job_id,content_fingerprint,"
+                "encode(sha256(convert_to(payload_json,'UTF8')),'hex') AS payload_sha256 "
                 "FROM jobs WHERE (source,source_board_id,source_job_id) IN "
                 f"({placeholders})",
                 [value for identity in chunk for value in identity],
@@ -660,6 +663,8 @@ class PostgresRepository(SQLiteRepository):
         known = self._existing_jobs_in_connection(connection, values)
         states: dict[str, JobLifecycle] = {}
         rows = []
+        seen_updates = []
+        occurrences = Counter((job.source, job.source_board_id, job.source_job_id) for job in values)
         for job in values:
             identity = (job.source, job.source_board_id, job.source_job_id)
             previous = known.get(identity)
@@ -681,6 +686,28 @@ class PostgresRepository(SQLiteRepository):
                     "content_fingerprint": job.content_fingerprint,
                 }
             states[job.id] = state
+            payload = json.dumps(
+                {
+                    key: value
+                    for key, value in json.loads(job.model_dump_json()).items()
+                    if key not in {"discovered_at", "last_seen_at"}
+                },
+                separators=(",", ":"),
+                sort_keys=True,
+            )
+            # Compare the exact persisted payload, not just the title/description
+            # fingerprint. Edits, date corrections, changed remote evidence, and
+            # republished postings must still take the full write path. A repeated
+            # identity within one batch keeps its original sequential write order.
+            if (
+                previous is not None
+                and state is JobLifecycle.SEEN
+                and occurrences[identity] == 1
+                and "payload_sha256" in set(previous.keys())
+                and previous["payload_sha256"] == hashlib.sha256(payload.encode("utf-8")).hexdigest()
+            ):
+                seen_updates.append((str(job.canonical_url), job.last_seen_at.isoformat(), now, state.value, job.id))
+                continue
             rows.append(
                 (
                     job.id,
@@ -693,39 +720,37 @@ class PostgresRepository(SQLiteRepository):
                     job.last_seen_at.isoformat(),
                     now,
                     state.value,
-                    json.dumps(
-                        {
-                            key: value
-                            for key, value in json.loads(job.model_dump_json()).items()
-                            if key not in {"discovered_at", "last_seen_at"}
-                        },
-                        separators=(",", ":"),
-                        sort_keys=True,
-                    ),
+                    payload,
                 )
             )
 
-        connection.executemany(
-            "INSERT INTO jobs "
-            "(id,source,source_job_id,source_board_id,canonical_url,"
-            "content_fingerprint,first_seen_at,last_seen_at,last_verified_at,"
-            "lifecycle,payload_json) VALUES (?,?,?,?,?,?,?,?,?,?,?) "
-            "ON CONFLICT(source,source_board_id,source_job_id) DO UPDATE SET "
-            "canonical_url=excluded.canonical_url,"
-            "content_fingerprint=excluded.content_fingerprint,"
-            "last_seen_at=excluded.last_seen_at,"
-            "last_verified_at=excluded.last_verified_at,"
-            "lifecycle=excluded.lifecycle,"
-            "payload_json=CASE "
-            "WHEN (jobs.payload_json::jsonb - 'discovered_at' - 'last_seen_at') "
-            "IS DISTINCT FROM excluded.payload_json::jsonb "
-            "THEN excluded.payload_json "
-            "WHEN jsonb_exists_any(jobs.payload_json::jsonb, "
-            "ARRAY['discovered_at','last_seen_at']) "
-            "THEN (jobs.payload_json::jsonb - 'discovered_at' - 'last_seen_at')::text "
-            "ELSE jobs.payload_json END",
-            rows,
-        )
+        if seen_updates:
+            connection.executemany(
+                "UPDATE jobs SET canonical_url=?,last_seen_at=?,last_verified_at=?,lifecycle=? WHERE id=?",
+                seen_updates,
+            )
+        if rows:
+            connection.executemany(
+                "INSERT INTO jobs "
+                "(id,source,source_job_id,source_board_id,canonical_url,"
+                "content_fingerprint,first_seen_at,last_seen_at,last_verified_at,"
+                "lifecycle,payload_json) VALUES (?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(source,source_board_id,source_job_id) DO UPDATE SET "
+                "canonical_url=excluded.canonical_url,"
+                "content_fingerprint=excluded.content_fingerprint,"
+                "last_seen_at=excluded.last_seen_at,"
+                "last_verified_at=excluded.last_verified_at,"
+                "lifecycle=excluded.lifecycle,"
+                "payload_json=CASE "
+                "WHEN (jobs.payload_json::jsonb - 'discovered_at' - 'last_seen_at') "
+                "IS DISTINCT FROM excluded.payload_json::jsonb "
+                "THEN excluded.payload_json "
+                "WHEN jsonb_exists_any(jobs.payload_json::jsonb, "
+                "ARRAY['discovered_at','last_seen_at']) "
+                "THEN (jobs.payload_json::jsonb - 'discovered_at' - 'last_seen_at')::text "
+                "ELSE jobs.payload_json END",
+                rows,
+            )
 
         job_ids = sorted({job.id for job in values})
         for chunk in _chunks(job_ids):
