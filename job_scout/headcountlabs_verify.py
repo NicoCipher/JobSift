@@ -489,6 +489,7 @@ def persist_admitted_verified_leads(
     client: httpx.Client,
     approved_companies: dict[str, str],
     seen_postings: set[tuple[str, str, str]] | None = None,
+    private_review_throttled_sources: set[str] | None = None,
     private_review_handoff: PrivateReviewHandoff | None = None,
     deferred_review_store: DeferredReviewStore | None = None,
 ) -> dict[str, int]:
@@ -501,6 +502,7 @@ def persist_admitted_verified_leads(
     jobs: dict[tuple[str, str, str], Job] = {}
     seen: set[tuple[str, str, str]] = seen_postings if seen_postings is not None else set()
     throttled_sources: set[str] = set()
+    private_throttled = private_review_throttled_sources if private_review_throttled_sources is not None else set()
     if brief is None:
         return {"verified_jobs": 0, "employer_requests_sent": 0}
     pending_review: dict[tuple[str, str], ReviewEvidence] = {}
@@ -522,91 +524,113 @@ def persist_admitted_verified_leads(
         }
         if review_requested else set()
     )
-    # Gem has no automatic board admission or verified-delivery path. The
-    # same exact observer as the manual command is reachable only through an
-    # explicitly injected, authenticated private Review store and board allowlist.
-    gem_authorized = None
-    gem_contradictions = {
+    # Explicitly scoped private providers share registration, exact request
+    # dedupe, throttle and withdrawal handling; neither enters the board queue.
+    from job_scout.gem_private_review import (
+        approved_gem_coordinates,
+        known_gem_withdrawal,
+        observe_exact_gem_review,
+    )
+    from job_scout.pinpoint_private_review import (
+        approved_pinpoint_coordinates,
+        known_pinpoint_withdrawal,
+        observe_exact_pinpoint_review,
+    )
+    from job_scout.workable_private_review import _region_scope
+
+    private_providers = {
+        "gem": (approved_gem_coordinates, known_gem_withdrawal, observe_exact_gem_review, {"us"}),
+        "pinpoint": (
+            approved_pinpoint_coordinates, known_pinpoint_withdrawal, observe_exact_pinpoint_review,
+            {"us", "eu"},
+        ),
+    }
+    scope = _region_scope(brief)
+    review_authorized = None
+    contradictions = {
         lead.job_id for lead in leads if lead.rejection_reason and not (
-            lead.source_platform == "gem" and lead.rejection_reason == "unsupported_source"
+            lead.source_platform in private_providers and lead.rejection_reason == "unsupported_source"
             and lead.private_review_url and lead.provider_posting_id
         )
     }
-    gem_negative_urls = {
-        lead.private_review_url for lead in leads if lead.source_platform == "gem"
-        and lead.rejection_reason in {
-            "closed_application", "posting_not_listed", "not_current", "stale_index_record",
-            "wrong_region", "wrong_work_mode", "role_miss",
-        } and lead.private_review_url
+    negative_reasons = {
+        "closed_application", "posting_not_listed", "not_current", "stale_index_record",
+        "wrong_region", "wrong_work_mode", "role_miss",
     }
-    def authorize_gem_store():
-        nonlocal gem_authorized
-        if gem_authorized is None:
+    negative_urls = {
+        (lead.source_platform, lead.private_review_url) for lead in leads
+        if lead.source_platform in private_providers and lead.rejection_reason in negative_reasons
+        and lead.private_review_url
+    }
+
+    def authorize_exact_review_store():
+        nonlocal review_authorized
+        if review_authorized is None:
             from job_scout.review_evidence import _stable_brief_fingerprint
 
             try:
                 authorized = deferred_review_store.load_registered_brief(brief.client_id)
-                gem_authorized = _stable_brief_fingerprint(authorized) == _stable_brief_fingerprint(brief)
+                review_authorized = _stable_brief_fingerprint(authorized) == _stable_brief_fingerprint(brief)
             except (*PRIVATE_REVIEW_ERRORS, RuntimeError):
-                gem_authorized = False
-            if not gem_authorized:
+                review_authorized = False
+            if not review_authorized:
                 counts["private_deferred_review_unavailable"] += 1
-        return gem_authorized
+        return review_authorized
 
-    if deferred_review_store is not None and gem_negative_urls:
-        from job_scout.gem_private_review import known_gem_withdrawal
-
+    if deferred_review_store is not None and negative_urls:
         exact_negatives = {
-            identity for lead in leads
-            if (identity := known_gem_withdrawal(lead, brief)) is not None
+            identity for lead in leads if lead.source_platform in private_providers
+            and (identity := private_providers[lead.source_platform][1](lead, brief)) is not None
         }
-        if exact_negatives and authorize_gem_store():
+        if exact_negatives and authorize_exact_review_store():
             withdrawals.update(exact_negatives)
 
     for lead in leads:
+        provider = lead.source_platform
         if (
-            deferred_review_store is not None and lead.source_platform == "gem"
+            deferred_review_store is not None and provider in private_providers
             and lead.rejection_reason == "unsupported_source" and lead.ats_candidate is None
-            and lead.region == "us" and lead.private_review_url and lead.job_id
-            and lead.job_id not in gem_contradictions and lead.private_review_url not in gem_negative_urls
+            and scope is not None and scope[0] == lead.region
+            and lead.region in private_providers[provider][3]
+            and lead.private_review_url and lead.job_id and lead.job_id not in contradictions
+            and (provider, lead.private_review_url) not in negative_urls
         ):
-            from job_scout.gem_private_review import (
-                approved_gem_coordinates,
-                observe_exact_gem_review,
-            )
-            coordinates = approved_gem_coordinates(lead.private_review_url)
+            approved, _, observe, _ = private_providers[provider]
+            coordinates = approved(lead.private_review_url)
             index = lead.source_posting_evidence
             check = index.get("latest_application_check")
             outcome = check.get("result") if isinstance(check, dict) else None
+            countries = index.get("observed_country_codes")
             if (
                 coordinates is None or coordinates[1] != lead.provider_posting_id
-                or index.get("source_platform") != "gem" or index.get("posting_status") != "listed"
+                or index.get("source_platform") != provider or index.get("posting_status") != "listed"
                 or index.get("source_posting_id") not in (None, coordinates[1])
+                or (provider == "pinpoint" and index.get("source_posting_id") != coordinates[1])
                 or index.get("observed_work_arrangement") != "remote"
-                or not isinstance(index.get("observed_country_codes"), (tuple, list))
-                or "US" not in index["observed_country_codes"]
+                or not isinstance(countries, (tuple, list))
+                or not all(isinstance(code, str) for code in countries) or not (scope[1] & set(countries))
                 or outcome not in (None, "available", "unknown", "unchecked")
             ):
                 continue
-            if not authorize_gem_store():
+            if not authorize_exact_review_store():
                 continue
             board, posting = coordinates
-            identity = f"gem:{board}"
-            key = ("gem", identity, posting)
+            identity = f"{provider}:{board}"
+            key = (provider, identity, posting)
             if key in seen:
                 counts["duplicate_leads"] += 1
                 continue
-            if "gem" in throttled_sources:
+            if provider in private_throttled:
                 counts["retry_required"] += 1
                 continue
             seen.add(key)
-            status, evidence, requests = observe_exact_gem_review(
+            status, evidence, requests = observe(
                 posting_url=lead.private_review_url, brief=brief, now=now, client=client,
             )
             counts["employer_requests_sent"] += requests
             if status == "retry":
                 counts["retry_required"] += 1
-                throttled_sources.add("gem")
+                private_throttled.add(provider)
             elif status == "review" and evidence is not None:
                 if len(pending_review) < 60:
                     pending_review.setdefault((identity, posting), evidence)
@@ -1180,7 +1204,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     live.add_argument("--max-records", type=int, default=25)
     live.add_argument("--max-employer-requests", type=int, default=15)
     live.add_argument("--output", type=Path, default=None)
-    for provider in ("workable", "gem"):
+    for provider in ("workable", "gem", "pinpoint"):
         private = sub.add_parser(
             f"review-{provider}-exact", help=f"Inspect one approved exact {provider} posting for private Review",
         )
@@ -1202,6 +1226,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         from job_scout.gem_private_review import run_manual_gem_review
 
         report = run_manual_gem_review(
+            database=args.database, client_id=args.client_id, profile_id=args.profile_id,
+            posting_url=args.posting_url,
+        )
+        print(json.dumps(report, sort_keys=True))
+        return 0 if report["status"] != "unavailable" else 2
+    if args.command == "review-pinpoint-exact":
+        from job_scout.pinpoint_private_review import run_manual_pinpoint_review
+
+        report = run_manual_pinpoint_review(
             database=args.database, client_id=args.client_id, profile_id=args.profile_id,
             posting_url=args.posting_url,
         )

@@ -10,6 +10,7 @@ const other = "fedcba9876543210";
 const applicantLink = "https://jobs.ashbyhq.com/fixture/01234567-89ab-4cde-8fab-0123456789ab";
 const workableLink = "https://apply.workable.com/flosum/j/WORKABLE001";
 const gemLink = "https://jobs.gem.com/gem-fixture/post_001";
+const pinpointLink = "https://fixture.pinpointhq.com/en/postings/01234567-89ab-4cde-8fab-0123456789ab";
 const domain = "http://127.0.0.1:3000";
 const githubToken = "no-network-fixture";
 const key = Buffer.alloc(32, 31);
@@ -21,6 +22,7 @@ function fakeGitHub() {
   let expired = false;
   let exactWorkableLink = workableLink;
   let exactGemLink: string | null = null;
+  let exactPinpointLink: string | null = null;
   return {
     get reads() { return reads; },
     get requestId() { return requestId; },
@@ -28,6 +30,7 @@ function fakeGitHub() {
     set expired(value: boolean) { expired = value; },
     set workableUrl(value: string) { exactWorkableLink = value; },
     set gemUrl(value: string | null) { exactGemLink = value; },
+    set pinpointUrl(value: string | null) { exactPinpointLink = value; },
     fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
       reads++;
       const url = String(input);
@@ -58,6 +61,9 @@ function fakeGitHub() {
           }, ...(exactGemLink === null ? [] : [{
             title: "Gem Software Engineer", company: "Gem account: gem-fixture",
             application_link: exactGemLink, expires_at: new Date(Date.now() + 600_000).toISOString(),
+          }]), ...(exactPinpointLink === null ? [] : [{
+            title: "Pinpoint Software Engineer", company: "Pinpoint account: fixture",
+            application_link: exactPinpointLink, expires_at: new Date(Date.now() + 600_000).toISOString(),
           }])],
         };
         const nonce = Buffer.alloc(12, 8);
@@ -146,6 +152,20 @@ test("signed owner request reads only its explicitly matched deferred profile; w
       expect((await lookup()).status).toBe(502);
     }
     fake.gemUrl = null;
+    fake.pinpointUrl = pinpointLink;
+    const withPinpoint = await lookup();
+    expect(withPinpoint.status).toBe(200);
+    expect((await withPinpoint.json()).data.deferred.items.map((item: { application_link: string }) => item.application_link))
+      .toEqual([applicantLink, workableLink, pinpointLink]);
+    for (const invalid of [
+      pinpointLink.replace(".pinpointhq.com", ".pinpointhq.com.external.invalid"),
+      pinpointLink + "?ref=fixture", pinpointLink + "/applications/new", " " + pinpointLink,
+      pinpointLink + "/", pinpointLink.replace("01234567-", "012345678"),
+    ]) {
+      fake.pinpointUrl = invalid;
+      expect((await lookup()).status).toBe(502);
+    }
+    fake.pinpointUrl = null;
     expect(body.data.deferred.items[0].release_ready).toBeUndefined();
     expect(body.data.deferred.items[0].posted_at).toBeUndefined();
     fake.profile = other;

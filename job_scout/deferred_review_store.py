@@ -18,8 +18,10 @@ from job_scout.delivery_profiles import delivery_profile_control_id
 from job_scout.gem_identity import _GEM_BOARD, _GEM_POST
 from job_scout.operator_clients import OperatorClientStore, provisioning_payload_sha256
 from job_scout.operator_transport import seal_evidence
+from job_scout.pinpoint_identity import exact_pinpoint_coordinates, pinpoint_url
 from job_scout.review_evidence import (
     GemReviewEvidence,
+    PinpointReviewEvidence,
     ReviewEvidence,
     WorkableReviewEvidence,
     _stable_brief_fingerprint,
@@ -33,6 +35,7 @@ _MAX_TOMBSTONES = 120
 _PROFILE = re.compile(r"[0-9a-f]{16}")
 _EVIDENCE_TYPES = {
     "ashby": ReviewEvidence, "workable": WorkableReviewEvidence, "gem": GemReviewEvidence,
+    "pinpoint": PinpointReviewEvidence,
 }
 
 
@@ -173,6 +176,11 @@ class DeferredReviewStore:
             if not _GEM_BOARD.fullmatch(board.removeprefix("gem:")) or not _GEM_POST.fullmatch(token):
                 raise ValueError("invalid Gem review identity")
             return token
+        if board.startswith("pinpoint:"):
+            name = board.removeprefix("pinpoint:")
+            if exact_pinpoint_coordinates(pinpoint_url(name, token)) != (name, token):
+                raise ValueError("invalid Pinpoint review identity")
+            return token
         return str(UUID(token))
 
     @staticmethod
@@ -192,6 +200,8 @@ class DeferredReviewStore:
                 parameters.extend(("workable", board.removeprefix("workable:"), token))
             elif board.startswith("gem:"):
                 parameters.extend(("gem", board.removeprefix("gem:"), token))
+            elif board.startswith("pinpoint:"):
+                parameters.extend(("pinpoint", board.removeprefix("pinpoint:"), token))
             else:
                 parameters.extend(("ashby", board, token))
         return {

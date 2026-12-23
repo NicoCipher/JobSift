@@ -26,6 +26,7 @@ import httpx
 
 from job_scout.europe_brief_policy import EUROPE_REGION_COUNTRIES, explicit_europe_countries
 from job_scout.gem_identity import exact_gem_coordinates
+from job_scout.pinpoint_identity import exact_pinpoint_coordinates, pinpoint_url
 from job_scout.search_brief import SearchBrief, load_search_brief
 from job_scout.storage.source_discovery import SourceDiscoveryStore
 
@@ -431,7 +432,7 @@ def _posting_evidence(
             and arrangement in {"remote", "hybrid", "onsite", "on_site"} else None
         ),
     }
-    if posting is not None and posting.get("source") == "gem":
+    if posting is not None and posting.get("source") in {"gem", "pinpoint"}:
         evidence["observed_currentness"] = record.get("currentness")
         evidence["observed_stale"] = record.get("stale")
     if posting is not None and posting.get("source") == "ashby":
@@ -499,6 +500,24 @@ def _gem_private_url(posting):
     return None
 
 
+def _pinpoint_private_url(posting):
+    """Both advertised URLs must resolve to the same exact posting variant."""
+    if posting.get("source") != "pinpoint":
+        return None
+    urls = [
+        value for field in ("application_url", "posting_url")
+        if (value := unwrap_field(posting.get(field))) is not None
+    ]
+    coordinates = [exact_pinpoint_coordinates(url, allow_application=True) for url in urls]
+    if not coordinates or coordinates[0] is None or any(c != coordinates[0] for c in coordinates):
+        return None
+    board, token = coordinates[0]
+    # Pinpoint numeric requisition IDs are not interchangeable with variant UUIDs.
+    if posting.get("source_posting_id") != token:
+        return None
+    return pinpoint_url(board, token)
+
+
 def extract_headcountlabs_lead(
     record: dict[str, Any],
     *,
@@ -528,10 +547,11 @@ def extract_headcountlabs_lead(
                 if isinstance(value, str) and 1 <= len(value) <= 2048:
                     private_url = value.strip()
                     break
-        if first_posting and first_source == "gem" and sum(
-            isinstance(p, dict) and p.get("source") == "gem" for p in postings
+        if first_posting and first_source in {"gem", "pinpoint"} and sum(
+            isinstance(p, dict) and p.get("source") == first_source for p in postings
         ) == 1:
-            private_url = _gem_private_url(first_posting)
+            resolver = _gem_private_url if first_source == "gem" else _pinpoint_private_url
+            private_url = resolver(first_posting)
         return HeadcountLabsLead(
             job_id=job_id,
             region=region,
@@ -589,6 +609,10 @@ def extract_headcountlabs_lead(
             url = raw_url.strip()
             if saw_url is None:
                 saw_url = url
+            # Explicit private-only provider: never allow a future general
+            # extractor to route this source into the board-admission queue.
+            if source_platform == "pinpoint":
+                continue
             candidate = extractor(url) or _workable_candidate(url)
             if candidate is not None:
                 provider_posting_id, external_path = extract_posting_coordinates(
@@ -622,29 +646,32 @@ def extract_headcountlabs_lead(
         return reject("closed_application")
     if saw_url is None:
         return reject("missing_url")
-    # Preserve at most one exact Gem posting strictly as a private Review
-    # candidate. Keep it unsupported for normal discovery/board admission.
-    gem_postings = [
-        p for p in postings if isinstance(p, dict)
-        and p.get("source") == "gem"
-    ]
-    if len(gem_postings) == 1:
-        posting = gem_postings[0]
-        if posting.get("posting_status") == "listed":
-            check = posting.get("latest_application_check")
-            outcome = check.get("result") if isinstance(check, dict) else None
-            gem_url = _gem_private_url(posting)
-            coordinates = exact_gem_coordinates(gem_url)
-            if coordinates is not None and outcome in (None, "available", "unknown", "unchecked"):
-                return HeadcountLabsLead(
-                    job_id=job_id, region=region, employer_name=employer_name, title=title,
-                    source_platform="gem", discovered_url=saw_url, ats_candidate=None,
-                    rejection_reason="unsupported_source", private_review_url=gem_url,
-                    provider_posting_id=coordinates[1],
-                    source_posting_evidence=_posting_evidence(
-                        record, posting, url=gem_url, url_field=None,
-                    ),
-                )
+    # Preserve at most one exact private posting, without normal board admission.
+    # Existing Gem precedence is unchanged when a record has both providers.
+    for provider, resolver, exact in (
+        ("gem", _gem_private_url, exact_gem_coordinates),
+        ("pinpoint", _pinpoint_private_url, exact_pinpoint_coordinates),
+    ):
+        candidates = [p for p in postings if isinstance(p, dict) and p.get("source") == provider]
+        if len(candidates) != 1:
+            continue
+        posting = candidates[0]
+        if posting.get("posting_status") != "listed":
+            continue
+        check = posting.get("latest_application_check")
+        outcome = check.get("result") if isinstance(check, dict) else None
+        private_url = resolver(posting)
+        coordinates = exact(private_url)
+        if coordinates is not None and outcome in (None, "available", "unknown", "unchecked"):
+            return HeadcountLabsLead(
+                job_id=job_id, region=region, employer_name=employer_name, title=title,
+                source_platform=provider, discovered_url=saw_url, ats_candidate=None,
+                rejection_reason="unsupported_source", private_review_url=private_url,
+                provider_posting_id=coordinates[1],
+                source_posting_evidence=_posting_evidence(
+                    record, posting, url=private_url, url_field=None,
+                ),
+            )
     return reject("unsupported_source", url=saw_url)
 
 
