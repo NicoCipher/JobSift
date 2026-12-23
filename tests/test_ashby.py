@@ -504,9 +504,10 @@ def test_frozen_matcher_dedupe_and_brief_bytes_unchanged():
     # the Europe-only Secrets Manager correction plus configured ISO-code
     # compatibility (no saved-profile rewrite or fallback from ambiguous evidence).
     # The opt-in exact Lever public Requirements negative marker is also tested.
+    # Keyword matching reuses folded text; order and decisions are unchanged.
     # Named-country and existing US behavior have dedicated regression tests.
     expected = {
-        "job_scout/matching/matcher.py": "045c5bdd443f5b4328f06ffb45e7a7919c78074a",
+        "job_scout/matching/matcher.py": "e9cab2675f82025f3f2f365367950ba2268e5ad0",
         "job_scout/dedupe/resolver.py": "42068e1657b3bf73e7516f1101867d20ee47268d",
         "config/search_briefs/taiwo_operator_sourcing_v1.json": "5ea6ba5ea8d5dbabf85dd1d9b35e40896dc5edf8",
     }

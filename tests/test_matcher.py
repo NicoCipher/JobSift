@@ -10,6 +10,7 @@ from job_scout.domain.models import (
     MatchDecision,
     RemoteStatus,
     RoleTargets,
+    SearchBrief,
     Seniority,
     Skills,
     UnknownEligibilityPolicy,
@@ -58,6 +59,62 @@ def test_transparent_strong_match_and_boundary_skill() -> None:
     assert result.decision is MatchDecision.STRONG_MATCH
     assert "preferred skill matched: Python" in result.matched_reasons
     assert "preferred skill matched: R" not in result.matched_reasons
+
+
+def test_unicode_keywords_keep_order_and_repeated_reasons() -> None:
+    brief = SearchBrief(
+        client_id="c1",
+        target_roles=["Backend Engineer"],
+        must_have_terms=["STRASSE", "Python", "STRASSE"],
+        preferred_terms=["Go", "Straße", "Go"],
+    )
+    matching = match_job(make_job(description_text="Straße. Python and Go."), brief)
+
+    assert matching.decision is MatchDecision.STRONG_MATCH
+    assert matching.score == 6
+    assert matching.matched_reasons == [
+        "target role matched: Backend Engineer",
+        "must-have term matched: STRASSE",
+        "must-have term matched: Python",
+        "must-have term matched: STRASSE",
+        "preferred skill matched: Go",
+        "preferred skill matched: Straße",
+        "preferred skill matched: Go",
+    ]
+
+    embedded = match_job(make_job(description_text="Nebenstraße. Python and Go."), brief)
+    assert embedded.decision is MatchDecision.REJECT
+    assert embedded.rejection_reasons == [
+        "must-have term missing: STRASSE",
+        "must-have term missing: STRASSE",
+    ]
+
+
+@pytest.mark.parametrize("description", [None, "", "C++ and C#; not GoLang; Python"])
+def test_required_terms_are_checked_once_without_reordering_avoid_or_missing_reasons(monkeypatch, description):
+    brief = SearchBrief(
+        client_id="c1", target_roles=["Backend Engineer"],
+        avoid_terms=["EngineEr", "C++"], must_have_terms=["Python", "Go", "Go", "C#"],
+        preferred_terms=["irrelevant"],
+    )
+    calls = []
+    actual = matcher._contains_folded
+
+    def observe(term, text):
+        calls.append((term, text))
+        return actual(term, text)
+
+    monkeypatch.setattr(matcher, "_contains_folded", observe)
+    result = match_job(make_job(description_text=description), brief)
+    assert [term for term, _ in calls] == ["EngineEr", "C++", "Python", "Go", "Go", "C#"]
+    assert all(text is calls[0][1] for _, text in calls)
+    assert result.decision is MatchDecision.REJECT
+    expected = ["excluded keyword present: EngineEr"]
+    if description:
+        expected.extend(["excluded keyword present: C++", "must-have term missing: Go", "must-have term missing: Go"])
+    elif description == "":
+        expected.extend(f"must-have term missing: {term}" for term in ["Python", "Go", "Go", "C#"])
+    assert result.rejection_reasons == expected
 
 
 def test_explicit_exclusion_rejects() -> None:
