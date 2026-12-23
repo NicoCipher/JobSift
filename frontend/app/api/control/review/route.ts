@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { ownerApiGuard } from "../../../../lib/owner-auth";
 import { NextRequest, NextResponse } from "next/server";
+import { readSealedReview, validReviewKey } from "../../../../lib/review-transport";
 import { validBatchId, validGenerationId } from "../../../../lib/control-validation";
 import { verifyOperatorCapability } from "../../../../lib/operator-capability";
 import { configuredOperatorProfilesRaw, isOperatorProfileAllowed } from "../../../../lib/operator-profiles";
@@ -55,6 +56,10 @@ type ReviewSnapshot = {
 
 function githubToken() {
   return process.env.JOBSIFT_GITHUB_TOKEN?.trim() ?? "";
+}
+
+function reviewKey() {
+  return process.env.JOBSIFT_PROVISIONING_KEY?.trim() ?? "";
 }
 
 function sameOrigin(request: NextRequest): boolean {
@@ -210,7 +215,7 @@ export async function POST(request: NextRequest) {
       403,
     );
   }
-  if (!githubToken()) return unavailable();
+  if (!githubToken() || !validReviewKey(reviewKey())) return unavailable();
   if (!request.headers.get("content-type")?.startsWith("application/json")) {
     return invalid("Expected a JSON review request.");
   }
@@ -272,7 +277,7 @@ export async function POST(request: NextRequest) {
 export async function GET(request: NextRequest) {
   const ownerDenied = ownerApiGuard(request);
   if (ownerDenied) return ownerDenied;
-  if (!githubToken()) return unavailable();
+  if (!githubToken() || !validReviewKey(reviewKey())) return unavailable();
   const controlRequestId =
     request.nextUrl.searchParams.get("control_request_id")?.trim().toLowerCase() ?? "";
   if (!validControlRequestId(controlRequestId)) {
@@ -281,7 +286,7 @@ export async function GET(request: NextRequest) {
 
   try {
     const runsResponse = await github(
-      `/actions/workflows/${workflow}/runs?event=workflow_dispatch&per_page=100`,
+      `/actions/workflows/${workflow}/runs?branch=main&event=workflow_dispatch&per_page=100`,
     );
     if (!runsResponse.ok) throw new Error("runs");
     const runsBody = (await runsResponse.json()) as { workflow_runs?: GithubRun[] };
@@ -312,13 +317,8 @@ export async function GET(request: NextRequest) {
 
     const logsResponse = await github(`/actions/jobs/${reviewJob.id}/logs`);
     if (!logsResponse.ok) throw new Error("logs");
-    const logs = await logsResponse.text();
-    const marker = "JOBSIFT_REVIEW_STATE=";
-    const lines = logs.split("\n");
-    const line = [...lines].reverse().find((candidate) => candidate.includes(marker));
-    if (!line) throw new Error("review evidence");
-    const payloadText = line.slice(line.indexOf(marker) + marker.length).trim();
-    const review = sanitizeReview(JSON.parse(payloadText));
+    const evidence = await readSealedReview(logsResponse, controlRequestId, reviewKey());
+    const review = sanitizeReview(evidence);
     if (!review) throw new Error("invalid review evidence");
 
     return noStore({ data: { state: "ready", review } });

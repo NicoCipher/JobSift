@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from test_postgres_integration import POSTGRES_URL, migration_database  # noqa: F401
 
 from job_scout.collectors.smartrecruiters import SmartRecruitersCollector
 from job_scout.delivery_destinations import ClientSheetDestinationStore
@@ -21,6 +22,7 @@ from job_scout.posting_freshness import OriginalPublicationProof
 from job_scout.production_registry import ProductionSourceRegistry, ProductionTarget
 from job_scout.review_snapshot import review_snapshot
 from job_scout.storage.daily_batches import DailyBatchStore
+from job_scout.storage.postgres import PostgresRepository
 from job_scout.storage.sqlite import SQLiteRepository, compatible_row_factory
 
 _BOARD = "fixturesr"
@@ -42,10 +44,15 @@ class MemoryRepository(SQLiteRepository):
                 yield connection
 
 
-@pytest.fixture
-def repository(monkeypatch):
+@pytest.fixture(params=["sqlite", "postgres"])
+def repository(monkeypatch, request):
     monkeypatch.delenv("TURSO_DATABASE_URL", raising=False)
     monkeypatch.delenv("TURSO_AUTH_TOKEN", raising=False)
+    if request.param == "postgres":
+        if not POSTGRES_URL:
+            pytest.skip("disposable PostgreSQL is not configured")
+        yield PostgresRepository(request.getfixturevalue("migration_database"))
+        return
     uri = f"file:{uuid4().hex}?mode=memory&cache=shared"
     with closing(sqlite3.connect(uri, uri=True)):
         yield MemoryRepository(uri)

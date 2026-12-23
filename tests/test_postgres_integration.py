@@ -10,10 +10,11 @@ from test_daily_batch import CLIENT, finalize, history, posting, prepare, reques
 from test_discovery_renewal_budget_runtime import exercise_renewal_selector
 
 from job_scout.delivery_destinations import ClientSheetDestinationStore
-from job_scout.delivery_profiles import ClientDeliveryProfileStore
+from job_scout.delivery_profiles import ClientDeliveryProfileStore, delivery_profile_control_id
 from job_scout.domain.daily_batch import BatchConflict, DailyBatchCounts, DailyBatchRequest
-from job_scout.domain.models import Job, JobLifecycle, RuleIntent, SearchBrief
+from job_scout.domain.models import Job, JobLifecycle, JobMatch, RuleIntent, SearchBrief
 from job_scout.orchestration.daily_batch import prepare_daily_batch
+from job_scout.review_snapshot import review_snapshot
 from job_scout.reviewed_greenhouse_seeds import REVIEWED_GREENHOUSE_CHECKED_AT
 from job_scout.source_discovery import _queue_reviewed_greenhouse, candidate_from_url
 from job_scout.sourcing_plan import (
@@ -24,7 +25,7 @@ from job_scout.storage.daily_batches import DailyBatchStore
 from job_scout.storage.inventory_runs import InventoryRunStore
 from job_scout.storage.migrate_to_postgres import migrate
 from job_scout.storage.operator_state import OperatorStateStore
-from job_scout.storage.postgres import PostgresRepository
+from job_scout.storage.postgres import PostgresConnection, PostgresRepository
 from job_scout.storage.refresh_schedule import InventoryRefreshScheduleStore
 from job_scout.storage.source_discovery import SourceDiscoveryStore
 from job_scout.storage.sqlite import SQLiteRepository
@@ -584,6 +585,118 @@ def test_postgres_reviewed_greenhouse_first_probe_holds_alias_and_expired_proof(
     expired = store.health_candidates(now=reviewed + timedelta(hours=48), limit=10)
     assert [row["target_identity"] for row in expired] == ["greenhouse:KeEbO"]
     assert store.admitted_targets(now=reviewed) == []
+
+
+def test_postgres_review_avoids_duplicate_frozen_exports(migration_database, monkeypatch):
+    class Sheet:
+        def sheet_metadata(self, _spreadsheet_id):
+            return [{"sheet_id": 1, "title": "Jobs"}]
+
+        def read_rows(self, _spreadsheet_id, _tab):
+            return [["URL"]]
+
+    repo = PostgresRepository(migration_database)
+    destination = ClientSheetDestinationStore(repo).register_google_sheet(
+        client_id="review-transfer",
+        destination_id="jobs",
+        display_name="Transfer test",
+        spreadsheet="test123",
+        tab_name="Jobs",
+        column_mapping={"Job Link": "URL"},
+        gateway=Sheet(),
+    )
+    profile = ClientDeliveryProfileStore(repo).upsert(
+        client_id=destination.client_id,
+        destination_id=destination.destination_id,
+        sourcing_plan_id="transfer-test",
+        daily_quota=100,
+        status="active",
+        delivery_mode="review",
+        timezone="UTC",
+    )
+    now = datetime.now(UTC)
+    jobs = [
+        posting(
+            n,
+            company=f"Company {n}",
+            title=f"Support Engineer {n}",
+            posted_at=now,
+            description_text="é" * 2048,
+        )
+        for n in range(100)
+    ]
+    repo.upsert_jobs(jobs)
+    repo.save_matches([
+        JobMatch(
+            job_id=job.id,
+            client_id=profile.client_id,
+            decision="strong_match",
+            evaluated_at=now,
+            matcher_version="test",
+        )
+        for job in jobs
+    ])
+    ids = tuple(job.id for job in jobs)
+    store = DailyBatchStore(repo)
+    batch = prepare_daily_batch(
+        repository=repo,
+        request=DailyBatchRequest(
+            client_id=profile.client_id,
+            destination=destination.logical_uri,
+            destination_id=profile.destination_id,
+            destination_config_sha256=destination.config_sha256,
+            idempotency_key="review-transfer",
+            requested_quota=len(jobs),
+            include_needs_review=True,
+            evidence_scope_id="review-transfer",
+            evaluation_id="review-transfer",
+            candidate_job_ids=ids,
+            evidence_sha256=store.evidence_digest(profile.client_id, ids),
+        ),
+    )
+    assert batch.selected_count == len(jobs)
+
+    execute = PostgresConnection.execute
+    before = True
+    measurements = []
+
+    def trace(connection, statement, parameters=()):
+        if before and statement.startswith("SELECT ordinal,delivery_group_id,representative_job_id,"):
+            statement = "SELECT * FROM daily_batch_items WHERE batch_id=? ORDER BY ordinal"
+        cursor = execute(connection, statement, parameters)
+        if not statement.startswith("SELECT") or "FROM daily_batch_items" not in statement:
+            return cursor
+        fetchall = cursor.fetchall
+        columns = {column.name for column in cursor.description}
+
+        def measured_fetchall():
+            rows = fetchall()
+            measurements.append((
+                "export_row_json" in columns,
+                sum(len(str(value).encode()) for row in rows for value in row),
+            ))
+            return rows
+
+        cursor.fetchall = measured_fetchall
+        return cursor
+
+    monkeypatch.setattr(PostgresConnection, "execute", trace)
+    profile_id = delivery_profile_control_id(profile.client_id, profile.destination_id)
+    original = review_snapshot(repo, profile_id=profile_id, batch_id=batch.batch_id)
+    old_measurements = measurements.copy()
+    before = False
+    measurements.clear()
+    current = review_snapshot(repo, profile_id=profile_id, batch_id=batch.batch_id)
+    original.pop("observed_at")
+    current.pop("observed_at")
+    assert current == original
+    assert current["safe_to_release"]
+    assert [has_export for has_export, _ in old_measurements] == [True, True, True]
+    assert [has_export for has_export, _ in measurements] == [False, False, True]
+    old_bytes = sum(size for _, size in old_measurements)
+    new_bytes = sum(size for _, size in measurements)
+    assert old_bytes - new_bytes > 2 * len(jobs) * 4096
+    print(f"Review item query result bytes: {old_bytes:,} to {new_bytes:,} B")
 
 
 def test_postgres_review_batch_and_auto_transition_share_storage_guard(migration_database):
@@ -1411,7 +1524,11 @@ def test_postgres_repeat_invalid_is_a_bounded_read_only_planner_hint(migration_d
     before = evidence()
     assert select(now) == invalid
     assert select(now, opt_in=True) == healthy
-    assert select(now + timedelta(hours=5), opt_in=True) == invalid
+    assert select(now + timedelta(hours=5), opt_in=True) == healthy
+    assert select(
+        now + timedelta(hours=11) - timedelta(microseconds=1), opt_in=True
+    ) == healthy
+    assert select(now + timedelta(hours=11), opt_in=True) == invalid
     assert evidence() == before
 
     with repo.connect() as connection:
@@ -1439,3 +1556,151 @@ def test_postgres_reviewed_claim_is_durable_but_does_not_fence_legacy_writers(mi
     from validation.reviewed_greenhouse_claim_v1.exercise import exercise_durable_claim
 
     exercise_durable_claim(migration_database)
+
+
+def test_real_fanin_repeat_transfers_no_full_job_payloads(migration_database, monkeypatch):
+    from test_shard_fanin import NOW, _artifact, _registry
+
+    from job_scout.production_registry import build_shard_manifest
+    from job_scout.shard_fanin import persist_shard_artifacts
+
+    repo = PostgresRepository(migration_database)
+    registry = _registry()
+    manifest = build_shard_manifest(registry, shard_counts_by_source={"greenhouse": 2})
+    writes = []
+    original = PostgresConnection.executemany
+
+    def record(connection, statement, parameters):
+        values = list(parameters)
+        if statement.startswith(("INSERT INTO jobs ", "UPDATE jobs SET canonical_url=")):
+            writes.append((statement, values))
+        return original(connection, statement, values)
+
+    monkeypatch.setattr(PostgresConnection, "executemany", record)
+
+    def run(observed):
+        return persist_shard_artifacts(
+            repository=repo, registry=registry, manifest=manifest,
+            artifacts=[_artifact(registry, manifest, shard.shard_id, observed_at=observed)
+                       for shard in manifest.shards], now=lambda: observed + timedelta(minutes=1),
+        )
+
+    first = run(NOW)
+    assert first.status == "success"
+    assert len(writes) == 1 and writes[0][0].startswith("INSERT INTO jobs ")
+    assert len(writes[0][1]) == 2
+    first_bytes = sum(len(str(v).encode()) for row in writes[0][1] for v in row)
+    writes.clear()
+    latest = NOW + timedelta(hours=1)
+    second = run(latest)
+    assert second.status == "success" and second.run_id != first.run_id
+    assert second.metrics.inventory_memberships == first.metrics.inventory_memberships == 2
+    assert len(writes) == 1 and writes[0][0].startswith("UPDATE jobs SET canonical_url=")
+    assert len(writes[0][1]) == 2
+    repeat_bytes = sum(len(str(v).encode()) for row in writes[0][1] for v in row)
+    assert repeat_bytes < first_bytes
+    with repo.connect() as connection:
+        rows = connection.execute("SELECT id,last_seen_at,payload_json FROM jobs ORDER BY id").fetchall()
+        assert len(rows) == 2
+        assert all(datetime.fromisoformat(row["last_seen_at"]) == latest for row in rows)
+        assert all(Job.model_validate_json(row["payload_json"]).description_text for row in rows)
+
+
+def test_headcount_direct_job_and_fanin_share_postgres_observation_guard(migration_database, monkeypatch):
+    import httpx
+    from test_headcountlabs_verify import NOW, US_BRIEF, _hcl_record
+    from test_shard_fanin import _artifact, _registry
+
+    from job_scout.headcountlabs import extract_headcountlabs_lead
+    from job_scout.headcountlabs_verify import persist_admitted_verified_leads
+    from job_scout.production_registry import build_shard_manifest
+    from job_scout.shard_fanin import persist_shard_artifacts
+
+    monkeypatch.setenv("JOBSIFT_HEADCOUNTLABS_ENABLED", "true")
+    repo = PostgresRepository(migration_database)
+    registry = _registry()
+    manifest = build_shard_manifest(registry, shard_counts_by_source={"greenhouse": 1})
+    url = "https://job-boards.greenhouse.io/a/jobs/123"
+    lead = extract_headcountlabs_lead(
+        _hcl_record("direct", url, "greenhouse"),
+        region="us", allowed_countries={"US"}, brief=US_BRIEF,
+    )
+    def handler(request):
+        assert request.url.path == "/v1/boards/a/jobs/123"
+        return httpx.Response(200, json={
+            "id": 123, "title": "Software Engineer", "absolute_url": url,
+            "location": {"name": "Remote, United States"},
+            "content": "<p>Remote US software engineer role.</p>",
+            "first_published": (NOW - timedelta(hours=6)).isoformat(),
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        def direct():
+            return persist_admitted_verified_leads(
+                [lead], repository=repo, brief=US_BRIEF, now=NOW, client=client,
+                approved_companies={"greenhouse:a": "Alpha"},
+            )
+        assert direct()["persisted_jobs"] == 1
+        older = [_artifact(registry, manifest, manifest.shards[0].shard_id,
+                           observed_at=NOW - timedelta(hours=1), empty_board="a")]
+        persist_shard_artifacts(
+            repository=repo, registry=registry, manifest=manifest, artifacts=older,
+            now=lambda: NOW+timedelta(minutes=3),
+            invalidated_identities=[("greenhouse", "a", "123")],
+        )
+        with repo.connect() as connection:
+            row = connection.execute("SELECT lifecycle FROM jobs WHERE source_job_id='123'").fetchone()
+            assert row["lifecycle"] != "closed"
+            connection.execute("BEGIN IMMEDIATE")
+            repo._compact_invalidated_identities_in_connection(
+                connection, [("greenhouse", "a", "123")],
+                invalidated_at=NOW + timedelta(minutes=1),
+            )
+        assert direct()["persisted_jobs"] == 0
+        with repo.connect() as connection:
+            row = connection.execute("SELECT lifecycle FROM jobs WHERE source_job_id='123'").fetchone()
+            assert row["lifecycle"] == "closed"
+
+
+def test_postgres_retained_board_observation_updates_scalars_without_reopening(migration_database):
+    repo = PostgresRepository(migration_database)
+    store = InventoryRunStore(repo)
+    start = datetime(2026, 12, 23, 9, 0, tzinfo=UTC)
+    refreshed = start + timedelta(minutes=20)
+    jobs = [
+        Job(
+            id=f"retained-{pid}", source="greenhouse", source_board_id="compact-board",
+            source_job_id=pid, title="Software Engineer", company="Example",
+            job_url=f"https://boards.greenhouse.io/compact-board/jobs/{pid}",
+            canonical_url=f"https://boards.greenhouse.io/compact-board/jobs/{pid}",
+            description_text="Software Engineering" * 200,
+            posted_at=start, discovered_at=start, last_seen_at=start, content_fingerprint=f"fp-{pid}",
+        )
+        for pid in ("101", "102")
+    ]
+    repo.upsert_jobs(jobs)
+    with repo.connect() as c:
+        c.execute("UPDATE jobs SET lifecycle='closed',last_verified_at=? WHERE id=?", (
+            (refreshed + timedelta(minutes=1)).isoformat(), "retained-102",
+        ))
+        old = c.execute("SELECT payload_json FROM jobs WHERE id='retained-101'").fetchone()["payload_json"]
+    assert store.create_if_absent(run_id="retained-run", plan_id="retained-plan", started_at=start)
+    gaps = set()
+    store.persist_jobs_and_finish(
+        run_id="retained-run", jobs=[], memberships=[],
+        retained_memberships=[
+            ("greenhouse:compact-board", "greenhouse", "compact-board", pid, refreshed)
+            for pid in ("101", "102", "103")
+        ],
+        retained_gaps=gaps, status="success", completed_at=refreshed,
+    )
+    assert gaps == {("greenhouse", "compact-board")}
+    assert store.get("retained-run").status == "partial"
+    assert store.job_ids("retained-run") == ("retained-101",)
+    with repo.connect() as c:
+        live = c.execute("SELECT payload_json,last_seen_at FROM jobs WHERE id='retained-101'").fetchone()
+        closed = c.execute("SELECT lifecycle,last_verified_at FROM jobs WHERE id='retained-102'").fetchone()
+    assert live["payload_json"] == old
+    assert datetime.fromisoformat(live["last_seen_at"]) == refreshed
+    assert closed["lifecycle"] == "closed"
+    assert datetime.fromisoformat(closed["last_verified_at"]) > refreshed
