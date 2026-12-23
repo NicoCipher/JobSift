@@ -109,6 +109,14 @@ the key, Add Client fails closed instead of falling back to plaintext.
 Physical Google Sheet identifiers are also encrypted before operator snapshots
 are written to public workflow logs. The Vercel status route decrypts that
 server-side and gives the browser only a short-lived opaque Sheet handle.
+The existing Client Batch Review workflow also encrypts its full evidence
+before writing transport records to public Actions logs, using the same
+server-only key and binding the records to the specific Review request.
+There is no plaintext fallback. If the Actions and Vercel keys are absent
+or do not agree, the operator cannot open the batch evidence. Pending job
+previews in the general operator snapshot are also encrypted. The Home page
+keeps counts and recovery state when a preview cannot be verified and points
+to the full Review; previews from legacy plaintext snapshots are ignored.
 
 ## Normal operator workflow
 

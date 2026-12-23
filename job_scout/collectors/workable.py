@@ -111,7 +111,7 @@ class WorkableCollector:
                 403: CollectionStatus.FORBIDDEN,
                 429: CollectionStatus.RATE_LIMITED,
             }
-            if not response.is_success:
+            if response.status_code != 200:
                 status = statuses.get(response.status_code, CollectionStatus.PROVIDER_ERROR)
                 if response.status_code == 403 and "retry-after" in response.headers:
                     status = CollectionStatus.RATE_LIMITED
@@ -152,6 +152,15 @@ class WorkableCollector:
                 failures += 1
                 continue
             grouped.setdefault(code, []).append(row)
+        # Reserve one first attempt per potentially fresh shortcode. Only a
+        # spare request may be used to recover a transient gateway error.
+        fresh = {
+            code: day
+            for code, group in grouped.items()
+            if (day := _original_day(group[0])) is not None
+            and now - timedelta(hours=72) <= datetime.combine(day, time.min, UTC) <= now
+        }
+        retried = False
         for code, group in grouped.items():
             row = group[0].copy()
             title = row["title"].strip()
@@ -168,12 +177,9 @@ class WorkableCollector:
                 if isinstance(candidate.get("locations"), list)
                 for location in candidate["locations"]
             ]
-            original = _original_day(row)
+            original = fresh.pop(code, None)
             detail = None
-            if (
-                original is not None
-                and now - timedelta(hours=72) <= datetime.combine(original, time.min, UTC) <= now
-            ):
+            if original is not None:
                 if throttled:
                     failures += 1
                 elif calls >= self.detail_budget:
@@ -182,12 +188,24 @@ class WorkableCollector:
                 else:
                     calls += 1
                     try:
-                        result = self.client.get(
-                            f"{_ORIGIN}/api/v2/accounts/{board}/jobs/{code}", follow_redirects=False
-                        )
-                        if result.status_code in {403, 429}:
-                            throttled = True
-                        result.raise_for_status()
+                        url = f"{_ORIGIN}/api/v2/accounts/{board}/jobs/{code}"
+                        result = self.client.get(url, follow_redirects=False)
+                        if (
+                            result.status_code in {502, 504}
+                            and "retry-after" not in result.headers
+                            and not retried
+                            and not failures
+                            and calls + len(fresh) < self.detail_budget
+                        ):
+                            retried = True
+                            calls += 1
+                            result = self.client.get(url, follow_redirects=False)
+                        if result.status_code != 200:
+                            throttled = (
+                                result.status_code in {403, 429}
+                                or "retry-after" in result.headers
+                            )
+                            raise ValueError("incomplete Workable detail response")
                         payload = result.json()
                         if not isinstance(payload, dict) or payload.get("shortcode") != code:
                             raise ValueError("uncorrelated Workable detail")

@@ -388,3 +388,41 @@ def test_bulk_group_assignment_matches_legacy_when_shared_key_is_seen_first(tmp_
 
     assert bulk_groups == legacy_groups
     assert bulk_groups["a"] == bulk_groups["b"]
+
+
+def test_exact_unchanged_payload_uses_lightweight_seen_update():
+    import hashlib
+    import json
+    from datetime import timedelta
+
+    repository = object.__new__(PostgresRepository)
+    connection = _RecordingConnection()
+    before = _delivery_order_job("same-job", apply_url="https://example.com/apply")
+    payload = json.dumps(
+        {k: v for k, v in json.loads(before.model_dump_json()).items()
+         if k not in {"discovered_at", "last_seen_at"}},
+        separators=(",", ":"), sort_keys=True,
+    )
+    identity = (before.source, before.source_board_id, before.source_job_id)
+    previous = {"id": before.id, "content_fingerprint": before.content_fingerprint,
+                "payload_sha256": hashlib.sha256(payload.encode()).hexdigest()}
+    repository._existing_jobs_in_connection = lambda _conn, _jobs: {identity: previous}
+    grouped = []
+    repository._assign_groups_bulk_in_connection = lambda _conn, jobs: grouped.extend(jobs)
+    after = before.model_copy(update={"last_seen_at": before.last_seen_at + timedelta(hours=1)})
+    states = repository._upsert_jobs_in_connection(connection, [after], after.last_seen_at.isoformat())
+    assert states == {before.id: JobLifecycle.SEEN}
+    assert connection.executemany_calls == [(
+        "UPDATE jobs SET canonical_url=?,last_seen_at=?,last_verified_at=?,lifecycle=? WHERE id=?",
+        [(str(before.canonical_url), after.last_seen_at.isoformat(), after.last_seen_at.isoformat(), "seen", before.id)]
+    )]
+    assert grouped == [after]
+    # Same content fingerprint but authoritative publication or eligibility evidence
+    # changes: the entire payload still needs updating.
+    for change in ({"posted_at": after.last_seen_at}, {"country": "Canada", "eligible_countries": {"Canada"}}, {"description_text": "Changed eligibility requirements"}):
+        conn = _RecordingConnection()
+        changed = after.model_copy(update=change)
+        repository._upsert_jobs_in_connection(conn, [changed], after.last_seen_at.isoformat())
+        assert len(conn.executemany_calls) == 1
+        assert conn.executemany_calls[0][0].startswith("INSERT INTO jobs")
+        assert len(conn.executemany_calls[0][1][0]) == 11

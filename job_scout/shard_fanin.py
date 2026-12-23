@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Literal
 from uuid import NAMESPACE_URL, uuid5
 
@@ -11,6 +14,14 @@ from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_valid
 
 from job_scout.collectors.workday import HPE_BOARD_ID
 from job_scout.domain.models import CollectionStatus, Job
+from job_scout.incremental_funnel import (
+    IncrementalCheckpointStore,
+    IncrementalFunnel,
+    PostingSnapshot,
+    digest_content,
+    greenhouse_index_revision,
+    strong_board_etag,
+)
 from job_scout.production_registry import (
     CollectionShardManifest,
     ProductionSourceRegistry,
@@ -287,6 +298,125 @@ def _validate_invalidation_coverage(
         )
 
 
+def _observe_committed_artifacts(
+    *, checkpoint_path: Path, registry: ProductionSourceRegistry,
+    artifacts: list[ShardCollectionArtifact],
+    admitted_jobs: dict[StorageIdentity, Job],
+    retention_cutoff: datetime | None,
+) -> tuple[IncrementalCheckpointStore, list[tuple[StorageIdentity, datetime]], list[tuple[str, str, str, str, datetime]]]:
+    """Prepare a local checkpoint delta; the caller saves only after committed fan-in.
+
+    Normalized lists can be filtered or paginated. Only proven full-board
+    coverage may imply closure. Successful but filtered results improve the
+    positive observation memory without invalidating unseen postings.
+    """
+    store = IncrementalCheckpointStore.load(checkpoint_path)
+    funnel = IncrementalFunnel(store)
+    expected = {t.target_identity: t.source_target() for t in registry.targets}
+    closed = []
+    retained_memberships = []
+    # More than one route to the same board is not proof of complete coverage.
+    board_counts: dict[tuple[str, str], int] = {}
+    for artifact in artifacts:
+        for target in artifact.targets:
+            key = (target.source, expected[target.target_identity].board_id)
+            board_counts[key] = board_counts.get(key, 0) + 1
+    for artifact in artifacts:
+        for target in artifact.targets:
+            if target.status is not CollectionStatus.SUCCESS:
+                continue
+            board = expected[target.target_identity].board_id
+            previous = store.get(target.source, board)
+            unchanged_etag = target.telemetry.get("board_not_modified_etag")
+            if previous and previous.last_checked_at and datetime.fromisoformat(previous.last_checked_at) >= target.completed_at:
+                if target.retained_revisions or unchanged_etag:
+                    raise ValueError("retained postings require their original committed checkpoint")
+                continue
+            if unchanged_etag:
+                if (
+                    previous is None or previous.etag != unchanged_etag
+                    or not previous.index_sha256 or not previous.last_full_payload_at
+                    or not target.started_at - timedelta(hours=24) <= datetime.fromisoformat(previous.last_full_payload_at) <= target.started_at
+                ):
+                    raise ValueError("conditional response did not match an unexpired committed full board")
+                delta = funnel.apply_board_observation(
+                    target.source, board, snapshots=[], complete=True, http_status=304,
+                    observed_at=target.completed_at,
+                )
+                for pid in delta.unchanged_ids:
+                    record = previous.postings[pid]
+                    if retention_cutoff is None or not record.pub or datetime.fromisoformat(record.pub) >= retention_cutoff:
+                        retained_memberships.append((target.target_identity, target.source, board, pid, target.started_at))
+                continue
+            retained = []
+            for pid, token in target.retained_revisions.items():
+                record = previous.postings.get(pid) if previous is not None else None
+                if record is None or record.status != "active" or record.rev != token:
+                    raise ValueError("retained posting revision did not match the committed checkpoint")
+                retained.append(PostingSnapshot(pid, record.pub, record.sig, provider_revision=token))
+                # Preserve the collector's existing scoped 26-hour overlap;
+                # the shared recent-inventory reader still applies its own
+                # independent retention/freshness gate.
+                if record.pub and datetime.fromisoformat(record.pub) >= max(
+                    target.completed_at - timedelta(hours=26),
+                    retention_cutoff or datetime.min.replace(tzinfo=UTC),
+                ):
+                    retained_memberships.append((target.target_identity, target.source, board, pid, target.started_at))
+            jobs = {
+                job.source_job_id: admitted_jobs[(target.source, board, job.source_job_id)]
+                for job in target.jobs
+                if (target.source, board, job.source_job_id) in admitted_jobs
+            }
+            # Workday index-first and SmartRecruiters prefiltered details may
+            # report only a slice; their existing invalidation path remains in charge.
+            complete = (
+                target.source in {"greenhouse", "ashby", "lever"}
+                and board_counts[(target.source, board)] == 1
+                and (
+                    target.source != "greenhouse"
+                    or "http_requests" not in target.telemetry  # compatibility with older artifacts
+                    or target.telemetry.get("full_board_payload") == 1
+                    or target.telemetry.get("lightweight_index") == 1
+                )
+                and not target.errors
+                and len(jobs) == len(target.jobs)
+                and len(jobs) + len(retained) == target.raw_postings_received
+            )
+            snapshots = retained
+            for job in jobs.values():
+                data = _job_payload(job)
+                for volatile in ("discovered_at", "last_seen_at", "id"):
+                    data.pop(volatile, None)
+                snapshots.append(PostingSnapshot(
+                    posting_id=job.source_job_id,
+                    publication_token=job.posted_at.isoformat() if job.posted_at else None,
+                    content_sha256=digest_content(sha256_json(data)),
+                    provider_revision=greenhouse_index_revision(
+                        job.updated_at, job.title, job.location_text,
+                        str(job.raw_metadata.get("absolute_url") or job.canonical_url),
+                    ) if job.source == "greenhouse" else None,
+                ))
+            delta = funnel.apply_board_observation(
+                target.source, board, snapshots=snapshots, complete=complete,
+                observed_at=target.completed_at, persist_partial=True,
+                full_payload=(
+                    complete and not target.telemetry.get("lightweight_index")
+                    or target.source == "greenhouse" and target.telemetry.get("full_board_payload") == 1
+                ),
+            )
+            if target.source in {"ashby", "lever"}:
+                # Never carry a previous representation's validator forward
+                # after a changed, partial or paginated response.
+                current = store.get(target.source, board)
+                if current is not None:
+                    etag = strong_board_etag(target.telemetry.get("full_board_etag")) if complete else None
+                    store.put(replace(current, etag=etag, last_modified=None))
+            closed.extend(((target.source, board, pid), target.started_at) for pid in delta.closed_ids)
+    # Check size/serializability before the transaction, not after.
+    store.export_bytes()
+    return store, sorted(set(closed)), retained_memberships
+
+
 def persist_shard_artifacts(
     *,
     repository: SQLiteRepository,
@@ -297,6 +427,7 @@ def persist_shard_artifacts(
     invalidated_identities: list[StorageIdentity] | None = None,
     now: Callable[[], datetime] = utc_now,
     allow_hpe_deferral: bool = False,
+    checkpoint_path: Path | None = None,
 ) -> FanInReport:
     """Validate the complete artifact set before making any inventory-run mutation."""
     if not artifacts:
@@ -350,11 +481,13 @@ def persist_shard_artifacts(
         membership_keys = [
             membership for membership in membership_keys if membership[1] in jobs_by_identity
         ]
-    _validate_invalidation_coverage(
-        registry=registry,
-        artifacts=ordered,
-        invalidated_identities=invalidation_values,
-    )
+    _validate_invalidation_coverage(registry=registry, artifacts=ordered, invalidated_identities=invalidation_values)
+    explicit_invalidations = list(invalidation_values)
+    checkpoint = None
+    extra_invalidations = []
+    reused_memberships = []
+    if checkpoint_path is None and any(t.retained_revisions or t.telemetry.get("board_not_modified_etag") for a in ordered for t in a.targets):
+        raise ValueError("retained postings require the matching employer checkpoint")
     distinct_memberships = list(dict.fromkeys(membership_keys))
     retained_identities = set(jobs_by_identity)
     stale_jobs: list[Job] = []
@@ -396,8 +529,8 @@ def persist_shard_artifacts(
     )
     invalidation_identity = (
         "none"
-        if not invalidation_values
-        else sha256_json([list(identity) for identity in invalidation_values])
+        if not explicit_invalidations
+        else sha256_json([list(identity) for identity in explicit_invalidations])
     )
     run_id = str(
         uuid5(
@@ -413,6 +546,21 @@ def persist_shard_artifacts(
     collection_completed_at = max(artifact.completed_at for artifact in ordered)
 
     inventory = InventoryRunStore(repository)
+    has_reuse = any(t.retained_revisions or t.telemetry.get("board_not_modified_etag") for a in ordered for t in a.targets)
+    existing = inventory.get(run_id) if has_reuse else None
+    if existing is None or existing.status == "running":
+        if checkpoint_path is not None:
+            checkpoint, extra_invalidations, reused_memberships = _observe_committed_artifacts(
+                checkpoint_path=checkpoint_path, registry=registry, artifacts=ordered,
+                admitted_jobs=jobs_by_identity,
+                retention_cutoff=retention_evaluated_at - timedelta(hours=payload_retention_hours)
+                if retention_evaluated_at is not None and payload_retention_hours is not None else None,
+            )
+        _validate_invalidation_coverage(
+            registry=registry,
+            artifacts=ordered,
+            invalidated_identities=[identity for identity, _ in extra_invalidations],
+        )
     created = inventory.create_if_absent(
         run_id=run_id,
         plan_id=registry.registry_id,
@@ -454,17 +602,48 @@ def persist_shard_artifacts(
         for target_identity, identity in retained_memberships
     ]
     persisted_at = now()
-    inventory.persist_jobs_and_finish(
+    competing_cutoffs = {}
+    if os.environ.get("JOBSIFT_HEADCOUNTLABS_ENABLED") == "true":
+        for artifact in ordered:
+            for target in artifact.targets:
+                if target.source not in {"greenhouse", "smartrecruiters", "workday", "lever"}:
+                    continue
+                board = (target.source, targets[target.target_identity].board_id)
+                cutoff = target.started_at
+                competing_cutoffs[board] = min(competing_cutoffs.get(board, cutoff), cutoff)
+    retained_gaps: set[tuple[str, str]] = set()
+    held_checkpoint = inventory.persist_jobs_and_finish(
         run_id=run_id,
         jobs=jobs,
         memberships=membership_jobs,
         stale_jobs=stale_jobs,
         invalidated_identities=invalidation_values,
+        checkpoint_invalidations=extra_invalidations,
+        **({"competing_board_cutoffs": competing_cutoffs} if competing_cutoffs else {}),
+        **({"retained_memberships": reused_memberships, "retained_gaps": retained_gaps} if reused_memberships else {}),
         target_observations=_target_observation_rows(ordered),
         pruned_at=retention_evaluated_at,
         status=status,
         completed_at=persisted_at,
     )
+    if reused_memberships:
+        metrics = metrics.model_copy(update={"inventory_memberships": inventory.membership_count(run_id)})
+    if retained_gaps and status == "success":
+        status = "partial"
+    if checkpoint is not None and checkpoint_path is not None:
+        for source, board_id in retained_gaps:
+            board = checkpoint.get(source, board_id)
+            if board is not None:
+                checkpoint.put(replace(board, etag=None, last_full_payload_at=None))
+        # A newer competing observation means the checkpoint closure is not
+        # final. Keep it active so the next complete read can settle it.
+        for source, board_id, source_job_id in held_checkpoint:
+            board = checkpoint.get(source, board_id)
+            if board is not None and source_job_id in board.postings:
+                postings = dict(board.postings)
+                postings[source_job_id] = replace(postings[source_job_id], status="active")
+                checkpoint.put(replace(board, postings=postings))
+        checkpoint.save_atomic(checkpoint_path)
 
     return FanInReport(
         run_id=run_id,

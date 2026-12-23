@@ -163,6 +163,15 @@ STRICT_US_PATH = "config/search_briefs/taiwo_software_remote_us_v2.json"
         "Quarterly retreats are optional, and staff must attend monthly meetings in person.",
         "Team members should expect to get together every three months for on-site work sessions.",
         "On-site attendance is mandatory twice a year.",
+        "You must attend biweekly in-person meetings.",
+        "You must travel to our office every Monday.",
+        "You must attend annual in-person retreats.",
+        "You must attend weekly in-person meetings or join remotely with prior approval.",
+        "You must attend weekly in-person meetings; you can attend optional training remotely.",
+        (
+            "You must attend weekly in-person meetings or join remotely. "
+            "You must travel to our office every Monday."
+        ),
     ],
 )
 def test_recurring_in_person_requirement_only_blocks_opted_in_strict_us_brief(description):
@@ -192,6 +201,10 @@ def test_recurring_in_person_requirement_only_blocks_opted_in_strict_us_brief(de
         "There are no required quarterly in-person team sessions.",
         "There are no expected quarterly on-site working sessions.",
         "We don't require in-person attendance at quarterly meetings.",
+        "Optional annual in-person meetings.",
+        "You must attend weekly virtual meetings.",
+        "You must attend weekly in-person meetings or join remotely.",
+        "You must attend biweekly on-site team sessions, or you may attend via video.",
         "No required travel: code with stakeholders at quarterly virtual sessions.",
         "You must not attend weekly in-person client meetings.",
         "Collaborate with customer engineering teams on quarterly reviews.",

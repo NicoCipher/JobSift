@@ -722,3 +722,52 @@ def test_exact_mapped_sheet_after_digest_does_not_reenter_append(tmp_path):
     assert finalize_daily_batch(**args).status == "delivered"
     assert gateway.append_calls == 1 and len(gateway.values) == 2
     assert gateway.reads_since_arm == 1
+
+
+@pytest.mark.parametrize("host", ("boards.greenhouse.io", "boards.eu.greenhouse.io"))
+@pytest.mark.parametrize("already_committed", (False, True))
+def test_kalepa_legacy_frozen_sheet_row_cannot_append_but_can_reconcile(
+    tmp_path, monkeypatch, host, already_committed,
+):
+    from pydantic import HttpUrl
+
+    from job_scout.orchestration import daily_batch as batches
+    from job_scout.storage import daily_batches as batch_storage
+
+    repo = SQLiteRepository(tmp_path / "legacy-kalepa.sqlite3")
+    sheet = FakeClientSheet()
+    destination = register(repo, sheet)
+    url = HttpUrl(f"https://{host}/kalepa/jobs/6296297004")
+    candidate = job().model_copy(update={
+        "source_board_id": "kalepa",
+        "source_job_id": "6296297004",
+        "job_url": url,
+        "canonical_url": url,
+    })
+    monkeypatch.setitem(globals(), "job", lambda: candidate)
+    with monkeypatch.context() as old:
+        # Reconstruct a batch frozen before the typed-posting hold went live.
+        old.setattr(batches, "known_duplicate_or_stale_posting", lambda *_: False)
+        batch = prepared(repo, destination)
+        assert batch.selected_count == 1
+        if already_committed:
+            # An old append landed; only its response was lost.
+            old.setattr(batch_storage, "known_duplicate_or_stale_export_link", lambda _: False)
+            sheet.uncertain = True
+            lost = finalize_daily_batch(
+                repository=repo, batch_id=batch.batch_id, sheets_gateway=sheet,
+            )
+            assert lost.status == "failed"
+            assert sheet.append_calls == 1 and len(sheet.values) == 2
+
+    result = finalize_daily_batch(
+        repository=repo, batch_id=batch.batch_id, sheets_gateway=sheet,
+        reconcile_only=already_committed,
+    )
+    if already_committed:
+        assert result.status == "delivered"
+        assert sheet.append_calls == 1 and len(sheet.values) == 2
+    else:
+        assert result.status == "failed" and "provider publication paused" in result.error
+        assert sheet.append_calls == 0 and len(sheet.values) == 1
+        assert DailyBatchStore(repo).export_journal(batch.batch_id) == (None, None)

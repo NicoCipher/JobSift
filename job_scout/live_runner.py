@@ -92,6 +92,8 @@ class LiveRunnerConfig:
     source_before_delivery: bool = True
     manual_export: bool = False
     degraded_refresh: FanInReport | None = None
+    include_delivered_selected_jobs: bool = True
+    priority_greenhouse_evidence: tuple[FanInReport, dict] | None = None
 
     def __post_init__(self) -> None:
         if self.degraded_refresh is not None and (
@@ -344,8 +346,8 @@ def _batch_payload(
     sourcing=None,
     evaluation=None,
     retention=None,
+    include_selected_jobs: bool = True,
 ) -> dict[str, object]:
-    rows = store.export_rows(batch.batch_id)
     payload: dict[str, object] = {
         "action": action,
         "batch_id": batch.batch_id,
@@ -368,7 +370,10 @@ def _batch_payload(
         "invalid_time_suppressed_groups": batch.counts.invalid_time_suppressed_groups,
         "completeness": batch.request.completeness,
         "error": batch.error,
-        "selected_jobs": [
+    }
+    if include_selected_jobs:
+        rows = store.export_rows(batch.batch_id)
+        payload["selected_jobs"] = [
             {
                 "title": row["Job Title"],
                 "company": row["Company Name"],
@@ -376,8 +381,7 @@ def _batch_payload(
                 "platform": row["Job Platform"],
             }
             for row in rows
-        ],
-    }
+        ]
     if retention is not None:
         payload["retention"] = retention
     if evaluation is not None:
@@ -1182,6 +1186,13 @@ def run_once(
                     continue
                 action = "released" if batch.status == "delivered" else "release_failed"
                 break
+    # Skip the final presentation read only for a confirmed delivered public report.
+    summary_options = (
+        {"include_selected_jobs": False}
+        if not config.include_delivered_selected_jobs
+        and getattr(batch, "status", None) == "delivered"
+        else {}
+    )
     payload = _batch_payload(
         store,
         batch,
@@ -1189,6 +1200,7 @@ def run_once(
         sourcing=report,
         evaluation=evaluation,
         retention=retention,
+        **summary_options,
     )
     if profile is not None and profile_store is not None:
         delivered_after = profile_store.delivered_today(profile)
@@ -1202,6 +1214,13 @@ def run_once(
             "delivered_today": delivered_after,
             "remaining_today": max(0, profile.daily_quota - delivered_after),
         }
+    if config.priority_greenhouse_evidence is not None:
+        from job_scout.priority_greenhouse import confirmed_new
+
+        priority_report, proof = config.priority_greenhouse_evidence
+        payload["priority_greenhouse_confirmed_new"] = confirmed_new(
+            proof, priority_report, batch, action, recent_inventory_snapshot,
+        )
     return payload
 
 

@@ -13,7 +13,9 @@ _PHYSICAL = re.compile(
     r"(?:(?!(?:home|remote|virtual)\b)[\w-]+ ){1,3})office(?!\s+hours\b))\b"
 )
 _RECURRENCE = re.compile(
-    r"\b(?:daily|weekly|monthly|quarterly|annually|yearly|"
+    r"\b(?:daily|(?:bi[- ]?)?weekly|fortnightly|monthly|quarterly|annually|yearly|"
+    r"every (?:other )?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|"
+    r"annual (?=in[- ]person (?:meetings?|retreats?|gatherings?|off[- ]?sites?)\b)|"
     r"(?:each|every|once (?:a|per)|twice (?:a|per))\s+(?:week|month|quarter|year)|"
     r"(?:[1-9][0-9]*|one|two|three|four|five)\s+(?:days?|times?)\s+"
     r"(?:a|per|each|every)\s+(?:week|month|quarter|year)|"
@@ -58,6 +60,18 @@ _ONE_OFF_ONBOARDING = re.compile(
     r"(?:(?:the|your|initial)\s+)?onboarding\b"
 )
 _NON_VISIT = re.compile(r"\bmust not\s+(?:attend|travel|join|meet|work|be)\b")
+
+
+# Accept only an explicit, unconditional choice for the same occurrence.
+# Full-clause matching avoids waiving another obligation or conditional access.
+_DIRECT_REMOTE_ALTERNATIVE = re.compile(
+    r"(?:you )?must (?:attend|join) (?:the )?" + _RECURRENCE.pattern
+    + r" (?:in[- ]person|on[- ]?site) (?:team )?"
+    r"(?:meetings?|sessions?|gatherings?|retreats?|off[- ]?sites?)"
+    r",? or (?:(?:alternatively|you (?:may|can)) )?"
+    r"(?:(?:attend|join|participate) )?"
+    r"(?:remotely|online|virtually|(?:by|via) video)"
+)
 
 
 _REFERENCED_EVENT = re.compile(
@@ -187,6 +201,7 @@ def has_recurring_physical_attendance(description: str) -> bool:
             or _INTERVIEW.search(clean)
             or _ONE_OFF_ONBOARDING.search(clean)
             or _NON_VISIT.search(clean)
+            or _DIRECT_REMOTE_ALTERNATIVE.fullmatch(clean.strip(" \t•-:"))
         )
         if not excluded:
             if (

@@ -1,0 +1,41 @@
+# Incremental employer-board collection
+
+The ordinary inventory refresh keeps the existing collector, artifact fan-in,
+storage, matching and delivery paths. Its incremental switch and checkpoint
+remain separate from the sourcing schedule. No provider is promoted by this
+change. Headcount job-first discovery is independent.
+
+| Provider | Employer traffic during an unchanged run |
+| --- | --- |
+| Greenhouse | One public `content=false` board index when a recent full observation seeded reusable posting revisions. The provider's timezone-aware `updated_at` and indexed title, location, URL and original publication must still agree. Changed/unknown rows use exact posting detail when it carries the same matching evidence as the board. High churn or insufficient evidence falls back to the existing full collector. |
+| Ashby | A complete public board response can seed a conditional GET **only if** it carries a valid strong ETag. The provider's matching 304 has no response body. Without a validator, this public API is board-level; use the normal board JSON. |
+| Lever | Same conditional rule, but only when one short page proves complete coverage. A first-page validator cannot establish that other pages are unchanged, so larger boards continue bounded page collection. |
+| SmartRecruiters | Existing paginated public index, identity/age filtering, then exact details. The release date is publication evidence, not by itself proof that details are unchanged. |
+| Workday | Existing employer index and role/age shortlist when production bindings are present; exact details still supply authoritative publication and eligibility. Relative `postedOn` text and a posting URL are not revision evidence. Existing incomplete-index fallback remains. |
+| Workable | Existing canary reads the widget index once, groups repeated location rows by shortcode, and makes budgeted exact detail reads for potentially fresh candidates. A calendar day alone is not proof of unchanged details. No change to activation or delivery. |
+| Pinpoint, Breezy HR, Gem, Personio, Teamtailor, Recruitee | Review-only under the current runtime tiers. The production optimizations above do not launch or promote them. |
+
+A 304 or a retained posting reference must match the committed checkpoint.
+After 24 hours the next targeted check reads the full payload instead of
+using the shortcut. HTTP errors and partial/filtered coverage do not prove closures.
+Unchanged recent jobs get scalar seen/verified updates and inventory membership
+under the existing writer lock, not a rewritten description or payload. A warm
+reference to an absent or closed inventory row cannot reopen it or assign it
+membership. The run is marked partial, closure is suppressed for the affected
+board, and the board returns to the normal full fetch on the next run. A
+checkpoint advances only after persistence succeeds.
+
+Runtime integration tests use mock HTTP responses, a disposable inventory
+and a checkpoint reload between runs. Greenhouse returned 3,203 vs 111,363
+response-body bytes with eight recent jobs, and 34,964 vs 1,224,724 bytes
+with eight recent and eighty known older jobs. Inventory membership was
+unchanged. The mocked strong-ETag Ashby and single-page Lever board variants
+returned zero body bytes instead of 19,661 and 19,615 respectively. Those
+fixtures prove conditional behavior, **not** that every live provider serves
+validators or that production transfer will fall by those amounts.
+
+A future production provider needs both the shared adapter contract **and**
+a collector-to-fan-in runtime test. Test warm/cold behavior, freshness and
+matcher parity, retries and coverage; if there is no authoritative cheap
+change signal, document the actual fallback rather than treating an ID or
+posting date as a revision.

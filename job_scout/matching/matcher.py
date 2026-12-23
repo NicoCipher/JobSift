@@ -18,8 +18,9 @@ from job_scout.domain.models import (
     WorkModeRule,
 )
 from job_scout.normalization.core import normalize_title
+from job_scout.normalization.country_codes import country_name
 
-from .attendance import has_recurring_physical_attendance
+from .attendance import has_bound_lever_public_attendance, has_recurring_physical_attendance
 from .experience import extract_required_experience_years
 
 MATCHER_VERSION = "deterministic-v5"
@@ -179,7 +180,13 @@ def _country_rule(
     if intent is RuleIntent.IGNORE or not configured:
         return 0
     observed_by_key = {country.casefold(): country for country in observed}
-    configured_by_key = {country.casefold(): country for country in configured}
+    configured_by_key = {}
+    for country in sorted(configured):
+        # Old briefs may store ISO codes. Resolve configured intent only; a raw
+        # provider token (for example CA) is not new evidence of eligibility.
+        resolved = country_name(country) or country
+        configured_by_key[country.casefold()] = resolved
+        configured_by_key[resolved.casefold()] = resolved
     overlap_keys = set(observed_by_key) & set(configured_by_key)
     overlap = {configured_by_key[key] for key in overlap_keys}
     if intent is RuleIntent.MUST:
@@ -234,7 +241,17 @@ def match_job(job: Job, profile: SearchBrief | CandidateProfile) -> JobMatch:
         )
     reasons.append(f"target role matched: {role_hits[0]}")
 
-    management_kind = _management_title_kind(job.title)
+    # The specific suffix names a product, not seniority. Scope the exception
+    # to the new Europe brief so existing client decisions do not change.
+    role_evidence = job
+    if brief.client_id == "europe_software_remote_v1":
+        prefix, separator, qualifier = job.title.rpartition(":")
+        if (
+            separator and qualifier.strip().casefold() == "secrets manager"
+            and re.search(r"\bsoftware\s+engineer\b", prefix, re.IGNORECASE)
+        ):
+            role_evidence = job.model_copy(update={"title": prefix})
+    management_kind = _management_title_kind(role_evidence.title)
     if brief.management_roles is RuleIntent.AVOID and management_kind:
         rejects.append(f"management/executive title excluded: {management_kind}")
     elif brief.management_roles is RuleIntent.MUST and not management_kind:
@@ -247,9 +264,9 @@ def match_job(job: Job, profile: SearchBrief | CandidateProfile) -> JobMatch:
         if normalize_title(role) in title:
             rejects.append(f"excluded role: {role}")
 
-    seniority = detect_seniority(job)
+    seniority = detect_seniority(role_evidence)
     excluded_title_levels = [
-        level for level in title_seniorities(job) if level in brief.excluded_seniority
+        level for level in title_seniorities(role_evidence) if level in brief.excluded_seniority
     ]
     if excluded_title_levels:
         rejects.append(f"seniority {excluded_title_levels[0].value!r} is excluded")
@@ -282,7 +299,10 @@ def match_job(job: Job, profile: SearchBrief | CandidateProfile) -> JobMatch:
             reasons.append(f"work mode matched: {job.remote_status.value}")
             if (
                 brief.work_mode.reject_recurring_in_person_attendance
-                and has_recurring_physical_attendance(job.description_text or "")
+                and (
+                    has_recurring_physical_attendance(job.description_text or "")
+                    or has_bound_lever_public_attendance(job)
+                )
             ):
                 rejects.append("recurring in-person attendance is required or expected")
     elif brief.work_mode.intent is RuleIntent.AVOID and job.remote_status in brief.work_mode.modes:
@@ -303,7 +323,10 @@ def match_job(job: Job, profile: SearchBrief | CandidateProfile) -> JobMatch:
     )
     if brief.work_eligibility.intent is RuleIntent.MUST:
         restricted_countries = _restricted_work_countries(job.description_text or "")
-        allowed = {country.casefold() for country in brief.work_eligibility.countries}
+        allowed = {
+            (country_name(country) or country).casefold()
+            for country in brief.work_eligibility.countries
+        }
         if (
             restricted_countries
             and not {country.casefold() for country in restricted_countries} & allowed

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -535,3 +535,46 @@ def test_postgres_incremental_snapshot_reads_posted_at_scalar_only():
     assert "WHERE (source,source_board_id) IN ((?,?))" in ledger_query
     assert jobs_parameters == ("greenhouse", "acme")
     assert ledger_parameters == ("greenhouse", "acme")
+
+
+def test_warm_checkpoint_replaces_planner_database_reads(tmp_path):
+    from job_scout.incremental_funnel import IncrementalCheckpointStore
+
+    repository = SQLiteRepository(tmp_path / "checkpoint.db")
+    now = datetime(2026, 12, 23, 8, tzinfo=UTC)
+    registry = ProductionSourceRegistry(
+        registry_id="checkpoint-test", target_universe_git_blob_sha="0" * 40,
+        health_manifest_sha256="1" * 64, health_evidence_updated_at=now.isoformat(),
+        target_counts_by_source={"greenhouse": 1}, targets=[ProductionTarget(
+            target_identity="greenhouse:acme", source="greenhouse", coordinates={"board": "acme"},
+            company_hint="Acme Inc",
+        )],
+    )
+    repository.upsert_job(Job(
+        id="warm", source="greenhouse", source_job_id="1", source_board_id="acme",
+        title="Software Engineer", company="Acme Inc", posted_at=now,
+        job_url="https://boards.greenhouse.io/acme/jobs/1",
+        canonical_url="https://boards.greenhouse.io/acme/jobs/1", content_fingerprint="known",
+    ))
+    cold = IncrementalCheckpointStore()
+    metrics = {}
+    seed = snapshot_incremental_target_state(repository, registry, checkpoint=cold,
+                                            observed_at=now, metrics=metrics)
+    assert metrics == {"checkpoint_targets": 0, "database_targets": 1}
+    path = tmp_path / "warm.json"
+    cold.save_atomic(path)
+    loaded = IncrementalCheckpointStore.load(path)
+
+    class NoDatabase:
+        def connect(self):
+            raise AssertionError("warm planner must not connect to the database")
+
+    warm = snapshot_incremental_target_state(NoDatabase(), registry, checkpoint=loaded,
+                                            observed_at=now + timedelta(hours=1), metrics=metrics)
+    assert warm == seed
+    assert metrics == {"checkpoint_targets": 1, "database_targets": 0}
+    # Expired state must explicitly use the small approved-board bootstrap path.
+    again = snapshot_incremental_target_state(repository, registry, checkpoint=loaded,
+                                             observed_at=now + timedelta(hours=49), metrics=metrics)
+    assert again == seed
+    assert metrics == {"checkpoint_targets": 0, "database_targets": 1}
