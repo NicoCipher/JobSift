@@ -181,6 +181,39 @@ def _identity(item: _AshbyJob, board: str) -> tuple[str, str]:
     )
 
 
+def _hosted_posting_id(value: HttpUrl, board: str, *, application: bool) -> str | None:
+    parts = urlsplit(str(value))
+    if (
+        parts.scheme != "https" or parts.hostname != "jobs.ashbyhq.com"
+        or parts.port not in {None, 443} or parts.username is not None
+        or parts.password is not None
+    ):
+        return None
+    # The saved public endpoint pairs /<board>/<UUID> with /application
+    # on that same posting. Never derive an application URL from this shape.
+    route_suffix = "/application" if application else ""
+    found = re.fullmatch(
+        rf"/{re.escape(board)}/([a-fA-F0-9-]{{36}}){route_suffix}/?", parts.path
+    )
+    if found is None:
+        return None
+    try:
+        posting_id = str(uuid.UUID(found[1]))
+    except ValueError:
+        return None
+    return posting_id if found[1].casefold() == posting_id else None
+
+
+def _bound_application_url(item: _AshbyJob, board: str, source_id: str) -> str | None:
+    if (
+        item.applyUrl is None
+        or _hosted_posting_id(item.jobUrl, board, application=False) != source_id
+        or _hosted_posting_id(item.applyUrl, board, application=True) != source_id
+    ):
+        return None
+    return canonicalize_url(str(item.applyUrl))
+
+
 class AshbyCollector:
     source = "ashby"
     base_url = "https://api.ashbyhq.com/posting-api/job-board"
@@ -303,7 +336,7 @@ class AshbyCollector:
             remote = RemoteStatus.UNKNOWN
         postal = item.address.postal() if item.address else None
         job_url = canonicalize_url(str(item.jobUrl))
-        apply_url = canonicalize_url(str(item.applyUrl)) if item.applyUrl else None
+        apply_url = _bound_application_url(item, target.board_id, source_id)
         evidence = item.model_dump(
             mode="json", exclude={"descriptionPlain", "descriptionHtml", "id"}
         )

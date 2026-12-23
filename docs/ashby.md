@@ -20,8 +20,11 @@ formats without provider IDs are quarantined, never identified from titles or ha
 Internal identity is UUID5 over `ashby:{board}:{source_job_id}`, matching the existing
 source/board/provider convention. Provider ID and identity mechanism are recorded.
 
-Both job and application URLs are retained and canonicalized by the existing URL
-rules. The normalized job URL is canonical. Plain description is preferred unchanged
+The normalized job URL remains canonical. Prefer the supplied application URL only
+when it matches the same HTTPS Ashby board and posting UUID at the observed
+`/application` route; otherwise export the exact provider vacancy without deriving
+an application link. This is link identity evidence, not a form-acceptance probe.
+Plain description is preferred unchanged
 and untruncated; existing HTML cleanup supplies the fallback. Original HTML is kept.
 `publishedAt` is `posted_at`; `updated_at` remains unknown.
 
