@@ -110,8 +110,8 @@ def register(repo, gateway, mapping=None):
     )
 
 
-def prepared(repo, destination):
-    posting = job()
+def prepared(repo, destination, *, posting=None):
+    posting = posting if posting is not None else job()
     seed(repo, posting)
     request = DailyBatchRequest(
         client_id=CLIENT,
@@ -771,3 +771,72 @@ def test_kalepa_legacy_frozen_sheet_row_cannot_append_but_can_reconcile(
         assert result.status == "failed" and "provider publication paused" in result.error
         assert sheet.append_calls == 0 and len(sheet.values) == 1
         assert DailyBatchStore(repo).export_journal(batch.batch_id) == (None, None)
+
+
+@pytest.mark.parametrize(("vacancy_url", "apply_url"), [
+    ("https://jobs.lever.co/acme/22222222-2222-4222-8222-222222222222",
+     "https://jobs.lever.co/acme/22222222-2222-4222-8222-222222222222/apply"),
+    ("https://acme.wd1.myworkdayjobs.com/External/job/Austin/Engineer_R-77", None),
+])
+def test_job_link_is_frozen_and_after_image_is_reconciled_without_resend(
+    tmp_path, vacancy_url, apply_url,
+):
+    repo = SQLiteRepository(tmp_path / "jobs.db")
+    gateway = FakeClientSheet()
+    destination = register(repo, gateway)
+    posting = Job.model_validate({
+        **job().model_dump(), "canonical_url": vacancy_url, "job_url": vacancy_url,
+        "apply_url": apply_url,
+    })
+    batch = prepared(repo, destination, posting=posting)
+    expected = apply_url or vacancy_url
+    assert DailyBatchStore(repo).export_rows(batch.batch_id)[0]["Job Link"] == expected
+
+    gateway.uncertain = True
+    failed = finalize_daily_batch(repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway)
+    assert failed.status == "failed" and gateway.append_calls == 1
+    assert gateway.values[1][2] == expected
+
+    # Reconciliation must honor the original verified after-image, not choose
+    # a new link (or send again) after the retained observation has changed.
+    repo.upsert_job(Job.model_validate({
+        **posting.model_dump(), "apply_url": None if apply_url else vacancy_url + "/apply",
+        "content_fingerprint": "different-provider-evidence",
+    }))
+    recovered = finalize_daily_batch(
+        repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway,
+    )
+    assert recovered.status == "delivered"
+    assert gateway.append_calls == 1 and len(gateway.values) == 2
+    assert gateway.values[1][2] == expected
+
+
+def test_unbound_workday_link_cannot_reach_sheet_append(tmp_path):
+    from test_workday import TARGET, client_for_pages, detail
+
+    from job_scout.collectors.workday import WorkdayCollector
+
+    path = "/job/Austin/Engineer_R-77"
+    payload = detail(path)
+    payload["jobPostingInfo"]["externalUrl"] = "https://acme.wd1.myworkdayjobs.com/External"
+    with client_for_pages({}, {path: payload}) as client:
+        observed = WorkdayCollector(client, delay=0).hydrate_paths(TARGET, [path])
+
+    repo = SQLiteRepository(tmp_path / "jobs.db")
+    gateway = FakeClientSheet()
+    destination = register(repo, gateway)
+    for vacancy in observed.jobs:
+        seed(repo, vacancy)
+    identities = tuple(vacancy.id for vacancy in observed.jobs)
+    batch = prepare_daily_batch(repository=repo, request=DailyBatchRequest(
+        client_id=CLIENT, destination=destination.logical_uri,
+        destination_id=destination.destination_id,
+        destination_config_sha256=destination.config_sha256,
+        requested_quota=1, idempotency_key="workday-unbound-no-send",
+        evidence_scope_id="scope", evaluation_id="evaluation",
+        candidate_job_ids=identities,
+        evidence_sha256=DailyBatchStore(repo).evidence_digest(CLIENT, identities),
+    ))
+    assert batch.selected_count == 0
+    finalize_daily_batch(repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway)
+    assert gateway.append_calls == 0 and len(gateway.values) == 1
