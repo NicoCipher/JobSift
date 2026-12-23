@@ -410,6 +410,7 @@ class BoardCheckpoint:
     last_complete_at: str | None = None
     planning_seeded_at: str | None = None
     last_full_payload_at: str | None = None
+    last_lightweight_pub_miss_at: str | None = None
     postings: dict[str, PostingCheckpointRecord] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -423,6 +424,10 @@ class BoardCheckpoint:
             "last_complete_at": self.last_complete_at,
             "planning_seeded_at": self.planning_seeded_at,
             "last_full_payload_at": self.last_full_payload_at,
+            **(
+                {"last_lightweight_pub_miss_at": self.last_lightweight_pub_miss_at}
+                if self.last_lightweight_pub_miss_at is not None else {}
+            ),
             "postings": {
                 pid: {key: value for key, value in asdict(rec).items() if key != "rev" or value is not None}
                 for pid, rec in sorted(self.postings.items())
@@ -453,6 +458,7 @@ class BoardCheckpoint:
             last_complete_at=data.get("last_complete_at"),
             planning_seeded_at=data.get("planning_seeded_at"),
             last_full_payload_at=data.get("last_full_payload_at"),
+            last_lightweight_pub_miss_at=data.get("last_lightweight_pub_miss_at"),
             postings=postings,
         )
 
@@ -611,6 +617,7 @@ class IncrementalFunnel:
                         last_complete_at=prev.last_complete_at,
                         planning_seeded_at=prev.planning_seeded_at,
                         last_full_payload_at=prev.last_full_payload_at,
+                        last_lightweight_pub_miss_at=prev.last_lightweight_pub_miss_at,
                         postings=dict(prev.postings),
                     )
                 )
@@ -749,6 +756,7 @@ class IncrementalFunnel:
                     last_complete_at=now_iso if complete else (prev.last_complete_at if prev else None),
                     planning_seeded_at=prev.planning_seeded_at if prev else None,
                     last_full_payload_at=now_iso if full_payload else (prev.last_full_payload_at if prev else None),
+                    last_lightweight_pub_miss_at=prev.last_lightweight_pub_miss_at if prev else None,
                     postings=next_postings,
                 )
             )

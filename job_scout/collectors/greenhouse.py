@@ -386,6 +386,17 @@ class GreenhouseCollector:
             and self._outside_incremental_overlap(item.first_published)
         }
         revisions = {str(pid): self._revision(item) for pid, item in indexed.items() if str(pid) not in stale}
+        # An entirely date-less index cannot reuse even the revisions for
+        # already proven postings. If today's probe already has to fall back
+        # before any detail, remember that incompatibility for the next run.
+        known_revision_without_publication = (
+            bool(indexed) and all(item.first_published is None for item in indexed.values())
+            and any(
+                token and state.provider_revisions.get(pid) == token
+                and pid in state.active_posted_at_by_source_job_id
+                for pid, token in revisions.items()
+            )
+        )
         # A conflicting publication token takes precedence over a matching edit signal.
         for pid, item in indexed.items():
             if str(pid) in stale:
@@ -397,6 +408,8 @@ class GreenhouseCollector:
         # One bulk response is cheaper than a detail-request storm. Keep the
         # original path on high-churn or incompletely seeded boards.
         if len(details) > min(8, self.incremental_detail_limit, max(1, total // 4)):
+            if known_revision_without_publication:
+                self.last_counts["lightweight_pub_miss"] = 1
             return None
         jobs: list[Job] = []
         for pid in details:

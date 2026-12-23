@@ -15,6 +15,14 @@ change. Headcount job-first discovery is independent.
 | Workable | Existing canary reads the widget index once, groups repeated location rows by shortcode, and makes budgeted exact detail reads for potentially fresh candidates. A calendar day alone is not proof of unchanged details. No change to activation or delivery. |
 | Pinpoint, Breezy HR, Gem, Personio, Teamtailor, Recruitee | Review-only under the current runtime tiers. The production optimizations above do not launch or promote them. |
 
+If Greenhouse's entire lightweight index omits publication dates and must
+fall back before any detail reads, the committed successful full capture
+can suppress that futile extra index request for 24 hours. The next run uses
+the existing full retrieval directly, never a guessed publication date. A
+same-input fixture measured two requests and 1,281 body bytes versus one
+request and 851 bytes; real coverage and savings depend on board revisit
+frequency and payload dimensions.
+
 A 304 or a retained posting reference must match the committed checkpoint.
 After 24 hours the next targeted check reads the full payload instead of
 using the shortcut. HTTP errors and partial/filtered coverage do not prove closures.
