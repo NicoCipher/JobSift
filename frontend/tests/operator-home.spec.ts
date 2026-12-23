@@ -429,3 +429,33 @@ test("disabled client Sheet has a guarded re-enable action, not a repeated statu
   await expect(page.locator(".operator-notice[data-tone=error]")).toContainText("Owner sign-in is required.");
   await expect(page.locator(".operator-notice[data-tone=success]")).toHaveCount(0);
 });
+
+test("a signed-in owner can reach Review when Home has counts but no private preview", async ({ page }) => {
+  const ownerKey = process.env.JOBSIFT_OWNER_TEST_KEY;
+  test.skip(process.env.NEXT_PUBLIC_JOBSIFT_OPERATOR !== "1" || !ownerKey,
+    "Run with the production operator routes and a disposable owner key.");
+  await page.route("**/api/control/status**", (route) => route.fulfill({ json: {
+    data: {
+      control_ready: true,
+      inventory: { name: "Sourcing", state: "disabled_manually", runs: [] },
+      delivery: { name: "Delivery", state: "active", runs: [] },
+      operator_snapshot: { complete: true, truncated: false, state_error: null, profiles: [{
+        profile_id: "0123456789abcdef", profile_status: "paused", delivery_mode: "review",
+        operator_managed: true, client_name: "Private test client", destination_name: "Private test Sheet",
+        batch_id: "01234567-89ab-5cde-8fab-0123456789ab", batch_status: "prepared",
+        selected_count: 1, shortfall: 0, delivered_today: 2, daily_quota: 1,
+        pending_items: [], pending_items_truncated: false, recovery_required: false,
+      }] },
+    },
+  } }));
+  await page.goto("/operations");
+  await expect(page).toHaveURL(/\/owner-login/);
+  await page.getByLabel("Owner access key").fill(ownerKey!);
+  await page.getByRole("button", { name: "Unlock JobSift" }).click();
+  await expect(page).toHaveURL(/\/operations/);
+  await expect(page.getByRole("heading", { name: "1 job is waiting for approval" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Open job" })).toHaveCount(0);
+  await page.getByRole("link", { name: "Open full Review" }).click();
+  await expect(page).toHaveURL(/\/review\/?$/);
+  await expect(page.getByRole("heading", { name: "Review jobs" })).toBeVisible();
+});
