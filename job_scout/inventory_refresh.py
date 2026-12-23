@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sqlite3
 import time
 from collections import Counter
@@ -41,7 +42,7 @@ from job_scout.shard_collection import (
     collect_shard,
     default_collector_factory,
 )
-from job_scout.shard_fanin import persist_shard_artifacts
+from job_scout.shard_fanin import FanInReport, persist_shard_artifacts
 from job_scout.source_discovery import overlay_admitted_targets
 from job_scout.storage.factory import create_repository
 from job_scout.storage.inventory_runs import (
@@ -1090,13 +1091,6 @@ def complete_scheduled_cohort(
         fan_in_status == "partial" and isinstance(fan_in, dict)
         and fan_in.get("hpe_deferred") is True
     )
-    if hpe_deferred:
-        run = InventoryRunStore(repository).get(fan_in.get("run_id", ""))
-        if (
-            run is None or run.status != "partial" or run.completed_at is None
-            or run.plan_id.rsplit("-", 2)[-2:-1] != [str(cohort)]
-        ):
-            raise ValueError("deferred cohort has no committed partial inventory receipt")
     if fan_in_status != "success" and not hpe_deferred:
         return {
             "cohort": cohort,
@@ -1104,6 +1098,20 @@ def complete_scheduled_cohort(
             "fan_in_status": fan_in_status,
             "reason": "fan-in is not complete; logical cohort remains due for retry",
         }
+    try:
+        receipt = FanInReport.model_validate(fan_in)
+    except ValueError:
+        raise ValueError("scheduled completion requires a native fan-in report") from None
+    run = InventoryRunStore(repository).get(receipt.run_id)
+    if (
+        run is None or run.status != receipt.status or run.completed_at is None
+        or run.plan_id != receipt.inventory_plan_id or run.plan_id != receipt.registry_id
+        or run.started_at != receipt.collection_started_at
+        or run.completed_at != receipt.persisted_at
+        or receipt.hpe_deferred != hpe_deferred
+        or not re.fullmatch(rf".+-refresh-{cohort}-[0-9a-f]{{16}}", run.plan_id)
+    ):
+        raise ValueError("scheduled completion has no matching committed same-cohort inventory receipt")
     store = InventoryRefreshScheduleStore(repository)
     changed = store.mark_completed(cohort=cohort)
     return {
