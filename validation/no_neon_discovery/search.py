@@ -21,6 +21,7 @@ from job_scout.collectors.greenhouse import GreenhouseCollector
 from job_scout.collectors.lever import LeverCollector
 from job_scout.collectors.smartrecruiters import SmartRecruitersCollector
 from job_scout.collectors.workable import WorkableCollector
+from job_scout.incremental_funnel import validate_adapter_contracts
 from job_scout.matching.matcher import match_job
 from job_scout.production_registry import ProductionTarget, load_production_registry
 from job_scout.search_brief import load_search_brief
@@ -123,6 +124,7 @@ def _https_transport(host):
 
 
 def collect_review(target, brief, now, make_transport=None):
+    validate_adapter_contracts((target.source,))
     if make_transport is None:
         inner = _https_transport(Meter(target, None).host)
     else:

@@ -9,6 +9,7 @@ from xml.etree import ElementTree as ET
 
 import httpx
 
+from job_scout.incremental_funnel import validate_adapter_contracts
 from validation.personio_public_feed_v1.review import review_personio_feed
 from validation.teamtailor_rss_v1.review import parse_feed as parse_teamtailor_feed
 from validation.teamtailor_rss_v1.review import review_leads as review_teamtailor_leads
@@ -70,6 +71,7 @@ def collect_europe_review(source, now, *, get: Callable[[str], httpx.Response]):
     """Request one exact URL only; `get` must bound the stream and reject redirects/retries."""
     if source not in EUROPE_PROVIDERS:
         raise ValueError("Unknown European review provider.")
+    validate_adapter_contracts((source,))
     if now.utcoffset() is None:
         raise ValueError("Use an explicit evaluation timezone.")
     url = EUROPE_BOARD_URLS.get(source)

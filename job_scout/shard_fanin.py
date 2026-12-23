@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Literal
 from uuid import NAMESPACE_URL, uuid5
 
@@ -11,6 +13,12 @@ from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_valid
 
 from job_scout.collectors.workday import HPE_BOARD_ID
 from job_scout.domain.models import CollectionStatus, Job
+from job_scout.incremental_funnel import (
+    IncrementalCheckpointStore,
+    IncrementalFunnel,
+    PostingSnapshot,
+    digest_content,
+)
 from job_scout.production_registry import (
     CollectionShardManifest,
     ProductionSourceRegistry,
@@ -287,6 +295,68 @@ def _validate_invalidation_coverage(
         )
 
 
+def _observe_committed_artifacts(
+    *, checkpoint_path: Path, registry: ProductionSourceRegistry,
+    artifacts: list[ShardCollectionArtifact],
+    admitted_jobs: dict[StorageIdentity, Job],
+) -> tuple[IncrementalCheckpointStore, list[tuple[StorageIdentity, datetime]]]:
+    """Prepare a local checkpoint delta; the caller saves only after committed fan-in.
+
+    Normalized lists can be filtered or paginated. Only proven full-board
+    coverage may imply closure. Successful but filtered results improve the
+    positive observation memory without invalidating unseen postings.
+    """
+    store = IncrementalCheckpointStore.load(checkpoint_path)
+    funnel = IncrementalFunnel(store)
+    expected = {t.target_identity: t.source_target() for t in registry.targets}
+    closed = []
+    # More than one route to the same board is not proof of complete coverage.
+    board_counts: dict[tuple[str, str], int] = {}
+    for artifact in artifacts:
+        for target in artifact.targets:
+            key = (target.source, expected[target.target_identity].board_id)
+            board_counts[key] = board_counts.get(key, 0) + 1
+    for artifact in artifacts:
+        for target in artifact.targets:
+            if target.status is not CollectionStatus.SUCCESS:
+                continue
+            board = expected[target.target_identity].board_id
+            previous = store.get(target.source, board)
+            if previous and previous.last_checked_at and datetime.fromisoformat(previous.last_checked_at) >= target.completed_at:
+                continue
+            jobs = {
+                job.source_job_id: admitted_jobs[(target.source, board, job.source_job_id)]
+                for job in target.jobs
+                if (target.source, board, job.source_job_id) in admitted_jobs
+            }
+            # Workday index-first and SmartRecruiters prefiltered details may
+            # report only a slice; their existing invalidation path remains in charge.
+            complete = (
+                target.source in {"greenhouse", "ashby", "lever"}
+                and board_counts[(target.source, board)] == 1
+                and not target.errors
+                and len(jobs) == len(target.jobs) == target.raw_postings_received
+            )
+            snapshots = []
+            for job in jobs.values():
+                data = _job_payload(job)
+                for volatile in ("discovered_at", "last_seen_at", "id"):
+                    data.pop(volatile, None)
+                snapshots.append(PostingSnapshot(
+                    posting_id=job.source_job_id,
+                    publication_token=job.posted_at.isoformat() if job.posted_at else None,
+                    content_sha256=digest_content(sha256_json(data)),
+                ))
+            delta = funnel.apply_board_observation(
+                target.source, board, snapshots=snapshots, complete=complete,
+                observed_at=target.completed_at, persist_partial=True,
+            )
+            closed.extend(((target.source, board, pid), target.completed_at) for pid in delta.closed_ids)
+    # Check size/serializability before the transaction, not after.
+    store.export_bytes()
+    return store, sorted(set(closed))
+
+
 def persist_shard_artifacts(
     *,
     repository: SQLiteRepository,
@@ -297,6 +367,7 @@ def persist_shard_artifacts(
     invalidated_identities: list[StorageIdentity] | None = None,
     now: Callable[[], datetime] = utc_now,
     allow_hpe_deferral: bool = False,
+    checkpoint_path: Path | None = None,
 ) -> FanInReport:
     """Validate the complete artifact set before making any inventory-run mutation."""
     if not artifacts:
@@ -350,10 +421,18 @@ def persist_shard_artifacts(
         membership_keys = [
             membership for membership in membership_keys if membership[1] in jobs_by_identity
         ]
+    explicit_invalidations = list(invalidation_values)
+    checkpoint = None
+    extra_invalidations = []
+    if checkpoint_path is not None:
+        checkpoint, extra_invalidations = _observe_committed_artifacts(
+            checkpoint_path=checkpoint_path, registry=registry, artifacts=ordered,
+            admitted_jobs=jobs_by_identity,
+        )
     _validate_invalidation_coverage(
         registry=registry,
         artifacts=ordered,
-        invalidated_identities=invalidation_values,
+        invalidated_identities=sorted(set(invalidation_values) | {identity for identity, _ in extra_invalidations}),
     )
     distinct_memberships = list(dict.fromkeys(membership_keys))
     retained_identities = set(jobs_by_identity)
@@ -396,8 +475,8 @@ def persist_shard_artifacts(
     )
     invalidation_identity = (
         "none"
-        if not invalidation_values
-        else sha256_json([list(identity) for identity in invalidation_values])
+        if not explicit_invalidations
+        else sha256_json([list(identity) for identity in explicit_invalidations])
     )
     run_id = str(
         uuid5(
@@ -454,17 +533,28 @@ def persist_shard_artifacts(
         for target_identity, identity in retained_memberships
     ]
     persisted_at = now()
-    inventory.persist_jobs_and_finish(
+    held_checkpoint = inventory.persist_jobs_and_finish(
         run_id=run_id,
         jobs=jobs,
         memberships=membership_jobs,
         stale_jobs=stale_jobs,
         invalidated_identities=invalidation_values,
+        checkpoint_invalidations=extra_invalidations,
         target_observations=_target_observation_rows(ordered),
         pruned_at=retention_evaluated_at,
         status=status,
         completed_at=persisted_at,
     )
+    if checkpoint is not None and checkpoint_path is not None:
+        # A newer competing observation means the checkpoint closure is not
+        # final. Keep it active so the next complete read can settle it.
+        for source, board_id, source_job_id in held_checkpoint:
+            board = checkpoint.get(source, board_id)
+            if board is not None and source_job_id in board.postings:
+                postings = dict(board.postings)
+                postings[source_job_id] = replace(postings[source_job_id], status="active")
+                checkpoint.put(replace(board, postings=postings))
+        checkpoint.save_atomic(checkpoint_path)
 
     return FanInReport(
         run_id=run_id,

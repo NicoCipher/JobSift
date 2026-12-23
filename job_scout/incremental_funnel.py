@@ -359,6 +359,7 @@ class BoardCheckpoint:
     index_sha256: str | None = None
     last_checked_at: str | None = None
     last_complete_at: str | None = None
+    planning_seeded_at: str | None = None
     postings: dict[str, PostingCheckpointRecord] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -370,6 +371,7 @@ class BoardCheckpoint:
             "index_sha256": self.index_sha256,
             "last_checked_at": self.last_checked_at,
             "last_complete_at": self.last_complete_at,
+            "planning_seeded_at": self.planning_seeded_at,
             "postings": {pid: asdict(rec) for pid, rec in sorted(self.postings.items())},
         }
 
@@ -394,6 +396,7 @@ class BoardCheckpoint:
             index_sha256=data.get("index_sha256"),
             last_checked_at=data.get("last_checked_at"),
             last_complete_at=data.get("last_complete_at"),
+            planning_seeded_at=data.get("planning_seeded_at"),
             postings=postings,
         )
 
@@ -419,7 +422,7 @@ class IncrementalDelta:
 
     @property
     def has_storage_changes(self) -> bool:
-        return bool(self.new_ids or self.republished_ids or self.closed_ids)
+        return bool(self.new_ids or self.republished_ids or self.edited_not_repost_ids or self.closed_ids)
 
 
 class IncrementalCheckpointStore:
@@ -530,6 +533,7 @@ class IncrementalFunnel:
         response_headers: Mapping[str, str] | None = None,
         observed_at: datetime,
         bytes_transferred: int = 0,
+        persist_partial: bool = False,
     ) -> IncrementalDelta:
         """Diff one board observation locally outside Neon and update the compact checkpoint."""
         contract = self.contract_for(provider)
@@ -548,6 +552,7 @@ class IncrementalFunnel:
                         index_sha256=prev.index_sha256,
                         last_checked_at=now_iso,
                         last_complete_at=prev.last_complete_at,
+                        planning_seeded_at=prev.planning_seeded_at,
                         postings=dict(prev.postings),
                     )
                 )
@@ -630,7 +635,7 @@ class IncrementalFunnel:
                 # MUST NOT reset posting age or trigger a repost.
                 edited_not_repost_ids.append(pid)
                 next_postings[pid] = PostingCheckpointRecord(
-                    pub=old.pub,
+                    pub=old.pub if old_pub is not None else snap.publication_token,
                     sig=snap.content_sha256,
                     status="active",
                     first_seen=old.first_seen,
@@ -670,23 +675,24 @@ class IncrementalFunnel:
             _canonical_json(sorted((s.posting_id, s.publication_token, s.content_sha256) for s in snapshots)).encode("utf-8")
         ).hexdigest()
 
-        if complete:
+        if complete or persist_partial:
             self.checkpoints.put(
                 BoardCheckpoint(
                     provider=contract.provider,
                     board_id=board_id,
-                    etag=hdrs.get("etag", prev.etag if prev else None),
-                    last_modified=hdrs.get("last-modified", prev.last_modified if prev else None),
-                    index_sha256=index_sig,
+                    etag=(hdrs.get("etag", prev.etag if prev else None) if complete else None),
+                    last_modified=(hdrs.get("last-modified", prev.last_modified if prev else None) if complete else None),
+                    index_sha256=index_sig if complete else None,
                     last_checked_at=now_iso,
-                    last_complete_at=now_iso,
+                    last_complete_at=now_iso if complete else (prev.last_complete_at if prev else None),
+                    planning_seeded_at=prev.planning_seeded_at if prev else None,
                     postings=next_postings,
                 )
             )
 
-        detail_ids = tuple(sorted(new_ids + republished_ids))
+        detail_ids = tuple(sorted(new_ids + republished_ids + edited_not_repost_ids))
         writes_needed = (
-            len(new_ids) + len(republished_ids) + len(closed_ids)
+            len(new_ids) + len(republished_ids) + len(edited_not_repost_ids) + len(closed_ids)
             if contract.storage_policy == "delta_only"
             else 0
         )
@@ -714,7 +720,7 @@ class IncrementalFunnel:
         *,
         observed_at: datetime,
     ) -> dict[str, Any]:
-        """Emit only genuinely new/republished jobs plus minimal closed-job invalidations."""
+        """Emit new, republished, and edited payloads; edits do not imply freshness."""
         contract = self.contract_for(delta.provider)
         if contract.storage_policy != "delta_only":
             return {
@@ -724,7 +730,7 @@ class IncrementalFunnel:
                 "skipped_unchanged": len(delta.unchanged_ids) + len(delta.edited_not_repost_ids),
             }
         now_iso = observed_at.astimezone(UTC).isoformat()
-        upsert_ids = set(delta.new_ids) | set(delta.republished_ids)
+        upsert_ids = set(delta.new_ids) | set(delta.republished_ids) | set(delta.edited_not_repost_ids)
         upserts = [
             normalized_jobs_by_id[pid]
             for pid in sorted(upsert_ids)
@@ -744,5 +750,5 @@ class IncrementalFunnel:
             "storage_policy": contract.storage_policy,
             "upsert_jobs": upserts,
             "close_events": closures,
-            "skipped_unchanged": len(delta.unchanged_ids) + len(delta.edited_not_repost_ids),
+            "skipped_unchanged": len(delta.unchanged_ids),
         }

@@ -96,6 +96,9 @@ def _artifact(
     aging_board: str | None = None,
     wrong_board: bool = False,
     provider_company: str | None = None,
+    observed_at: datetime = NOW,
+    empty_board: str | None = None,
+    filtered_board: str | None = None,
 ) -> ShardCollectionArtifact:
     class Collector:
         client = None
@@ -113,7 +116,10 @@ def _artifact(
                 job = job.model_copy(update={"posted_at": NOW - timedelta(hours=96)})
             elif target.board_id == aging_board:
                 job = job.model_copy(update={"posted_at": NOW - timedelta(hours=71)})
+            job = job.model_copy(update={"last_seen_at": observed_at, "discovered_at": observed_at})
             jobs = [job, job.model_copy(deep=True)] if duplicate_jobs else [job]
+            if target.board_id in {empty_board, filtered_board}:
+                jobs = []
             partial = target.board_id == partial_board
             return CollectionResult(
                 source=self.source,
@@ -121,7 +127,7 @@ def _artifact(
                 status=CollectionStatus.PARTIAL if partial else CollectionStatus.SUCCESS,
                 jobs=jobs,
                 errors=["one provider row was rejected"] if partial else [],
-                raw_postings_received=len(jobs) + (1 if partial else 0),
+                raw_postings_received=len(jobs) + (1 if partial or target.board_id == filtered_board else 0),
             )
 
     return collect_shard(
@@ -129,7 +135,7 @@ def _artifact(
         manifest=manifest,
         shard_id=shard_id,
         collector_factory=Collector,
-        now=lambda: NOW,
+        now=lambda: observed_at,
         monotonic=lambda: 0.0,
     )
 
@@ -1096,3 +1102,89 @@ def test_fan_in_compacts_invalidated_payload_and_preserves_identity_ledger(
     assert ledger is not None
     assert ledger["pruned_at"] == PERSISTED.isoformat()
     assert retention is None
+
+
+def test_runtime_checkpoint_retains_filtered_jobs_and_closes_only_complete_board(tmp_path):
+    from job_scout.incremental_funnel import IncrementalCheckpointStore
+
+    registry = _registry()
+    manifest = build_shard_manifest(registry, shard_counts_by_source={"greenhouse": 2})
+    repository = SQLiteRepository(tmp_path / "checkpoint-runtime.sqlite3")
+    path = tmp_path / "checkpoint.json"
+
+    def artifacts(observed, **kwargs):
+        return [_artifact(registry, manifest, shard.shard_id, observed_at=observed, **kwargs)
+                for shard in manifest.shards]
+
+    def persist(values, observed):
+        return persist_shard_artifacts(
+            repository=repository, registry=registry, manifest=manifest,
+            artifacts=values, now=lambda: observed + timedelta(minutes=1), checkpoint_path=path,
+        )
+
+    persist(artifacts(NOW), NOW)
+    assert IncrementalCheckpointStore.load(path).get("greenhouse", "a").postings["job-a"].status == "active"
+    later = NOW + timedelta(hours=1)
+    persist(artifacts(later, filtered_board="a"), later)
+    assert IncrementalCheckpointStore.load(path).get("greenhouse", "a").postings["job-a"].status == "active"
+    with repository.connect() as connection:
+        assert connection.execute("SELECT lifecycle FROM jobs WHERE id='job-a'").fetchone()[0] != "closed"
+
+    final = later + timedelta(hours=1)
+    final_artifacts = artifacts(final, empty_board="a")
+    closed = persist(final_artifacts, final)
+    assert IncrementalCheckpointStore.load(path).get("greenhouse", "a").postings["job-a"].status == "closed"
+    with repository.connect() as connection:
+        assert connection.execute("SELECT lifecycle FROM jobs WHERE id='job-a'").fetchone()[0] == "closed"
+        assert connection.execute("SELECT lifecycle FROM jobs WHERE id='job-b'").fetchone()[0] != "closed"
+    replay = persist(final_artifacts, final)
+    assert replay.run_id == closed.run_id and replay.replayed
+
+
+def test_runtime_checkpoint_does_not_advance_when_storage_fails(tmp_path, monkeypatch):
+    registry = _registry()
+    manifest = build_shard_manifest(registry, shard_counts_by_source={"greenhouse": 1})
+    repo = SQLiteRepository(tmp_path / "failure-checkpoint.sqlite3")
+    path = tmp_path / "failed-checkpoint.json"
+    original = repo._upsert_job_in_connection
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("simulated transaction failure")
+
+    monkeypatch.setattr(repo, "_upsert_job_in_connection", fail)
+    values = [_artifact(registry, manifest, manifest.shards[0].shard_id)]
+    with pytest.raises(RuntimeError, match="transaction failure"):
+        persist_shard_artifacts(repository=repo, registry=registry, manifest=manifest,
+                                artifacts=values, checkpoint_path=path, now=lambda: PERSISTED)
+    assert not path.exists()
+    monkeypatch.setattr(repo, "_upsert_job_in_connection", original)
+    persist_shard_artifacts(repository=repo, registry=registry, manifest=manifest,
+                            artifacts=values, checkpoint_path=path, now=lambda: PERSISTED)
+    assert path.exists()
+
+
+def test_checkpoint_closure_cannot_override_newer_official_observation(tmp_path):
+    from job_scout.incremental_funnel import IncrementalCheckpointStore
+
+    registry = _registry()
+    manifest = build_shard_manifest(registry, shard_counts_by_source={"greenhouse": 1})
+    repo = SQLiteRepository(tmp_path / "competing-observation.sqlite3")
+    path = tmp_path / "checkpoint.json"
+    initial = [_artifact(registry, manifest, manifest.shards[0].shard_id)]
+    persist_shard_artifacts(repository=repo, registry=registry, manifest=manifest,
+                            artifacts=initial, checkpoint_path=path, now=lambda: PERSISTED)
+    stale_at = NOW + timedelta(hours=1)
+    newer_at = NOW + timedelta(hours=2)
+    old_absence = [_artifact(registry, manifest, manifest.shards[0].shard_id,
+                             observed_at=stale_at, empty_board="a")]
+    a = next(t.source_target() for t in registry.targets if t.target_identity == "greenhouse:a")
+    fresh = _job(a).model_copy(update={"last_seen_at": newer_at, "posted_at": newer_at})
+    repo.upsert_job(fresh)
+    persist_shard_artifacts(repository=repo, registry=registry, manifest=manifest,
+                            artifacts=old_absence, checkpoint_path=path,
+                            now=lambda:newer_at + timedelta(minutes=1))
+    with repo.connect() as c:
+        row = c.execute("SELECT lifecycle,payload_json FROM jobs WHERE id='job-a'").fetchone()
+        assert row["lifecycle"] != "closed"
+        assert Job.model_validate_json(row["payload_json"]).posted_at == newer_at
+    assert IncrementalCheckpointStore.load(path).get("greenhouse", "a").postings["job-a"].status == "active"

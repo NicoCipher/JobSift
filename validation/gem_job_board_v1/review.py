@@ -23,6 +23,7 @@ from job_scout.domain.models import (
     RemoteStatus,
     SourceTarget,
 )
+from job_scout.incremental_funnel import validate_adapter_contracts
 from job_scout.normalization.core import html_to_text
 
 _SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
@@ -99,6 +100,7 @@ class GemReviewCollector:
             return json.loads(buf)
 
     def collect(self, target: SourceTarget, *, prior=None):
+        validate_adapter_contracts((self.source,))
         board = target.board_id
         prior = prior or {}  # explicit saved map: (board, internal ID, requisition) -> earliest
         now = self.clock()

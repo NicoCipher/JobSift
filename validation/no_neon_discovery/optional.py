@@ -12,6 +12,7 @@ import httpx
 from job_scout.collectors.breezy import BreezyCollector
 from job_scout.collectors.pinpoint import PinpointCollector
 from job_scout.domain.models import RemoteStatus, SourceTarget
+from job_scout.incremental_funnel import validate_adapter_contracts
 from job_scout.matching.matcher import match_job
 from validation.gem_job_board_v1.review import GemReviewCollector, _identity
 
@@ -164,6 +165,7 @@ class _MeasuredGem(GemReviewCollector):
 def collect_optional(source, brief, now, *, make_transport=None, approved_boards=None):
     if source not in OPTIONAL_PROVIDERS:
         raise ValueError("unsupported optional provider")
+    validate_adapter_contracts((source,))
     boards = CONTROL_BOARDS if approved_boards is None else approved_boards
     target = boards.get(source)
     empty = {"requests": 0, "raw_rows": None, "normalized": 0, "review_only": []}

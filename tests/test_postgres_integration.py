@@ -1556,3 +1556,51 @@ def test_postgres_reviewed_claim_is_durable_but_does_not_fence_legacy_writers(mi
     from validation.reviewed_greenhouse_claim_v1.exercise import exercise_durable_claim
 
     exercise_durable_claim(migration_database)
+
+
+def test_real_fanin_repeat_transfers_no_full_job_payloads(migration_database, monkeypatch):
+    from test_shard_fanin import NOW, _artifact, _registry
+
+    from job_scout.production_registry import build_shard_manifest
+    from job_scout.shard_fanin import persist_shard_artifacts
+
+    repo = PostgresRepository(migration_database)
+    registry = _registry()
+    manifest = build_shard_manifest(registry, shard_counts_by_source={"greenhouse": 2})
+    writes = []
+    original = PostgresConnection.executemany
+
+    def record(connection, statement, parameters):
+        values = list(parameters)
+        if statement.startswith(("INSERT INTO jobs ", "UPDATE jobs SET canonical_url=")):
+            writes.append((statement, values))
+        return original(connection, statement, values)
+
+    monkeypatch.setattr(PostgresConnection, "executemany", record)
+
+    def run(observed):
+        return persist_shard_artifacts(
+            repository=repo, registry=registry, manifest=manifest,
+            artifacts=[_artifact(registry, manifest, shard.shard_id, observed_at=observed)
+                       for shard in manifest.shards], now=lambda: observed + timedelta(minutes=1),
+        )
+
+    first = run(NOW)
+    assert first.status == "success"
+    assert len(writes) == 1 and writes[0][0].startswith("INSERT INTO jobs ")
+    assert len(writes[0][1]) == 2
+    first_bytes = sum(len(str(v).encode()) for row in writes[0][1] for v in row)
+    writes.clear()
+    latest = NOW + timedelta(hours=1)
+    second = run(latest)
+    assert second.status == "success" and second.run_id != first.run_id
+    assert second.metrics.inventory_memberships == first.metrics.inventory_memberships == 2
+    assert len(writes) == 1 and writes[0][0].startswith("UPDATE jobs SET canonical_url=")
+    assert len(writes[0][1]) == 2
+    repeat_bytes = sum(len(str(v).encode()) for row in writes[0][1] for v in row)
+    assert repeat_bytes < first_bytes
+    with repo.connect() as connection:
+        rows = connection.execute("SELECT id,last_seen_at,payload_json FROM jobs ORDER BY id").fetchall()
+        assert len(rows) == 2
+        assert all(datetime.fromisoformat(row["last_seen_at"]) == latest for row in rows)
+        assert all(Job.model_validate_json(row["payload_json"]).description_text for row in rows)

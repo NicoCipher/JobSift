@@ -266,6 +266,7 @@ def collect_shard(
     if len(shards) != 1:
         raise ValueError("requested shard id is not unique in manifest")
     shard = shards[0]
+    validate_adapter_contracts((shard.source,))
     targets_by_id: dict[str, ProductionTarget] = {
         target.target_identity: target for target in registry.targets
     }

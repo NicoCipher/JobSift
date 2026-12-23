@@ -1,10 +1,15 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from job_scout.domain.models import Job
+from job_scout.incremental_funnel import (
+    BoardCheckpoint,
+    IncrementalCheckpointStore,
+    PostingCheckpointRecord,
+)
 from job_scout.production_registry import ProductionSourceRegistry
 
 INCREMENTAL_SOURCES = frozenset({"greenhouse", "smartrecruiters"})
@@ -33,6 +38,9 @@ class IncrementalTargetState(BaseModel):
 def snapshot_incremental_target_state(
     repository,
     registry: ProductionSourceRegistry,
+    *, checkpoint: IncrementalCheckpointStore | None = None,
+    observed_at: datetime | None = None,
+    metrics: dict[str, int] | None = None,
 ) -> list[IncrementalTargetState]:
     """Freeze identity/freshness memory without exposing the production DB to workers."""
 
@@ -44,6 +52,39 @@ def snapshot_incremental_target_state(
     if not approved:
         return []
 
+    now = (observed_at or datetime.now(UTC)).astimezone(UTC)
+    cached_states = []
+    if checkpoint is not None:
+        for source, board_id in sorted(approved):
+            old = checkpoint.get(source, board_id)
+            if not old or not old.planning_seeded_at or not old.last_checked_at:
+                continue
+            try:
+                checked = datetime.fromisoformat(old.last_checked_at)
+                seeded = datetime.fromisoformat(old.planning_seeded_at)
+                if checked.utcoffset() is None or seeded.utcoffset() is None:
+                    continue
+                if not now - timedelta(hours=48) <= checked <= now or seeded > checked:
+                    continue
+                publications = {
+                    pid: datetime.fromisoformat(record.pub)
+                    for pid, record in sorted(old.postings.items())
+                    if record.status == "active" and record.pub
+                }
+                if any(stamp.utcoffset() is None or stamp > now for stamp in publications.values()):
+                    continue
+                cached_states.append(IncrementalTargetState(
+                    source=source, board_id=board_id,
+                    known_source_job_ids=sorted(old.postings),
+                    active_posted_at_by_source_job_id=publications,
+                ))
+            except (TypeError, ValueError):
+                continue
+        approved -= {(state.source, state.board_id) for state in cached_states}
+    if metrics is not None:
+        metrics.update(checkpoint_targets=len(cached_states), database_targets=len(approved))
+    if not approved:
+        return cached_states
     known: dict[tuple[str, str], set[str]] = {key: set() for key in approved}
     active_posted: dict[tuple[str, str], dict[str, datetime]] = {
         key: {} for key in approved
@@ -112,7 +153,7 @@ def snapshot_incremental_target_state(
             key = (row["source"], row["source_board_id"])
             known[key].add(row["source_job_id"])
 
-    return [
+    db_states = [
         IncrementalTargetState(
             source=source,
             board_id=board_id,
@@ -123,3 +164,20 @@ def snapshot_incremental_target_state(
         )
         for source, board_id in sorted(approved)
     ]
+
+    if checkpoint is not None:
+        stamp = now.isoformat()
+        for state in db_states:
+            # Seeds remember existing identities without claiming a complete live
+            # observation. Unknown-age identities get no active publication token.
+            checkpoint.put(BoardCheckpoint(
+                provider=state.source, board_id=state.board_id,
+                last_checked_at=stamp, planning_seeded_at=stamp,
+                postings={pid: PostingCheckpointRecord(
+                    pub=state.active_posted_at_by_source_job_id[pid].isoformat()
+                    if pid in state.active_posted_at_by_source_job_id else None,
+                    sig="", status="active" if pid in state.active_posted_at_by_source_job_id else "closed",
+                    first_seen=stamp, last_seen=stamp,
+                ) for pid in state.known_source_job_ids},
+            ))
+    return sorted(cached_states + db_states, key=lambda state: (state.source, state.board_id))
