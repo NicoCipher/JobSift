@@ -484,34 +484,37 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  trace("secret_sync_started");
-  try {
-    await syncProvisioningKeyToGitHub();
-  } catch (error) {
-    const failure = describeProvisioningSyncFailure(error);
-    trace("secret_sync_failed", {
-      code: failure.code,
-      stage: failure.stage,
-      http_status: failure.httpStatus ?? null,
-    });
-    return response(
-      {
-        error: {
-          code: failure.code,
-          message: failure.message,
-          stage: failure.stage,
-          ...(failure.httpStatus ? { http_status: failure.httpStatus } : {}),
+  // A health check verifies already-configured credentials; it never creates or rotates one.
+  if (operation !== "health_check") {
+    trace("secret_sync_started");
+    try {
+      await syncProvisioningKeyToGitHub();
+    } catch (error) {
+      const failure = describeProvisioningSyncFailure(error);
+      trace("secret_sync_failed", {
+        code: failure.code,
+        stage: failure.stage,
+        http_status: failure.httpStatus ?? null,
+      });
+      return response(
+        {
+          error: {
+            code: failure.code,
+            message: failure.message,
+            stage: failure.stage,
+            ...(failure.httpStatus ? { http_status: failure.httpStatus } : {}),
+          },
+          data: {
+            state: "failed",
+            operation,
+            request_id: requestId,
+            control_request_id: controlRequestId,
+          },
         },
-        data: {
-          state: "failed",
-          operation,
-          request_id: requestId,
-          control_request_id: controlRequestId,
-        },
-      },
-      503,
-      controlRequestId,
-    );
+        503,
+        controlRequestId,
+      );
+    }
   }
 
   const selectedWorkflow = operation === "health_check" ? healthWorkflow : workflow;
