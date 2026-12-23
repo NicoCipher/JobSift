@@ -8,7 +8,7 @@ import json
 import re
 import sqlite3
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -23,7 +23,7 @@ from job_scout.domain.daily_batch import (
     DailyBatchResult,
     RetryableDestinationConflict,
 )
-from job_scout.domain.models import Job, JobMatch, MatchDecision
+from job_scout.domain.models import Job, JobLifecycle, JobMatch, MatchDecision
 from job_scout.normalization.company import employer_key
 from job_scout.posting_freshness import delivery_posting_freshness_disposition
 from job_scout.provider_delivery_policy import (
@@ -93,6 +93,10 @@ class _ScopedObservationExpired(BatchConflict):
     """A degraded inventory window closed before release."""
 
 
+class _PostingLifecycleHeld(BatchConflict):
+    """The catalog has a closure observation; refuse a new append."""
+
+
 class _OriginalPublicationHeld(BatchConflict):
     """The original-publication evidence prohibits a new write."""
 
@@ -119,7 +123,12 @@ class BatchCandidate:
     employer_key: str
     historical: bool
     delivered: bool
+    lifecycle: str
     employer_recently_delivered: bool = False
+
+    @property
+    def lifecycle_blocks_publication(self) -> bool:
+        return self.lifecycle in {JobLifecycle.CLOSED, JobLifecycle.POSSIBLY_CLOSED}
 
 
 def posting_evidence(job: Job, match: JobMatch) -> str:
@@ -269,7 +278,7 @@ class DailyBatchStore:
             placeholders = ",".join("?" for _ in chunk)
             if match_scope_id is None:
                 rows = c.execute(
-                    "SELECT j.id AS job_id,j.payload_json,g.group_id,"
+                    "SELECT j.id AS job_id,j.payload_json,j.lifecycle,g.group_id,"
                     "m.decision,m.score,m.matched_reasons_json,"
                     "m.rejection_reasons_json,m.evaluated_at,m.matcher_version "
                     "FROM jobs j JOIN posting_delivery_groups g ON g.job_id=j.id "
@@ -279,7 +288,7 @@ class DailyBatchStore:
                 ).fetchall()
             else:
                 rows = c.execute(
-                    "SELECT j.id AS job_id,j.payload_json,g.group_id,"
+                    "SELECT j.id AS job_id,j.payload_json,j.lifecycle,g.group_id,"
                     "m.decision,m.score,m.matched_reasons_json,"
                     "m.rejection_reasons_json,m.evaluated_at,m.matcher_version "
                     "FROM jobs j JOIN posting_delivery_groups g ON g.job_id=j.id "
@@ -327,6 +336,7 @@ class DailyBatchStore:
                     employer_key=employer_key(job),
                     historical=group in historical_groups,
                     delivered=False,
+                    lifecycle=row["lifecycle"],
                 )
             )
         return candidates
@@ -781,13 +791,8 @@ class DailyBatchStore:
                 request.destination,
             )
             scoped = [
-                BatchCandidate(
-                    job=v.job,
-                    match=v.match,
-                    group_id=v.group_id,
-                    evidence_sha256=v.evidence_sha256,
-                    employer_key=v.employer_key,
-                    historical=v.historical,
+                replace(
+                    v,
                     delivered=v.group_id in delivered_groups,
                     employer_recently_delivered=v.employer_key in recent_employers,
                 )
@@ -945,6 +950,8 @@ class DailyBatchStore:
                     "prepared posting is no longer fresh at delivery: HPE refresh incomplete"
                 )
         for v in candidates:
+            if v.lifecycle_blocks_publication:
+                raise _PostingLifecycleHeld("prepared posting is closed or possibly closed")
             self._verify_posting_freshness(result.request, v.job, datetime.now(UTC))
             if (
                 v.evidence_sha256 != expected[v.job.id]
@@ -1057,7 +1064,7 @@ class DailyBatchStore:
         owned_journal = None
         pinned_binding = None
         paired = None
-        original_pre_send_refusal = None
+        pre_send_refusal = None
 
         def restore_before_send(c, refusal):
             try:
@@ -1202,10 +1209,12 @@ class DailyBatchStore:
                     try:
                         selected_jobs = self._verify_selected(c, result)
                         self._verify_observation_window(result)
-                    except (_ScopedObservationExpired, _OriginalPublicationHeld) as error:
+                    except (
+                        _ScopedObservationExpired, _OriginalPublicationHeld, _PostingLifecycleHeld,
+                    ) as error:
                         # The scoped journal is new and publish was never called.
-                        if isinstance(error, _OriginalPublicationHeld):
-                            original_pre_send_refusal = error
+                        if not isinstance(error, _ScopedObservationExpired):
+                            pre_send_refusal = error
                         return self._fail_before_publish(
                             c, batch_id, generation_id, owned_journal, before, after, error,
                         )
@@ -1270,7 +1279,7 @@ class DailyBatchStore:
                         except _OriginalPublicationHeld as error:
                             # This callback refused before any write. Only clear
                             # the unsent exact journal owned by this invocation.
-                            original_pre_send_refusal = error
+                            pre_send_refusal = error
                             return self._fail_before_publish(
                                 c, batch_id, generation_id, owned_journal, before, after, error,
                             )
@@ -1318,13 +1327,15 @@ class DailyBatchStore:
                 )
                 return self._load(c, batch_id)
         except Exception as error:
-            if original_pre_send_refusal is not None:
+            if pre_send_refusal is not None:
                 if isinstance(error, RetryableDestinationConflict):
                     raise
                 # Connection exit may have failed before or after committing.
                 # Never follow it with an independent guessed status write.
+                gate = ("posting lifecycle" if isinstance(pre_send_refusal, _PostingLifecycleHeld)
+                        else "original-publication")
                 raise RetryableDestinationConflict(
-                    f"original-publication transaction exit is uncertain: {original_pre_send_refusal}"
+                    f"{gate} transaction exit is uncertain: {pre_send_refusal}"
                 ) from None
             if not isinstance(error, (OSError, sqlite3.Error, ValueError, csv.Error)):
                 raise

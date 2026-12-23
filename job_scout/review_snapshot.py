@@ -127,6 +127,7 @@ def review_snapshot(repository, *, profile_id: str, batch_id: str) -> dict[str, 
         )
         release_ready = (
             evidence_verified
+            and not candidate.lifecycle_blocks_publication
             and freshness is None
             and not candidate.historical
             and candidate.group_id not in delivered_groups
@@ -137,6 +138,8 @@ def review_snapshot(repository, *, profile_id: str, batch_id: str) -> dict[str, 
         warnings: list[str] = []
         if not evidence_verified:
             warnings.append("Job or match evidence changed after this review batch was prepared.")
+        if candidate.lifecycle_blocks_publication:
+            warnings.append("The employer posting is closed or may no longer be accepting applications.")
         if freshness == "stale_posting":
             warnings.append("This job is now older than the client's freshness limit.")
         elif freshness == "posting_age_unknown":
