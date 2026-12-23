@@ -68,7 +68,9 @@ def discovery_summary(report: object) -> str:
             f"- Monthly records used: {counter(hcl, 'monthly_records_used')} / {counter(hcl, 'monthly_record_cap')}",
             f"- Raw leads: {counter(hcl, 'raw_leads')}",
             f"- Canonical ATS leads: {counter(hcl, 'canonical_ats_leads')}",
-            f"- Newly queued targets (not admitted): {counter(hcl, 'new_targets')}",
+            f"- Single-posting verifiable leads: {counter(hcl, 'single_posting_verifiable')}",
+            f"- Newly queued boards (secondary fallback, not verified jobs): {counter(hcl, 'new_targets')}",
+            "- Verified jobs (discovery-only pass): 0",
             f"- Duplicates suppressed: {counter(hcl, 'duplicates_suppressed')}",
             "- Attribution: Data discovered via Headcount Labs (ODbL 1.0). Official ATS verification still applies.",
         ])

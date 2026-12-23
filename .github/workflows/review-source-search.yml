@@ -12,6 +12,11 @@ on:
         description: Optional review of up to three candidate ATS board or posting URLs, one per line
         required: false
         type: string
+      headcountlabs_check:
+        description: Run isolated free Headcount Labs auth/count/job-level check (disposable SQLite only, no Neon or Sheets)
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -33,7 +38,57 @@ jobs:
           python-version: "3.12"
       - name: Install JobSift without delivery extras
         run: python -m pip install -e .
+      - name: Check Headcount Labs job-level auth and routing (no Neon/Sheets)
+        if: ${{ inputs.headcountlabs_check == true }}
+        env:
+          HEADCOUNTLABS_API_KEY: ${{ secrets.HEADCOUNTLABS_API_KEY }}
+        run: |
+          set -euo pipefail
+          report="$(mktemp)"
+          trap 'rm -f "$report"' EXIT
+          python -m job_scout.headcountlabs_verify verify-live \
+            --max-records 25 \
+            --max-employer-requests 15 \
+            --output "$report" > /dev/null
+          python - "$report" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as handle:
+              r = json.load(handle)
+          print(f"### Headcount Labs isolated job-level check: {r.get('status')}")
+          print(f"- Production writes: {r.get('production_writes')}")
+          print(f"- API requests sent: {r.get('api_requests_sent', 0)}")
+          print(f"- API records consumed: {r.get('api_records_consumed', 0)}")
+          print(f"- Monthly records used / cap: {r.get('monthly_records_used', 'unknown')} / {r.get('monthly_record_cap', 90000)}")
+          print(f"- Provider free counts (US remote software): {r.get('provider_counts_us_remote_software', {})}")
+          print(f"- Employer single-posting requests sent: {r.get('employer_requests_sent', 0)}")
+          print(f"- Raw indexed leads: {r.get('raw_indexed_leads', 0)}")
+          print(f"- Verified at employer: {r.get('verified_at_employer', 0)}")
+          print(f"- Eligible Review rows (disposable SQLite): {r.get('eligible_review_count', 0)}")
+          print(f"- Repeat control selected: {r.get('repeat_control_selected', 0)}")
+          print(f"- Deferred counts: {r.get('deferred_counts', {})}")
+          print(f"- Dispositions: {r.get('dispositions', {})}")
+          print(f"- Negative controls: {r.get('negative_controls', {})}")
+          if r.get("stop_reason") or r.get("reason"):
+              print(f"- Stop reason: {r.get('stop_reason') or r.get('reason')} (HTTP {r.get('stop_http_status') or r.get('http_status')})")
+          jobs = r.get("jobs") or []
+          if jobs:
+              print("")
+              print("| Source | Posting ID | Employer | Title | Verification | Freshness | Match | Review |")
+              print("|---|---|---|---|---|---|---|---|")
+              for j in jobs:
+                  print(
+                      f"| {j.get('source')} | {j.get('provider_posting_id') or '-'} | "
+                      f"{j.get('employer')} | {j.get('title')} | "
+                      f"{j.get('verification_status')} | {j.get('freshness_status') or '-'} | "
+                      f"{j.get('match_decision') or '-'} | {j.get('review_disposition') or '-'} |"
+                  )
+          print("")
+          print("No Neon, Sheets, production admission, or live delivery writes.")
+          PY
       - name: Search public sources and show only aggregate evidence
+        if: ${{ inputs.headcountlabs_check != true }}
         env:
           BOARD_URLS: ${{ inputs.board_urls }}
           KNOWN_BOARD_REVIEW: ${{ inputs.known_board_review }}
