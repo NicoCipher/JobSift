@@ -722,3 +722,198 @@ for (const evidence of [
     }
   });
 }
+
+test("operator read bridge preserves request ID, retry advice and evidence tags", async () => {
+  const original = globalThis.fetch;
+  const previous = process.env.JOBSIFT_SERVICE_URL;
+  process.env.JOBSIFT_SERVICE_URL = "http://127.0.0.1:8000";
+  let requests = 0;
+  const failure = {
+    error: { code: "RATE_LIMITED", message: "Rate limited.", request_id: "exact-request",
+      retryable: true, details: { recovery: "retry_later" } },
+  };
+  globalThis.fetch = async (_input, init) => {
+    expect(init?.method).toBe("GET");
+    requests++;
+    return requests === 1 ? Response.json(failure, { status: 429, headers: {
+      "X-Request-ID": "exact-request", "Retry-After": "30",
+      "Set-Cookie": "internal=never-forward", "X-Debug": "private",
+    } }) : Response.json({ data: { posting_id: "job-1" } }, { headers: {
+      "X-Request-ID": "detail-request", "ETag": '"snapshot-evidence"',
+    } });
+  };
+  const request = new NextRequest("http://127.0.0.1:3000/api/operator/clients/example-client/jobs/postings/job-1?snapshot_id=one");
+  const context = { params: Promise.resolve({ path: ["clients", "example-client", "jobs", "postings", "job-1"] }) };
+  try {
+    const limited = await proxyRead(request, context);
+    expect(limited.status).toBe(429);
+    expect(await limited.json()).toEqual(failure);
+    expect(limited.headers.get("X-Request-ID")).toBe("exact-request");
+    expect(limited.headers.get("Retry-After")).toBe("30");
+    expect(limited.headers.get("Cache-Control")).toBe("no-store");
+    expect(limited.headers.get("Set-Cookie")).toBeNull();
+    expect(limited.headers.get("X-Debug")).toBeNull();
+    const detail = await proxyRead(request, context);
+    expect(detail.status).toBe(200);
+    expect(detail.headers.get("X-Request-ID")).toBe("detail-request");
+    expect(detail.headers.get("ETag")).toBe('"snapshot-evidence"');
+    expect(detail.headers.get("Cache-Control")).toBe("no-store");
+    expect(requests).toBe(2);
+  } finally {
+    globalThis.fetch = original;
+    if (previous === undefined) delete process.env.JOBSIFT_SERVICE_URL;
+    else process.env.JOBSIFT_SERVICE_URL = previous;
+  }
+});
+
+test("live reads retain typed recovery details rather than collapsing to message", async () => {
+  const original = globalThis.fetch;
+  const previous = process.env.JOBSIFT_SERVICE_URL;
+  process.env.JOBSIFT_SERVICE_URL = "http://127.0.0.1:8000";
+  try {
+    for (const [code, status, recovery, retryable] of [
+      ["SNAPSHOT_EXPIRED", 409, "refresh_snapshot", false],
+      ["EVIDENCE_SCOPE_UNAVAILABLE", 409, "adjust_request", false],
+      ["EVIDENCE_UNAVAILABLE", 503, "retry_later", true],
+      ["RATE_LIMITED", 429, "retry_later", true],
+    ] as const) {
+      const body = { error: { code, message: "Public service message.", request_id: "service-request",
+        retryable, details: { recovery } } };
+      globalThis.fetch = async () => Response.json(body, { status,
+        headers: status === 429 ? { "Retry-After": "30" } : {} });
+      await expect(new LiveJobSiftApi().listJobs(query)).rejects.toMatchObject({
+        message: body.error.message, status, body, retryAfter: status === 429 ? "30" : null,
+      });
+    }
+  } finally {
+    globalThis.fetch = original;
+    if (previous === undefined) delete process.env.JOBSIFT_SERVICE_URL;
+    else process.env.JOBSIFT_SERVICE_URL = previous;
+  }
+});
+
+test("operator bridge local failures produce a correlated typed error without network details", async () => {
+  const original = globalThis.fetch;
+  const previous = process.env.JOBSIFT_SERVICE_URL;
+  const request = new NextRequest("http://127.0.0.1:3000/api/operator/session");
+  const context = { params: Promise.resolve({ path: ["session"] }) };
+  try {
+    delete process.env.JOBSIFT_SERVICE_URL;
+    let calls = 0;
+    globalThis.fetch = async () => { calls++; throw new Error("private upstream failure"); };
+    for (const configured of [false, true]) {
+      if (configured) process.env.JOBSIFT_SERVICE_URL = "http://127.0.0.1:8000";
+      const unavailable = await proxyRead(request, context);
+      expect(unavailable.status).toBe(503);
+      const body = await unavailable.json();
+      expect(body.error.request_id).toBeTruthy();
+      expect(unavailable.headers.get("X-Request-ID")).toBe(body.error.request_id);
+      expect(unavailable.headers.get("Cache-Control")).toBe("no-store");
+      expect(body).toMatchObject({ error: { code: "EVIDENCE_UNAVAILABLE",
+        retryable: true, details: { recovery: "retry_later" } } });
+      expect(JSON.stringify(body)).not.toContain("private upstream failure");
+    }
+    expect(calls).toBe(1);
+  } finally {
+    globalThis.fetch = original;
+    if (previous === undefined) delete process.env.JOBSIFT_SERVICE_URL;
+    else process.env.JOBSIFT_SERVICE_URL = previous;
+  }
+});
+
+test("live reads redact non-JSON proxy failures", async () => {
+  const original = globalThis.fetch;
+  const previous = process.env.JOBSIFT_SERVICE_URL;
+  process.env.JOBSIFT_SERVICE_URL = "http://127.0.0.1:8000";
+  globalThis.fetch = async () => new Response("private upstream HTML", { status: 502 });
+  try {
+    await expect(new LiveJobSiftApi().getSession()).rejects.toThrow("Could not load operator evidence.");
+  } finally {
+    globalThis.fetch = original;
+    if (previous === undefined) delete process.env.JOBSIFT_SERVICE_URL;
+    else process.env.JOBSIFT_SERVICE_URL = previous;
+  }
+});
+
+test("live reads redact malformed JSON error text but keep known owner-auth recovery", async () => {
+  const original = globalThis.fetch;
+  const previous = process.env.JOBSIFT_SERVICE_URL;
+  process.env.JOBSIFT_SERVICE_URL = "http://127.0.0.1:8000";
+  try {
+    for (const [status, code, message] of [
+      [502, "UNKNOWN_INTERNAL_ERROR", "Could not load operator evidence."],
+      [401, "OWNER_AUTH_REQUIRED", "Sign in as the owner to use JobSift."],
+      [503, "OWNER_AUTH_NOT_CONFIGURED", "Owner authentication is not configured."],
+      [502, "OWNER_AUTH_REQUIRED", "Could not load operator evidence."],
+    ] as const) {
+      globalThis.fetch = async () => Response.json({
+        error: { code, message: "private upstream diagnostic" },
+      }, { status });
+      await expect(new LiveJobSiftApi().getSession()).rejects.toMatchObject({ message });
+    }
+  } finally {
+    globalThis.fetch = original;
+    if (previous === undefined) delete process.env.JOBSIFT_SERVICE_URL;
+    else process.env.JOBSIFT_SERVICE_URL = previous;
+  }
+});
+
+test("operator bridge passes null-body responses without inventing evidence", async () => {
+  const original = globalThis.fetch;
+  const previous = process.env.JOBSIFT_SERVICE_URL;
+  process.env.JOBSIFT_SERVICE_URL = "http://127.0.0.1:8000";
+  const request = new NextRequest("http://127.0.0.1:3000/api/operator/session");
+  const context = { params: Promise.resolve({ path: ["session"] }) };
+  try {
+    for (const status of [204, 304]) {
+      globalThis.fetch = async () => new Response(null, { status, headers: {
+        "X-Request-ID": "test-empty", "ETag": '"empty-evidence"',
+      } });
+      const response = await proxyRead(request, context);
+      expect(response.status).toBe(status);
+      expect(response.headers.get("X-Request-ID")).toBe("test-empty");
+      expect(response.headers.get("ETag")).toBe('"empty-evidence"');
+      expect(response.body).toBeNull();
+      expect(await response.text()).toBe("");
+    }
+  } finally {
+    globalThis.fetch = original;
+    if (previous === undefined) delete process.env.JOBSIFT_SERVICE_URL;
+    else process.env.JOBSIFT_SERVICE_URL = previous;
+  }
+});
+
+test("live reads reject unknown typed codes and unexpected recovery fields", async () => {
+  const original = globalThis.fetch;
+  const previous = process.env.JOBSIFT_SERVICE_URL;
+  process.env.JOBSIFT_SERVICE_URL = "http://127.0.0.1:8000";
+  try {
+    const malformed = [
+      { code: "UNKNOWN_INTERNAL_ERROR", details: {} },
+      { code: "SNAPSHOT_EXPIRED", details: { recovery: "private debug text" } },
+      { code: "SNAPSHOT_EXPIRED", details: { recovery: "refresh_snapshot", debug: "private" } },
+    ];
+    for (const item of malformed) {
+      globalThis.fetch = async () => Response.json({ error: {
+        ...item, message: "private diagnostic", request_id: "test",
+        retryable: false,
+      } }, { status: 409 });
+      await expect(new LiveJobSiftApi().getSession()).rejects.toMatchObject({
+        message: "Could not load operator evidence.",
+      });
+    }
+    const validation = { error: { code: "VALIDATION_ERROR",
+      message: "Invalid request.", request_id: "validation-1",
+      retryable: false, details: { fields: [
+        { path: "query", code: "invalid", message: "Invalid request." },
+      ] } } };
+    globalThis.fetch = async () => Response.json(validation, { status: 422 });
+    await expect(new LiveJobSiftApi().listJobs(query)).rejects.toMatchObject({
+      status: 422, body: validation,
+    });
+  } finally {
+    globalThis.fetch = original;
+    if (previous === undefined) delete process.env.JOBSIFT_SERVICE_URL;
+    else process.env.JOBSIFT_SERVICE_URL = previous;
+  }
+});

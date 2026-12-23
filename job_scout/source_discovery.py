@@ -18,7 +18,7 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
-from job_scout.greenhouse_request import GreenhouseAttemptDenied, greenhouse_request
+from job_scout.greenhouse_request import GreenhouseAttemptDenied, LocalHoldPhase, greenhouse_request
 from job_scout.production_registry import (
     ProductionSourceRegistry,
     ProductionTarget,
@@ -466,11 +466,25 @@ class SourceAdmissionProbe:
         if self.delay_seconds:
             time.sleep(self.delay_seconds * multiplier)
 
-    def _request(self, method: str, url: str, **kwargs: Any):
+    def _request(
+        self, method: str, url: str, *, request_guard: Callable[[], bool] | None = None,
+        **kwargs: Any,
+    ):
         attempts = 0
         last_error: str | None = None
         response: httpx.Response | None = None
         for attempt in range(1, self.retries + 2):
+            # Selection authority must still be current at each send, including
+            # a retry after provider backoff. A prior attempt may have consumed
+            # the capability; do not invent a new health observation.
+            if request_guard is not None and not request_guard():
+                raise GreenhouseAttemptDenied(
+                    "first-probe authority is no longer current",
+                    phase=(
+                        LocalHoldPhase.CLAIM_BURNED_OR_UNKNOWN if attempts
+                        else LocalHoldPhase.BEFORE_EGRESS
+                    ),
+                )
             attempts = attempt
             try:
                 response = greenhouse_request(
@@ -529,7 +543,9 @@ class SourceAdmissionProbe:
             return True
         return False
 
-    def probe(self, target: dict[str, Any]) -> dict[str, Any]:
+    def probe(
+        self, target: dict[str, Any], *, request_guard: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
         source = target["source"]
         coordinates = target["coordinates"]
         if source == "greenhouse":
@@ -581,7 +597,9 @@ class SourceAdmissionProbe:
         else:
             raise ValueError(f"unsupported live discovery source: {source}")
 
-        response, attempts, error = self._request(method, url, **kwargs)
+        response, attempts, error = self._request(
+            method, url, request_guard=request_guard, **kwargs,
+        )
         result = self._base_result(response, attempts, error)
         if self._http_stop(result, response):
             return result
@@ -946,8 +964,29 @@ def run_once(
                 ):
                     expired_reviewed_before_probe += 1
                     continue
+
+            reviewed_at = candidate.get("reviewed_first_discovered_at")
+
+            def first_probe_is_authorized(
+                promoted=promoted, reviewed_only=reviewed_only, reviewed_at=reviewed_at,
+            ) -> bool:
+                instant = (
+                    utc_now().astimezone(UTC)
+                    if budget is not None or now is None else current
+                )
+                if promoted and (
+                    budget is None or not budget.current.starts_at <= instant < budget.current.complete_by
+                ):
+                    return False
+                return not reviewed_only or _reviewed_first_probe_is_current(
+                    reviewed_at, instant,
+                )
+
             try:
-                result = probe.probe(candidate)
+                if promoted or reviewed_only:
+                    result = probe.probe(candidate, request_guard=first_probe_is_authorized)
+                else:
+                    result = probe.probe(candidate)
             except GreenhouseAttemptDenied as hold:
                 local_holds[hold.phase.value] += 1
                 continue
