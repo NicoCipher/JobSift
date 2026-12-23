@@ -200,8 +200,9 @@ function sanitizeDeferred(raw: unknown, profile: string) {
   for (const item of value.items) {
     const applicationLink = cleanString(item?.application_link, 220);
     const expires = Date.parse(cleanString(item?.expires_at, 40));
-    if (!/^https:\/\/jobs\.ashbyhq\.com\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\/[a-f0-9-]{36}$/.test(applicationLink)
-      || !Number.isFinite(expires)) return null;
+    const ashby = /^https:\/\/jobs\.ashbyhq\.com\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\/[a-f0-9-]{36}$/.test(applicationLink);
+    const workable = /^https:\/\/apply\.workable\.com\/(?:flosum|methods|lawnstarter|moneyfarm)\/j\/[A-Z0-9]{8,24}$/.test(applicationLink);
+    if ((!ashby && !workable) || !Number.isFinite(expires)) return null;
     if (expires > now) items.push({
       title: cleanString(item?.title, 160), company: cleanString(item?.company, 160),
       application_link: applicationLink, expires_at: new Date(expires).toISOString(),

@@ -12,11 +12,16 @@ from uuid import UUID
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from job_scout.collectors.workable import _CODE as _WORKABLE_CODE
 from job_scout.delivery_destinations import ClientSheetDestinationStore
 from job_scout.delivery_profiles import delivery_profile_control_id
 from job_scout.operator_clients import OperatorClientStore, provisioning_payload_sha256
 from job_scout.operator_transport import seal_evidence
-from job_scout.review_evidence import ReviewEvidence, _stable_brief_fingerprint
+from job_scout.review_evidence import (
+    ReviewEvidence,
+    WorkableReviewEvidence,
+    _stable_brief_fingerprint,
+)
 from job_scout.storage.source_discovery import _begin_write
 
 _NS = "private-deferred-review-v1"
@@ -82,21 +87,28 @@ class DeferredReviewStore:
         )
         payload = json.loads(encoded)
         if (
-            set(payload) != {"client_id", "brief", "rows", "withdrawn"}
+            not isinstance(payload, dict) or set(payload) != {"client_id", "brief", "rows", "withdrawn"}
             or not isinstance(payload["rows"], list) or len(payload["rows"]) > _MAX_ITEMS
+            or not all(isinstance(item, dict) for item in payload["rows"])
             or not isinstance(payload["withdrawn"], list) or len(payload["withdrawn"]) > _MAX_TOMBSTONES
+            or not all(isinstance(hold, list) and len(hold) == 3 and all(isinstance(value, str) for value in hold)
+                       for hold in payload["withdrawn"])
         ):
             raise ValueError("invalid private snapshot shape")
         return (
             payload["client_id"], payload["brief"],
-            [ReviewEvidence.model_validate(item) for item in payload["rows"]],
+            [
+                (WorkableReviewEvidence if item.get("provider") == "workable" else ReviewEvidence)
+                .model_validate(item)
+                for item in payload["rows"]
+            ],
             {
-                (board, str(UUID(token))): datetime.fromisoformat(when)
+                (board, self._valid_hold_token(board, token)): datetime.fromisoformat(when)
                 for board, token, when in payload["withdrawn"]
             },
         )
 
-    def _registered_brief(self, c, client_id: str) -> str:
+    def _registered_config(self, c, client_id: str):
         """Exact, bounded read: default briefs and ambiguous profiles cannot grant access."""
         if not isinstance(client_id, str) or not 1 <= len(client_id) <= 128:
             raise ValueError("invalid Review client")
@@ -123,7 +135,24 @@ class DeferredReviewStore:
         ):
             raise ValueError("Review profile does not authorize this brief")
         ClientSheetDestinationStore._from_row(dest)
-        return _stable_brief_fingerprint(config.brief)
+        return config
+
+    def _registered_brief(self, c, client_id: str) -> str:
+        return _stable_brief_fingerprint(self._registered_config(c, client_id).brief)
+
+    def load_registered_brief(self, client_id: str):
+        """Authenticate any existing private snapshot before an employer request."""
+        with self.repository.connect() as c:
+            brief = self._registered_config(c, client_id).brief
+            row = self._read_row(c)
+            if row is not None:
+                stored_client, _stored_brief, _rows, _holds = self._open(row["sealed"])
+                if stored_client != client_id:
+                    raise ValueError("private scope mismatch")
+                # A brief revision is allowed to collect new evidence, but
+                # never returns the prior rows. read() and stash() separately
+                # enforce the current brief fingerprint before reuse.
+            return brief
 
     def validate_registration(self, client_id: str) -> str:
         """Fail before fetching any source when explicit scope is unregistered."""
@@ -131,20 +160,37 @@ class DeferredReviewStore:
             return self._registered_brief(c, client_id)
 
     @staticmethod
+    def _valid_hold_token(board: str, token: str) -> str:
+        if board.startswith("workable:"):
+            if not _WORKABLE_CODE.fullmatch(token):
+                raise ValueError("invalid Workable review identity")
+            return token
+        return str(UUID(token))
+
+    @staticmethod
     def _id(item: ReviewEvidence) -> tuple[str, str]:
-        return item.board, str(item.provider_posting_id)
+        # Legacy Ashby identities remain exactly the same on disk.
+        board = f"workable:{item.board}" if item.provider == "workable" else item.board
+        return board, str(item.provider_posting_id)
 
     @staticmethod
     def _closed(c, ids):
         if not ids:
             return set()
-        clauses = " OR ".join("(source_board_id=? AND source_job_id=?)" for _ in ids)
+        clauses = " OR ".join("(source=? AND source_board_id=? AND source_job_id=?)" for _ in ids)
+        parameters = []
+        for board, token in sorted(ids):
+            if board.startswith("workable:"):
+                parameters.extend(("workable", board.removeprefix("workable:"), token))
+            else:
+                parameters.extend(("ashby", board, token))
         return {
-            (row["source_board_id"], row["source_job_id"])
+            (f"workable:{row['source_board_id']}" if row["source"] == "workable"
+             else row["source_board_id"], row["source_job_id"])
             for row in c.execute(
-                "SELECT source_board_id,source_job_id FROM jobs WHERE source='ashby' "
-                "AND lifecycle IN ('closed','possibly_closed') AND (" + clauses + ")",
-                tuple(value for identity in ids for value in identity),
+                "SELECT source,source_board_id,source_job_id FROM jobs "
+                "WHERE lifecycle IN ('closed','possibly_closed') AND (" + clauses + ")",
+                parameters,
             ).fetchall()
         }
 

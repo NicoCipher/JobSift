@@ -14,6 +14,8 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
+from job_scout.collectors.workable import _BOARD as _WORKABLE_BOARD
+from job_scout.collectors.workable import _CODE as _WORKABLE_CODE
 from job_scout.domain.models import RuleIntent
 from job_scout.headcountlabs import (
     EUROPE_REGION_COUNTRIES,
@@ -68,12 +70,16 @@ class ReviewEvidence(BaseModel):
     original_publication_verified: Literal[False] = False
     application_acceptance_verified: Literal[False] = False
 
+    def _exact_canonical_link(self) -> bool:
+        return bool(_BOARD.fullmatch(self.board)) and (
+            self.canonical_url == f"https://jobs.ashbyhq.com/{self.board}/{self.provider_posting_id}"
+        )
+
     @model_validator(mode="after")
     def enforce_boundaries(self) -> ReviewEvidence:
         regional = US_REGION_COUNTRIES if self.region == "us" else EUROPE_REGION_COUNTRIES
         if (
-            not _BOARD.fullmatch(self.board)
-            or self.canonical_url != f"https://jobs.ashbyhq.com/{self.board}/{self.provider_posting_id}"
+            not self._exact_canonical_link()
             or not set(self.countries_matching_scope).issubset(regional)
             or tuple(sorted(set(self.countries_matching_scope))) != self.countries_matching_scope
             or not self.advertised_at <= self.observed_at < self.expires_at
@@ -85,6 +91,26 @@ class ReviewEvidence(BaseModel):
             raise ValueError("invalid uncertain review evidence")
         return self
 
+
+
+class WorkableReviewEvidence(ReviewEvidence):
+    """Exact public employer observation; neither original date nor acceptance is proved."""
+
+    provider: Literal["workable"] = "workable"
+    provider_posting_id: str = Field(min_length=8, max_length=24)
+    attribution: Literal["Observed on the employer’s Workable posting"] = (
+        "Observed on the employer’s Workable posting"
+    )
+    advertised_source: Literal["workable_public_detail_advertised_at"] = (
+        "workable_public_detail_advertised_at"
+    )
+
+    def _exact_canonical_link(self) -> bool:
+        return (
+            bool(_WORKABLE_BOARD.fullmatch(self.board)) and not self.board.endswith("-")
+            and bool(_WORKABLE_CODE.fullmatch(self.provider_posting_id))
+            and self.canonical_url == f"https://apply.workable.com/{self.board}/j/{self.provider_posting_id}"
+        )
 
 def _compact(value: str, limit: int) -> str:
     return " ".join(value.split())[:limit].strip()

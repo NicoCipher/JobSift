@@ -332,7 +332,8 @@ class WorkableCollector:
             description_html=content or None,
             description_text=description,
             job_url=url,
-            apply_url=url + "/apply" if detail else None,
+            # The widget/detail responses prove the vacancy, not a direct
+            # application URL. Export can fall back to the exact vacancy.
             canonical_url=url,
             location_text=location,
             eligible_countries=countries,

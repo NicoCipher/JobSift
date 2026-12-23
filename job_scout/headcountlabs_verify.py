@@ -15,7 +15,7 @@ import json
 import sys
 import tempfile
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -308,12 +308,22 @@ def _verify_workday(
 def _verify_workable(
     lead: HeadcountLabsLead, target: SourceTarget, client: httpx.Client, now: datetime
 ) -> tuple[Job | None, str, int, str | None]:
-    if not lead.provider_posting_id:
+    return verify_exact_workable_detail(
+        target, lead.provider_posting_id, lead.discovered_url, client, now,
+    )
+
+
+def verify_exact_workable_detail(
+    target: SourceTarget, shortcode: str | None, posting_url: str | None,
+    client: httpx.Client, now: datetime, *,
+    capture_private_detail: Callable[[dict[str, Any]], None] | None = None,
+) -> tuple[Job | None, str, int, str | None]:
+    if not shortcode:
         return None, "deferred_missing_posting_id", 0, "Workable URL lacks shortcode"
     board = target.board_id.strip()
-    code = lead.provider_posting_id.strip()
+    code = shortcode.strip()
     try:
-        advertised = urlsplit(lead.discovered_url or "")
+        advertised = urlsplit(posting_url or "")
     except ValueError:
         return None, "deferred_exact_route_unproven", 0, "invalid Workable posting URL"
     route = f"/{board}/j/{code}"
@@ -361,6 +371,8 @@ def _verify_workable(
         return None, "malformed_response", 1, str(exc)[:160]
     # The URL can be constructed, but that is not evidence the application
     # opens or accepts submissions. Keep this exact detail observation held.
+    if capture_private_detail is not None:
+        capture_private_detail(payload)
     return job.model_copy(update={
         "apply_url": None,
         "raw_metadata": {
@@ -1088,7 +1100,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     live.add_argument("--max-records", type=int, default=25)
     live.add_argument("--max-employer-requests", type=int, default=15)
     live.add_argument("--output", type=Path, default=None)
+    private = sub.add_parser("review-workable-exact", help="Inspect one approved exact Workable posting for private Review")
+    private.add_argument("--database", type=Path, required=True)
+    private.add_argument("--client-id", required=True)
+    private.add_argument("--profile-id", required=True)
+    private.add_argument("--posting-url", required=True)
     args = parser.parse_args(argv)
+    if args.command == "review-workable-exact":
+        from job_scout.workable_private_review import run_manual_workable_review
+
+        report = run_manual_workable_review(
+            database=args.database, client_id=args.client_id, profile_id=args.profile_id,
+            posting_url=args.posting_url,
+        )
+        print(json.dumps(report, sort_keys=True))
+        return 0 if report["status"] != "unavailable" else 2
     report = run_live_job_level_check(
         max_records=args.max_records,
         max_employer_requests=args.max_employer_requests,

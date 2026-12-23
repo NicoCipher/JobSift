@@ -21,6 +21,24 @@ No default workflow passes these flags or gets the key; unattended activation
 requires separate authorization to extend that workflow's secret scope.
 The default US discovery brief does not authorize a client.
 
+
+## Manual Workable exact observation
+
+The existing verification CLI also accepts the explicitly selected
+`review-workable-exact` command with one canonical approved Workable posting URL,
+the existing database path, and an exact registered client and profile. It reads
+the same existing protected Review key only when this command is explicitly
+requested. There is no new workflow opt-in, canary expansion or scheduled run.
+
+The exact employer detail must be bound to the approved account and shortcode,
+public/published, with substantive employer content, strictly matched role and
+remote country facts, and a recent aware employer-reported advertisement time.
+Old, future, missing or conflicting dates stay out. A known closed or
+disqualified exact posting withdraws only that Workable card. The read-only
+projection may show its direct employer posting, not an unverified application
+form. No original date or acceptance proof is claimed, no verified inventory or
+delivery is created, and the command prints only a private-review status/count.
+
 ## Bounded same-table storage
 
 An explicitly injected writer accepts a currently active, managed profile

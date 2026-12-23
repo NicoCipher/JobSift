@@ -8,6 +8,7 @@ import { issueOperatorCapability } from "../lib/operator-capability";
 const profile = "0123456789abcdef";
 const other = "fedcba9876543210";
 const applicantLink = "https://jobs.ashbyhq.com/fixture/01234567-89ab-4cde-8fab-0123456789ab";
+const workableLink = "https://apply.workable.com/flosum/j/WORKABLE001";
 const domain = "http://127.0.0.1:3000";
 const githubToken = "no-network-fixture";
 const key = Buffer.alloc(32, 31);
@@ -17,11 +18,13 @@ function fakeGitHub() {
   let profileId = profile;
   let reads = 0;
   let expired = false;
+  let exactWorkableLink = workableLink;
   return {
     get reads() { return reads; },
     get requestId() { return requestId; },
     set profile(value: string) { profileId = value; },
     set expired(value: boolean) { expired = value; },
+    set workableUrl(value: string) { exactWorkableLink = value; },
     fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
       reads++;
       const url = String(input);
@@ -45,6 +48,10 @@ function fakeGitHub() {
             title: "Fixture Software Engineer", company: "Fixture Employer",
             application_link: applicantLink, expires_at: new Date(Date.now() + (expired ? -10 : 600_000)).toISOString(),
             release_ready: true, posted_at: "should-never-return",
+          }, {
+            title: "Workable Software Engineer", company: "Workable account: flosum",
+            application_link: exactWorkableLink,
+            expires_at: new Date(Date.now() + (expired ? -10 : 600_000)).toISOString(),
           }],
         };
         const nonce = Buffer.alloc(12, 8);
@@ -108,7 +115,17 @@ test("signed owner request reads only its explicitly matched deferred profile; w
     expect(ready.status).toBe(200);
     expect(ready.headers.get("cache-control")).toBe("no-store");
     const body = await ready.json();
-    expect(body.data.deferred.items[0].application_link).toBe(applicantLink);
+    expect(body.data.deferred.items.map((item: { application_link: string }) => item.application_link))
+      .toEqual([applicantLink, workableLink]);
+    for (const invalid of [
+      workableLink.replace("flosum", "foreign"),
+      workableLink + "/apply",
+      workableLink + "?ref=fixture",
+    ]) {
+      fake.workableUrl = invalid;
+      expect((await lookup()).status).toBe(502);
+    }
+    fake.workableUrl = workableLink;
     expect(body.data.deferred.items[0].release_ready).toBeUndefined();
     expect(body.data.deferred.items[0].posted_at).toBeUndefined();
     fake.profile = other;
@@ -179,7 +196,10 @@ test("actual signed Review page shows unverified links in an isolated panel, wit
   expect(reviewRequests).toBe(0);
   await panel.getByRole("button", { name: "Load unverified jobs" }).click();
   await expect(panel.getByText("Fixture Software Engineer")).toBeVisible();
-  await expect(panel.getByRole("link", { name: "Open employer posting" })).toHaveAttribute("href", applicantLink);
+  await expect(panel.getByText("Workable Software Engineer")).toBeVisible();
+  const links = panel.getByRole("link", { name: "Open employer posting" });
+  await expect(links.nth(0)).toHaveAttribute("href", applicantLink);
+  await expect(links.nth(1)).toHaveAttribute("href", workableLink);
   await expect(panel.getByRole("button", { name: /send|release/i })).toHaveCount(0);
   fake.expired = true;
   await panel.getByRole("button", { name: "Refresh unverified jobs" }).click();
