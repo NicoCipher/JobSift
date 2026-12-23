@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -99,7 +100,7 @@ def recently_persistent_invalid_targets(
     connection, *, now: datetime, approved: dict[str, str] | None = None,
     manual_day: bool = False,
 ) -> dict[str, str]:
-    """Return a conservative six-hour (manual trial: 24h) fairness hint, never invalidation evidence.
+    """Return a conservative twelve-hour (manual trial: 24h) fairness hint, never invalidation evidence.
 
     The source/date index only finds promising routes. It does not select or
     order the receipts used as proof: parse and validate exact committed
@@ -108,7 +109,7 @@ def recently_persistent_invalid_targets(
     if now.utcoffset() is None:
         return {}
     now = now.astimezone(UTC)
-    cooldown = timedelta(hours=24 if manual_day else 6)
+    cooldown = timedelta(hours=24 if manual_day else 12)
     oldest = now - timedelta(days=7)
     anchors = connection.execute(
         "SELECT DISTINCT o.source,o.target_identity "
@@ -129,6 +130,10 @@ def recently_persistent_invalid_targets(
     for row in _invalid_route_evidence(connection, tuple(sorted(routes))):
         by_target.setdefault(row["target_identity"], []).append(row)
 
+    return _invalid_hints(routes, by_target, now=now, oldest=oldest, cooldown=cooldown)
+
+
+def _invalid_hints(routes, by_target, *, now, oldest, cooldown):
     deferred = {}
     for identity, sources in routes.items():
         if len(sources) != 1:
@@ -151,6 +156,67 @@ def recently_persistent_invalid_targets(
             continue
         deferred[identity] = source
     return deferred
+
+
+def bounded_ashby_pilot_hints(connection, *, approved, now, stats=None):
+    """Exact ordinary Ashby routes only; cap server-side JSON before transfer.
+
+    The same time/order/overflow evaluator is used as the reviewed cooldown.
+    No anchors from other providers and no payload/description columns.
+    """
+    from job_scout.repeat_invalid_pilot import RESULT_CAP
+
+    if not approved or any(source != "ashby" or not key.startswith("ashby:")
+                           for key, source in approved.items()):
+        return {}
+    if sum(len(key.encode()) + 32 for key in approved) > 100_000:
+        return {}
+    if not getattr(connection, "is_postgres", False):
+        return recently_persistent_invalid_targets(connection, now=now, approved=approved)
+    now = now.astimezone(UTC)
+    cooldown, oldest = timedelta(hours=12), now - timedelta(days=7)
+    placeholders = ",".join("(?)" for _ in approved)
+    connection.execute("SET LOCAL statement_timeout = '10s'")
+    row = connection.execute(
+        f"""
+        WITH wanted(identity) AS (VALUES {placeholders}),
+        anchored AS MATERIALIZED (
+            SELECT w.identity FROM wanted w WHERE EXISTS (
+                SELECT 1 FROM inventory_target_observations o
+                JOIN inventory_runs r ON r.run_id=o.run_id
+                WHERE o.target_identity=w.identity AND o.source='ashby'
+                AND o.status='invalid_target' AND r.status!='running'
+                AND o.completed_at>=? AND o.completed_at<=?
+            )
+        ), evidence AS (
+            SELECT o.target_identity,o.source,o.started_at,o.completed_at,o.status,
+                   o.raw_postings_received,o.normalized_jobs,r.status AS run_status,
+                   r.started_at AS run_started_at,r.completed_at AS run_completed_at
+            FROM anchored w
+            CROSS JOIN LATERAL (
+                SELECT * FROM inventory_target_observations
+                WHERE target_identity=w.identity LIMIT ?
+            ) o JOIN inventory_runs r ON r.run_id=o.run_id
+        ), payload AS MATERIALIZED (
+            SELECT COALESCE(jsonb_agg(to_jsonb(evidence)), '[]'::jsonb)::text AS body
+            FROM evidence
+        )
+        SELECT CASE WHEN octet_length(body)<=? THEN body ELSE NULL END AS body
+        FROM payload
+        """,
+        (*sorted(approved), (now - cooldown - timedelta(days=1)).isoformat(),
+         (now + timedelta(days=1)).isoformat(), _REPEAT_INVALID_ROUTE_LIMIT+1, RESULT_CAP),
+    ).fetchone()
+    if not row or row["body"] is None:
+        return {}
+    if stats is not None:
+        stats["history_response_bytes"] = len(row["body"].encode())
+    rows = json.loads(row["body"])
+    by_target = {}
+    for item in rows:
+        by_target.setdefault(item["target_identity"], []).append(item)
+    routes = {key: {"ashby"} for key in by_target if key in approved}
+    return _invalid_hints(routes, by_target, now=now, oldest=oldest, cooldown=cooldown)
 
 
 INVENTORY_RUN_SCHEMA = """
@@ -329,31 +395,134 @@ class InventoryRunStore:
         run_id: str,
         jobs: Iterable[Job],
         memberships: Iterable[tuple[str, Job]],
+        retained_memberships: Iterable[tuple[str, str, str, str, datetime]] = (),
+        retained_gaps: set[tuple[str, str]] | None = None,
         stale_jobs: Iterable[Job] = (),
         invalidated_identities: Iterable[tuple[str, str, str]] = (),
+        checkpoint_invalidations: Iterable[tuple[tuple[str, str, str], datetime]] = (),
+        competing_board_cutoffs: dict[tuple[str, str], datetime] | None = None,
         target_observations: Iterable[
             tuple[str, str, str, datetime, datetime, int, int, int, int, int]
         ] = (),
         pruned_at: datetime | None = None,
         status: str,
         completed_at: datetime,
-    ) -> None:
-        """Persist one validated fan-in payload and finish its running receipt atomically."""
+    ) -> set[tuple[str, str, str]]:
+        """Persist one fan-in atomically; return checkpoint closures held as stale."""
         if status not in {"success", "partial", "failure"}:
             raise ValueError("invalid inventory run status")
         job_values = list(jobs)
         membership_values = list(memberships)
+        retained_values = list(dict.fromkeys(retained_memberships))
         stale_values = list(stale_jobs)
         invalidation_values = list(dict.fromkeys(invalidated_identities))
+        checkpoint_values = list(checkpoint_invalidations)
+        held_checkpoint = set()
         observation_values = list(target_observations)
         now = datetime.now(UTC).isoformat()
         with self.repository.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            # A direct-job verification may commit while a board collection
+            # is in flight. Read only matching boards' newer identities (no
+            # payloads) under the same writer lock and hold stale mutations.
+            if competing_board_cutoffs:
+                cutoffs = sorted(competing_board_cutoffs.items())
+                newer = {}
+                for offset in range(0, len(cutoffs), 50):
+                    chunk = cutoffs[offset:offset + 50]
+                    clauses = " OR ".join(
+                        "(source=? AND source_board_id=? AND (last_seen_at>=? OR "
+                        "(lifecycle='closed' AND last_verified_at>=?)))"
+                        for _ in chunk
+                    )
+                    parameters = tuple(v for (source, board), cutoff in chunk
+                                       for v in (source, board, cutoff.isoformat(), cutoff.isoformat()))
+                    for row in connection.execute(
+                        "SELECT id,source,source_board_id,source_job_id,last_seen_at,last_verified_at,lifecycle "
+                        "FROM jobs WHERE " + clauses, parameters,
+                    ).fetchall():
+                        newer[(row["source"], row["source_board_id"], row["source_job_id"])] = row
+
+                def retain(job):
+                    identity = (job.source, job.source_board_id, job.source_job_id)
+                    row = newer.get(identity)
+                    if row is None:
+                        return True
+                    try:
+                        latest = datetime.fromisoformat(row["last_seen_at"])
+                        if row["lifecycle"] == "closed":
+                            latest = max(latest, datetime.fromisoformat(row["last_verified_at"]))
+                        if latest < job.last_seen_at:
+                            return True
+                    except (ValueError, TypeError):
+                        pass
+                    # Membership keeps the canonical existing id without
+                    # rewriting the newer official observation or its keys.
+                    job.id = row["id"]
+                    return False
+
+                job_values = [job for job in job_values if retain(job)]
+                stale_values = [job for job in stale_values if retain(job)]
+                held = set(invalidation_values) & set(newer)
+                held_checkpoint.update(held)
+                invalidation_values = [identity for identity in invalidation_values if identity not in held]
             self.repository._record_pruned_identities_in_connection(
                 connection,
                 stale_values,
                 pruned_at=pruned_at,
             )
+            retained_updates = []
+            missing_boards: set[tuple[str, str]] = set()
+            # Resolve only compact identity rows under the writer lock. A
+            # warm hit cannot reopen a newer closure or hide absent payloads.
+            for offset in range(0, len(retained_values), 100):
+                chunk = retained_values[offset:offset + 100]
+                values_sql = ",".join("(?,?,?,?,?)" for _ in chunk)
+                params = tuple(value for t, source, board, pid, checked in chunk
+                               for value in (t, source, board, pid, checked.isoformat()))
+                rows = connection.execute(
+                    "WITH retained(target_key,source,board,pid,checked) AS (VALUES " + values_sql + ") "
+                    "SELECT r.target_key,r.source,r.board,r.pid,r.checked,j.id,j.lifecycle "
+                    "FROM retained r LEFT JOIN jobs j ON j.source=r.source "
+                    "AND j.source_board_id=r.board AND j.source_job_id=r.pid",
+                    params,
+                ).fetchall()
+                for row in rows:
+                    if row["id"] is None or row["lifecycle"] == "closed":
+                        missing_boards.add((row["source"], row["board"]))
+                    else:
+                        retained_updates.append(row)
+            if missing_boards:
+                if retained_gaps is not None:
+                    retained_gaps.update(missing_boards)
+                if status == "success":
+                    status = "partial"
+                invalidation_values = [identity for identity in invalidation_values if identity[:2] not in missing_boards]
+            # A separate job-first observation may have refreshed a vacancy
+            # since our board snapshot. Hold the older closure under the same
+            # writer lock; never invalidate a newer known-active observation.
+            for identity, cutoff in checkpoint_values:
+                if identity[:2] in missing_boards:
+                    held_checkpoint.add(identity)
+                    continue
+                row = connection.execute(
+                    "SELECT last_seen_at FROM jobs WHERE source=? AND source_board_id=? AND source_job_id=?",
+                    identity,
+                ).fetchone()
+                if row is None:
+                    continue
+                if identity in held_checkpoint:
+                    continue
+                try:
+                    seen = datetime.fromisoformat(row["last_seen_at"])
+                    if seen.utcoffset() is None or cutoff.utcoffset() is None or seen > cutoff:
+                        held_checkpoint.add(identity)
+                        continue
+                except (TypeError, ValueError):
+                    held_checkpoint.add(identity)
+                    continue
+                if identity not in invalidation_values:
+                    invalidation_values.append(identity)
             if invalidation_values:
                 self.repository._compact_invalidated_identities_in_connection(
                     connection,
@@ -373,6 +542,18 @@ class InventoryRunStore:
                         (run_id, job.id, target_identity)
                         for target_identity, job in membership_values
                     ],
+                )
+            if retained_updates:
+                connection.executemany(
+                    "UPDATE jobs SET "
+                    "last_seen_at=CASE WHEN last_seen_at<? THEN ? ELSE last_seen_at END, "
+                    "last_verified_at=CASE WHEN last_verified_at<? THEN ? ELSE last_verified_at END "
+                    "WHERE id=? AND lifecycle!='closed'",
+                    [(row["checked"],) * 4 + (row["id"],) for row in retained_updates],
+                )
+                connection.executemany(
+                    "INSERT OR IGNORE INTO inventory_run_jobs (run_id,job_id,target_identity) VALUES (?,?,?)",
+                    [(run_id, row["id"], row["target_key"]) for row in retained_updates],
                 )
             if observation_values:
                 connection.executemany(
@@ -472,6 +653,7 @@ class InventoryRunStore:
             ).rowcount
             if updated != 1:
                 raise ValueError("running inventory run not found")
+        return held_checkpoint
 
     def finish(
         self,

@@ -31,6 +31,7 @@ from job_scout.domain.models import (
     WorkdayTargetConfig,
 )
 from job_scout.funnel_diagnostics import ClientFunnelAccumulator, ClientFunnelDiagnostics
+from job_scout.greenhouse_request import GreenhouseAttemptDenied
 from job_scout.matching.matcher import match_job
 from job_scout.orchestration.pipeline import PipelineSummary, run_pipeline
 from job_scout.retention import retention_basis
@@ -342,7 +343,6 @@ class RecentInventorySnapshot:
     evaluated_at: datetime
     retention_hours: int
     jobs: tuple[Job, ...]
-    manual_duties: bool = False
 
 
 class _ObservedCollector:
@@ -470,6 +470,11 @@ def collect_inventory_plan(
                     errors=result.errors,
                 )
             )
+        except GreenhouseAttemptDenied as hold:
+            target_reports.append(_inventory_target_report(
+                plan_target, status="local_authorization_hold",
+                errors=[f"local authorization hold: {hold.phase.value}"],
+            ))
         except (OSError, RuntimeError, TypeError, ValueError) as exc:
             target_reports.append(
                 _inventory_target_report(
@@ -483,7 +488,7 @@ def collect_inventory_plan(
                 _close_collector(collector)
 
     successful = sum(report.status == "success" for report in target_reports)
-    partial = sum(report.status == "partial" for report in target_reports)
+    partial = sum(report.status in {"partial", "local_authorization_hold"} for report in target_reports)
     failed = len(target_reports) - successful - partial
     status: Literal["success", "partial", "failure"]
     status = (
@@ -817,14 +822,10 @@ def evaluate_recent_inventory(
         else:
             jobs = snapshot.jobs
 
-        manual_duties = snapshot is not None and snapshot.manual_duties
-        assess = match_job
-        if manual_duties:
-            from job_scout.manual_yield import assess_manual_role
-
-            assess = assess_manual_role
         for job in jobs:
-            match = assess(job, brief).model_copy(update={"evaluated_at": evaluation_time})
+            match = match_job(job, brief).model_copy(
+                update={"evaluated_at": evaluation_time}
+            )
             funnel.observe(job, match)
             match_rows.append(repository._match_row(match))
             if match_scope_id is not None:
@@ -838,8 +839,7 @@ def evaluate_recent_inventory(
                 candidate_job_ids.append(job.id)
             elif match.decision is MatchDecision.NEEDS_REVIEW:
                 needs_review += 1
-                if not manual_duties:
-                    candidate_job_ids.append(job.id)
+                candidate_job_ids.append(job.id)
             else:
                 rejected += 1
         if match_rows:
@@ -902,6 +902,11 @@ def run_sourcing_plan(
                 csv_path=csv_path,
             )
             target_reports.append(_target_report(plan_target, summary, observer.result))
+        except GreenhouseAttemptDenied as hold:
+            target_reports.append(_target_report(
+                plan_target, PipelineSummary(status="local_authorization_hold"), None,
+                f"local authorization hold: {hold.phase.value}",
+            ))
         except (OSError, RuntimeError, TypeError, ValueError) as exc:
             # Keep operational target errors from stopping later targets.
             target_reports.append(
@@ -917,7 +922,7 @@ def run_sourcing_plan(
                 _close_collector(collector)
 
     successful = sum(report.status == "success" for report in target_reports)
-    partial = sum(report.status == "partial" for report in target_reports)
+    partial = sum(report.status in {"partial", "local_authorization_hold"} for report in target_reports)
     failed = len(target_reports) - successful - partial
     status: Literal["success", "partial", "failure"]
     status = (

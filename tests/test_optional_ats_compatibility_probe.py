@@ -11,8 +11,8 @@ from test_shard_fanin import PERSISTED, _artifact, _registry
 from test_workable import NOW, ROW
 
 from job_scout.collectors.workable import WorkableCollector
-from job_scout.inventory_refresh import complete_scheduled_cohort
-from job_scout.production_registry import ProductionTarget, build_shard_manifest
+from job_scout.inventory_refresh import build_refresh_plan, complete_scheduled_cohort
+from job_scout.production_registry import ProductionTarget
 from job_scout.shard_fanin import persist_shard_artifacts
 from job_scout.storage.inventory_runs import InventoryRunStore
 from job_scout.storage.postgres import PostgresRepository
@@ -56,8 +56,11 @@ def test_native_postgres_bootstrap_has_core_but_not_durable_shared_reservation(
 def test_native_core_completion_marker_cannot_identify_its_committed_run(
     local_repository, tmp_path,
 ):
-    registry = _registry()
-    manifest = build_shard_manifest(registry, shard_counts_by_source={"greenhouse": 2})
+    schedule = InventoryRefreshScheduleStore(local_repository)
+    cohort = schedule.next_due(now=PERSISTED).cohort
+    _, registry, manifest = build_refresh_plan(
+        registry=_registry(), cohort=cohort, shards={"greenhouse": 2},
+    )
     report = persist_shard_artifacts(
         repository=local_repository,
         registry=registry,
@@ -67,8 +70,6 @@ def test_native_core_completion_marker_cannot_identify_its_committed_run(
     )
     durable = InventoryRunStore(local_repository).get(report.run_id)
     assert durable is not None and durable.status == "success"
-    schedule = InventoryRefreshScheduleStore(local_repository)
-    cohort = schedule.next_due(now=PERSISTED).cohort
     fan_in_report = tmp_path / "core-fan-in.json"
     fan_in_report.write_text(json.dumps({"fan_in": report.model_dump(mode="json")}))
     marker = complete_scheduled_cohort(

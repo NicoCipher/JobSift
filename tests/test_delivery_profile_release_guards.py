@@ -1056,3 +1056,53 @@ def test_bound_prepare_checks_file_after_local_assembly_before_inserting(tmp_pat
         assert c.execute("SELECT COUNT(*) FROM daily_batches").fetchone()[0] == 0
         assert c.execute("SELECT COUNT(*) FROM daily_batch_items").fetchone()[0] == 0
         assert c.execute("SELECT COUNT(*) FROM daily_batch_candidates").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("landed", [False, True])
+def test_narrow_kalepa_fence_only_reconciles_confirmed_registered_sheet_appends(
+    tmp_path, monkeypatch, landed,
+):
+    class LostReply(FakeSheet):
+        calls = 0
+
+        def append_table_rows(self, spreadsheet_id, tab, rows):
+            self.calls += 1
+            if landed:
+                super().append_table_rows(spreadsheet_id, tab, rows)
+            raise OSError("simulated lost append reply")
+
+    repo = SQLiteRepository(tmp_path / "kalepa-narrow.db")
+    gateway, destination, profiles, profile = setup_profile(repo, gateway=LostReply())
+    raw = make_job("6296297004", "Kalepa").model_dump()
+    link = "https://job-boards.greenhouse.io/kalepa/jobs/6296297004"
+    stale = Job.model_validate({**raw, "job_url": link, "canonical_url": link})
+    unaffected = make_job("job-control", "OtherCo")
+    with monkeypatch.context() as old:
+        old.setattr(
+            "job_scout.orchestration.daily_batch.known_duplicate_or_stale_posting",
+            lambda *_: False,
+        )
+        old.setattr(
+            "job_scout.storage.daily_batches.known_duplicate_or_stale_export_link",
+            lambda *_: False,
+        )
+        batch = prepare(repo, destination, [stale, unaffected])
+        args = {
+            "repository": repo, "batch_id": batch.batch_id,
+            "expected_generation_id": batch.generation_id,
+            "sheets_gateway": gateway,
+        }
+        assert batch.selected_count == 2
+        assert finalize_daily_batch(**args).status == "failed"
+
+    if landed:
+        assert finalize_daily_batch(
+            **args, reconcile_only=True, confirmed_existing_only=True,
+        ).status == "delivered"
+    else:
+        with pytest.raises(BatchConflict, match="publication paused"):
+            finalize_daily_batch(**args)
+
+    assert profiles.delivered_today(profile) == (2 if landed else 0)
+    assert gateway.calls == 1
+    assert len(gateway.values) == (3 if landed else 1)

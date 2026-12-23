@@ -47,6 +47,8 @@ jobs:
         env:
           REVIEWED_GREENHOUSE_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.reviewed_greenhouse_v1 == true }}
           REVIEWED_GREENHOUSE_AUTHORIZED: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.run_attempt == '1' }}
+          JOBSIFT_HEADCOUNTLABS_ENABLED: ${{ vars.JOBSIFT_HEADCOUNTLABS_ENABLED }}
+          HEADCOUNTLABS_API_KEY: ${{ secrets.HEADCOUNTLABS_API_KEY }}
         run: |
           reviewed_args=()
           if [[ "$REVIEWED_GREENHOUSE_REQUESTED" == true ]]; then

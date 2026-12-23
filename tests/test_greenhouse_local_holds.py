@@ -332,3 +332,124 @@ def test_inventory_cli_persists_sibling_and_report_but_stops_before_workflow_rel
     with pytest.raises(SystemExit) as blocked:
         profile_delivery_runner.main()
     assert blocked.value.code == 1
+
+
+def _review_reader(mock):
+    from validation.no_neon_discovery.search import collect_review
+
+    def collect(target, brief, now):
+        def respond(request):
+            board = request.url.path.split("/")[-2]
+            mock.ordinary.append(board)
+            return httpx.Response(200, json={"jobs": []})
+
+        return collect_review(target, brief, now, lambda: httpx.MockTransport(respond))
+
+    return collect
+
+
+def test_supplemental_review_reports_local_hold_and_reads_next_board(monkeypatch):
+    from validation.no_neon_discovery import search
+
+    mock = MockWork()
+    monkeypatch.setattr(search, "load_production_registry", lambda _: registry(()))
+    with mock.install((BEFORE,)):
+        report = search.review_board_urls(
+            [f"https://job-boards.greenhouse.io/{board}" for board in (BEFORE, SLUGS[-1])],
+            search.DEFAULT_REGISTRY, search.BRIEF, now=NOW, job_search=_review_reader(mock),
+        )
+    held, ordinary = report["boards"]
+    assert (held["status"], held["requests"], held["hold_phase"]) == (
+        "local_authorization_hold", 0, "before_egress",
+    )
+    assert ordinary["status"] == "success" and ordinary["requests"] == 1
+    assert mock.ordinary == [SLUGS[-1]]
+    assert mock.committed == mock.physical == report["links_published"] == 0
+
+
+def test_ranked_review_hold_writes_no_health_evidence_and_reads_next_board(tmp_path):
+    import sqlite3
+
+    from job_scout.search_brief import load_search_brief
+    from validation.no_neon_discovery.board_history import BoardHistory
+    from validation.no_neon_discovery.search import BRIEF
+    from validation.no_neon_discovery.source_cycle import DiscoveryRead, run_source_cycle
+    from validation.no_neon_discovery.source_routes import existing_readers
+
+    mock = MockWork()
+    path = tmp_path / "board-history.sqlite"
+    history = BoardHistory(path)
+    catalog = {t.target_identity: (t.source, t) for t in registry((BEFORE, SLUGS[-1])).targets}
+    readers, limits = existing_readers(catalog, load_search_brief(BRIEF), NOW, core=_review_reader(mock))
+    for key in catalog:
+        history.stage_board("greenhouse", key, first_due=NOW)
+    with mock.install((BEFORE,)):
+        report = run_source_cycle(
+            history, run="fixture-run", now=NOW, discover=lambda _: DiscoveryRead(0, "skipped"),
+            sources=dict.fromkeys(catalog, "greenhouse"), readers=readers,
+            per_board_request_cost=limits, provider_caps={"greenhouse": 2},
+            total_requests=2, discovery_requests=0,
+        )
+    assert [r["status"] for r in report["boards"]] == ["local_authorization_hold", "success"]
+    assert mock.ordinary == [SLUGS[-1]]
+    assert report["requests"] == 1 and mock.committed == mock.physical == 0
+    with sqlite3.connect(path) as connection:
+        assert connection.execute("SELECT board,status FROM observations").fetchall() == [
+            (identity(SLUGS[-1]), "success"),
+        ]
+    evidence = {value.identity: value for value in history.evidence(NOW)}
+    assert evidence[identity(BEFORE)].is_unseen and evidence[identity(BEFORE)].next_check == NOW
+
+
+@pytest.mark.parametrize("command", ["source", "inventory"])
+def test_legacy_plan_reports_local_hold_as_partial_not_provider_failure(repo, tmp_path, command):
+    from pathlib import Path
+
+    from job_scout.sourcing_plan import SourcingPlan, collect_inventory_plan, run_sourcing_plan
+    from validation.no_neon_discovery.search import BRIEF
+
+    mock = MockWork()
+    plan = SourcingPlan.model_validate({
+        "plan_id": "guard-fixture", "search_brief": str(Path(BRIEF).resolve()),
+        "database": str(tmp_path / "legacy.sqlite"), "csv": str(tmp_path / "unused.csv"),
+        "targets": [
+            {"source": "greenhouse", "board": board, "company": "Synthetic"}
+            for board in (BEFORE, SLUGS[-1])
+        ],
+    })
+    with mock.install((BEFORE,)):
+        params = {"reports_dir": tmp_path, "collector_factory": lambda _: GreenhouseCollector(mock.client())}
+        report = (run_sourcing_plan(plan, **params) if command == "source"
+                  else collect_inventory_plan(plan, repository=repo, **params))
+    assert report.status == "partial"
+    assert (report.successful_targets, report.partial_targets, report.failed_targets) == (1, 1, 0)
+    assert [r.status for r in report.targets] == ["local_authorization_hold", "success"]
+    assert mock.ordinary == [SLUGS[-1]] and mock.committed == mock.physical == 0
+
+
+def test_headcount_exact_verifier_reports_hold_without_sending_detail():
+    from test_headcountlabs_verify import _hcl_record
+
+    from job_scout.headcountlabs import extract_headcountlabs_lead
+    from job_scout.headcountlabs_verify import verify_single_posting
+
+    def lead(board):
+        return extract_headcountlabs_lead(
+            _hcl_record(board, f"https://job-boards.greenhouse.io/{board}/jobs/123", "greenhouse"),
+            region="us", allowed_countries={"US"},
+        )
+
+    mock = MockWork()
+    requested = []
+
+    def exact_detail(request):
+        requested.append(request.url.path)
+        return httpx.Response(404)
+
+    with mock.install((BEFORE,)), Client(transport=httpx.MockTransport(exact_detail)) as client:
+        held = verify_single_posting(lead(BEFORE), client=client, now=NOW)
+        ordinary = verify_single_posting(lead(SLUGS[-1]), client=client, now=NOW)
+    assert (held.verification_status, held.employer_requests) == ("deferred_local_hold", 0)
+    assert (ordinary.verification_status, ordinary.employer_requests) == ("closed_at_employer", 1)
+    assert requested == [f"/v1/boards/{SLUGS[-1]}/jobs/123"]
+    assert mock.committed == mock.physical == 0

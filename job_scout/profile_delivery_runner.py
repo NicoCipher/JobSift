@@ -61,6 +61,8 @@ def _public_result(profile, result: dict[str, object]) -> dict[str, object]:
         "retention",
         "sheet_reconciliation",
         "client_funnel",
+        "priority_greenhouse_confirmed_new",
+        "priority_greenhouse_confirmed_employers",
     )
     public = {
         "profile_id": delivery_profile_control_id(
@@ -94,6 +96,7 @@ def run_active_profiles(
     control_id: str | None = None,
     degraded_refresh: FanInReport | None = None,
     cypher_ranked: bool = False,
+    priority_greenhouse_evidence: tuple[FanInReport, dict] | None = None,
 ) -> list[dict[str, object]]:
     from job_scout.strict_release_guard import (
         active_binding,
@@ -177,11 +180,10 @@ def run_active_profiles(
     # The retained job payloads are the largest recurring Neon read. Load them
     # only when a profile actually reaches matching, then reuse the same
     # immutable snapshot for every later client in this invocation.
-    europe_reviews = None
     recent_inventory_snapshot = None
 
     def shared_inventory_snapshot():
-        nonlocal recent_inventory_snapshot, europe_reviews
+        nonlocal recent_inventory_snapshot
         if recent_inventory_snapshot is None:
             recent_inventory_snapshot = load_recent_inventory_snapshot(
                 repository=repository,
@@ -204,13 +206,6 @@ def run_active_profiles(
             if cypher_ranked:
                 recent_inventory_snapshot = replace(
                     recent_inventory_snapshot,
-                    jobs=tuple(manual_yield.explicit_remote_market(job)
-                               for job in recent_inventory_snapshot.jobs),
-                )
-                europe_reviews = manual_yield.european_review(recent_inventory_snapshot, before)
-                recent_inventory_snapshot = replace(
-                    recent_inventory_snapshot,
-                    manual_duties=True,
                     jobs=tuple(
                         job for job in recent_inventory_snapshot.jobs
                         if manual_yield.eligible(job, recent_inventory_snapshot.evaluated_at)
@@ -270,11 +265,19 @@ def run_active_profiles(
                     source_before_delivery=False,
                     degraded_refresh=degraded_refresh,
                     include_delivered_selected_jobs=False,
+                    priority_greenhouse_evidence=priority_greenhouse_evidence,
                 ),
                 repository=repository,
                 recent_inventory_snapshot_loader=shared_inventory_snapshot,
                 **runtime_kwargs,
             )
+            if priority_greenhouse_evidence is not None:
+                result.setdefault("priority_greenhouse_confirmed_new", dict.fromkeys(
+                    priority_greenhouse_evidence[1]["tracked"], 0,
+                ))
+                result["priority_greenhouse_confirmed_employers"] = sum(
+                    count > 0 for count in result["priority_greenhouse_confirmed_new"].values()
+                )
             result["sheet_reconciliation"] = reconciliation
             results.append(_public_result(profile, result))
         except (OSError, RuntimeError, TypeError, ValueError) as error:
@@ -295,7 +298,6 @@ def run_active_profiles(
     if cypher_ranked:
         if len(results) != 1:
             raise ValueError("Expected a single Cypher result")
-        results[0]["europe_review_only_before_us_delivery"] = europe_reviews
         results[0]["new_sheet_links"] = manual_yield.confirmed_count(
             repository, pinned, results[0], before, manual_yield.sheet_links(gateway, pinned)
         )
@@ -321,10 +323,6 @@ def main() -> None:
     ranked = os.getenv("JOBSIFT_CYPHER_RANKED") == "true"
     if ranked and report is None:
         raise ValueError("Cypher delivery requires the manual fan-in report")
-    if ranked:
-        from job_scout.cypher_trial import require_transfer_guard
-
-        require_transfer_guard()
     results = run_active_profiles(
         database_path=database_path,
         plan_dir=plan_dir,
@@ -333,6 +331,9 @@ def main() -> None:
         control_id=control_id,
         **({"cypher_ranked": True} if ranked else {}),
         degraded_refresh=report if report is not None and report.hpe_deferred else None,
+        **({"priority_greenhouse_evidence": (report, raw["priority_greenhouse"])}
+           if report is not None and isinstance(raw.get("priority_greenhouse"), dict)
+           and not ranked else {}),
     )
     print(json.dumps({"profiles": results}, sort_keys=True))
     failed_actions = {

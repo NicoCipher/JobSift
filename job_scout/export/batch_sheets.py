@@ -279,7 +279,6 @@ class ClientSheetPublisher:
 
     def _read(self) -> list[list[str]]:
         metadata = self.gateway.sheet_metadata(self.destination.spreadsheet_id)
-        self._checked_tabs = metadata
         current = [
             item
             for item in metadata
@@ -352,10 +351,7 @@ class ClientSheetPublisher:
                 raise RetryableDestinationConflict(
                     "batch marker already exists without a delivery journal"
                 )
-        from job_scout.cypher_guard import check
-
         additions = self._rows(frozen)
-        check(self.gateway, self.destination, values, additions, self.result.batch_id, self._checked_tabs)
         return self._digest(values), self._digest(values + additions)
 
     def inspect(self) -> str:
@@ -365,16 +361,12 @@ class ClientSheetPublisher:
         self, frozen: list[dict[str, str]], before: str, after: str, *,
         before_append: Callable[[], None] | None = None,
     ) -> None:
-        values = self._read()
-        current = self._digest(values)
+        current = self.inspect()
         if current == after:
             return
         if current != before:
             raise RetryableDestinationConflict("Google Sheets changed; reconcile before retry")
         rows = self._rows(frozen)
-        from job_scout.cypher_guard import check
-
-        check(self.gateway, self.destination, values, rows, self.result.batch_id, self._checked_tabs)
         if before_append is not None:
             before_append()
         self.gateway.append_table_rows(
@@ -384,3 +376,4 @@ class ClientSheetPublisher:
         )
         if self.inspect() != after:
             raise RetryableDestinationConflict("Google Sheets append could not be verified; reconcile")
+
