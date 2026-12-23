@@ -11,6 +11,7 @@ from pydantic import ValidationError
 
 from job_scout import cli
 from job_scout.collectors.lever import LeverCollector
+from job_scout.dedupe.resolver import select_preferred_url
 from job_scout.domain.models import (
     CollectionStatus,
     LeverTargetConfig,
@@ -72,6 +73,48 @@ def collector_for(
 
 def response(payload: object, status: int = 200) -> httpx.Response:
     return httpx.Response(status, json=payload)
+
+
+
+_LINK_ID = "11111111-1111-4111-8111-111111111111"
+_OTHER_ID = "22222222-2222-4222-8222-222222222222"
+_GLOBAL_LINK = f"https://jobs.lever.co/acme/{_LINK_ID}"
+_EU_LINK = f"https://jobs.eu.lever.co/acme/{_LINK_ID}"
+
+
+@pytest.mark.parametrize(("instance", "identifier", "hosted", "apply", "expected"), [
+    ("global", _LINK_ID, _GLOBAL_LINK, _GLOBAL_LINK + "/apply", _GLOBAL_LINK + "/apply"),
+    ("eu", _LINK_ID, _EU_LINK, _EU_LINK + "/apply", _EU_LINK + "/apply"),
+    ("global", _LINK_ID, _GLOBAL_LINK + "?utm_source=board", _GLOBAL_LINK + "/apply?ref=board",
+     _GLOBAL_LINK + "/apply"),
+    ("global", _LINK_ID, _GLOBAL_LINK, f"https://jobs.lever.co/acme/{_OTHER_ID}/apply", _GLOBAL_LINK),
+    ("global", _LINK_ID, _GLOBAL_LINK, f"https://jobs.lever.co/other/{_LINK_ID}/apply", _GLOBAL_LINK),
+    ("global", _LINK_ID, _GLOBAL_LINK, _EU_LINK + "/apply", _GLOBAL_LINK),
+    ("global", _LINK_ID, f"https://jobs.lever.co/acme/{_OTHER_ID}", _GLOBAL_LINK + "/apply", None),
+    ("global", _LINK_ID, f"https://jobs.lever.co/other/{_LINK_ID}", _GLOBAL_LINK + "/apply", None),
+    ("global", _LINK_ID, _EU_LINK, _GLOBAL_LINK + "/apply", None),
+    ("global", _LINK_ID, "https://careers.example/jobs/acme", f"https://jobs.lever.co/acme/{_OTHER_ID}/apply", None),
+    ("global", _LINK_ID, _GLOBAL_LINK.replace("https:", "http:"),
+     f"https://jobs.lever.co/acme/{_OTHER_ID}/apply", None),
+    ("global", _LINK_ID, "https://careers.example/jobs/acme", "https://careers.example/jobs/acme/apply",
+     "https://careers.example/jobs/acme/apply"),
+    ("global", "provider-1", "https://jobs.lever.co/acme/provider-1",
+     "https://jobs.lever.co/acme/provider-1/apply", "https://jobs.lever.co/acme/provider-1/apply"),
+])
+def test_public_lever_preferred_link_rejects_explicit_uuid_contradictions(instance, identifier, hosted, apply, expected):
+    requests = []
+    raw = raw_job(identifier, hostedUrl=hosted, applyUrl=apply)
+    result = collector_for([response([raw])], requests).collect(target(instance))
+    assert len(requests) == 1
+    if expected is None:
+        assert result.status == CollectionStatus.PARTIAL
+        assert not result.jobs
+    else:
+        assert result.status == CollectionStatus.SUCCESS
+        assert len(result.jobs) == 1
+        assert select_preferred_url(result.jobs[0]) == expected
+        if expected == _GLOBAL_LINK:
+            assert result.jobs[0].apply_url is None
 
 
 def test_global_api_host_identity_and_urls() -> None:
