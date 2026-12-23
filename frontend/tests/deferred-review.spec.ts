@@ -9,6 +9,7 @@ const profile = "0123456789abcdef";
 const other = "fedcba9876543210";
 const applicantLink = "https://jobs.ashbyhq.com/fixture/01234567-89ab-4cde-8fab-0123456789ab";
 const workableLink = "https://apply.workable.com/flosum/j/WORKABLE001";
+const gemLink = "https://jobs.gem.com/gem-fixture/post_001";
 const domain = "http://127.0.0.1:3000";
 const githubToken = "no-network-fixture";
 const key = Buffer.alloc(32, 31);
@@ -19,12 +20,14 @@ function fakeGitHub() {
   let reads = 0;
   let expired = false;
   let exactWorkableLink = workableLink;
+  let exactGemLink: string | null = null;
   return {
     get reads() { return reads; },
     get requestId() { return requestId; },
     set profile(value: string) { profileId = value; },
     set expired(value: boolean) { expired = value; },
     set workableUrl(value: string) { exactWorkableLink = value; },
+    set gemUrl(value: string | null) { exactGemLink = value; },
     fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
       reads++;
       const url = String(input);
@@ -52,7 +55,10 @@ function fakeGitHub() {
             title: "Workable Software Engineer", company: "Workable account: flosum",
             application_link: exactWorkableLink,
             expires_at: new Date(Date.now() + (expired ? -10 : 600_000)).toISOString(),
-          }],
+          }, ...(exactGemLink === null ? [] : [{
+            title: "Gem Software Engineer", company: "Gem account: gem-fixture",
+            application_link: exactGemLink, expires_at: new Date(Date.now() + 600_000).toISOString(),
+          }])],
         };
         const nonce = Buffer.alloc(12, 8);
         const cipher = createCipheriv("aes-256-gcm", key, nonce);
@@ -126,6 +132,20 @@ test("signed owner request reads only its explicitly matched deferred profile; w
       expect((await lookup()).status).toBe(502);
     }
     fake.workableUrl = workableLink;
+    fake.gemUrl = gemLink;
+    const withGem = await lookup();
+    expect(withGem.status).toBe(200);
+    expect((await withGem.json()).data.deferred.items.map((item: { application_link: string }) => item.application_link))
+      .toEqual([applicantLink, workableLink, gemLink]);
+    for (const invalid of [
+      gemLink.replace("jobs.gem.com", "jobs.gem.com.external.invalid"),
+      gemLink + "?ref=fixture", gemLink + "/apply", " " + gemLink, gemLink + "/",
+      "https://jobs.gem.com/gem-fixture/" + "a".repeat(200) + " suffix",
+    ]) {
+      fake.gemUrl = invalid;
+      expect((await lookup()).status).toBe(502);
+    }
+    fake.gemUrl = null;
     expect(body.data.deferred.items[0].release_ready).toBeUndefined();
     expect(body.data.deferred.items[0].posted_at).toBeUndefined();
     fake.profile = other;

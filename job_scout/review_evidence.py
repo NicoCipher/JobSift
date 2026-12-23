@@ -17,6 +17,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validato
 from job_scout.collectors.workable import _BOARD as _WORKABLE_BOARD
 from job_scout.collectors.workable import _CODE as _WORKABLE_CODE
 from job_scout.domain.models import RuleIntent
+from job_scout.gem_identity import _GEM_BOARD, _GEM_POST
 from job_scout.headcountlabs import (
     EUROPE_REGION_COUNTRIES,
     HEADCOUNTLABS_ATTRIBUTION,
@@ -111,6 +112,26 @@ class WorkableReviewEvidence(ReviewEvidence):
             and bool(_WORKABLE_CODE.fullmatch(self.provider_posting_id))
             and self.canonical_url == f"https://apply.workable.com/{self.board}/j/{self.provider_posting_id}"
         )
+
+class GemReviewEvidence(ReviewEvidence):
+    """Exact public post signal, never parent-vacancy age or open-form proof."""
+
+    provider: Literal["gem"] = "gem"
+    provider_posting_id: str = Field(min_length=1, max_length=200)
+    attribution: Literal["Observed on the employer’s Gem posting"] = (
+        "Observed on the employer’s Gem posting"
+    )
+    advertised_source: Literal["gem_first_post_published_at_unverified_parent"] = (
+        "gem_first_post_published_at_unverified_parent"
+    )
+
+    def _exact_canonical_link(self) -> bool:
+        return (
+            bool(_GEM_BOARD.fullmatch(self.board))
+            and bool(_GEM_POST.fullmatch(self.provider_posting_id))
+            and self.canonical_url == f"https://jobs.gem.com/{self.board}/{self.provider_posting_id}"
+        )
+
 
 def _compact(value: str, limit: int) -> str:
     return " ".join(value.split())[:limit].strip()
