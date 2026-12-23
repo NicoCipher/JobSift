@@ -32,7 +32,11 @@ from job_scout.provider_delivery_policy import (
     known_duplicate_or_stale_posting,
     source_publish_allowed,
 )
-from job_scout.storage.daily_batches import DailyBatchStore
+from job_scout.storage.daily_batches import (
+    DailyBatchStore,
+    paired_delivery_peer,
+    require_paired_registered_sheet,
+)
 from job_scout.storage.sqlite import SQLiteRepository
 
 
@@ -289,6 +293,7 @@ def finalize_daily_batch(
     )
     if result.status == "delivered":
         return result
+    require_paired_registered_sheet(result.request.client_id, result.request.destination)
     require_original_proof = result.request.original_publication_proofs is not None
     if reconcile_only and not result.request.destination.startswith("client-sheet:"):
         raise ValueError("reconcile-only is supported for registered client Sheets")
@@ -339,7 +344,9 @@ def finalize_daily_batch(
                 reconcile_only=reconcile_only,
                 **(
                     {"publish_checked": publisher.publish}
-                    if binding is not None or require_original_proof else {}
+                    if binding is not None or require_original_proof
+                    or paired_delivery_peer(result.request.client_id, result.request.destination)
+                    else {}
                 ),
                 **({"confirmed_existing_only": True} if confirmed_existing_only else {}),
             )

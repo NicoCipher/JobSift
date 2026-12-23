@@ -65,6 +65,26 @@ CREATE TABLE IF NOT EXISTS daily_batch_candidates (
 """
 
 
+PAIRED_DELIVERY_GROUPS = frozenset({"nicocipher", "europe_software_remote_v1"})
+
+
+def paired_delivery_peer(client_id: str, destination: str | None) -> str | None:
+    if (
+        client_id in PAIRED_DELIVERY_GROUPS
+        and destination is not None
+        and destination.startswith("client-sheet://")
+    ):
+        return next(iter(PAIRED_DELIVERY_GROUPS - {client_id}))
+    return None
+
+
+def require_paired_registered_sheet(client_id: str, destination: str) -> None:
+    if client_id in PAIRED_DELIVERY_GROUPS and destination.startswith("gsheet:"):
+        raise RetryableDestinationConflict(
+            "paired delivery requires a registered client Sheet; legacy Sheet send is disabled"
+        )
+
+
 class _StrictPreSendHold(RetryableDestinationConflict):
     """Owned-journal scope refusal that precedes the network append call."""
 
@@ -170,6 +190,16 @@ class DailyBatchStore:
                 [*chunk, client_id, destination],
             ).fetchall()
             delivered.update(row["group_id"] for row in rows)
+            peer = paired_delivery_peer(client_id, destination)
+            if peer is not None:
+                rows = c.execute(
+                    "SELECT DISTINCT group_id FROM group_deliveries "
+                    f"WHERE group_id IN ({placeholders}) AND ((client_id=? "
+                    "AND substr(destination,1,15)='client-sheet://') OR "
+                    "(client_id IN (?,?) AND substr(destination,1,7)='gsheet:'))",
+                    [*chunk, peer, client_id, peer],
+                ).fetchall()
+                delivered.update(row["group_id"] for row in rows)
         return delivered
 
     @staticmethod
@@ -196,12 +226,25 @@ class DailyBatchStore:
                     "OR d.normalized_url=j.canonical_url))"
                 )
                 parameters.extend([client_id, destination])
+            peer = paired_delivery_peer(client_id, destination)
+            history_scope = "h.client_id=?"
+            if peer is not None:
+                history_scope = "h.client_id IN (?,?)"
+                parameters.insert(len(chunk) + 1, peer)
+                destination_clause += (
+                    " OR EXISTS (SELECT 1 FROM destination_observed_links p "
+                    "WHERE ((p.client_id=? AND substr(p.destination,1,15)='client-sheet://') OR "
+                    "(p.client_id IN (?,?) AND substr(p.destination,1,7)='gsheet:')) AND ("
+                    "(p.source=j.source AND p.source_board_id=j.source_board_id "
+                    "AND p.source_job_id=j.source_job_id) OR p.normalized_url=j.canonical_url))"
+                )
+                parameters.extend([peer, client_id, peer])
             rows = c.execute(
                 "SELECT DISTINCT g.group_id "
                 "FROM posting_delivery_groups g JOIN jobs j ON j.id=g.job_id "
                 f"WHERE g.group_id IN ({placeholders}) AND ("
                 "EXISTS (SELECT 1 FROM historical_job_links h "
-                "WHERE h.client_id=? AND ("
+                f"WHERE {history_scope} AND ("
                 "(h.source=j.source AND h.source_board_id=j.source_board_id "
                 "AND h.source_job_id=j.source_job_id) "
                 "OR h.normalized_url=j.canonical_url))"
@@ -835,6 +878,45 @@ class DailyBatchStore:
             error_type = _OriginalPublicationHeld if strict else BatchConflict
             raise error_type(f"prepared posting is no longer fresh at delivery: {value}")
 
+    @staticmethod
+    def _check_peer_uncertain(c, result):
+        """Refuse an overlapping journal rather than double-send across the two Sheets."""
+        peer = paired_delivery_peer(result.request.client_id, result.request.destination)
+        if peer is None:
+            return
+        for chunk in _chunks(tuple(i.representative_job_id for i in result.items)):
+            placeholders = ",".join("?" for _ in chunk)
+            hit = c.execute(
+                "SELECT 1 FROM daily_batches b "
+                "JOIN daily_batch_items i ON i.batch_id=b.batch_id "
+                "JOIN jobs p ON p.id=i.representative_job_id "
+                "JOIN jobs j ON (p.id=j.id OR p.canonical_url=j.canonical_url OR "
+                "(p.source=j.source AND p.source_board_id=j.source_board_id "
+                "AND p.source_job_id=j.source_job_id)) "
+                "WHERE ((b.client_id=? AND substr(b.destination,1,15)='client-sheet://') OR "
+                "(b.client_id IN (?,?) AND substr(b.destination,1,7)='gsheet:')) "
+                "AND b.status!='delivered' AND b.export_after_sha256 IS NOT NULL "
+                f"AND j.id IN ({placeholders}) LIMIT 1",
+                [peer, result.request.client_id, peer, *chunk],
+            ).fetchone()
+            if hit is None:
+                hit = c.execute(
+                    "SELECT 1 FROM daily_batches b "
+                    "JOIN daily_batch_items i ON i.batch_id=b.batch_id "
+                    "LEFT JOIN posting_delivery_groups pg ON pg.job_id=i.representative_job_id "
+                    "JOIN posting_delivery_groups g "
+                    "ON g.group_id=i.delivery_group_id OR g.group_id=pg.group_id "
+                    "WHERE ((b.client_id=? AND substr(b.destination,1,15)='client-sheet://') OR "
+                    "(b.client_id IN (?,?) AND substr(b.destination,1,7)='gsheet:')) "
+                    "AND b.status!='delivered' AND b.export_after_sha256 IS NOT NULL "
+                    f"AND g.job_id IN ({placeholders}) LIMIT 1",
+                    [peer, result.request.client_id, peer, *chunk],
+                ).fetchone()
+            if hit is not None:
+                raise RetryableDestinationConflict(
+                    "paired Sheet has an overlapping uncertain append; reconcile it first"
+                )
+
     def _verify_selected(self, c, result):
         self._verify_observation_window(result)
         candidates = self._candidates(
@@ -974,12 +1056,13 @@ class DailyBatchStore:
         journal_created = False
         owned_journal = None
         pinned_binding = None
+        paired = None
         original_pre_send_refusal = None
 
         def restore_before_send(c, refusal):
             try:
                 if (
-                    pinned_binding is not None
+                    (pinned_binding is not None or paired is not None)
                     and owned_journal is not None
                     and self._clear_unattempted_journal(
                         c, batch_id, generation_id, owned_journal[0], owned_journal[1],
@@ -999,6 +1082,8 @@ class DailyBatchStore:
                 generation_id = self._require_generation(result, generation_id)
                 if result.status == "delivered":
                     return result
+                require_paired_registered_sheet(result.request.client_id, result.request.destination)
+                paired = paired_delivery_peer(result.request.client_id, result.request.destination)
                 if not confirmed_existing_only:
                     pinned_binding = check_locked_scope(
                         c, result.request, batch_id, generation_id=generation_id,
@@ -1016,6 +1101,7 @@ class DailyBatchStore:
                 if reconcile_only and journal is None:
                     raise RetryableDestinationConflict("no journaled append to reconcile")
                 if journal is None:
+                    self._check_peer_uncertain(c, result)
                     self._verify_selected(c, result)
                     rows = self._frozen_rows(c, result)
                     if not self._providers_allowed(result, rows):
@@ -1097,6 +1183,7 @@ class DailyBatchStore:
                         result.request.observation_expires_at is not None
                         or strict_binding is not None
                         or require_original_proof
+                        or paired is not None
                     ) and not journal_created:
                         # An unchanged read cannot rule out a delayed Sheets append.
                         # A later invocation can reconcile the after state, but may
@@ -1108,6 +1195,11 @@ class DailyBatchStore:
                         )
                         raise RetryableDestinationConflict(message)
                     try:
+                        self._check_peer_uncertain(c, result)
+                    except RetryableDestinationConflict as refusal:
+                        restore_before_send(c, refusal)
+                        raise
+                    try:
                         selected_jobs = self._verify_selected(c, result)
                         self._verify_observation_window(result)
                     except (_ScopedObservationExpired, _OriginalPublicationHeld) as error:
@@ -1117,6 +1209,12 @@ class DailyBatchStore:
                         return self._fail_before_publish(
                             c, batch_id, generation_id, owned_journal, before, after, error,
                         )
+                    except BatchConflict as error:
+                        if paired is None:
+                            raise
+                        refusal = RetryableDestinationConflict(str(error))
+                        restore_before_send(c, refusal)
+                        raise refusal from None
                 mapped_sheet_already_confirmed = current == after and (
                     result.request.destination.startswith("client-sheet://")
                     or (require_original_proof and result.request.destination.startswith("gsheet://"))
@@ -1130,7 +1228,7 @@ class DailyBatchStore:
                     and not provider_paused
                     and (current != after or result.request.observation_expires_at is None)
                 ):
-                    if strict_binding is None and not require_original_proof:
+                    if strict_binding is None and not require_original_proof and paired is None:
                         publish(rows, before, after)
                     else:
                         if publish_checked is None:
@@ -1139,6 +1237,12 @@ class DailyBatchStore:
                             )
 
                         def verify_before_append():
+                            if paired is not None:
+                                try:
+                                    self._check_peer_uncertain(c, result)
+                                    self._verify_selected(c, result)
+                                except BatchConflict as error:
+                                    raise _StrictPreSendHold(str(error)) from None
                             if strict_binding is not None:
                                 try:
                                     check_locked_scope(
