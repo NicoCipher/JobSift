@@ -3,8 +3,8 @@
 Preserves each discovered job's exact official URL, employer, provider posting ID,
 and discovery evidence. Fetches only the single official posting payload (zero
 full-board refreshes) for ATS providers that expose a single-posting endpoint:
-Greenhouse, SmartRecruiters, Workday, and Workable. Providers without a single-posting
-endpoint (Ashby, Lever) are explicitly deferred rather than inventing proof or
+Greenhouse, SmartRecruiters, Workday, Lever, and Workable. Providers without a single-posting
+endpoint (Ashby) are explicitly deferred rather than inventing proof or
 refreshing entire boards.
 """
 
@@ -16,7 +16,7 @@ import sys
 import tempfile
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -26,6 +26,7 @@ import httpx
 from pydantic import ValidationError
 
 from job_scout.collectors.greenhouse import GreenhouseCollector, _GreenhouseJob
+from job_scout.collectors.lever import LeverCollector, _LeverJob
 from job_scout.collectors.smartrecruiters import (
     SmartRecruitersCollector,
     _PostingDetails,
@@ -36,6 +37,7 @@ from job_scout.domain.daily_batch import DailyBatchRequest
 from job_scout.domain.models import (
     Job,
     JobMatch,
+    LeverTargetConfig,
     SourceTarget,
     WorkdayTargetConfig,
 )
@@ -61,8 +63,8 @@ from job_scout.storage.daily_batches import DailyBatchStore
 from job_scout.storage.factory import create_repository
 from job_scout.storage.source_discovery import SourceDiscoveryStore
 
-SINGLE_POSTING_PROVIDERS = frozenset({"greenhouse", "smartrecruiters", "workday", "workable"})
-DEFERRED_NO_SINGLE_POSTING_PROVIDERS = frozenset({"ashby", "lever"})
+SINGLE_POSTING_PROVIDERS = frozenset({"greenhouse", "smartrecruiters", "workday", "workable", "lever"})
+DEFERRED_NO_SINGLE_POSTING_PROVIDERS = frozenset({"ashby"})
 MAX_AGE_HOURS = 72
 _USER_AGENT = "JobSift-HeadcountLabsVerify/1.0 (+https://github.com/NicoCipher/JobSift)"
 
@@ -132,7 +134,7 @@ def _source_target(lead: HeadcountLabsLead) -> SourceTarget:
             board_id=f"{coords['instance']}:{coords['site']}",
             company=company,
             enabled=True,
-            config=dict(coords),
+            lever=LeverTargetConfig.model_validate(coords),
         )
     if source == "workday":
         config = WorkdayTargetConfig.model_validate(coords)
@@ -182,6 +184,45 @@ def _verify_greenhouse(
         job = GreenhouseCollector(client)._normalize(item, target)
     except (ValueError, ValidationError) as exc:
         return None, "malformed_response", 1, str(exc)[:160]
+    return job, "verified", 1, None
+
+
+def _verify_lever(
+    lead: HeadcountLabsLead, target: SourceTarget, client: httpx.Client,
+) -> tuple[Job | None, str, int, str | None]:
+    # Documented public exact posting endpoint:
+    # https://github.com/lever/postings-api#get-a-specific-job-posting
+    if not lead.provider_posting_id or target.lever is None:
+        return None, "deferred_missing_posting_id", 0, "Lever identity is incomplete"
+    config = target.lever
+    posting_id = lead.provider_posting_id
+    url = f"{LeverCollector._base(config)}/{quote(posting_id, safe='')}"
+    try:
+        response = client.get(url, params={"mode": "json"}, follow_redirects=False)
+    except httpx.RequestError as exc:
+        return None, "network_error", 1, type(exc).__name__
+    if response.status_code in {404, 410}:
+        return None, "closed_at_employer", 1, f"HTTP {response.status_code}"
+    if response.status_code == 429 or (response.status_code == 403 and "retry-after" in response.headers):
+        return None, "rate_limited", 1, f"HTTP {response.status_code}"
+    if response.status_code != 200:
+        return None, "provider_error", 1, f"HTTP {response.status_code}"
+    try:
+        item = _LeverJob.model_validate(response.json())
+        if item.id != posting_id:
+            return None, "malformed_response", 1, "Lever posting ID mismatch"
+        expected_host = "jobs.lever.co" if config.instance == "global" else "jobs.eu.lever.co"
+        for link in (item.hostedUrl, item.applyUrl):
+            parts = urlsplit(str(link))
+            segments = [part for part in parts.path.split("/") if part]
+            if (parts.scheme != "https" or parts.hostname != expected_host
+                or segments not in ([config.site, posting_id], [config.site, posting_id, "apply"])):
+                return None, "malformed_response", 1, "Lever posting URL mismatch"
+        job = LeverCollector(client)._normalize(item, target, config)
+    except (ValueError, ValidationError) as exc:
+        return None, "malformed_response", 1, str(exc)[:160]
+    # createdAt is normalized only when the employer payload supplies a valid
+    # value; an index timestamp can never replace it.
     return job, "verified", 1, None
 
 
@@ -348,6 +389,8 @@ def verify_single_posting(
     target = _source_target(lead)
     if source == "greenhouse":
         job, status, reqs, err = _verify_greenhouse(lead, target, client)
+    elif source == "lever":
+        job, status, reqs, err = _verify_lever(lead, target, client)
     elif source == "smartrecruiters":
         job, status, reqs, err = _verify_smartrecruiters(lead, target, client)
     elif source == "workday":
@@ -397,6 +440,120 @@ def verify_single_posting(
         error=err,
         discovery_evidence=evidence,
     )
+
+
+def persist_admitted_verified_leads(
+    leads: Sequence[HeadcountLabsLead],
+    *,
+    repository: Any,
+    brief: SearchBrief | None,
+    now: datetime,
+    client: httpx.Client,
+    approved_companies: dict[str, str],
+    seen_postings: set[tuple[str, str, str]] | None = None,
+) -> dict[str, int]:
+    """Feed exact, fresh, eligible jobs on authorized boards into shared inventory.
+
+    Unadmitted employers still use the existing health-gated board fallback.
+    Never create a separate review batch, destination or writer here.
+    """
+    counts: Counter[str] = Counter()
+    jobs: dict[tuple[str, str, str], Job] = {}
+    seen: set[tuple[str, str, str]] = seen_postings if seen_postings is not None else set()
+    throttled_sources: set[str] = set()
+    if brief is None:
+        return {"verified_jobs": 0, "employer_requests_sent": 0}
+    for lead in leads:
+        if lead.rejection_reason or not lead.ats_candidate:
+            continue
+        candidate = lead.ats_candidate
+        identity = str(candidate["target_identity"])
+        source = str(candidate["source"])
+        # Workable's canary has a separate activation and publication fence.
+        if source not in SINGLE_POSTING_PROVIDERS - {"workable"}:
+            counts["deferred_provider"] += 1
+            continue
+        if identity not in approved_companies:
+            counts["deferred_unadmitted"] += 1
+            continue
+        if source in throttled_sources:
+            counts["retry_required"] += 1
+            continue
+        posting = lead.provider_posting_id or lead.external_path
+        if not posting:
+            counts["deferred_missing_posting_id"] += 1
+            continue
+        key = (source, identity, posting)
+        if key in seen:
+            counts["duplicate_leads"] += 1
+            continue
+        seen.add(key)
+        result = verify_single_posting(
+            replace(lead, employer_name=approved_companies[identity] or lead.employer_name),
+            client=client, now=now,
+        )
+        counts["employer_requests_sent"] += result.employer_requests
+        if result.job is None:
+            counts["deferred_or_closed"] += 1
+            if result.verification_status in {"network_error", "rate_limited", "deferred_local_hold"} or (
+                result.verification_status == "provider_error" and
+                (result.error or "").startswith("HTTP 5")
+            ):
+                counts["retry_required"] += 1
+            if result.verification_status == "rate_limited":
+                throttled_sources.add(source)
+            continue
+        if result.freshness_status != "fresh_72h":
+            counts["rejected_freshness"] += 1
+            continue
+        job = result.job
+        if match_job(job, brief).decision != "strong_match":
+            counts["rejected_brief"] += 1
+            continue
+        # The normalized job remains subject to normal delivery matching, history,
+        # open-state confirmation, quotas and the existing writer.
+        counts["verified_jobs"] += 1
+        job = job.model_copy(update={"discovered_at": now, "last_seen_at": now})
+        jobs[(job.source, job.source_board_id, job.source_job_id)] = job
+
+    persisted = 0
+    if jobs:
+        # Use exactly the shared PostgreSQL/SQLite writer lock. Only inspect
+        # timestamps for matching identities, never download stored descriptions.
+        predicates = " OR ".join("(source=? AND source_board_id=? AND source_job_id=?)" for _ in jobs)
+        parameters = tuple(value for identity in jobs for value in identity)
+        with repository.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            rows = connection.execute(
+                "SELECT source,source_board_id,source_job_id,last_seen_at,last_verified_at "
+                "FROM jobs WHERE " + predicates, parameters,
+            ).fetchall()
+            for row in rows:
+                identity = (row["source"], row["source_board_id"], row["source_job_id"])
+                try:
+                    # A later board observation or closure outranks this earlier
+                    # direct observation. Equal-time verification is held too.
+                    later = max(
+                        datetime.fromisoformat(row["last_seen_at"]),
+                        datetime.fromisoformat(row["last_verified_at"]),
+                    )
+                    if later >= now:
+                        jobs.pop(identity, None)
+                        counts["held_newer_observation"] += 1
+                except (ValueError, TypeError):
+                    jobs.pop(identity, None)
+                    counts["held_newer_observation"] += 1
+            if jobs:
+                repository._upsert_jobs_in_connection(
+                    connection, jobs.values(), datetime.now(UTC).isoformat(),
+                )
+                persisted = len(jobs)
+    return {
+        **dict(counts),
+        "verified_jobs": counts["verified_jobs"],
+        "employer_requests_sent": counts["employer_requests_sent"],
+        "persisted_jobs": persisted,
+    }
 
 
 def verify_and_route_leads(

@@ -1,8 +1,8 @@
 """Role-first job discovery via the Headcount Labs REST API (free plan, default-off).
 
-This module discovers candidate employer/ATS postings from Headcount Labs and feeds
-only canonical ATS board coordinates into JobSift's existing ``SourceDiscoveryStore``
-admission queue. It never treats Headcount Labs timestamps (``source_posted_at``,
+This module discovers candidate employer/ATS postings from Headcount Labs and passes
+individual leads to the supplied production job verifier. Canonical ATS board
+coordinates remain secondary fallback evidence for the existing admission queue. It never treats Headcount Labs timestamps (``source_posted_at``,
 ``first_seen_at``, ``job_first_seen_at``, ``last_completed_fetch_at``, ``curated_at``,
 or ``job_updated_at``) as proof of employer publication.
 """
@@ -40,7 +40,6 @@ DEFAULT_COOLDOWN_SECONDS = 60
 MAX_COOLDOWN_SECONDS = 86_400
 MAX_COUNTRIES_PER_QUERY = 10
 MAX_JOBS_PAGE_LIMIT = 250
-MAX_CHANGES_PAGE_LIMIT = 1_000
 
 BUDGET_CURSOR_ID = "__budget__"
 COOLDOWN_CURSOR_ID = "__cooldown__"
@@ -556,6 +555,7 @@ class HeadcountLabsDiscovery:
         us_brief: SearchBrief | None = None,
         eu_brief: SearchBrief | None = None,
         candidate_extractor: Callable[[str], dict[str, Any] | None] | None = None,
+        lead_handler: Callable[[Sequence[HeadcountLabsLead], SearchBrief | None, datetime], dict[str, int]] | None = None,
         clock: Callable[[], datetime] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -577,6 +577,7 @@ class HeadcountLabsDiscovery:
         self.us_brief = us_brief if us_brief is not None else load_us_brief()
         self.eu_brief = eu_brief
         self.candidate_extractor = candidate_extractor or _default_candidate_extractor
+        self.lead_handler = lead_handler
         self._clock = clock or (lambda: datetime.now(UTC))
         self._sleep = sleep_fn
         self._requests_sent = 0
@@ -932,10 +933,10 @@ class HeadcountLabsDiscovery:
             source_counts[source] += 1
 
             if (
-                source in {"greenhouse", "smartrecruiters", "workable"} and lead.provider_posting_id
+                source in {"greenhouse", "smartrecruiters", "workable", "lever"} and lead.provider_posting_id
             ) or (source == "workday" and lead.external_path):
                 single_posting_verifiable += 1
-            elif source in {"ashby", "lever"}:
+            elif source == "ashby":
                 deferred_no_single_posting_api += 1
             else:
                 deferred_missing_posting_id += 1
@@ -993,192 +994,168 @@ class HeadcountLabsDiscovery:
         month_used: int,
         remaining_run_records: int,
     ) -> tuple[dict[str, Any], int, int]:
-        allowed_countries = set(countries)
-        title_expr = build_title_advanced(brief)
-        posted_since = (now.astimezone(UTC) - timedelta(hours=84)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        region_query_id = f"region:{region}"
-        sync_state = self._get_json_cursor(region_query_id)
+        """Page a role-filtered search instead of consuming the global changes feed.
 
-        records: list[dict[str, Any]] = []
-        region_records_consumed = 0
-        snapshot_id = f"hcl-{region}-{now.astimezone(UTC).strftime('%Y%m%d')}"
-        stopped_reason: str | None = None
-        used_mode = "list"
-
-        # Prefer incremental changes feed when a previous resume_cursor or since watermark exists.
-        has_cursor = bool(sync_state and isinstance(sync_state.get("resume_cursor"), str))
-        has_since = bool(sync_state and isinstance(sync_state.get("last_occurred_at"), str))
-        if has_cursor or has_since:
-            used_mode = "changes"
-            budget_here = min(
-                remaining_run_records,
-                self.monthly_record_cap - month_used,
-                MAX_CHANGES_PAGE_LIMIT,
-            )
-            if budget_here >= 1:
-                assert sync_state is not None
-                if has_cursor:
-                    params: dict[str, Any] = {
-                        "after": sync_state["resume_cursor"],
-                        "types": "created,updated",
-                        "limit": budget_here,
-                    }
+        Headcount list cursors bind filters, sort, limit and snapshot. Preserve those
+        arguments across runs; only move the watermark after every chunk completes.
+        Older unfiltered changes cursors are deliberately reseeded once.
+        """
+        query_id = f"region:{region}"
+        chunks = list(_chunk_countries(countries))
+        state = self._get_json_cursor(query_id) or {}
+        started = now
+        previous = None
+        chunk_index = 0
+        cursor = None
+        page_limit = None
+        expected_scope = {"countries": list(countries), "title": build_title_advanced(brief)}
+        if state.get("mode") == "filtered-list-v1" and state.get("scope") == expected_scope:
+            try:
+                if state.get("complete"):
+                    previous = datetime.fromisoformat(state["started_at"]).astimezone(UTC)
                 else:
-                    params = {
-                        "since": sync_state["last_occurred_at"],
-                        "types": "created,updated",
-                        "limit": budget_here,
-                    }
-                try:
-                    body, month_used = self._request_json(
-                        "/v1/jobs/changes",
-                        params=params,
-                        now=now,
-                        expect_records=True,
-                        known_used=month_used,
-                    )
-                except HeadcountLabsStopError as exc:
-                    if (
-                        not has_cursor
-                        or exc.reason != "invalid_request"
-                        or not isinstance(sync_state.get("last_occurred_at"), str)
-                    ):
-                        raise
-                    # Expired/old-snapshot cursor: replay safely from slightly before last_occurred_at.
-                    try:
-                        last_dt = datetime.fromisoformat(sync_state["last_occurred_at"])
-                        fallback_since = (last_dt.astimezone(UTC) - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
-                    except ValueError:
-                        fallback_since = posted_since
-                    body, month_used = self._request_json(
-                        "/v1/jobs/changes",
-                        params={"since": fallback_since, "types": "created,updated", "limit": budget_here},
-                        now=now,
-                        expect_records=True,
-                        known_used=month_used,
-                    )
+                    started = datetime.fromisoformat(state["started_at"]).astimezone(UTC)
+                    raw_previous = state.get("previous_started_at")
+                    previous = datetime.fromisoformat(raw_previous).astimezone(UTC) if raw_previous else None
+                    chunk_index = int(state["chunk"])
+                    cursor = state.get("cursor")
+                    page_limit = state.get("page_limit")
+                    if not 0 <= chunk_index < len(chunks):
+                        raise ValueError("invalid chunk")
+                    if cursor and (not isinstance(cursor, str) or not isinstance(page_limit, int)
+                                   or not 1 <= page_limit <= MAX_JOBS_PAGE_LIMIT):
+                        raise ValueError("invalid page cursor")
+            except (ValueError, TypeError, KeyError):
+                started, previous, chunk_index, cursor, page_limit = now, None, 0, None, None
+        # A very old search is no longer useful within the delivery freshness
+        # window. Reseed recent listings rather than resurrecting an expired cursor.
+        if started > now or now - started > timedelta(hours=72) or (
+            previous is not None and (previous > started or now - previous > timedelta(hours=72))
+        ):
+            started, previous, chunk_index, cursor, page_limit = now, None, 0, None, None
 
-                events = body.get("data") if isinstance(body.get("data"), list) else []
-                last_event_id = sync_state.get("last_event_id")
-                last_occurred_at = sync_state.get("last_occurred_at")
-                for ev in events:
-                    if not isinstance(ev, dict):
-                        continue
-                    region_records_consumed += 1
-                    ev_id = str(ev.get("event_id") or "")
-                    if last_event_id and ev_id == last_event_id:
-                        continue
-                    if isinstance(ev.get("occurred_at"), str):
-                        last_occurred_at = ev["occurred_at"]
-                    if ev_id:
-                        last_event_id = ev_id
-                    job = ev.get("job")
-                    if isinstance(job, dict):
-                        records.append(job)
-                remaining_run_records = max(remaining_run_records - region_records_consumed, 0)
-                if isinstance(body.get("snapshot_watermark"), str):
-                    snapshot_id = body["snapshot_watermark"]
-                if isinstance(body.get("resume_cursor"), str):
-                    self._set_json_cursor(
-                        region_query_id,
-                        {
-                            "resume_cursor": body["resume_cursor"],
-                            "last_occurred_at": last_occurred_at,
-                            "last_event_id": last_event_id,
-                            "snapshot_watermark": body.get("snapshot_watermark"),
-                        },
-                        updated_at=now,
-                    )
-        else:
-            # First/narrow load: chunk countries (<=10 per API call), pre-check free count endpoint.
-            initial_started_iso = now.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-            for chunk_idx, chunk in enumerate(_chunk_countries(countries)):
-                budget_here = min(
-                    remaining_run_records,
-                    self.monthly_record_cap - month_used,
-                    MAX_JOBS_PAGE_LIMIT,
-                )
-                if budget_here < 1:
-                    stopped_reason = (
-                        "quota_exhausted"
-                        if month_used >= self.monthly_record_cap
-                        else "run_record_cap"
-                    )
-                    break
-                base_params: dict[str, Any] = {
-                    "country": ",".join(chunk),
-                    "work_arrangement": "remote",
-                    "currentness": "current",
-                    "stale": "false",
-                    "has_application_url": "true",
-                    "title_advanced": title_expr,
-                    "posted_since": posted_since,
-                }
-                count_body, month_used = self._request_json(
-                    "/v1/jobs/count",
-                    params=base_params,
-                    now=now,
-                    expect_records=False,
-                    known_used=month_used,
-                )
-                count_value = count_body.get("count")
-                if not isinstance(count_value, int) or count_value < 0:
-                    raise HeadcountLabsStopError(
-                        "malformed_response",
-                        f"Headcount Labs count response invalid for {region} chunk {chunk_idx}",
-                    )
-                if count_value == 0:
-                    continue
-                list_params = {
-                    **base_params,
-                    "sort": "updated",
-                    "limit": budget_here,
-                }
-                list_body, month_used = self._request_json(
-                    "/v1/jobs",
-                    params=list_params,
-                    now=now,
-                    expect_records=True,
-                    known_used=month_used,
-                )
-                page_items = list_body.get("data") if isinstance(list_body.get("data"), list) else []
-                records.extend(item for item in page_items if isinstance(item, dict))
-                region_records_consumed += len(page_items)
-                remaining_run_records = max(remaining_run_records - len(page_items), 0)
-                if isinstance(list_body.get("snapshot_watermark"), str):
-                    snapshot_id = list_body["snapshot_watermark"]
-            if stopped_reason is None:
-                self._set_json_cursor(
-                    region_query_id,
-                    {
-                        "resume_cursor": None,
-                        "last_occurred_at": initial_started_iso,
-                        "last_event_id": None,
-                        "snapshot_watermark": snapshot_id,
-                    },
-                    updated_at=now,
-                )
+        totals: Counter[str] = Counter()
+        failures: Counter[str] = Counter()
+        sources: Counter[str] = Counter()
+        consumed = 0
+        snapshot_id = f"hcl-{region}-{started.strftime('%Y%m%dT%H%M%S')}"
+        stopped = None
 
-        ingested = self.ingest_records(
-            records,
-            region=region,
-            allowed_countries=allowed_countries,
-            brief=brief,
-            base_target_identities=base_target_identities,
-            observed_at=now,
-            query_id=region_query_id,
-            snapshot_id=snapshot_id,
-        )
-        ingested.pop("_leads", None)
+        def save_position(complete: bool = False) -> None:
+            self._set_json_cursor(query_id, {
+                "mode": "filtered-list-v1",
+                "scope": expected_scope,
+                "started_at": started.isoformat(),
+                "previous_started_at": previous.isoformat() if previous else None,
+                "chunk": chunk_index,
+                "cursor": cursor,
+                "page_limit": page_limit,
+                "complete": complete,
+            }, updated_at=now)
+
+        # This marks progress after each ingested page, never before persistence.
+        # A failed page will be replayed under the ordinary quota safeguards.
+        while chunk_index < len(chunks):
+            budget = min(remaining_run_records, self.monthly_record_cap - month_used, MAX_JOBS_PAGE_LIMIT)
+            if budget < 1 or (cursor and page_limit and page_limit > budget):
+                stopped = "quota_or_run_record_cap"
+                break
+            country_chunk = chunks[chunk_index]
+            filters: dict[str, Any] = {
+                "country": ",".join(country_chunk),
+                "work_arrangement": "remote",
+                "currentness": "current",
+                "stale": "false",
+                "has_application_url": "true",
+                "title_advanced": expected_scope["title"],
+                "posted_since": (started - timedelta(hours=84)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+            if previous is not None:
+                filters["updated_since"] = (previous - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            try:
+                if not cursor:
+                    count, month_used = self._request_json(
+                        "/v1/jobs/count", params=filters, now=now, expect_records=False, known_used=month_used
+                    )
+                    count_value = count.get("count")
+                    if type(count_value) is not int or count_value < 0:
+                        raise HeadcountLabsStopError("malformed_response", "Headcount Labs count response invalid")
+                    if not count_value:
+                        chunk_index += 1
+                        page_limit = None
+                        save_position(complete=chunk_index == len(chunks))
+                        continue
+                    page_limit = min(budget, count_value)
+                params = {**filters, "sort": "updated", "limit": page_limit}
+                if cursor:
+                    params["cursor"] = cursor
+                body, month_used = self._request_json(
+                    "/v1/jobs", params=params, now=now, expect_records=True, known_used=month_used
+                )
+            except HeadcountLabsStopError as exc:
+                if cursor and exc.reason == "invalid_request":
+                    # Expired cursor: restart this exact chunk, not the next one.
+                    cursor, page_limit = None, None
+                    save_position()
+                if not consumed:
+                    raise
+                stopped = exc.reason
+                failures[exc.reason] += 1
+                break
+            page = body.get("data")
+            if not isinstance(page, list) or (page_limit is not None and len(page) > page_limit):
+                raise HeadcountLabsStopError("malformed_response", "Headcount Labs list page invalid")
+            consumed += len(page)
+            remaining_run_records = max(remaining_run_records - len(page), 0)
+            if isinstance(body.get("snapshot_watermark"), str):
+                snapshot_id = body["snapshot_watermark"]
+            ingested = self.ingest_records(
+                (item for item in page if isinstance(item, dict)),
+                region=region, allowed_countries=set(countries), brief=brief,
+                base_target_identities=base_target_identities, observed_at=now,
+                query_id=query_id, snapshot_id=snapshot_id,
+            )
+            leads = ingested.pop("_leads", [])
+            if self.lead_handler is not None:
+                ingested.update(self.lead_handler(leads, brief, now))
+            failures.update(ingested.pop("failures_by_reason", {}))
+            sources.update(ingested.pop("supported_urls_by_source", {}))
+            totals.update({k: v for k, v in ingested.items() if type(v) is int})
+            # An employer transport failure holds the page for retry. No lost
+            # job because a cursor advanced through an incomplete verification.
+            if ingested.get("retry_required"):
+                stopped = "employer_verification_pending"
+                break
+            new_cursor = body.get("next_cursor")
+            if body.get("has_more") is True and not isinstance(new_cursor, str):
+                raise HeadcountLabsStopError("malformed_response", "Headcount Labs omitted continuation cursor")
+            if isinstance(new_cursor, str) and new_cursor:
+                if new_cursor == cursor:
+                    raise HeadcountLabsStopError("malformed_response", "Headcount Labs repeated continuation cursor")
+                cursor = new_cursor
+            else:
+                chunk_index += 1
+                cursor, page_limit = None, None
+            save_position(complete=chunk_index == len(chunks))
+
         report: dict[str, Any] = {
-            "region": region,
-            "mode": used_mode,
-            "countries_queried": list(countries),
-            "records_consumed": region_records_consumed,
-            **ingested,
+            **{key: totals[key] for key in (
+                "raw_leads", "canonical_ats_leads", "single_posting_verifiable",
+                "deferred_no_single_posting_api", "deferred_missing_posting_id",
+                "new_targets", "evidence_rows_inserted", "duplicates_suppressed",
+                "already_in_frozen_registry", "verified_jobs", "employer_requests_sent",
+                "persisted_jobs", "retry_required", "rejected_freshness",
+                "rejected_brief", "duplicate_leads", "deferred_unadmitted",
+                "deferred_provider", "held_newer_observation", "deferred_or_closed",
+            )},
+            "region": region, "mode": "filtered_list",
+            "countries_queried": list(countries), "records_consumed": consumed,
+            "board_queue_mode": "secondary_board_fallback",
+            "failures_by_reason": dict(sorted(failures.items())),
+            "supported_urls_by_source": dict(sorted(sources.items())),
         }
-        if stopped_reason is not None:
-            report["stopped_reason"] = stopped_reason
+        if stopped:
+            report["stopped_reason"] = stopped
         return report, month_used, remaining_run_records
 
     def discover(
@@ -1207,6 +1184,9 @@ class HeadcountLabsDiscovery:
             "deferred_no_single_posting_api": 0,
             "deferred_missing_posting_id": 0,
             "verified_jobs": 0,
+            "employer_requests_sent": 0,
+            "persisted_jobs": 0,
+            "job_level_routing": self.lead_handler is not None,
             "board_queue_mode": "secondary_board_fallback",
             "new_targets": 0,
             "evidence_rows_inserted": 0,
@@ -1292,12 +1272,19 @@ class HeadcountLabsDiscovery:
                 totals_failures[exc.reason] += 1
                 break
 
-            base_report["regions"][region] = {"status": "success", **region_report}
+            base_report["regions"][region] = {"status": "partial" if region_report.get("stopped_reason") else "success", **region_report}
             base_report["raw_leads"] += region_report["raw_leads"]
             base_report["canonical_ats_leads"] += region_report["canonical_ats_leads"]
             base_report["single_posting_verifiable"] += region_report.get("single_posting_verifiable", 0)
             base_report["deferred_no_single_posting_api"] += region_report.get("deferred_no_single_posting_api", 0)
             base_report["deferred_missing_posting_id"] += region_report.get("deferred_missing_posting_id", 0)
+            base_report["verified_jobs"] += region_report.get("verified_jobs", 0)
+            base_report["employer_requests_sent"] += region_report.get("employer_requests_sent", 0)
+            base_report["persisted_jobs"] += region_report.get("persisted_jobs", 0)
+            for key in ("retry_required", "rejected_freshness", "rejected_brief",
+                        "duplicate_leads", "deferred_unadmitted", "deferred_provider",
+                        "held_newer_observation", "deferred_or_closed"):
+                base_report[key] = base_report.get(key, 0) + region_report.get(key, 0)
             base_report["new_targets"] += region_report["new_targets"]
             base_report["evidence_rows_inserted"] += region_report["evidence_rows_inserted"]
             base_report["duplicates_suppressed"] += region_report["duplicates_suppressed"]
@@ -1319,5 +1306,8 @@ class HeadcountLabsDiscovery:
             if stop_error.retry_after_seconds is not None:
                 base_report["retry_after_seconds"] = stop_error.retry_after_seconds
         else:
-            base_report["status"] = "success"
+            base_report["status"] = (
+                "partial" if any(r.get("status") == "partial" for r in base_report["regions"].values())
+                else "success"
+            )
         return base_report

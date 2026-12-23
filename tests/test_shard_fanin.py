@@ -1188,3 +1188,30 @@ def test_checkpoint_closure_cannot_override_newer_official_observation(tmp_path)
         assert row["lifecycle"] != "closed"
         assert Job.model_validate_json(row["payload_json"]).posted_at == newer_at
     assert IncrementalCheckpointStore.load(path).get("greenhouse", "a").postings["job-a"].status == "active"
+
+
+def test_headcount_competing_observation_holds_explicit_closure_and_stale_payload(tmp_path, monkeypatch):
+    monkeypatch.setenv("JOBSIFT_HEADCOUNTLABS_ENABLED", "true")
+    registry = _registry()
+    manifest = build_shard_manifest(registry, shard_counts_by_source={"greenhouse": 1})
+    repo = SQLiteRepository(tmp_path / "direct-race.sqlite3")
+    board = next(t.source_target() for t in registry.targets if t.target_identity == "greenhouse:a")
+    direct_at = NOW + timedelta(hours=3)
+    fresh = _job(board).model_copy(update={"posted_at": direct_at, "last_seen_at": direct_at})
+    repo.upsert_job(fresh)
+    old_positive = [_artifact(registry, manifest, manifest.shards[0].shard_id,
+                             observed_at=NOW + timedelta(hours=1))]
+    persist_shard_artifacts(repository=repo, registry=registry, manifest=manifest,
+                            artifacts=old_positive, now=lambda: direct_at + timedelta(minutes=1))
+    with repo.connect() as c:
+        row = c.execute("SELECT payload_json FROM jobs WHERE id='job-a'").fetchone()
+        assert Job.model_validate_json(row["payload_json"]).posted_at == direct_at
+    old_absence = [_artifact(registry, manifest, manifest.shards[0].shard_id,
+                            observed_at=NOW + timedelta(hours=2), empty_board="a")]
+    persist_shard_artifacts(repository=repo, registry=registry, manifest=manifest,
+                            artifacts=old_absence, now=lambda: direct_at + timedelta(minutes=2),
+                            invalidated_identities=[("greenhouse","a","job-a")])
+    with repo.connect() as c:
+        row = c.execute("SELECT lifecycle,payload_json FROM jobs WHERE id='job-a'").fetchone()
+        assert row["lifecycle"] != "closed"
+        assert Job.model_validate_json(row["payload_json"]).posted_at == direct_at

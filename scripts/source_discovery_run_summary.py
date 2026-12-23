@@ -70,7 +70,9 @@ def discovery_summary(report: object) -> str:
             f"- Canonical ATS leads: {counter(hcl, 'canonical_ats_leads')}",
             f"- Single-posting verifiable leads: {counter(hcl, 'single_posting_verifiable')}",
             f"- Newly queued boards (secondary fallback, not verified jobs): {counter(hcl, 'new_targets')}",
-            "- Verified jobs (discovery-only pass): 0",
+            (f"- Verified eligible jobs persisted to shared inventory: {counter(hcl, 'persisted_jobs')}"
+             if hcl.get("job_level_routing") is True else "- Verified jobs (discovery-only pass): 0"),
+            f"- Individual employer requests: {counter(hcl, 'employer_requests_sent')}",
             f"- Duplicates suppressed: {counter(hcl, 'duplicates_suppressed')}",
             "- Attribution: Data discovered via Headcount Labs (ODbL 1.0). Official ATS verification still applies.",
         ])

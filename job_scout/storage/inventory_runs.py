@@ -398,6 +398,7 @@ class InventoryRunStore:
         stale_jobs: Iterable[Job] = (),
         invalidated_identities: Iterable[tuple[str, str, str]] = (),
         checkpoint_invalidations: Iterable[tuple[tuple[str, str, str], datetime]] = (),
+        competing_board_cutoffs: dict[tuple[str, str], datetime] | None = None,
         target_observations: Iterable[
             tuple[str, str, str, datetime, datetime, int, int, int, int, int]
         ] = (),
@@ -418,6 +419,50 @@ class InventoryRunStore:
         now = datetime.now(UTC).isoformat()
         with self.repository.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            # A direct-job verification may commit while a board collection
+            # is in flight. Read only matching boards' newer identities (no
+            # payloads) under the same writer lock and hold stale mutations.
+            if competing_board_cutoffs:
+                cutoffs = sorted(competing_board_cutoffs.items())
+                newer = {}
+                for offset in range(0, len(cutoffs), 50):
+                    chunk = cutoffs[offset:offset + 50]
+                    clauses = " OR ".join(
+                        "(source=? AND source_board_id=? AND (last_seen_at>=? OR "
+                        "(lifecycle='closed' AND last_verified_at>=?)))"
+                        for _ in chunk
+                    )
+                    parameters = tuple(v for (source, board), cutoff in chunk
+                                       for v in (source, board, cutoff.isoformat(), cutoff.isoformat()))
+                    for row in connection.execute(
+                        "SELECT id,source,source_board_id,source_job_id,last_seen_at,last_verified_at,lifecycle "
+                        "FROM jobs WHERE " + clauses, parameters,
+                    ).fetchall():
+                        newer[(row["source"], row["source_board_id"], row["source_job_id"])] = row
+
+                def retain(job):
+                    identity = (job.source, job.source_board_id, job.source_job_id)
+                    row = newer.get(identity)
+                    if row is None:
+                        return True
+                    try:
+                        latest = datetime.fromisoformat(row["last_seen_at"])
+                        if row["lifecycle"] == "closed":
+                            latest = max(latest, datetime.fromisoformat(row["last_verified_at"]))
+                        if latest < job.last_seen_at:
+                            return True
+                    except (ValueError, TypeError):
+                        pass
+                    # Membership keeps the canonical existing id without
+                    # rewriting the newer official observation or its keys.
+                    job.id = row["id"]
+                    return False
+
+                job_values = [job for job in job_values if retain(job)]
+                stale_values = [job for job in stale_values if retain(job)]
+                held = set(invalidation_values) & set(newer)
+                held_checkpoint.update(held)
+                invalidation_values = [identity for identity in invalidation_values if identity not in held]
             self.repository._record_pruned_identities_in_connection(
                 connection,
                 stale_values,
@@ -432,6 +477,8 @@ class InventoryRunStore:
                     identity,
                 ).fetchone()
                 if row is None:
+                    continue
+                if identity in held_checkpoint:
                     continue
                 try:
                     seen = datetime.fromisoformat(row["last_seen_at"])
