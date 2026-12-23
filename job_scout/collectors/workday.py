@@ -19,7 +19,7 @@ from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from functools import partial
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 from pydantic import ValidationError
@@ -678,8 +678,10 @@ class WorkdayCollector:
         # it, retain the cross-endpoint consistency check.
         if external_path is not None and external_path != expected_path:
             raise ValueError("detail externalPath does not match list path")
-        if not isinstance(external_url, str) or not self._http_url(external_url):
-            raise ValueError("externalUrl is missing or invalid")
+        if not isinstance(external_url, str) or not self._exact_vacancy_url(
+            external_url, config, expected_path,
+        ):
+            raise ValueError("externalUrl does not identify the expected Workday vacancy")
         description_html = (
             info.get("jobDescription") if isinstance(info.get("jobDescription"), str) else None
         )
@@ -801,9 +803,40 @@ class WorkdayCollector:
             return None
 
     @staticmethod
-    def _http_url(value: str) -> bool:
+    def _exact_vacancy_url(
+        value: str, config: WorkdayTargetConfig, expected_path: str,
+    ) -> bool:
+        # The public posting URL includes the explicit site, optionally a
+        # locale, and then the same exact /job/... path read from CXS.
+        # Keep provider query parameters, but do not accept a board home,
+        # API endpoint, foreign tenant/site or different vacancy.
         parts = urlsplit(value)
-        return parts.scheme in {"http", "https"} and bool(parts.netloc)
+        if (
+            parts.scheme != "https" or parts.netloc.casefold() != config.host.casefold()
+            or parts.fragment or not expected_path.startswith("/job/")
+        ):
+            return False
+
+        def segments(path: str) -> list[str] | None:
+            out = [unquote(seg, errors="strict") for seg in path.removeprefix("/").rstrip("/").split("/")]
+            return out if all(
+                seg and seg not in {".", ".."}
+                and not any(c in "/\\?#%" or ord(c) < 32 or ord(c) == 127 for c in seg)
+                for seg in out
+            ) else None
+
+        try:
+            route = segments(parts.path)
+            expected = segments(expected_path)
+        except (ValueError, UnicodeError):
+            return False
+        if not route or not expected:
+            return False
+        if len(route) == len(expected) + 2 and re.fullmatch(
+            r"[a-z]{2,3}(?:-[a-z0-9]{2,8})*", route[0], flags=re.IGNORECASE | re.ASCII,
+        ):
+            route = route[1:]
+        return route == [config.site, *expected]
 
     def _pause(self) -> None:
         if self.delay > 0:
