@@ -19,6 +19,7 @@ from job_scout.collectors.workable import WorkableCollector
 from job_scout.collectors.workday import WorkdayCollector
 from job_scout.domain.models import CollectionStatus, Job
 from job_scout.greenhouse_request import GreenhouseAttemptDenied, LocalHoldPhase
+from job_scout.incremental_funnel import validate_adapter_contracts
 from job_scout.production_registry import (
     CollectionShardManifest,
     ProductionProvider,
@@ -33,14 +34,16 @@ def utc_now() -> datetime:
 
 
 def default_collector_factory(source: str) -> JobCollector:
-    return {
+    collector_cls = {
         "greenhouse": GreenhouseCollector,
         "ashby": AshbyCollector,
         "workday": WorkdayCollector,
         "lever": LeverCollector,
         "smartrecruiters": SmartRecruitersCollector,
         "workable": WorkableCollector,
-    }[source]()
+    }[source]
+    validate_adapter_contracts((source,))
+    return collector_cls()
 
 
 def _close_collector(collector: JobCollector) -> None:
