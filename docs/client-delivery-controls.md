@@ -101,6 +101,55 @@ double-counting links already present in the delivery journal.
 If the Sheet ID, tab identity or registered header has drifted, delivery fails
 closed.
 
+## Recovery after a database rewind
+
+A database restore is **not** an ordinary retry or a safe resumption decision.
+Google Sheets are external to Postgres: a restore can move delivery history and
+its journal backward while the visible Sheet still contains a successful append.
+In particular, paired regional destinations cannot rely on the restored peer
+history to prevent a duplicate when the backup predates the append journal.
+
+For any separately authorized restore, apply these gates in order:
+
+1. Quiesce both automatic and manual writers outside the database, including
+   pending release attempts and any other writer to the registered tabs. Keep
+   that hold throughout restoration. A restored profile may contain its old
+   `active`/`auto` state, so verify both profiles are paused after restoration;
+   do not rely solely on a previously saved pause flag.
+2. Read and verify the full exact mapped Job Link column for **both** registered
+   regional tabs and compare against independent last-known visible rows/append
+   evidence. A wrong physical tab, wrong profile, header drift, inaccessible or
+   partial read, missing expected row, unexplained change or competing writer is
+   not proof of safety. Keep releases held in any of those cases.
+3. In the restored database, with separate authorization, use the existing
+   `ClientDeliveryProfileStore.reconcile_destination_sheet` for each verified
+   registered profile to import observed visible URL history. This is prior
+   surfacing evidence, **not** reconstruction of a delivery receipt or proof of
+   which writer added the row. Repeat the reconciliation and verify no new
+   observations for the same rows. Do not fabricate a lost or absent journal.
+4. If the original delivery journal survived, a verified exact after-image may
+   reconcile the known receipt without another append. A prior uncertain
+   attempt or a before-image/absent journal requires a hold, not a new send.
+   Revalidate both profiles' pending prepared generations against the reconciled
+   history and current rules before a separately authorized resumption. Do not
+   release a stale prepared batch or silently replace ambiguous history.
+
+Disposable native PostgreSQL evidence on 23 Dec 2026: rewinding to before the
+US journal, while a fake US Sheet retained an append with a lost response,
+allowed a duplicate Europe append on the existing automatic path. With both
+exact registered tabs reconciled first, the same rewind imported one visible US
+URL, zero EU URLs and no invented receipt; repeat import added zero, the
+prepared EU release was held, new EU selection was empty, and no new append
+occurred. A later snapshot retaining the journal recovered the exact receipt
+without another append. This validates a recovery procedure in a fixture only;
+it is not an implemented automatic rewind detector or a production restore.
+
+The current [Neon plan documentation](https://neon.com/docs/introduction/plans)
+lists up to six hours and 1 GB of change history, one manual snapshot, and no
+scheduled backup on Free. Actual project entitlement, RPO/RTO, protected storage,
+restore permissions and resource impact remain separate verification requirements.
+Never bypass the required free transfer reserve or enable a paid backup.
+
 ## Phone control
 
 Because the repository is public, client IDs and Sheet destination IDs are
