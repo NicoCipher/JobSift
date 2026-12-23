@@ -15,11 +15,12 @@ import re
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 import httpx
 
@@ -143,6 +144,10 @@ class HeadcountLabsLead:
     ats_candidate: dict[str, Any] | None
     rejection_reason: str | None
     attribution: str = HEADCOUNTLABS_ATTRIBUTION
+    provider_posting_id: str | None = None
+    external_path: str | None = None
+    source_url_field: str | None = None
+    source_posting_evidence: dict[str, Any] = field(default_factory=dict)
 
 
 def is_enabled(explicit: bool | None = None) -> bool:
@@ -326,6 +331,93 @@ def _record_matches_title(title: str, brief: SearchBrief | None) -> bool:
     )
 
 
+def _workable_candidate(url: str) -> dict[str, Any] | None:
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "").casefold()
+    if parsed.scheme not in {"http", "https"} or host != "apply.workable.com":
+        return None
+    parts = [unquote(seg) for seg in parsed.path.split("/") if seg]
+    if len(parts) >= 3 and parts[1] == "j" and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", parts[0]) and re.fullmatch(r"[A-Za-z0-9]+", parts[2]):
+        board = parts[0].casefold()
+        return {
+            "target_identity": f"workable:{board}",
+            "source": "workable",
+            "coordinates": {"board": board},
+            "company_hint": board,
+        }
+    return None
+
+
+def extract_posting_coordinates(
+    url: str,
+    ats_candidate: dict[str, Any],
+    *,
+    source_posting_id: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Extract exact provider posting ID and optional Workday external_path from an official ATS URL."""
+    parsed = urlsplit(url)
+    parts = [unquote(seg) for seg in parsed.path.split("/") if seg]
+    source = str(ats_candidate.get("source") or "")
+    posting_id: str | None = source_posting_id.strip() if isinstance(source_posting_id, str) and source_posting_id.strip() else None
+    external_path: str | None = None
+
+    if source == "greenhouse":
+        if len(parts) >= 3 and parts[1] == "jobs" and parts[2].isdigit():
+            posting_id = str(int(parts[2]))
+    elif source == "smartrecruiters":
+        if len(parts) >= 2:
+            token = parts[1].split("-", 1)[0]
+            if token.isdigit():
+                posting_id = token
+    elif source in {"ashby", "lever"}:
+        if len(parts) >= 2 and parts[1].strip():
+            posting_id = parts[1].strip()
+    elif source == "workable":
+        if len(parts) >= 3 and parts[1] == "j" and parts[2].strip():
+            posting_id = parts[2].strip()
+    elif source == "workday":
+        raw_path = parsed.path.removesuffix("/apply")
+        job_idx = raw_path.find("/job/")
+        if job_idx != -1:
+            candidate_path = raw_path[job_idx:]
+            if candidate_path.startswith("/job/") and "?" not in candidate_path and "#" not in candidate_path:
+                external_path = candidate_path
+                tail = unquote(candidate_path.rsplit("/", 1)[-1])
+                if posting_id is None and "_" in tail:
+                    posting_id = tail.rsplit("_", 1)[-1].strip() or None
+    return posting_id, external_path
+
+
+def _posting_evidence(
+    record: dict[str, Any],
+    posting: dict[str, Any] | None,
+    *,
+    url: str | None,
+    url_field: str | None,
+) -> dict[str, Any]:
+    """Capture non-authoritative discovery metadata without treating it as publication proof."""
+    evidence: dict[str, Any] = {
+        "headcountlabs_job_id": str(record.get("job_id") or "").strip(),
+        "attribution": HEADCOUNTLABS_ATTRIBUTION,
+        "discovered_url": url,
+        "source_url_field": url_field,
+        "authoritative_publication_proof": False,
+    }
+    if posting is not None:
+        evidence.update(
+            {
+                "source_platform": str(posting.get("source") or "unknown"),
+                "source_posting_id": posting.get("source_posting_id"),
+                "posting_status": posting.get("posting_status"),
+                "source_posted_at": posting.get("source_posted_at"),
+                "first_seen_at": posting.get("first_seen_at"),
+                "last_completed_fetch_at": posting.get("last_completed_fetch_at"),
+                "latest_application_check": posting.get("latest_application_check"),
+            }
+        )
+    return evidence
+
+
 def extract_headcountlabs_lead(
     record: dict[str, Any],
     *,
@@ -334,21 +426,18 @@ def extract_headcountlabs_lead(
     brief: SearchBrief | None = None,
     candidate_extractor: Callable[[str], dict[str, Any] | None] | None = None,
 ) -> HeadcountLabsLead:
-    """Validate and extract canonical ATS lead coordinates from one Headcount Labs job.
+    """Validate and extract exact job-level ATS lead coordinates from one Headcount Labs job.
 
     Headcount Labs timestamps are intentionally ignored as proof of publication age;
-    only the official employer ATS collector may establish the 72-hour window.
+    only the official employer ATS endpoint may establish the 72-hour window.
     """
     extractor = candidate_extractor or _default_candidate_extractor
     job_id = str(record.get("job_id") or "").strip()
     employer_name = str(unwrap_field(record.get("employer_name")) or "").strip()
     title = str(unwrap_field(record.get("title")) or "").strip()
     postings = record.get("postings") if isinstance(record.get("postings"), list) else []
-    first_source = (
-        str(postings[0].get("source") or "unknown")
-        if postings and isinstance(postings[0], dict)
-        else "unknown"
-    )
+    first_posting = postings[0] if postings and isinstance(postings[0], dict) else None
+    first_source = str(first_posting.get("source") or "unknown") if first_posting else "unknown"
 
     def reject(reason: str, url: str | None = None) -> HeadcountLabsLead:
         return HeadcountLabsLead(
@@ -360,6 +449,7 @@ def extract_headcountlabs_lead(
             discovered_url=url,
             ats_candidate=None,
             rejection_reason=reason,
+            source_posting_evidence=_posting_evidence(record, first_posting, url=url, url_field=None),
         )
 
     currentness = record.get("currentness")
@@ -397,6 +487,8 @@ def extract_headcountlabs_lead(
             saw_closed_check = True
             continue
         source_platform = str(posting.get("source") or "unknown")
+        raw_posting_id = posting.get("source_posting_id")
+        source_posting_id = raw_posting_id.strip() if isinstance(raw_posting_id, str) and raw_posting_id.strip() else None
         for url_field in ("application_url", "posting_url"):
             raw_url = unwrap_field(posting.get(url_field))
             if not isinstance(raw_url, str) or not raw_url.strip():
@@ -404,8 +496,13 @@ def extract_headcountlabs_lead(
             url = raw_url.strip()
             if saw_url is None:
                 saw_url = url
-            candidate = extractor(url)
+            candidate = extractor(url) or _workable_candidate(url)
             if candidate is not None:
+                provider_posting_id, external_path = extract_posting_coordinates(
+                    url,
+                    candidate,
+                    source_posting_id=source_posting_id,
+                )
                 return HeadcountLabsLead(
                     job_id=job_id,
                     region=region,
@@ -415,6 +512,15 @@ def extract_headcountlabs_lead(
                     discovered_url=url,
                     ats_candidate=candidate,
                     rejection_reason=None,
+                    provider_posting_id=provider_posting_id,
+                    external_path=external_path,
+                    source_url_field=url_field,
+                    source_posting_evidence=_posting_evidence(
+                        record,
+                        posting,
+                        url=url,
+                        url_field=url_field,
+                    ),
                 )
 
     if not saw_listed:
@@ -789,17 +895,22 @@ class HeadcountLabsDiscovery:
         observed_at: datetime,
         query_id: str,
         snapshot_id: str,
+        queue_board_fallback: bool = True,
     ) -> dict[str, Any]:
-        """Filter, normalize, deduplicate, and persist leads into ``SourceDiscoveryStore``."""
+        """Extract job-level leads and optionally queue secondary board fallback evidence."""
         failures: Counter[str] = Counter()
         source_counts: Counter[str] = Counter()
         pending_observations: list[dict[str, Any]] = []
         seen_identities: set[str] = set()
         raw_leads = 0
         canonical_ats_leads = 0
+        single_posting_verifiable = 0
+        deferred_no_single_posting_api = 0
+        deferred_missing_posting_id = 0
         already_in_frozen_registry = 0
         duplicates_suppressed = 0
         leads: list[HeadcountLabsLead] = []
+        board_store_sources = {"greenhouse", "ashby", "lever", "smartrecruiters", "workday"}
 
         for record in records:
             raw_leads += 1
@@ -816,8 +927,19 @@ class HeadcountLabsDiscovery:
                 continue
             canonical_ats_leads += 1
             candidate = lead.ats_candidate
+            source = str(candidate["source"])
             identity = candidate["target_identity"]
-            source_counts[candidate["source"]] += 1
+            source_counts[source] += 1
+
+            if (
+                source in {"greenhouse", "smartrecruiters", "workable"} and lead.provider_posting_id
+            ) or (source == "workday" and lead.external_path):
+                single_posting_verifiable += 1
+            elif source in {"ashby", "lever"}:
+                deferred_no_single_posting_api += 1
+            else:
+                deferred_missing_posting_id += 1
+
             if identity in seen_identities:
                 duplicates_suppressed += 1
                 continue
@@ -825,23 +947,31 @@ class HeadcountLabsDiscovery:
             if identity in base_target_identities:
                 already_in_frozen_registry += 1
                 continue
-            pending_observations.append(
-                {
-                    **candidate,
-                    "discovery_source": HEADCOUNTLABS_DISCOVERY_SOURCE,
-                    "crawl_id": snapshot_id,
-                    "query_id": query_id,
-                    # Store observation date, NEVER claim Headcount Labs date as employer publication.
-                    "captured_at": observed_at.astimezone(UTC).strftime("%Y%m%d%H%M%S"),
-                    "discovered_url": lead.discovered_url or "",
-                    "observed_at": observed_at,
-                }
-            )
+            if queue_board_fallback and source in board_store_sources:
+                pending_observations.append(
+                    {
+                        **candidate,
+                        "discovery_source": HEADCOUNTLABS_DISCOVERY_SOURCE,
+                        "crawl_id": snapshot_id,
+                        "query_id": query_id,
+                        # Store observation date, NEVER claim Headcount Labs date as employer publication.
+                        "captured_at": observed_at.astimezone(UTC).strftime("%Y%m%d%H%M%S"),
+                        "discovered_url": lead.discovered_url or "",
+                        "observed_at": observed_at,
+                    }
+                )
 
-        new_targets, evidence_rows = self.store.observe_candidates(pending_observations)
+        new_targets, evidence_rows = (
+            self.store.observe_candidates(pending_observations) if pending_observations else (0, 0)
+        )
         return {
             "raw_leads": raw_leads,
             "canonical_ats_leads": canonical_ats_leads,
+            "single_posting_verifiable": single_posting_verifiable,
+            "deferred_no_single_posting_api": deferred_no_single_posting_api,
+            "deferred_missing_posting_id": deferred_missing_posting_id,
+            "verified_jobs": 0,
+            "board_queue_mode": "secondary_board_fallback" if queue_board_fallback else "disabled",
             "unique_targets_seen": len(seen_identities),
             "already_in_frozen_registry": already_in_frozen_registry,
             "duplicates_suppressed": duplicates_suppressed,
@@ -1073,6 +1203,11 @@ class HeadcountLabsDiscovery:
             "requests_sent": 0,
             "raw_leads": 0,
             "canonical_ats_leads": 0,
+            "single_posting_verifiable": 0,
+            "deferred_no_single_posting_api": 0,
+            "deferred_missing_posting_id": 0,
+            "verified_jobs": 0,
+            "board_queue_mode": "secondary_board_fallback",
             "new_targets": 0,
             "evidence_rows_inserted": 0,
             "duplicates_suppressed": 0,
@@ -1160,6 +1295,9 @@ class HeadcountLabsDiscovery:
             base_report["regions"][region] = {"status": "success", **region_report}
             base_report["raw_leads"] += region_report["raw_leads"]
             base_report["canonical_ats_leads"] += region_report["canonical_ats_leads"]
+            base_report["single_posting_verifiable"] += region_report.get("single_posting_verifiable", 0)
+            base_report["deferred_no_single_posting_api"] += region_report.get("deferred_no_single_posting_api", 0)
+            base_report["deferred_missing_posting_id"] += region_report.get("deferred_missing_posting_id", 0)
             base_report["new_targets"] += region_report["new_targets"]
             base_report["evidence_rows_inserted"] += region_report["evidence_rows_inserted"]
             base_report["duplicates_suppressed"] += region_report["duplicates_suppressed"]
