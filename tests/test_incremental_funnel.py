@@ -69,7 +69,7 @@ def test_all_12_registered_providers_satisfy_mandatory_adapter_contract() -> Non
         bad["personio"] = replace(bad["personio"], storage_policy="delta_only")
         validate_adapter_contracts(("personio",), contracts=bad)
 
-    with pytest.raises(ValueError, match="unregistered adapter contract"):
+    with pytest.raises(KeyError):
         default_collector_factory("future_unregistered_ats")
 
 

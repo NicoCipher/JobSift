@@ -34,15 +34,16 @@ def utc_now() -> datetime:
 
 
 def default_collector_factory(source: str) -> JobCollector:
-    validate_adapter_contracts((source,))
-    return {
+    collector_cls = {
         "greenhouse": GreenhouseCollector,
         "ashby": AshbyCollector,
         "workday": WorkdayCollector,
         "lever": LeverCollector,
         "smartrecruiters": SmartRecruitersCollector,
         "workable": WorkableCollector,
-    }[source]()
+    }[source]
+    validate_adapter_contracts((source,))
+    return collector_cls()
 
 
 def _close_collector(collector: JobCollector) -> None:
