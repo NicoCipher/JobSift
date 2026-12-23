@@ -21,6 +21,7 @@ from job_scout.collectors.greenhouse import GreenhouseCollector
 from job_scout.collectors.lever import LeverCollector
 from job_scout.collectors.smartrecruiters import SmartRecruitersCollector
 from job_scout.collectors.workable import WorkableCollector
+from job_scout.greenhouse_request import GreenhouseAttemptDenied
 from job_scout.incremental_funnel import validate_adapter_contracts
 from job_scout.matching.matcher import match_job
 from job_scout.production_registry import ProductionTarget, load_production_registry
@@ -166,6 +167,16 @@ def collect_review(target, brief, now, make_transport=None):
     }
 
 
+def _run_job_search(job_search, target, brief, now):
+    try:
+        return job_search(target, brief, now)
+    except GreenhouseAttemptDenied as hold:
+        return {
+            "board": target.target_identity, "status": "local_authorization_hold",
+            "hold_phase": hold.phase.value, "requests": 0, "review_only": [],
+        }
+
+
 def _job_result(future):
     try:
         return future.result()
@@ -205,7 +216,7 @@ def search(registry_path, brief_path, *, skip_discovery=False, now=None,
     targets = select_targets(load_production_registry(registry_path), now)
     brief = load_search_brief(brief_path)
     with ThreadPoolExecutor(max_workers=4) as pool:
-        jobs = {source: pool.submit(job_search, target, brief, now)
+        jobs = {source: pool.submit(_run_job_search, job_search, target, brief, now)
                 for source, target in targets.items()}
         europe = {source: pool.submit(collect_europe_review, source, now, get=europe_get,
                                       checkpoint=feed_checkpoint)
@@ -281,7 +292,7 @@ def review_board_urls(urls, registry_path, brief_path, *, now=None, job_search=c
             results.append({"board": identity, "status": "already_known", "requests": 0})
             continue
         seen.add(key)
-        report = job_search(target, brief, now)
+        report = _run_job_search(job_search, target, brief, now)
         results.append(report | {"board_scope": "unadmitted_candidate"})
     return {"mode": "supplemental_board_review", "boards": results, "links_published": 0}
 
