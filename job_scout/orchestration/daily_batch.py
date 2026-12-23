@@ -28,8 +28,15 @@ from job_scout.export.batch_sheets import (
 )
 from job_scout.export.csv_exporter import export_row
 from job_scout.posting_freshness import delivery_posting_freshness_disposition
-from job_scout.provider_delivery_policy import source_publish_allowed
-from job_scout.storage.daily_batches import DailyBatchStore
+from job_scout.provider_delivery_policy import (
+    known_duplicate_or_stale_posting,
+    source_publish_allowed,
+)
+from job_scout.storage.daily_batches import (
+    DailyBatchStore,
+    paired_delivery_peer,
+    require_paired_registered_sheet,
+)
 from job_scout.storage.sqlite import SQLiteRepository
 
 
@@ -56,7 +63,10 @@ def _delivery_priority_key(candidate):
 
 
 def _freshness_disposition(request, candidate) -> str | None:
-    if not source_publish_allowed(candidate.job.source, request):
+    job = candidate.job
+    if not source_publish_allowed(job.source, request) or known_duplicate_or_stale_posting(
+        job.source, job.source_board_id, job.source_job_id,
+    ):
         return "provider_publication_paused"
     return delivery_posting_freshness_disposition(
         job=candidate.job,
@@ -283,6 +293,7 @@ def finalize_daily_batch(
     )
     if result.status == "delivered":
         return result
+    require_paired_registered_sheet(result.request.client_id, result.request.destination)
     require_original_proof = result.request.original_publication_proofs is not None
     if reconcile_only and not result.request.destination.startswith("client-sheet:"):
         raise ValueError("reconcile-only is supported for registered client Sheets")
@@ -333,7 +344,9 @@ def finalize_daily_batch(
                 reconcile_only=reconcile_only,
                 **(
                     {"publish_checked": publisher.publish}
-                    if binding is not None or require_original_proof else {}
+                    if binding is not None or require_original_proof
+                    or paired_delivery_peer(result.request.client_id, result.request.destination)
+                    else {}
                 ),
                 **({"confirmed_existing_only": True} if confirmed_existing_only else {}),
             )

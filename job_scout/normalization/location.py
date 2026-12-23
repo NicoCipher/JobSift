@@ -70,6 +70,8 @@ COUNTRY_PATTERNS = {
         re.IGNORECASE,
     ),
     "Canada": re.compile(r"(?<![A-Za-z])Canada(?![A-Za-z])", re.IGNORECASE),
+    # Match explicit country labels only; PL and generic Europe/EMEA are not proof.
+    "Poland": re.compile(r"^(?:remote\s*[,–—-]\s*)?Poland$", re.IGNORECASE),
 }
 CITY_STATE_PATTERN = re.compile(
     r"^\s*([^,]+?)\s*,\s*([A-Za-z]{2})(?:\s*,\s*(?:United States|USA|US))?\s*$",
@@ -91,7 +93,7 @@ class NormalizedLocation:
 def normalize_location(
     location_text: str | None, office_locations: Iterable[str] = ()
 ) -> NormalizedLocation:
-    """Normalize only explicit first-pass US evidence; vague regions remain unknown."""
+    """Normalize explicit country or US city/state evidence; vague regions remain unknown."""
     primary = (location_text or "").strip()
     match = CITY_STATE_PATTERN.fullmatch(primary)
     if match and match.group(2).upper() in US_STATE_CODES:

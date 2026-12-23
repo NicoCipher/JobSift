@@ -234,7 +234,17 @@ def match_job(job: Job, profile: SearchBrief | CandidateProfile) -> JobMatch:
         )
     reasons.append(f"target role matched: {role_hits[0]}")
 
-    management_kind = _management_title_kind(job.title)
+    # The specific suffix names a product, not seniority. Scope the exception
+    # to the new Europe brief so existing client decisions do not change.
+    role_evidence = job
+    if brief.client_id == "europe_software_remote_v1":
+        prefix, separator, qualifier = job.title.rpartition(":")
+        if (
+            separator and qualifier.strip().casefold() == "secrets manager"
+            and re.search(r"\bsoftware\s+engineer\b", prefix, re.IGNORECASE)
+        ):
+            role_evidence = job.model_copy(update={"title": prefix})
+    management_kind = _management_title_kind(role_evidence.title)
     if brief.management_roles is RuleIntent.AVOID and management_kind:
         rejects.append(f"management/executive title excluded: {management_kind}")
     elif brief.management_roles is RuleIntent.MUST and not management_kind:
@@ -247,9 +257,9 @@ def match_job(job: Job, profile: SearchBrief | CandidateProfile) -> JobMatch:
         if normalize_title(role) in title:
             rejects.append(f"excluded role: {role}")
 
-    seniority = detect_seniority(job)
+    seniority = detect_seniority(role_evidence)
     excluded_title_levels = [
-        level for level in title_seniorities(job) if level in brief.excluded_seniority
+        level for level in title_seniorities(role_evidence) if level in brief.excluded_seniority
     ]
     if excluded_title_levels:
         rejects.append(f"seniority {excluded_title_levels[0].value!r} is excluded")

@@ -8,6 +8,7 @@ import json
 import math
 import time
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -701,8 +702,11 @@ def run_once(
     admission_max_age_hours: int = 48,
     skip_discovery: bool = False,
     include_reviewed_greenhouse_v1: bool = False,
+    enable_headcountlabs: bool | None = None,
     now: datetime | None = None,
     renewal_budget: RenewalBudgetEvidence | None = None,
+    discovery_factory: Callable[..., CommonCrawlDiscovery] | None = None,
+    headcountlabs_factory: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     if include_reviewed_greenhouse_v1 is True and (
         not 1 <= max_health_checks <= 300 or not 1 <= admission_max_age_hours <= 48
@@ -713,6 +717,16 @@ def run_once(
     repository = create_repository(database)
     store = SourceDiscoveryStore(repository)
     base = load_production_registry(base_registry_path)
+    base_target_identities = {target.target_identity for target in base.targets}
+
+    from job_scout.headcountlabs import HeadcountLabsDiscovery
+    from job_scout.headcountlabs import is_enabled as hcl_is_enabled
+
+    headcountlabs_active = hcl_is_enabled(enable_headcountlabs) and not skip_discovery
+    headcountlabs_report: dict[str, Any] | None = None
+    direct_limit = 0
+    pending_direct = []
+    seen_postings: set[tuple[str, str, str]] = set()
 
     discovery: dict[str, Any]
     with httpx.Client(
@@ -723,14 +737,12 @@ def run_once(
             discovery = {"status": "skipped"}
         else:
             try:
-                discovery = CommonCrawlDiscovery(
+                discovery = (discovery_factory or CommonCrawlDiscovery)(
                     client,
                     store,
                     delay_seconds=discovery_delay_seconds,
                 ).discover(
-                    base_target_identities={
-                        target.target_identity for target in base.targets
-                    },
+                    base_target_identities=base_target_identities,
                     observed_at=current,
                 )
                 discovery["status"] = (
@@ -741,11 +753,68 @@ def run_once(
                 # already persisted admission queue or current health evidence.
                 discovery = {"status": "failed", "error": str(exc)}
 
+        if headcountlabs_active:
+            try:
+                from job_scout.headcountlabs_verify import persist_admitted_verified_leads
+
+                # Count direct verification against the existing health-check budget.
+                direct_limit = min(60, max_health_checks // 4)
+                admitted = store.admitted_targets(now=current, max_health_age_hours=admission_max_age_hours)
+                approved = {
+                    target.target_identity: target.company_hint
+                    for target in [*admitted, *base.targets]
+                }
+
+                def handle_leads(leads, brief, observed_at):
+                    if brief is not None:
+                        pending_direct.extend(
+                            (lead, brief) for lead in leads
+                            if not lead.rejection_reason and lead.ats_candidate
+                            and lead.ats_candidate["target_identity"] not in approved
+                            and lead.ats_candidate["source"] in {"greenhouse", "smartrecruiters", "workday", "lever"}
+                        )
+                    return persist_admitted_verified_leads(
+                        leads, repository=repository, brief=brief,
+                        now=observed_at if now is not None else utc_now(),
+                        client=client, approved_companies=approved,
+                        seen_postings=seen_postings,
+                    )
+
+                hcl_runner = (headcountlabs_factory or HeadcountLabsDiscovery)(
+                    client,
+                    store,
+                    enabled=True,
+                    max_records_per_run=max(1, direct_limit),
+                    lead_handler=handle_leads if direct_limit else None,
+                )
+                headcountlabs_report = hcl_runner.discover(
+                    base_target_identities=set(approved),
+                    observed_at=current,
+                )
+            except (httpx.HTTPError, RuntimeError, TypeError, ValueError) as exc:
+                # Headcount Labs is discovery-only; its failure never blocks
+                # Common Crawl results or health-gated admission.
+                headcountlabs_report = {
+                    "source": "headcountlabs",
+                    "status": "failed",
+                    "error": str(exc),
+                }
+
+    if direct_limit:
+        verified_requests = (headcountlabs_report or {}).get("employer_requests_sent")
+        # No more employer checks than the configured shared budget. If an
+        # exception obscures the count, reserve the full direct-search allocation.
+        reserved = (
+            verified_requests if not pending_direct and type(verified_requests) is int
+            and 0 <= verified_requests <= direct_limit else direct_limit
+        )
+        max_health_checks -= reserved
+
     reviewed_seed = None
     reviewed_expected = {seed.identity for seed in REVIEWED_GREENHOUSE_SEEDS}
     reviewed_probe_results: dict[str, str] = {}
     reviewed_newly_admitted: set[str] = set()
-    base_identities = {target.target_identity for target in base.targets}
+    base_identities = base_target_identities
     reviewed_authority_as_of = current if now is not None else utc_now()
     renewal_options = {}
     budget = validated_evidence(
@@ -854,6 +923,33 @@ def run_once(
         now=current,
         max_health_age_hours=admission_max_age_hours,
     )
+    # An unknown employer is not authorized by its index result. If ordinary
+    # health admission succeeded in this same pass, verify the exact preserved
+    # vacancy rather than waiting for another full board collection. Anything
+    # still unadmitted remains in the existing board-evidence queue.
+    if pending_direct and headcountlabs_report is not None and headcountlabs_report.get("status") != "failed":
+        from job_scout.headcountlabs_verify import persist_admitted_verified_leads
+
+        now_approved = {target.target_identity: target.company_hint for target in admitted}
+        with httpx.Client(timeout=httpx.Timeout(30.0), headers={"User-Agent": DISCOVERY_USER_AGENT}) as client:
+            for brief_id in {brief.client_id for _, brief in pending_direct}:
+                candidates = [(lead, brief) for lead, brief in pending_direct
+                              if brief.client_id == brief_id and lead.ats_candidate["target_identity"] in now_approved]
+                if not candidates:
+                    continue
+                report = persist_admitted_verified_leads(
+                    [lead for lead, _ in candidates], repository=repository,
+                    brief=candidates[0][1], now=current if now is not None else utc_now(),
+                    client=client, approved_companies=now_approved, seen_postings=seen_postings,
+                )
+                post_admission = headcountlabs_report.setdefault("post_admission_verification", {})
+                for key, value in report.items():
+                    post_admission[key] = post_admission.get(key, 0) + value
+                for key in ("verified_jobs", "persisted_jobs", "employer_requests_sent"):
+                    headcountlabs_report[key] = headcountlabs_report.get(key, 0) + report.get(key, 0)
+                if report.get("retry_required"):
+                    headcountlabs_report["status"] = "partial"
+                    headcountlabs_report["newly_admitted_verification_pending"] = report["retry_required"]
     runtime, overlay = overlay_admitted_targets(base, admitted)
     overlay["health_evidence"] = admission_health_evidence
     overlay["health_evidence_sha256"] = sha256_json(
@@ -892,6 +988,8 @@ def run_once(
                 reviewed_expected & {target.target_identity for target in admitted}
             ),
         }
+    if headcountlabs_report is not None:
+        payload["headcountlabs"] = headcountlabs_report
     if expired_reviewed_before_probe:
         payload["health"]["expired_reviewed_before_probe"] = expired_reviewed_before_probe
     if local_holds:
@@ -922,6 +1020,11 @@ def main() -> None:
         action="store_true",
         help="Queue the approved-coordinate review batch; normal health admission still applies",
     )
+    run.add_argument(
+        "--enable-headcountlabs",
+        action="store_true",
+        help="Opt in to Headcount Labs role-first discovery (requires HEADCOUNTLABS_API_KEY; default off)",
+    )
 
     status = commands.add_parser("status")
     status.add_argument("--database", type=Path, required=True)
@@ -942,6 +1045,7 @@ def main() -> None:
             admission_max_age_hours=args.admission_max_age_hours,
             skip_discovery=args.skip_discovery,
             include_reviewed_greenhouse_v1=args.include_reviewed_greenhouse_v1,
+            enable_headcountlabs=True if args.enable_headcountlabs else None,
         )
         print(json.dumps(payload, sort_keys=True))
         return

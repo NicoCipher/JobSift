@@ -114,3 +114,33 @@ hourly provider cohort sizes can cover an arbitrarily large discovered registry
 inside 24 hours. Coverage remains measured by the existing refresh coverage
 report. Provider-specific scaling should be promoted only from measured runtime
 and fresh-yield evidence.
+
+## Optional Headcount Labs role-first discovery
+
+When `JOBSIFT_HEADCOUNTLABS_ENABLED=true`, the existing discovery run shares its
+employer-check budget with a bounded indexed search. The free REST allowance
+remains capped at 90,000 records per UTC month. The list endpoint retains the
+client title, remote and country filters on every page, resumes the same cursor
+with its original filters/limit, and uses the last complete search timestamp
+as an overlapping `updated_since` watermark. The global unfiltered changes
+feed is not used; this avoids spending the record allowance on unrelated jobs.
+An incomplete page or a failed verification persistence does not move the
+watermark past unprocessed leads.
+
+Greenhouse, SmartRecruiters, Workday and Lever leads on currently authorized boards
+are verified through exact posting endpoints; a newly discovered board still
+requires the ordinary provider health admission before its direct posting may
+enter shared inventory. Ashby has board-level fallback; Workable
+keeps its independent canary/publication controls. The other review-only
+providers are not promoted by this change. Europe without a configured brief
+remains discovery-only. Only official ATS facts, fresh age and deterministic
+brief matches enter the ordinary retained inventory. The profile runner uses
+the same delivery history, gates and journal. Direct discovery never sends
+rows to Sheets itself.
+
+The direct verifier and board fan-in use the shared writer lock and hold
+older competing observations under it. The board guard reads only newer
+identity/timestamp rows for the affected providers, not stored descriptions.
+The new path is feature-gated and does not change the workflow schedules.
+Production traffic and Sheet yield require a separately authorized run; the
+disposable regressions establish routing, not a production volume promise.
