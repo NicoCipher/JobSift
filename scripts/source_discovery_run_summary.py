@@ -56,6 +56,22 @@ def discovery_summary(report: object) -> str:
             f"- Active in final overlay: {size('active_in_final_overlay', list)}",
             "- See the run artifact for exact board identities. No job was verified or delivered by the pilot.",
         ])
+    hcl = report.get("headcountlabs")
+    if isinstance(hcl, dict) and hcl.get("status") != "disabled":
+        hcl_status = hcl.get("status")
+        if not isinstance(hcl_status, str):
+            hcl_status = "unknown"
+        lines.extend([
+            "",
+            f"### Headcount Labs discovery: {hcl_status}",
+            f"- Records consumed: {counter(hcl, 'records_consumed')}",
+            f"- Monthly records used: {counter(hcl, 'monthly_records_used')} / {counter(hcl, 'monthly_record_cap')}",
+            f"- Raw leads: {counter(hcl, 'raw_leads')}",
+            f"- Canonical ATS leads: {counter(hcl, 'canonical_ats_leads')}",
+            f"- Newly queued targets (not admitted): {counter(hcl, 'new_targets')}",
+            f"- Duplicates suppressed: {counter(hcl, 'duplicates_suppressed')}",
+            "- Attribution: Data discovered via Headcount Labs (ODbL 1.0). Official ATS verification still applies.",
+        ])
     return "\n".join(lines)
 
 
