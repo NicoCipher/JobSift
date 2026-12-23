@@ -555,3 +555,19 @@ def test_expired_filtered_cursor_restarts_same_chunk(tmp_path: Path) -> None:
         phase = 2
         assert run()["records_consumed"] == 1
     assert paths[-1][1]["posted_since"] == (NOW-timedelta(hours=84)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def test_title_query_respects_official_api_limit_for_actual_brief_and_fallback():
+    from job_scout.headcountlabs import (
+        DEFAULT_SOFTWARE_TITLE_QUERY,
+        MAX_TITLE_ADVANCED_LENGTH,
+        build_title_advanced,
+    )
+
+    assert MAX_TITLE_ADVANCED_LENGTH == 400
+    assert len(DEFAULT_SOFTWARE_TITLE_QUERY) <= 400
+    query = build_title_advanced(US_BRIEF)
+    assert len(query) <= 400
+    assert all(f'"{role}"' in query for role in US_BRIEF.target_roles)
+    long_brief = US_BRIEF.model_copy(update={"target_roles": [f"software title {i} extra words" for i in range(60)]})
+    assert build_title_advanced(long_brief) == DEFAULT_SOFTWARE_TITLE_QUERY

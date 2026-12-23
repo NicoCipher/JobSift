@@ -86,6 +86,8 @@ jobs:
                   )
           print("")
           print("No Neon, Sheets, production admission, or live delivery writes.")
+          if r.get("status") != "success":
+              raise SystemExit("Isolated Headcount API check did not complete successfully.")
           PY
       - name: Search public sources and show only aggregate evidence
         if: ${{ inputs.headcountlabs_check != true }}
