@@ -15,9 +15,11 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from job_scout.collectors.workable import _CODE as _WORKABLE_CODE
 from job_scout.delivery_destinations import ClientSheetDestinationStore
 from job_scout.delivery_profiles import delivery_profile_control_id
+from job_scout.gem_identity import _GEM_BOARD, _GEM_POST
 from job_scout.operator_clients import OperatorClientStore, provisioning_payload_sha256
 from job_scout.operator_transport import seal_evidence
 from job_scout.review_evidence import (
+    GemReviewEvidence,
     ReviewEvidence,
     WorkableReviewEvidence,
     _stable_brief_fingerprint,
@@ -29,6 +31,9 @@ _MAX_CHARS = 65536
 _MAX_ITEMS = 40
 _MAX_TOMBSTONES = 120
 _PROFILE = re.compile(r"[0-9a-f]{16}")
+_EVIDENCE_TYPES = {
+    "ashby": ReviewEvidence, "workable": WorkableReviewEvidence, "gem": GemReviewEvidence,
+}
 
 
 # PostgreSQL statements can fail before its repository wrapper translates
@@ -98,8 +103,7 @@ class DeferredReviewStore:
         return (
             payload["client_id"], payload["brief"],
             [
-                (WorkableReviewEvidence if item.get("provider") == "workable" else ReviewEvidence)
-                .model_validate(item)
+                _EVIDENCE_TYPES[item.get("provider", "ashby")].model_validate(item)
                 for item in payload["rows"]
             ],
             {
@@ -165,12 +169,16 @@ class DeferredReviewStore:
             if not _WORKABLE_CODE.fullmatch(token):
                 raise ValueError("invalid Workable review identity")
             return token
+        if board.startswith("gem:"):
+            if not _GEM_BOARD.fullmatch(board.removeprefix("gem:")) or not _GEM_POST.fullmatch(token):
+                raise ValueError("invalid Gem review identity")
+            return token
         return str(UUID(token))
 
     @staticmethod
     def _id(item: ReviewEvidence) -> tuple[str, str]:
         # Legacy Ashby identities remain exactly the same on disk.
-        board = f"workable:{item.board}" if item.provider == "workable" else item.board
+        board = item.board if item.provider == "ashby" else f"{item.provider}:{item.board}"
         return board, str(item.provider_posting_id)
 
     @staticmethod
@@ -182,11 +190,13 @@ class DeferredReviewStore:
         for board, token in sorted(ids):
             if board.startswith("workable:"):
                 parameters.extend(("workable", board.removeprefix("workable:"), token))
+            elif board.startswith("gem:"):
+                parameters.extend(("gem", board.removeprefix("gem:"), token))
             else:
                 parameters.extend(("ashby", board, token))
         return {
-            (f"workable:{row['source_board_id']}" if row["source"] == "workable"
-             else row["source_board_id"], row["source_job_id"])
+            (row["source_board_id"] if row["source"] == "ashby"
+             else f"{row['source']}:{row['source_board_id']}", row["source_job_id"])
             for row in c.execute(
                 "SELECT source,source_board_id,source_job_id FROM jobs "
                 "WHERE lifecycle IN ('closed','possibly_closed') AND (" + clauses + ")",

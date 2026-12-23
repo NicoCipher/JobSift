@@ -39,6 +39,31 @@ projection may show its direct employer posting, not an unverified application
 form. No original date or acceptance proof is claimed, no verified inventory or
 delivery is created, and the command prints only a private-review status/count.
 
+## Manual Gem exact observation (disabled pending account approval)
+
+The existing verification CLI also accepts `review-gem-exact`. Its exact
+Gem account allowlist is empty by default; adding a real account needs separately
+reviewed ownership and permitted-use evidence. The path accepts an authorized
+profile and one exact official job URL; it never fetches the board, retries,
+uses a new workflow, or writes a delivery record. The observed per-post
+`first_published_at` must be aware and recent; missing, stale, future or
+incompatible creation/publication/update timestamps stay held. The exact
+identity and strict US remote match are required. A valid exact adverse
+observation or HTTP 410 withdraws that card; a network, rate, malformed or
+ambiguous identity response does not infer closure. A per-post date is not
+inferred to prove original parent-vacancy age, and the application form
+is not verified. This is uncertain Review only, using the existing encrypted
+row, expiry, and provider-scoped tombstone. The existing, explicitly scoped
+Headcount private Review handler may use the same observer for an otherwise
+qualified exact unsupported Gem candidate; it counts the single request inside
+the existing discovery budget and leaves Gem out of the board-admission queue.
+An explicit identity-bound negative index observation may withdraw only the
+matching authorized Gem card, with no employer request; unknown/mismatched
+evidence cannot withdraw. A rate, network or server failure holds the page
+for retry. With no registered
+private store, approved account or compatible exact identity, it makes zero Gem
+requests. Direct manual and scoped discovery use the same evidence and store.
+
 ## Bounded same-table storage
 
 An explicitly injected writer accepts a currently active, managed profile

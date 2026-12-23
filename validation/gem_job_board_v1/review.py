@@ -12,7 +12,6 @@ import re
 import uuid
 from collections import Counter, defaultdict
 from datetime import UTC, datetime, timedelta
-from urllib.parse import urlsplit
 
 import httpx
 
@@ -23,28 +22,18 @@ from job_scout.domain.models import (
     RemoteStatus,
     SourceTarget,
 )
+from job_scout.gem_identity import _GEM_BOARD as _SLUG
+from job_scout.gem_identity import _identity, _us_remote_label
 from job_scout.incremental_funnel import validate_adapter_contracts
 from job_scout.normalization.core import html_to_text
 
-_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
-_ID = re.compile(r"[A-Za-z0-9_-]{1,200}")
 _ORIGIN = "https://api.gem.com/job_board/v0"
 _MAX_BYTES = 2_000_000
-_US_REMOTE_LABELS = {"United States", "United States - Remote"}
 _SOFTWARE_TITLE = re.compile(
     r"\b(?:software|backend|back[ -]end|frontend|front[ -]end|full[ -]stack|"
     r"mobile|ios|android|web)\s+(?:software\s+)?(?:engineer|developer)\b",
     re.IGNORECASE,
 )
-
-
-def _us_remote_label(row):
-    location = row.get("location")
-    name = location.get("name") if isinstance(location, dict) else None
-    return (
-        name if row.get("location_type") == "remote"
-        and isinstance(name, str) and name in _US_REMOTE_LABELS else None
-    )
 
 
 def _timestamp(value, now):
@@ -55,29 +44,6 @@ def _timestamp(value, now):
         return stamp.astimezone(UTC) if stamp.utcoffset() is not None and stamp <= now else None
     except (TypeError, ValueError, OverflowError):
         return None
-
-
-def _identity(row, board):
-    post, internal, req = (row.get(k) for k in ("id", "internal_job_id", "requisition_id"))
-    if not isinstance(post, str) or not _ID.fullmatch(post):
-        return None
-    if not isinstance(internal, str) or not _ID.fullmatch(internal):
-        return None
-    if not isinstance(req, str) or not req.strip() or len(req) > 200:
-        return None
-    url = row.get("absolute_url")
-    if not isinstance(url, str):
-        return None
-    if any(ord(ch) <= 32 for ch in url):
-        return None
-    try:
-        u = urlsplit(url)
-    except ValueError:
-        return None
-    if (u.scheme, u.netloc, u.path.rstrip("/"), u.query, u.fragment) != (
-            "https", "jobs.gem.com", f"/{board}/{post}", "", ""):
-        return None
-    return post, internal, req.strip()
 
 
 class GemReviewCollector:
