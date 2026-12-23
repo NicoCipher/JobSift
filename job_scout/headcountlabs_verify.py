@@ -35,6 +35,7 @@ from job_scout.collectors.workable import _BOARD as _WORKABLE_BOARD
 from job_scout.collectors.workable import _CODE as _WORKABLE_CODE
 from job_scout.collectors.workable import WorkableCollector
 from job_scout.collectors.workday import WorkdayCollector
+from job_scout.deferred_review_store import PRIVATE_REVIEW_ERRORS, DeferredReviewStore
 from job_scout.domain.daily_batch import DailyBatchRequest
 from job_scout.domain.models import (
     Job,
@@ -60,6 +61,12 @@ from job_scout.headcountlabs import (
 )
 from job_scout.matching.matcher import match_job
 from job_scout.orchestration.daily_batch import prepare_daily_batch
+from job_scout.review_evidence import (
+    PrivateReviewHandoff,
+    ReviewEvidence,
+    deferred_ashby_evidence,
+    known_ashby_withdrawal,
+)
 from job_scout.search_brief import SearchBrief
 from job_scout.storage.daily_batches import DailyBatchStore
 from job_scout.storage.factory import create_repository
@@ -481,6 +488,8 @@ def persist_admitted_verified_leads(
     client: httpx.Client,
     approved_companies: dict[str, str],
     seen_postings: set[tuple[str, str, str]] | None = None,
+    private_review_handoff: PrivateReviewHandoff | None = None,
+    deferred_review_store: DeferredReviewStore | None = None,
 ) -> dict[str, int]:
     """Feed exact, fresh, eligible jobs on authorized boards into shared inventory.
 
@@ -493,6 +502,25 @@ def persist_admitted_verified_leads(
     throttled_sources: set[str] = set()
     if brief is None:
         return {"verified_jobs": 0, "employer_requests_sent": 0}
+    pending_review: dict[tuple[str, str], ReviewEvidence] = {}
+    review_requested = private_review_handoff is not None or deferred_review_store is not None
+    withdrawals = ({identity for lead in leads if (identity := known_ashby_withdrawal(lead, brief))}
+                   if deferred_review_store is not None else set())
+    review_rejected_index_ids = (
+        {lead.job_id for lead in leads if lead.rejection_reason}
+        if review_requested else set()
+    )
+    contradicted_review_postings = (
+        {
+            str(lead.source_posting_evidence.get("source_posting_id") or "")
+            for lead in leads if lead.source_platform == "ashby"
+            and lead.rejection_reason in {
+                "closed_application", "posting_not_listed", "not_current", "stale_index_record",
+                "wrong_region", "wrong_work_mode",
+            }
+        }
+        if review_requested else set()
+    )
     for lead in leads:
         if lead.rejection_reason or not lead.ats_candidate:
             continue
@@ -502,6 +530,15 @@ def persist_admitted_verified_leads(
         # Workable's canary has a separate activation and publication fence.
         if source not in SINGLE_POSTING_PROVIDERS - {"workable"}:
             counts["deferred_provider"] += 1
+            if (review_requested and source == "ashby"
+                and identity in approved_companies and lead.job_id
+                and lead.job_id not in review_rejected_index_ids
+                and lead.provider_posting_id not in contradicted_review_postings):
+                review = deferred_ashby_evidence(lead, brief, observed_at=now)
+                if review is not None:
+                    review_key = (review.board, str(review.provider_posting_id))
+                    if len(pending_review) < 60:
+                        pending_review.setdefault(review_key, review)
             continue
         if identity not in approved_companies:
             counts["deferred_unadmitted"] += 1
@@ -545,6 +582,37 @@ def persist_admitted_verified_leads(
         counts["verified_jobs"] += 1
         job = job.model_copy(update={"discovered_at": now, "last_seen_at": now})
         jobs[(job.source, job.source_board_id, job.source_job_id)] = job
+
+    if private_review_handoff is not None and pending_review:
+        # Explicit private consumers only: suppress an already observed catalog
+        # closure using one bounded identity read, with no descriptions.
+        predicates = " OR ".join("(source_board_id=? AND source_job_id=?)" for _ in pending_review)
+        parameters = tuple(value for identity in pending_review for value in identity)
+        with repository.connect() as connection:
+            closed = {
+                (row["source_board_id"], row["source_job_id"])
+                for row in connection.execute(
+                    "SELECT source_board_id,source_job_id FROM jobs "
+                    "WHERE source='ashby' AND lifecycle IN ('closed','possibly_closed') "
+                    "AND (" + predicates + ")", parameters,
+                ).fetchall()
+            }
+        for identity, review in pending_review.items():
+            if identity in closed:
+                counts["private_review_catalog_holds"] += 1
+                continue
+            private_review_handoff.deliver(review)
+            counts["private_review_handoffs"] += 1
+
+    if deferred_review_store is not None and (pending_review or withdrawals):
+        try:
+            counts["private_deferred_review_stored"] += deferred_review_store.stash(
+                brief=brief, items=tuple(pending_review.values()), withdrawn=withdrawals, observed_at=now,
+            )
+        except PRIVATE_REVIEW_ERRORS:
+            # This optional Review failure must not affect verified inventory
+            # or put private backend exception text in the discovery report.
+            counts["private_deferred_review_unavailable"] += 1
 
     persisted = 0
     if jobs:

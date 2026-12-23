@@ -140,6 +140,7 @@ class HeadcountLabsLead:
     external_path: str | None = None
     source_url_field: str | None = None
     source_posting_evidence: dict[str, Any] = field(default_factory=dict)
+    private_review_url: str | None = field(default=None, repr=False)
 
 
 def is_enabled(explicit: bool | None = None) -> bool:
@@ -421,7 +422,48 @@ def _posting_evidence(
         "discovered_url": url,
         "source_url_field": url_field,
         "authoritative_publication_proof": False,
+        "observed_country_codes": sorted(
+            code for code in _record_countries(record) if re.fullmatch(r"[A-Z]{2}", code)
+        )[:40],
+        "observed_work_arrangement": (
+            arrangement if isinstance(arrangement := unwrap_field(record.get("work_arrangement")), str)
+            and arrangement in {"remote", "hybrid", "onsite", "on_site"} else None
+        ),
     }
+    if posting is not None and posting.get("source") == "ashby":
+        # A contradictory index observation must not be silently downgraded
+        # to "acceptance unknown" in an optional private Review handoff.
+        siblings = record.get("postings")
+        if isinstance(siblings, list):
+            for sibling in siblings:
+                if not isinstance(sibling, dict) or sibling.get("source") != "ashby":
+                    continue
+                if sibling is not posting:
+                    # Other Ashby vacancies in a mixed record do not withdraw
+                    # this vacancy. Compare the exact tenant/path, not board or index ID.
+                    def coordinates(value):
+                        for name in ("application_url", "posting_url"):
+                            candidate = unwrap_field(value.get(name))
+                            if isinstance(candidate, str) and len(candidate) <= 2048:
+                                try:
+                                    parsed = urlsplit(candidate)
+                                except ValueError:
+                                    continue
+                                if parsed.scheme == "https" and parsed.netloc == "jobs.ashbyhq.com":
+                                    return parsed.path.removesuffix("/application")
+                        return None
+
+                    original = coordinates(posting)
+                    if original is None or original != coordinates(sibling):
+                        continue
+                status = sibling.get("posting_status")
+                check = sibling.get("latest_application_check")
+                result = check.get("result") if isinstance(check, dict) else None
+                if (isinstance(status, str) and status != "listed") or (
+                    isinstance(result, str) and result in _UNAVAILABLE_CHECK_RESULTS
+                ):
+                    evidence["known_index_contradiction"] = True
+                    break
     if posting is not None:
         evidence.update(
             {
@@ -459,6 +501,13 @@ def extract_headcountlabs_lead(
     first_source = str(first_posting.get("source") or "unknown") if first_posting else "unknown"
 
     def reject(reason: str, url: str | None = None) -> HeadcountLabsLead:
+        private_url = None
+        if first_posting and first_source == "ashby":
+            for name in ("application_url", "posting_url"):
+                value = unwrap_field(first_posting.get(name))
+                if isinstance(value, str) and 1 <= len(value) <= 2048:
+                    private_url = value.strip()
+                    break
         return HeadcountLabsLead(
             job_id=job_id,
             region=region,
@@ -468,6 +517,7 @@ def extract_headcountlabs_lead(
             discovered_url=url,
             ats_candidate=None,
             rejection_reason=reason,
+            private_review_url=private_url,
             source_posting_evidence=_posting_evidence(record, first_posting, url=url, url_field=None),
         )
 

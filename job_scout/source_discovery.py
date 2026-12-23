@@ -9,11 +9,11 @@ import math
 import os
 import time
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -40,6 +40,12 @@ from job_scout.target_universe import HistoricalLink, derive_link
 
 # Backward-compatible module attribute for older callers/tests; runtime uses create_repository.
 SQLiteRepository = create_repository
+
+from job_scout.deferred_review_store import PRIVATE_REVIEW_ERRORS, PrivateReviewUnavailable
+
+if TYPE_CHECKING:
+    from job_scout.deferred_review_store import DeferredReviewStore
+
 
 COMMON_CRAWL_COLLECTIONS = "https://index.commoncrawl.org/collinfo.json"
 DISCOVERY_SOURCE = "commoncrawl-cdx"
@@ -708,15 +714,45 @@ def run_once(
     renewal_budget: RenewalBudgetEvidence | None = None,
     discovery_factory: Callable[..., CommonCrawlDiscovery] | None = None,
     headcountlabs_factory: Callable[..., Any] | None = None,
+    deferred_review_stores: Mapping[str, DeferredReviewStore] | None = None,
+    deferred_review_binding: tuple[str, str, bytes] | None = None,
 ) -> dict[str, Any]:
     if include_reviewed_greenhouse_v1 is True and (
         not 1 <= max_health_checks <= 300 or not 1 <= admission_max_age_hours <= 48
     ):
         raise ValueError("reviewed Greenhouse intake cannot increase health budget or evidence age")
     current = (now or utc_now()).astimezone(UTC)
-    database.parent.mkdir(parents=True, exist_ok=True)
-    repository = create_repository(database)
-    store = SourceDiscoveryStore(repository)
+    try:
+        database.parent.mkdir(parents=True, exist_ok=True)
+        repository = create_repository(database)
+        store = SourceDiscoveryStore(repository)
+    except (*PRIVATE_REVIEW_ERRORS, RuntimeError):
+        if deferred_review_binding is not None:
+            raise PrivateReviewUnavailable() from None
+        raise
+    if deferred_review_binding is not None:
+        from job_scout.deferred_review_store import DeferredReviewStore
+        from job_scout.headcount_europe import load_active_europe_brief
+        from job_scout.headcountlabs import load_us_brief
+        from job_scout.review_evidence import _stable_brief_fingerprint
+
+        if deferred_review_stores or not enable_headcountlabs or skip_discovery or max_health_checks < 4:
+            raise ValueError("private deferred Review requires explicit Headcount discovery")
+        try:
+            scoped_client, scoped_profile, scoped_key = deferred_review_binding
+            private_review = DeferredReviewStore(repository, profile_id=scoped_profile, key=scoped_key)
+            registered_fingerprint = private_review.validate_registration(scoped_client)
+            briefs = (load_us_brief(), load_active_europe_brief(
+                repository, plan_dir=Path(os.getenv("JOBSIFT_PLAN_DIR", "config/sourcing_plans")),
+            ))
+            if not any(
+                brief is not None and brief.client_id == scoped_client
+                and _stable_brief_fingerprint(brief) == registered_fingerprint for brief in briefs
+            ):
+                raise ValueError("private Review brief does not match the authorized discovery profile")
+        except (*PRIVATE_REVIEW_ERRORS, RuntimeError):
+            raise PrivateReviewUnavailable() from None
+        deferred_review_stores = {scoped_client: private_review}
     base = load_production_registry(base_registry_path)
     base_target_identities = {target.target_identity for target in base.targets}
 
@@ -780,6 +816,7 @@ def run_once(
                         now=observed_at if now is not None else utc_now(),
                         client=client, approved_companies=approved,
                         seen_postings=seen_postings,
+                        deferred_review_store=(deferred_review_stores or {}).get(brief.client_id) if brief else None,
                     )
 
                 hcl_runner = (headcountlabs_factory or HeadcountLabsDiscovery)(
@@ -805,6 +842,15 @@ def run_once(
                     "status": "failed",
                     "error": str(exc),
                 }
+
+    if headcountlabs_active and deferred_review_stores and headcountlabs_report is not None:
+        for private_store in deferred_review_stores.values():
+            try:
+                private_store.prune(as_of=current)
+            except PRIVATE_REVIEW_ERRORS:
+                headcountlabs_report["private_review_maintenance_incomplete"] = (
+                    headcountlabs_report.get("private_review_maintenance_incomplete", 0) + 1
+                )
 
     if direct_limit:
         verified_requests = (headcountlabs_report or {}).get("employer_requests_sent")
@@ -1032,6 +1078,9 @@ def main() -> None:
         help="Opt in to Headcount Labs role-first discovery (requires HEADCOUNTLABS_API_KEY; default off)",
     )
 
+    run.add_argument("--private-deferred-review-client")
+    run.add_argument("--private-deferred-review-profile")
+
     status = commands.add_parser("status")
     status.add_argument("--database", type=Path, required=True)
     status.add_argument("--base-registry", type=Path, required=True)
@@ -1041,18 +1090,34 @@ def main() -> None:
     if args.command == "run":
         if args.max_health_checks < 1:
             parser.error("--max-health-checks must be positive")
-        payload = run_once(
-            database=args.database,
-            base_registry_path=args.base_registry,
-            output=args.output,
-            max_health_checks=args.max_health_checks,
-            discovery_delay_seconds=args.discovery_delay_seconds,
-            health_delay_seconds=args.health_delay_seconds,
-            admission_max_age_hours=args.admission_max_age_hours,
-            skip_discovery=args.skip_discovery,
-            include_reviewed_greenhouse_v1=args.include_reviewed_greenhouse_v1,
-            enable_headcountlabs=True if args.enable_headcountlabs else None,
-        )
+        review_binding = None
+        if args.private_deferred_review_client is not None or args.private_deferred_review_profile is not None:
+            from job_scout.operator_transport import transport_key
+
+            key = transport_key(os.getenv("JOBSIFT_PROVISIONING_KEY", "").strip())
+            if (
+                not args.private_deferred_review_client or not args.private_deferred_review_profile
+                or not args.enable_headcountlabs or args.skip_discovery or args.max_health_checks < 4
+                or key is None
+            ):
+                parser.error("private deferred Review requires explicit Headcount, registered client/profile, and protected key")
+            review_binding = (args.private_deferred_review_client, args.private_deferred_review_profile, key)
+        try:
+            payload = run_once(
+                database=args.database,
+                base_registry_path=args.base_registry,
+                output=args.output,
+                max_health_checks=args.max_health_checks,
+                discovery_delay_seconds=args.discovery_delay_seconds,
+                health_delay_seconds=args.health_delay_seconds,
+                admission_max_age_hours=args.admission_max_age_hours,
+                skip_discovery=args.skip_discovery,
+                include_reviewed_greenhouse_v1=args.include_reviewed_greenhouse_v1,
+                enable_headcountlabs=True if args.enable_headcountlabs else None,
+                deferred_review_binding=review_binding,
+            )
+        except PrivateReviewUnavailable as exc:
+            parser.error(str(exc))
         print(json.dumps(payload, sort_keys=True))
         return
 
