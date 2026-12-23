@@ -1,8 +1,11 @@
+import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from test_shard_fanin import _artifact, _registry
 
 from job_scout import inventory_refresh
+from job_scout.shard_fanin import persist_shard_artifacts
 from job_scout.storage.inventory_runs import InventoryRunStore
 from job_scout.storage.refresh_schedule import InventoryRefreshScheduleStore
 from job_scout.storage.sqlite import SQLiteRepository
@@ -115,13 +118,14 @@ def test_first_failed_cohort_is_not_skipped_when_clock_advances(tmp_path):
     assert next_hour.current_cohort == first.current_cohort + 1
 
 
-def test_partial_fan_in_keeps_logical_cohort_due(tmp_path):
+@pytest.mark.parametrize("status", ["partial", "failure"])
+def test_incomplete_fan_in_keeps_logical_cohort_due(tmp_path, status):
     repository = SQLiteRepository(tmp_path / "partial.sqlite3")
     store = InventoryRefreshScheduleStore(repository)
     now = datetime(2026, 10, 4, 4, 17, tzinfo=UTC)
     due = store.next_due(now=now)
     report = tmp_path / "report.json"
-    report.write_text('{"fan_in":{"status":"partial"}}', encoding="utf-8")
+    report.write_text(json.dumps({"fan_in": {"status": status}}), encoding="utf-8")
 
     result = inventory_refresh.complete_scheduled_cohort(
         repository=repository,
@@ -130,29 +134,73 @@ def test_partial_fan_in_keeps_logical_cohort_due(tmp_path):
     )
 
     assert result["marked_completed"] is False
-    assert result["fan_in_status"] == "partial"
+    assert result["fan_in_status"] == status
     retry = store.next_due(now=now + timedelta(hours=1))
     assert retry.cohort == due.cohort
 
 
-def test_successful_fan_in_advances_logical_cohort(tmp_path):
+def _committed_fan_in(repository, cohort, now, *, replayed=False):
+    _, selected, manifest = inventory_refresh.build_refresh_plan(
+        registry=_registry(), cohort=cohort, shards={"greenhouse": 2},
+    )
+    inputs = {
+        "repository": repository, "registry": selected, "manifest": manifest,
+        "artifacts": [
+            _artifact(selected, manifest, shard.shard_id, observed_at=now)
+            for shard in manifest.shards
+        ], "now": lambda: now + timedelta(minutes=1),
+    }
+    result = persist_shard_artifacts(**inputs)
+    if replayed:
+        result = persist_shard_artifacts(**inputs)
+    assert result.replayed is replayed
+    return result.model_dump(mode="json")
+
+
+@pytest.mark.parametrize("replayed", [False, True])
+def test_successful_fan_in_advances_logical_cohort_once(tmp_path, replayed):
     repository = SQLiteRepository(tmp_path / "success.sqlite3")
     store = InventoryRefreshScheduleStore(repository)
     now = datetime(2026, 10, 4, 4, 17, tzinfo=UTC)
     due = store.next_due(now=now)
     report = tmp_path / "report.json"
-    report.write_text('{"fan_in":{"status":"success"}}', encoding="utf-8")
+    native = _committed_fan_in(repository, due.cohort, now, replayed=replayed)
+    report.write_text(json.dumps({"fan_in": native}), encoding="utf-8")
 
-    result = inventory_refresh.complete_scheduled_cohort(
-        repository=repository,
-        cohort=due.cohort,
-        fan_in_report=report,
-    )
+    args = {"repository": repository, "cohort": due.cohort, "fan_in_report": report}
+    assert inventory_refresh.complete_scheduled_cohort(**args)["marked_completed"] is True
+    assert inventory_refresh.complete_scheduled_cohort(**args)["marked_completed"] is False
+    assert not store.next_due(now=now + timedelta(minutes=20)).should_run
+    with pytest.raises(ValueError, match="same-cohort"):
+        inventory_refresh.complete_scheduled_cohort(**(args | {"cohort": due.cohort + 1}))
+    assert store.next_due(now=now + timedelta(hours=1)).cohort == due.cohort + 1
 
-    assert result["marked_completed"] is True
-    done = store.next_due(now=now + timedelta(minutes=20))
-    assert done.should_run is False
 
+@pytest.mark.parametrize("bad", ["bare_success", "missing_run", "wrong_registry", "wrong_completion", "uncommitted"])
+def test_success_without_matching_committed_same_cohort_cannot_advance(tmp_path, bad):
+    repository = SQLiteRepository(tmp_path / "forged.sqlite3")
+    store = InventoryRefreshScheduleStore(repository)
+    now = datetime(2026, 10, 4, 4, 17, tzinfo=UTC)
+    due = store.next_due(now=now)
+    report = tmp_path / "report.json"
+    native = _committed_fan_in(repository, due.cohort, now)
+    if bad == "bare_success":
+        native = {"status": "success"}
+    elif bad == "missing_run":
+        native["run_id"] = "not-a-committed-run"
+    elif bad == "wrong_registry":
+        native["registry_id"] = f"mismatch-refresh-{due.cohort}-aaaaaaaaaaaaaaaa"
+    elif bad == "wrong_completion":
+        native["persisted_at"] = (now + timedelta(minutes=8)).isoformat()
+    else:
+        native["run_id"] = "still-running"
+        InventoryRunStore(repository).create(
+            run_id="still-running", plan_id=native["inventory_plan_id"], started_at=now,
+        )
+    report.write_text(json.dumps({"fan_in": native}), encoding="utf-8")
+    with pytest.raises(ValueError, match="scheduled completion"):
+        inventory_refresh.complete_scheduled_cohort(repository=repository, cohort=due.cohort, fan_in_report=report)
+    assert store.next_due(now=now + timedelta(hours=1)).cohort == due.cohort
 
 
 def test_stale_backlog_recovery_skips_old_hours_and_audits_without_deleting_runs(tmp_path):
