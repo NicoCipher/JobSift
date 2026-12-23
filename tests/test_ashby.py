@@ -503,9 +503,10 @@ def test_frozen_matcher_dedupe_and_brief_bytes_unchanged():
     # includes the independently tested, default-off attendance rule and
     # the Europe-only Secrets Manager correction plus configured ISO-code
     # compatibility (no saved-profile rewrite or fallback from ambiguous evidence).
+    # The opt-in exact Lever public Requirements negative marker is also tested.
     # Named-country and existing US behavior have dedicated regression tests.
     expected = {
-        "job_scout/matching/matcher.py": "2f8c9826368af9a5027edb58aa84d2a96c94eae2",
+        "job_scout/matching/matcher.py": "045c5bdd443f5b4328f06ffb45e7a7919c78074a",
         "job_scout/dedupe/resolver.py": "42068e1657b3bf73e7516f1101867d20ee47268d",
         "config/search_briefs/taiwo_operator_sourcing_v1.json": "5ea6ba5ea8d5dbabf85dd1d9b35e40896dc5edf8",
     }

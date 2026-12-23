@@ -24,6 +24,11 @@ from job_scout.domain.models import (
     SourceTarget,
 )
 from job_scout.incremental_funnel import matches_board_not_modified, strong_board_etag
+from job_scout.matching.attendance import (
+    LEVER_PUBLIC_ATTENDANCE_KEY,
+    exact_lever_public_posting,
+    lever_public_requirements_show_attendance,
+)
 from job_scout.normalization.core import canonicalize_url, html_to_text
 from job_scout.normalization.location import normalize_location
 
@@ -84,6 +89,7 @@ class _LeverJob(BaseModel):
     descriptionBodyPlain: str | None = None
     createdAt: Any = None
     salaryRange: Any = None
+    lists: Any = None
 
 
 class LeverCollector:
@@ -279,6 +285,15 @@ class LeverCollector:
             "createdAt": item.createdAt,
             "salaryRange": item.salaryRange,
         }
+        if (
+            exact_lever_public_posting(
+                config.board_id, provider_id, str(item.hostedUrl), str(item.applyUrl)
+            )
+            and lever_public_requirements_show_attendance(item.lists)
+        ):
+            # Keep only a bound negative signal; leave description/matching
+            # features and provider date semantics unchanged.
+            raw_metadata[LEVER_PUBLIC_ATTENDANCE_KEY] = True
         fingerprint = hashlib.sha256(
             json.dumps(
                 {
