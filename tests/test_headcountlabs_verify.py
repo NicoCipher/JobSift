@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -156,11 +157,11 @@ def test_single_posting_verification_hits_only_detail_endpoints_and_defers_board
                     }
                 },
             )
-        if url == "https://apply.workable.com/api/v2/accounts/acme/jobs/WK123":
+        if url == "https://apply.workable.com/api/v2/accounts/acme/jobs/WK123ABC":
             return httpx.Response(
                 200,
                 json={
-                    "shortcode": "WK123",
+                    "shortcode": "WK123ABC",
                     "title": "Software Engineer",
                     "state": "published",
                     "isInternal": False,
@@ -211,7 +212,7 @@ def test_single_posting_verification_hits_only_detail_endpoints_and_defers_board
         )
         wk_res = verify_single_posting(
             extract_headcountlabs_lead(
-                _hcl_record("4", "https://apply.workable.com/acme/j/WK123/", "workable"),
+                _hcl_record("4", "https://apply.workable.com/acme/j/WK123ABC/", "workable"),
                 region="us",
                 allowed_countries={"US"},
             ),
@@ -244,6 +245,8 @@ def test_single_posting_verification_hits_only_detail_endpoints_and_defers_board
     assert wd_res.verification_status == "verified"
     # Workable single-posting cannot corroborate list-row original date, so fails closed as unknown_posting_age.
     assert wk_res.verification_status == "verified" and wk_res.freshness_status == "unknown_posting_age"
+    assert wk_res.job is not None and wk_res.job.apply_url is None
+    assert wk_res.job.raw_metadata["accepting_application_verified"] is False
     assert ashby_res.verification_status == "deferred_no_single_posting_api" and ashby_res.employer_requests == 0
     assert lever_res.verification_status == "verified" and lever_res.employer_requests == 1
     assert lever_res.freshness_status == "unknown_posting_age"
@@ -581,3 +584,74 @@ def test_lever_exact_detail_requires_employer_timestamp_and_instance(host, api):
         assert verify_single_posting(lead, client=client, now=NOW).freshness_status == "unknown_posting_age"
         body["applyUrl"] = f"https://{host}/unrelated/{pid}/apply"
         assert verify_single_posting(lead, client=client, now=NOW).verification_status == "malformed_response"
+
+
+def _workable_headcount_lead(posting="WORKABLE001"):
+    return extract_headcountlabs_lead(
+        _hcl_record("wk-" + posting, f"https://apply.workable.com/flosum/j/{posting}", "workable"),
+        region="us", allowed_countries={"US"},
+    )
+
+
+@pytest.mark.parametrize("url", [
+    "https://apply.workable.com/other/j/WORKABLE001",
+    "https://apply.workable.com/flosum/j/WORKABLE002",
+    "http://apply.workable.com/flosum/j/WORKABLE001",
+    "https://apply.workable.com/flosum/j/WORKABLE001/unknown",
+    "https://user@apply.workable.com/flosum/j/WORKABLE001",
+])
+def test_workable_exact_request_requires_bound_direct_route(url):
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        return httpx.Response(500)
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        result = verify_single_posting(
+            replace(_workable_headcount_lead(), discovered_url=url), client=client, now=NOW,
+        )
+    assert result.verification_status == "deferred_exact_route_unproven"
+    assert result.employer_requests == 0
+    assert not calls
+
+
+def test_workable_exact_json_is_held_and_later_workable_request_defers_on_throttle(tmp_path):
+    calls = []
+
+    def handle(request):
+        calls.append(str(request.url))
+        if request.url.path.endswith("WORKABLE002"):
+            return httpx.Response(403, headers={"Retry-After": "900"})
+        return httpx.Response(200, json={
+            "shortcode": "WORKABLE001", "title": "Senior Software Engineer",
+            "state": "published", "isInternal": False, "workplace": "remote", "remote": True,
+            "published": NOW.isoformat(), "created_at": NOW.date().isoformat(),
+            "locations": [{"countryCode": "US", "country": "United States", "hidden": False}],
+        })
+
+    repo = create_repository(tmp_path / "workable-review.sqlite3")
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        report = verify_and_route_leads(
+            [_workable_headcount_lead(f"WORKABLE00{i}") for i in (1, 2, 3)],
+            repository=repo, brief=US_BRIEF, now=NOW, client=client,
+            destination=tmp_path / "unused.csv",
+        )
+    assert calls == [
+        f"https://apply.workable.com/api/v2/accounts/flosum/jobs/WORKABLE00{i}" for i in (1, 2)
+    ]
+    assert report["selected_for_review"] == 0
+    held, throttled, deferred = report["jobs"]
+    assert held["freshness_status"] == "unknown_posting_age"
+    assert held["review_disposition"] == "rejected_unknown_age"
+    assert throttled["verification_status"] == "rate_limited"
+    assert deferred["verification_status"] == "deferred_provider_throttled"
+
+
+def test_workable_details_never_fall_back_to_aggregated_title():
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json={
+        "shortcode": "WORKABLE001", "state": "published", "isInternal": False,
+    }))) as client:
+        result = verify_single_posting(_workable_headcount_lead(), client=client, now=NOW)
+    assert result.verification_status == "malformed_response"
+    assert result.job is None
