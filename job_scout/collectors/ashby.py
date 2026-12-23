@@ -19,6 +19,7 @@ from job_scout.domain.models import (
     RemoteStatus,
     SourceTarget,
 )
+from job_scout.incremental_funnel import matches_board_not_modified, strong_board_etag
 from job_scout.normalization.core import canonicalize_url, classify_remote, html_to_text
 from job_scout.normalization.location import normalize_location
 
@@ -190,18 +191,26 @@ class AshbyCollector:
             headers={"User-Agent": "JobSift/0.1 (+https://github.com/NicoCipher/JobSift)"},
             transport=httpx.HTTPTransport(retries=2),
         )
-        self.last_counts: dict[str, int] = {}
+        self.last_counts: dict[str, int | str] = {}
+        self.board_etags: dict[str, str] = {}
 
     def collect(self, target: SourceTarget) -> CollectionResult:
         self.last_counts = {"received": 0, "skipped_unlisted": 0, "normalized": 0, "quarantined": 0}
         if not target.board_id.strip():
             return self._failure(target, CollectionStatus.INVALID_TARGET, "board name is blank")
         try:
+            etag = strong_board_etag(self.board_etags.get(target.board_id))
+            url = f"{self.base_url}/{quote(target.board_id, safe='')}"
+            query = {"includeCompensation": "false"}
             response = self.client.get(
-                f"{self.base_url}/{quote(target.board_id, safe='')}",
-                params={"includeCompensation": "false"},
+                url, params=query, follow_redirects=False,
+                **({"headers": {"If-None-Match": etag}} if etag is not None else {}),
             )
             status = response.status_code
+            self.last_counts.update(http_requests=1, http_body_bytes=len(response.content))
+            if matches_board_not_modified(response, httpx.URL(url, params=query), etag):
+                self.last_counts["board_not_modified_etag"] = etag
+                return CollectionResult(source=self.source, target=target, status=CollectionStatus.SUCCESS, raw_postings_received=0)
             failures = {
                 404: CollectionStatus.INVALID_TARGET,
                 429: CollectionStatus.RATE_LIMITED,
@@ -219,6 +228,8 @@ class AshbyCollector:
                     "HTTP 403",
                 )
             response.raise_for_status()
+            if status != 200:
+                return self._failure(target, CollectionStatus.PROVIDER_ERROR, f"HTTP {status}")
             payload = _Payload.model_validate(response.json())
             self.last_counts["received"] = len(payload.jobs)
             jobs = []
@@ -239,6 +250,12 @@ class AshbyCollector:
                 except ValueError as exc:
                     errors.append(f"job[{index}] rejected: {exc}")
             self.last_counts.update(normalized=len(jobs), quarantined=len(errors))
+            current = strong_board_etag(response.headers.get("etag"))
+            if (
+                current and not errors and not response.history and response.url == httpx.URL(url, params=query)
+                and len({j.source_job_id for j in jobs}) == len(payload.jobs)
+            ):
+                self.last_counts["full_board_etag"] = current
             return CollectionResult(
                 source=self.source,
                 target=target,

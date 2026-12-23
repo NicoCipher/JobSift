@@ -19,6 +19,7 @@ from job_scout.collectors.workable import WorkableCollector
 from job_scout.collectors.workday import WorkdayCollector
 from job_scout.domain.models import CollectionStatus, Job
 from job_scout.greenhouse_request import GreenhouseAttemptDenied, LocalHoldPhase
+from job_scout.incremental_funnel import strong_board_etag, validate_adapter_contracts
 from job_scout.production_registry import (
     CollectionShardManifest,
     ProductionProvider,
@@ -33,14 +34,16 @@ def utc_now() -> datetime:
 
 
 def default_collector_factory(source: str) -> JobCollector:
-    return {
+    collector_cls = {
         "greenhouse": GreenhouseCollector,
         "ashby": AshbyCollector,
         "workday": WorkdayCollector,
         "lever": LeverCollector,
         "smartrecruiters": SmartRecruitersCollector,
         "workable": WorkableCollector,
-    }[source]()
+    }[source]
+    validate_adapter_contracts((source,))
+    return collector_cls()
 
 
 def _close_collector(collector: JobCollector) -> None:
@@ -99,6 +102,7 @@ class ShardTargetResult(BaseModel):
     jobs: list[Job] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
     telemetry: dict[str, int | float | str | bool | None] = Field(default_factory=dict)
+    retained_revisions: dict[str, str] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def validate_result(self) -> ShardTargetResult:
@@ -108,6 +112,27 @@ class ShardTargetResult(BaseModel):
             raise ValueError("non-success target collection requires an error")
         if self.raw_postings_received < len(self.jobs):
             raise ValueError("raw posting count cannot be lower than normalized jobs")
+        retained = self.retained_revisions
+        if retained and (
+            self.source != "greenhouse" or self.status is not CollectionStatus.SUCCESS
+            or self.telemetry.get("lightweight_index") != 1 or self.errors
+            or self.raw_postings_received != len(self.jobs) + len(retained)
+                + self.telemetry.get("suppressed_known_stale", 0)
+            or set(retained) & {job.source_job_id for job in self.jobs}
+            or any(not pid.isdecimal() or len(token) != 16
+                   or any(c not in "0123456789abcdef" for c in token)
+                   for pid, token in retained.items())
+        ):
+            raise ValueError("invalid retained posting observation")
+        etag = self.telemetry.get("board_not_modified_etag")
+        if etag is not None and (
+            self.source not in {"ashby", "lever"} or strong_board_etag(etag) is None
+            or self.status is not CollectionStatus.SUCCESS or self.jobs or self.errors
+            or self.raw_postings_received or self.retained_revisions
+            or self.telemetry.get("http_body_bytes") != 0
+            or "full_board_etag" in self.telemetry
+        ):
+            raise ValueError("invalid conditional board observation")
         phase = self.telemetry.get("local_authorization_hold")
         if self.authorization_held:
             if (
@@ -133,6 +158,8 @@ def _target_json(target: ShardTargetResult) -> dict[str, object]:
     # remains part of the authenticated artifact payload.
     if not target.telemetry:
         payload.pop("telemetry", None)
+    if not target.retained_revisions:
+        payload.pop("retained_revisions", None)
     return payload
 
 
@@ -263,6 +290,7 @@ def collect_shard(
     if len(shards) != 1:
         raise ValueError("requested shard id is not unique in manifest")
     shard = shards[0]
+    validate_adapter_contracts((shard.source,))
     targets_by_id: dict[str, ProductionTarget] = {
         target.target_identity: target for target in registry.targets
     }
@@ -317,6 +345,7 @@ def collect_shard(
                     jobs=result.jobs,
                     errors=result.errors,
                     telemetry=dict(telemetry),
+                    retained_revisions=dict(getattr(collector, "last_retained_revisions", {})),
                 )
             )
         finally:
