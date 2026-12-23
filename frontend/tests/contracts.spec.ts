@@ -618,3 +618,107 @@ test("a completed operation remains successful if its later snapshot step fails"
     else process.env.JOBSIFT_PROVISIONING_KEY = previousKey;
   }
 });
+
+for (const evidence of [
+  "job_missing", "logs_unavailable", "logs_empty", "worker_failure", "verified_result",
+  "unrelated_run", "provisioning_timeout", "non_timeout_missing_logs",
+]) {
+  test("health workflow timeout keeps exact workflow and evidence state: " + evidence, async () => {
+    const originalFetch = globalThis.fetch;
+    const previousToken = process.env.JOBSIFT_GITHUB_TOKEN;
+    const previousKey = process.env.JOBSIFT_PROVISIONING_KEY;
+    const key = Buffer.alloc(32, 19).toString("base64url");
+    process.env.JOBSIFT_GITHUB_TOKEN = "synthetic-test-token";
+    process.env.JOBSIFT_PROVISIONING_KEY = key;
+    const control = "11111111-1111-4111-8111-111111111111";
+    const worker = "22222222-2222-4222-8222-222222222222";
+    const titles = [
+      { id: 55, display_title: "JobSift backend health · " + worker },
+      { id: 123, display_title:
+        (evidence === "provisioning_timeout" ? "Provision operator client · " : "JobSift backend health · ") + control },
+    ];
+    const marker = { control_request_id: control, request_id: worker, operation: "health_check" };
+    const calls: string[] = [];
+
+    globalThis.fetch = async (input, init) => {
+      expect(init?.method ?? "GET").toBe("GET");
+      const url = String(input);
+      calls.push(url);
+      if (url.endsWith("/actions/runs?event=workflow_dispatch&per_page=100")) {
+        return Response.json({ workflow_runs: (evidence === "unrelated_run" ? titles.slice(0, 1) : titles).map(
+          (title) => ({ ...title, status: "completed",
+            conclusion: evidence === "non_timeout_missing_logs" ? "failure" : "timed_out" }),
+        ) });
+      }
+      if (url.endsWith("/actions/runs/123/jobs?per_page=100")) {
+        return Response.json({ jobs: ["job_missing", "provisioning_timeout"].includes(evidence) ? [] : [{ id: 456, name: "provision" }] });
+      }
+      if (!url.endsWith("/actions/jobs/456/logs")) throw new Error("Unexpected GitHub call");
+      if (["logs_unavailable", "non_timeout_missing_logs"].includes(evidence)) {
+        return new Response("private-response-not-for-the-owner", { status: 410 });
+      }
+      if (evidence === "worker_failure") {
+        return new Response("JOBSIFT_PROVISION_ERROR=" + JSON.stringify({
+          ...marker, code: "DATABASE_UNAVAILABLE",
+          message: "The JobSift database connection could not be verified.",
+        }));
+      }
+      if (evidence === "verified_result") {
+        return new Response("JOBSIFT_PROVISION_RESULT_CIPHERTEXT=" + encryptProvisioningPayload(
+          key, JSON.stringify({
+            ...marker, result: { database_status: "connected", google_auth_status: "authenticated" },
+          }),
+        ));
+      }
+      return new Response("No diagnostic evidence was emitted.");
+    };
+
+    try {
+      const response = await onboardingStatus(new NextRequest(
+        "http://localhost:3000/api/onboarding?control_request_id=" + control,
+      ));
+      const body = await response.json();
+      expect(response.headers.get("X-JobSift-Trace-Id")).toBe(control);
+      expect(body.meta.trace_id).toBe(control);
+      expect(JSON.stringify(body)).not.toContain("private-response-not-for-the-owner");
+      if (evidence === "unrelated_run") {
+        expect(response.status).toBe(200);
+        expect(body.data).toMatchObject({ state: "queued", workflow_run_id: null });
+        expect(calls).toHaveLength(1);
+        return;
+      }
+      if (evidence === "provisioning_timeout" || evidence === "non_timeout_missing_logs") {
+        expect(response.status).toBe(502);
+        expect(body.data).toMatchObject({ state: "unknown", workflow_run_id: 123 });
+        expect(body.error.stage).toBe(evidence === "provisioning_timeout" ? "job_lookup" : "workflow_logs");
+        return;
+      }
+      expect(response.status).toBe(200);
+      expect(body.data).toMatchObject({
+        operation: "health_check", control_request_id: control, workflow_run_id: 123,
+      });
+      expect(calls).toHaveLength(evidence === "job_missing" ? 2 : 3);
+      if (evidence === "verified_result") {
+        expect(body.data).toMatchObject({
+          state: "ready", request_id: worker, workflow_warning: "post_operation_workflow_step_failed",
+        });
+      } else if (evidence === "worker_failure") {
+        expect(body.data).toMatchObject({
+          state: "failed", request_id: worker, stage: "worker_execution", code: "DATABASE_UNAVAILABLE",
+        });
+      } else {
+        expect(body.data).toMatchObject({
+          state: "failed", request_id: null, stage: "workflow_timeout",
+          code: "HEALTH_WORKFLOW_TIMED_OUT", conclusion: "timed_out",
+        });
+        expect(body.data.message).toContain("before health could be verified");
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (previousToken === undefined) delete process.env.JOBSIFT_GITHUB_TOKEN;
+      else process.env.JOBSIFT_GITHUB_TOKEN = previousToken;
+      if (previousKey === undefined) delete process.env.JOBSIFT_PROVISIONING_KEY;
+      else process.env.JOBSIFT_PROVISIONING_KEY = previousKey;
+    }
+  });
+}
