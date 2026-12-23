@@ -20,7 +20,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import httpx
 from pydantic import ValidationError
@@ -44,6 +44,7 @@ from job_scout.domain.models import (
     SourceTarget,
     WorkdayTargetConfig,
 )
+from job_scout.greenhouse_request import _HOSTED as _GREENHOUSE_HOSTED
 from job_scout.greenhouse_request import GreenhouseAttemptDenied, greenhouse_request
 from job_scout.headcountlabs import (
     EUROPE_REGION_COUNTRIES,
@@ -157,6 +158,22 @@ def _source_target(lead: HeadcountLabsLead) -> SourceTarget:
     raise ValueError(f"unsupported ATS source: {source}")
 
 
+def _greenhouse_hosted_url_conflicts(url: str, board: str, post_id: int) -> bool:
+    """Recognize contradictory conventional hosted coordinates, not custom URL proof."""
+    parsed = urlsplit(url)
+    if parsed.hostname not in _GREENHOUSE_HOSTED:
+        return False
+    parts = [unquote(part) for part in parsed.path.strip("/").split("/")]
+    if len(parts) != 3 or parts[1] != "jobs" or not parts[2].isascii() or not parts[2].isdigit():
+        return False
+    expected = str(post_id)
+    return (
+        parts[0].casefold() != board.casefold()
+        or parts[2] != expected
+        or any(value != expected for value in parse_qs(parsed.query, keep_blank_values=True).get("gh_jid", ()))
+    )
+
+
 def _verify_greenhouse(
     lead: HeadcountLabsLead, target: SourceTarget, client: httpx.Client
 ) -> tuple[Job | None, str, int, str | None]:
@@ -190,6 +207,8 @@ def _verify_greenhouse(
         if not isinstance(payload, dict) or type(payload.get("id")) is not int or payload["id"] != post_id:
             return None, "malformed_response", 1, "Greenhouse detail ID mismatch"
         item = _GreenhouseJob.model_validate(payload)
+        if _greenhouse_hosted_url_conflicts(str(item.absolute_url), board, post_id):
+            return None, "malformed_response", 1, "Greenhouse hosted URL posting mismatch"
         job = GreenhouseCollector(client)._normalize(item, target)
     except (ValueError, ValidationError) as exc:
         return None, "malformed_response", 1, str(exc)[:160]
@@ -258,18 +277,7 @@ def _verify_smartrecruiters(
         detail = _PostingDetails.model_validate(response.json())
         if detail.active is False:
             return None, "closed_at_employer", 1, "posting active=false"
-        if detail.id != posting_id:
-            return None, "malformed_response", 1, "SmartRecruiters posting ID mismatch"
-        parsed = urlsplit(str(detail.postingUrl))
-        parts = [p for p in parsed.path.split("/") if p]
-        if (
-            parsed.scheme != "https"
-            or parsed.hostname != "jobs.smartrecruiters.com"
-            or len(parts) < 2
-            or parts[0].casefold() != board.casefold()
-            or not (parts[1] == posting_id or parts[1].startswith(posting_id + "-"))
-        ):
-            return None, "malformed_response", 1, "SmartRecruiters canonical URL mismatch"
+        SmartRecruitersCollector._validate_requested_posting(detail, posting_id, board)
         job = SmartRecruitersCollector(client)._normalize(detail, target, board=board)
     except (ValueError, ValidationError) as exc:
         return None, "malformed_response", 1, str(exc)[:160]

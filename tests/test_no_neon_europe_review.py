@@ -85,6 +85,69 @@ RECRUITEE_BODY = b"""<offers><offer><id>42</id><slug>example</slug><title>Engine
 <published_at>2026-12-19 12:00:00 UTC</published_at></offer></offers>"""
 
 
+
+@pytest.mark.parametrize("needle,replacement", [
+    (b"</id>", b"</id><id>43</id>"),
+    (b"</slug>", b"</slug><slug>different-vacancy</slug>"),
+    (b"</title>", b"</title><title>Different Role</title>"),
+    (b"</company_name>", b"</company_name><company_name>Other Company</company_name>"),
+    (b"</careers_url>", b"</careers_url><careers_url>https://foreign.invalid/o/example</careers_url>"),
+    (b"</published_at>", b"</published_at><published_at>2026-10-20 00:00:00 UTC</published_at>"),
+    (b"</id>", b"<nested/></id>"),
+    (b"</title>", b"<nested/></title>"),
+    (b"careers.tellent.com", b"careers.tell\tent.com"),
+])
+def test_recruitee_ambiguous_offer_never_replaces_valid_private_checkpoint(needle, replacement):
+    from datetime import timedelta
+
+    from validation.no_neon_discovery.review_feed_checkpoint import ReviewFeedCheckpoint
+
+    now = NOW + timedelta(minutes=1)
+    state = ReviewFeedCheckpoint()
+    clean = Mock(return_value=response("recruitee", RECRUITEE_BODY, headers={
+        "Content-Type": "application/xml", "ETag": '"valid"',
+    }))
+    prior = collect_europe_review("recruitee", NOW, get=clean, checkpoint=state)
+    assert prior["review_only"][0]["delivery_disposition"] == "unverified_review_only"
+    assert prior["response_bytes"] == len(RECRUITEE_BODY)
+    clean.assert_called_once_with(EUROPE_BOARD_URLS["recruitee"])
+    checkpoint = state.states["recruitee"]
+
+    bad_body = RECRUITEE_BODY.replace(needle, replacement)
+    assert bad_body != RECRUITEE_BODY
+    bad = Mock(return_value=response("recruitee", bad_body, headers={
+        "Content-Type": "application/xml", "ETag": '"ambiguous"',
+    }))
+    refused = collect_europe_review("recruitee", now, get=bad, checkpoint=state)
+    bad.assert_called_once_with(EUROPE_BOARD_URLS["recruitee"], headers={"If-None-Match": '"valid"'})
+    assert refused["requests"] == 1
+    assert refused["response_bytes"] == len(bad_body)
+    assert refused["status"] == "parse_failed"
+    assert refused["raw_rows"] is None and refused["review_only"] == [] and "feed_delta" not in refused
+    assert state.states["recruitee"] == checkpoint
+
+    not_modified = httpx.Response(
+        304, request=httpx.Request("GET", EUROPE_BOARD_URLS["recruitee"], headers={"If-None-Match": '"valid"'}),
+        headers={"ETag": '"valid"'},
+    )
+    restored = collect_europe_review("recruitee", now, get=Mock(return_value=not_modified), checkpoint=state)
+    assert restored["requests"] == 1 and restored["response_bytes"] == 0
+    assert restored["review_only"] == prior["review_only"]
+    assert restored["review_only"][0]["review_reason"] == "published_date_not_original_vacancy_proof"
+
+
+def test_recruitee_normal_xml_leaf_attributes_and_unknown_date_keep_prior_semantics():
+    ordinary = RECRUITEE_BODY.replace(b"<id>", b'<id type="integer">').replace(
+        b"<title>Engineer", b"<title><![CDATA[ Engineer ]]>"
+    )
+    clean = collect_europe_review("recruitee", NOW, get=lambda _: response("recruitee", ordinary))
+    assert clean["review_only"][0]["title"] == "Engineer"
+    missing = ordinary.replace(b"<published_at>2026-12-19 12:00:00 UTC</published_at>", b"<published_at/>")
+    held = collect_europe_review("recruitee", NOW, get=lambda _: response("recruitee", missing))
+    assert held["status"] == "reviewed_not_delivery_verified"
+    assert held["raw_rows"] == 1 and held["review_only"] == []
+
+
 def test_local_review_checkpoint_restarts_and_reuses_only_valid_unchanged_feeds(tmp_path, monkeypatch, capsys):
     import json
     import os

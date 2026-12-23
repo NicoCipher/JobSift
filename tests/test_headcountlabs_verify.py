@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 import pytest
 
+from job_scout.dedupe.resolver import select_preferred_url
 from job_scout.headcountlabs import (
     HEADCOUNTLABS_ATTRIBUTION,
     HeadcountLabsDiscovery,
@@ -108,6 +109,90 @@ def test_extract_preserves_posting_ids_paths_and_non_authoritative_evidence() ->
     )
     assert wk.ats_candidate is not None and wk.ats_candidate["source"] == "workable"
     assert wk.provider_posting_id == "ABC123"
+
+
+
+@pytest.mark.parametrize(("overrides", "expected_url"), [
+    ({"applyUrl": "https://jobs.smartrecruiters.com/AcmeCo/744000152-other/apply"}, None),
+    ({"applyUrl": "https://jobs.smartrecruiters.com/Other/744000151-backend-engineer/apply"}, None),
+    ({"applyUrl": "https://example.org/AcmeCo/744000151-backend-engineer/apply"}, None),
+    ({"postingUrl": "https://jobs.smartrecruiters.com/AcmeCo/744000151-backend-engineer/other"}, None),
+    ({"company": {"identifier": "Other", "name": "Other"}}, None),
+    ({"id": "744000152"}, None),
+    ({"applyUrl": "https://jobs.smartrecruiters.com/AcmeCo/744000151-backend-engineer?oga=true"},
+     "https://jobs.smartrecruiters.com/AcmeCo/744000151-backend-engineer?oga=true"),
+    ({"applyUrl": "https://jobs.smartrecruiters.com/AcmeCo/744000151-backend-engineer/apply"},
+     "https://jobs.smartrecruiters.com/AcmeCo/744000151-backend-engineer/apply"),
+    ({}, "https://jobs.smartrecruiters.com/AcmeCo/744000151-backend-engineer"),
+])
+def test_smartrecruiters_direct_verification_binds_the_exported_link(overrides, expected_url):
+    canonical = "https://jobs.smartrecruiters.com/AcmeCo/744000151-backend-engineer"
+    response = {
+        "id": "744000151", "name": "Backend Engineer", "active": True,
+        "releasedDate": (NOW - timedelta(hours=8)).isoformat(), "postingUrl": canonical,
+        "company": {"identifier": "AcmeCo", "name": "AcmeCo"},
+        "location": {"country": "us", "remote": True, "city": "Remote"},
+    } | overrides
+    calls = []
+
+    def handler(request):
+        calls.append((request.method, str(request.url)))
+        return httpx.Response(200, json=response)
+
+    lead = extract_headcountlabs_lead(
+        _hcl_record("sr-direct", canonical, "smartrecruiters"),
+        region="us", allowed_countries={"US"},
+    )
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = verify_single_posting(lead, client=client, now=NOW)
+    assert calls == [("GET", "https://api.smartrecruiters.com/v1/companies/acmeco/postings/744000151")]
+    if expected_url is None:
+        assert result.verification_status == "malformed_response"
+        assert result.job is None
+    else:
+        assert result.verification_status == "verified"
+        assert result.job is not None
+        assert select_preferred_url(result.job) == expected_url
+
+
+
+@pytest.mark.parametrize(("returned_url", "valid"), [
+    ("https://job-boards.greenhouse.io/acme/jobs/101", True),
+    ("https://boards.greenhouse.io/acme/jobs/101?gh_jid=101", True),
+    ("https://boards.eu.greenhouse.io/acme/jobs/101", True),
+    ("https://job-boards.eu.greenhouse.io/acme/jobs/101", True),
+    ("https://careers.example/jobs/open?gh_jid=101", True),
+    ("https://boards.greenhouse.io/embed/job_app?for=acme&token=101", True),
+    ("https://job-boards.greenhouse.io/acme/jobs/102", False),
+    ("https://boards.eu.greenhouse.io/other/jobs/101", False),
+    ("https://job-boards.eu.greenhouse.io/acme/jobs/101?gh_jid=102", False),
+    ("https://boards.greenhouse.io/acme/jobs/101?gh_jid=101&gh_jid=102", False),
+])
+def test_greenhouse_direct_verification_rejects_explicit_hosted_conflicts(returned_url, valid):
+    canonical = "https://job-boards.greenhouse.io/acme/jobs/101"
+    calls = []
+
+    def handler(request):
+        calls.append((request.method, str(request.url)))
+        return httpx.Response(200, json={
+            "id": 101, "title": "Senior Software Engineer", "absolute_url": returned_url,
+            "location": {"name": "Remote, United States"}, "content": "Remote US software role.",
+            "first_published": (NOW - timedelta(hours=8)).isoformat(),
+        })
+
+    lead = extract_headcountlabs_lead(
+        _hcl_record("gh-direct", canonical, "greenhouse"), region="us", allowed_countries={"US"},
+    )
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = verify_single_posting(lead, client=client, now=NOW)
+    assert calls == [("GET", "https://boards-api.greenhouse.io/v1/boards/acme/jobs/101")]
+    if valid:
+        assert result.verification_status == "verified"
+        assert result.job is not None
+        assert select_preferred_url(result.job) == returned_url
+    else:
+        assert result.verification_status == "malformed_response"
+        assert result.job is None
 
 
 def test_single_posting_verification_hits_only_detail_endpoints_and_defers_board_only() -> None:

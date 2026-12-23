@@ -385,6 +385,14 @@ class SmartRecruitersCollector:
             raise ValueError("hydrated posting id does not match indexed posting")
         if detail.uuid and index.uuid and detail.uuid.casefold() != index.uuid.casefold():
             raise ValueError("hydrated posting uuid does not match indexed posting")
+        SmartRecruitersCollector._validate_requested_posting(detail, index.id, board)
+
+    @staticmethod
+    def _validate_requested_posting(
+        detail: _PostingDetails, posting_id: str, board: str,
+    ) -> None:
+        if detail.id != posting_id:
+            raise ValueError("hydrated posting id does not match requested posting")
         posting_url = urlsplit(str(detail.postingUrl))
         parts = posting_url.path.strip("/").split("/")
         if (
@@ -394,7 +402,7 @@ class SmartRecruitersCollector:
             or posting_url.username is not None
             or len(parts) != 2
             or parts[0].casefold() != board.casefold()
-            or not (parts[1] == index.id or parts[1].startswith(index.id + "-"))
+            or not (parts[1] == posting_id or parts[1].startswith(posting_id + "-"))
         ):
             raise ValueError("hydrated canonical URL does not match requested posting")
         if detail.applyUrl is not None:
@@ -409,8 +417,8 @@ class SmartRecruitersCollector:
                 or len(apply_parts) not in {2, 3}
                 or apply_parts[0].casefold() != board.casefold()
                 or not (
-                    apply_parts[1] == index.id
-                    or apply_parts[1].startswith(index.id + "-")
+                    apply_parts[1] == posting_id
+                    or apply_parts[1].startswith(posting_id + "-")
                 )
                 or (
                     len(apply_parts) == 3
