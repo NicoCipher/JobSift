@@ -164,3 +164,48 @@ def test_board_roots_share_budget_with_posting_urls_and_reject_invalid_batch():
         with pytest.raises(ValueError):
             review_board_urls([first, bad], DEFAULT_REGISTRY, BRIEF, job_search=inspect)
         assert not seen
+
+
+def test_smartrecruiters_supplemental_root_and_posting_share_one_exact_review():
+    def inspect(target, brief, now):
+        return collect_review(target, brief, now, lambda: httpx.MockTransport(handle))
+
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        return httpx.Response(200, json={"limit": 100, "offset": 0, "totalFound": 0, "content": []})
+
+    report = review_board_urls([
+        "https://jobs.smartrecruiters.com/ServiceNow",
+        "https://JOBS.smartrecruiters.com/SERVICENOW/",
+        "https://jobs.smartrecruiters.com/ServiceNow/744000148862459-software-engineer",
+    ], DEFAULT_REGISTRY, BRIEF, now=NOW, job_search=inspect)
+
+    assert [r["board"] for r in report["boards"]] == ["smartrecruiters:servicenow"] * 3
+    assert [r["status"] for r in report["boards"]] == ["success", "already_known", "already_known"]
+    assert report["boards"][0]["board_scope"] == "unadmitted_candidate"
+    assert report["links_published"] == 0
+    [request] = calls
+    assert request.method == "GET"
+    assert request.url.host == "api.smartrecruiters.com"
+    assert request.url.path == "/v1/companies/servicenow/postings"
+    assert request.url.params["destination"] == "PUBLIC"
+
+
+@pytest.mark.parametrize("unbound", [
+    "https://jobs.smartrecruiters.com.example.test/ServiceNow",
+    "https://careers.smartrecruiters.com/ServiceNow",
+    "https://jobs.smartrecruiters.com/ServiceNow/744000148862459-role/extra",
+    "https://jobs.smartrecruiters.com/ServiceNow/744000148862459-role%2Fextra",
+    "https://jobs.smartrecruiters.com/ServiceNow%2FExtra",
+    "https://jobs.smartrecruiters.com/ServiceNow?tenant=Elsewhere",
+])
+def test_smartrecruiters_candidate_guard_rejects_ambiguous_or_unbound_input(unbound):
+    def forbidden(*args):
+        pytest.fail("invalid candidate set must not attempt any review")
+
+    with pytest.raises(ValueError):
+        review_board_urls([
+            "https://jobs.ashbyhq.com/fixture-board", unbound,
+        ], DEFAULT_REGISTRY, BRIEF, now=NOW, job_search=forbidden)

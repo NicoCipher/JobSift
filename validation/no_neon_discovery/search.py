@@ -241,6 +241,7 @@ _BOARD_ROOT_HOSTS = {
     "boards.greenhouse.io": ("greenhouse", None),
     "job-boards.greenhouse.io": ("greenhouse", None),
     "jobs.ashbyhq.com": ("ashby", None),
+    "jobs.smartrecruiters.com": ("smartrecruiters", None),
     "jobs.lever.co": ("lever", "global"),
     "jobs.eu.lever.co": ("lever", "eu"),
 }
@@ -253,7 +254,7 @@ def _board_root_target(parsed):
     if selection is None or path is None or parsed.query or parsed.fragment:
         return None
     source, instance = selection
-    token = path[1]
+    token = path[1].casefold() if source == "smartrecruiters" else path[1]
     coordinates = {"board": token} if instance is None else {"instance": instance, "site": token}
     identity = f"{source}:{token}" if instance is None else f"{source}:{instance}:{token}"
     return ProductionTarget(
@@ -280,8 +281,22 @@ def review_board_urls(urls, registry_path, brief_path, *, now=None, job_search=c
         if root is not None:
             targets.append(root)
             continue
+        # The historical extractor is deliberately broader. Supplemental
+        # SmartRecruiters input must be a board root or exact hosted posting.
+        if parsed.hostname == "jobs.smartrecruiters.com" and (
+            parsed.netloc.casefold() != "jobs.smartrecruiters.com"
+            or parsed.fragment
+            or not re.fullmatch(
+                r"/[A-Za-z0-9][A-Za-z0-9_-]{0,127}/[0-9]{1,30}"
+                r"(?:-[A-Za-z0-9_-]{1,260})?(?:/apply)?/?",
+                parsed.path,
+            )
+        ):
+            raise ValueError("Use an exact public SmartRecruiters board or posting URL.")
         candidate = candidate_from_url(url)
-        if candidate is None or candidate["source"] not in {"greenhouse", "ashby", "lever"}:
+        if candidate is None or candidate["source"] not in {
+            "greenhouse", "ashby", "lever", "smartrecruiters",
+        }:
             raise ValueError("Use a supported public ATS board or posting URL.")
         targets.append(ProductionTarget.model_validate(candidate))
     results, seen = [], set()
