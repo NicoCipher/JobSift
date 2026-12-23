@@ -244,7 +244,7 @@ def test_unlisted_skipped_without_schema_failure_and_counts_reset():
     for _ in range(2):
         result = source.collect(TARGET)
         assert result.status == "success" and len(result.jobs) == 1
-        assert source.last_counts == {
+        assert {key: value for key, value in source.last_counts.items() if not key.startswith("http_")} == {
             "received": 2,
             "skipped_unlisted": 1,
             "normalized": 1,

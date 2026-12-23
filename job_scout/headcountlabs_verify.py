@@ -795,68 +795,48 @@ def run_live_job_level_check(
             collected_leads: list[HeadcountLabsLead] = []
             stop_reason: str | None = None
             stop_http: int | None = None
+            stop_detail: str | None = None
 
-            # Prioritize ATS providers with direct single-posting endpoints (zero full-board refreshes).
-            for source_name in ("greenhouse", "smartrecruiters", "workday"):
-                if remaining_records < 1 or month_used >= MONTHLY_RECORD_CAP:
-                    break
-                params: dict[str, Any] = {
-                    "country": "US",
-                    "work_arrangement": "remote",
-                    "currentness": "current",
-                    "stale": "false",
-                    "has_application_url": "true",
-                    "source": source_name,
-                    "title_advanced": title_expr,
-                    "posted_since": posted_since,
-                }
+            # Exercise the actual production role/country filter, not an
+            # unsupported source+title_advanced count. The provider explicitly
+            # rejects that combination unless it is company/job scoped.
+            params: dict[str, Any] = {
+                "country": "US",
+                "work_arrangement": "remote",
+                "currentness": "current",
+                "stale": "false",
+                "has_application_url": "true",
+                "title_advanced": title_expr,
+                "posted_since": posted_since,
+            }
+            if remaining_records >= 1 and month_used < MONTHLY_RECORD_CAP:
                 try:
                     count_body, month_used = discovery._request_json(
-                        "/v1/jobs/count",
-                        params=params,
-                        now=current,
-                        expect_records=False,
-                        known_used=month_used,
+                        "/v1/jobs/count", params=params, now=current,
+                        expect_records=False, known_used=month_used,
                     )
                     cnt = count_body.get("count")
-                    provider_counts[source_name] = int(cnt) if isinstance(cnt, int) else -1
-                    if not isinstance(cnt, int) or cnt <= 0:
-                        continue
-                    page_limit = min(remaining_records, 10)
-                    list_body, month_used = discovery._request_json(
-                        "/v1/jobs",
-                        params={**params, "sort": "updated", "limit": page_limit},
-                        now=current,
-                        expect_records=True,
-                        known_used=month_used,
-                    )
+                    if type(cnt) is not int or cnt < 0:
+                        raise HeadcountLabsStopError("malformed_response", "Headcount count was invalid")
+                    provider_counts["all_sources"] = cnt
+                    if cnt > 0:
+                        list_body, month_used = discovery._request_json(
+                            "/v1/jobs",
+                            params={**params, "sort": "updated", "limit": min(remaining_records, cnt)},
+                            now=current, expect_records=True, known_used=month_used,
+                        )
+                        items = list_body.get("data")
+                        if not isinstance(items, list) or len(items) > remaining_records:
+                            raise HeadcountLabsStopError("malformed_response", "Headcount returned an invalid list")
+                        for rec in items:
+                            if isinstance(rec, dict):
+                                collected_leads.append(extract_headcountlabs_lead(
+                                    rec, region="us", allowed_countries={"US"}, brief=us_brief,
+                                ))
                 except HeadcountLabsStopError as exc:
                     stop_reason = exc.reason
                     stop_http = exc.http_status
-                    break
-
-                items = list_body.get("data") if isinstance(list_body.get("data"), list) else []
-                remaining_records = max(remaining_records - len(items), 0)
-                for rec in items:
-                    if isinstance(rec, dict):
-                        collected_leads.append(
-                            extract_headcountlabs_lead(
-                                rec,
-                                region="us",
-                                allowed_countries={"US"},
-                                brief=us_brief,
-                            )
-                        )
-                # Stop querying more sources once we have enough verifiable single-posting leads.
-                verifiable = sum(
-                    1
-                    for lead in collected_leads
-                    if lead.rejection_reason is None
-                    and lead.ats_candidate is not None
-                    and str(lead.ats_candidate["source"]) in SINGLE_POSTING_PROVIDERS
-                )
-                if verifiable >= min(safe_max_employer, 10):
-                    break
+                    stop_detail = str(exc)
 
             routing = verify_and_route_leads(
                 collected_leads,
@@ -955,6 +935,7 @@ def run_live_job_level_check(
                 "status": ("partial" if collected_leads else "stopped") if stop_reason else "success",
                 "stop_reason": stop_reason,
                 "stop_http_status": stop_http,
+                "stop_detail": stop_detail,
                 "production_writes": False,
                 "attribution": HEADCOUNTLABS_ATTRIBUTION,
                 "api_requests_sent": discovery._requests_sent,

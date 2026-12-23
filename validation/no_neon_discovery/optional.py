@@ -48,6 +48,7 @@ class _Meter(httpx.BaseTransport):
         self.host, self.list_path, self.detail = _routes(source, target.board_id)
         self.inner = inner
         self.sent = 0
+        self.response_bytes = 0
         self.blocked = False
         self.throttle = None
         self.last_http_status = None
@@ -79,6 +80,7 @@ class _Meter(httpx.BaseTransport):
             chunks = (original.content,) if original.is_stream_consumed else original.iter_raw()
             payload = bytearray()
             for chunk in chunks:
+                self.response_bytes += len(chunk)
                 if len(payload) + len(chunk) > _MAX_RESPONSE:
                     self.blocked = True
                     raise httpx.ConnectError("optional ATS body cap reached", request=request)
@@ -97,7 +99,7 @@ class _MeasuredGem(GemReviewCollector):
     """Attribute review gaps using aggregate observations of this collector."""
 
     def __init__(self, client, meter, board, *, clock):
-        super().__init__(client, clock=clock, details=_DETAIL_BUDGET)
+        super().__init__(client, clock=clock, details=_DETAIL_BUDGET, skip_stale_details=True)
         self.meter = meter
         self.board = board
         self.raw_rows = None
@@ -155,9 +157,10 @@ class _MeasuredGem(GemReviewCollector):
 
     def summary(self, normalized):
         self.reasons["detail_identity_or_proof_mismatch"] = self.detail_payloads - normalized
-        self.reasons["outside_detail_budget"] = max(0, self.eligible_list_rows - self.details)
+        eligible = self.eligible_list_rows - self.stale_detail_skips
+        self.reasons["outside_detail_budget"] = max(0, eligible - self.details)
         self.reasons["within_budget_not_attempted_after_stop"] = (
-            min(self.eligible_list_rows, self.details) - self.detail_attempts
+            min(eligible, self.details) - self.detail_attempts
         )
         return {reason: count for reason, count in sorted(self.reasons.items()) if count > 0}
 
@@ -234,7 +237,8 @@ def collect_optional(source, brief, now, *, make_transport=None, approved_boards
     summary = {}
     if isinstance(collector, _MeasuredGem):
         reasons = collector.summary(len(result.jobs))
-        summary = {"review_gap_counts": reasons, "raw_rows": collector.raw_rows}
+        summary = {"review_gap_counts": reasons, "raw_rows": collector.raw_rows,
+                   "stale_detail_skips": collector.stale_detail_skips}
         if status == "partial" and set(reasons) == {"outside_detail_budget"}:
             status = "partial_budget"
         elif status == "partial" and reasons.get("detail_network"):
@@ -248,7 +252,8 @@ def collect_optional(source, brief, now, *, make_transport=None, approved_boards
             status = "network_failure"
     return {
         "status": status, "board": f"{source}:{target.board_id}",
-        "requests": meter.sent, "raw_rows": result.raw_postings_received,
+        "requests": meter.sent, "response_bytes": meter.response_bytes,
+        "raw_rows": result.raw_postings_received,
         "normalized": len(result.jobs),
         "review_only": sorted(candidates, key=lambda row: row["url"])[:25],
         **summary,

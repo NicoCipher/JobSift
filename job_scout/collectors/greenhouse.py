@@ -17,6 +17,7 @@ from job_scout.domain.models import (
 )
 from job_scout.greenhouse_request import greenhouse_request
 from job_scout.incremental_collection import IncrementalTargetState
+from job_scout.incremental_funnel import greenhouse_index_revision, select_index_details
 from job_scout.normalization.core import (
     canonicalize_url,
     classify_remote,
@@ -95,6 +96,7 @@ class GreenhouseCollector:
         }
         self.incremental_enabled = incremental_states is not None
         self.last_counts: dict[str, int] = {}
+        self.last_retained_revisions: dict[str, str] = {}
 
     def _get(self, url: str, **kwargs: Any) -> httpx.Response:
         return greenhouse_request(
@@ -102,6 +104,7 @@ class GreenhouseCollector:
         )
 
     def collect(self, target: SourceTarget) -> CollectionResult:
+        self.last_retained_revisions = {}
         board = target.board_id.strip()
         url = f"{self.base_url}/{board}/jobs"
         state = self.incremental_states.get(board.casefold()) if self.incremental_enabled else None
@@ -122,8 +125,17 @@ class GreenhouseCollector:
             "detail_deferred": 0,
             "vanished": 0,
             "quarantined": 0,
+            "http_requests": 0,
+            "http_body_bytes": 0,
         }
         try:
+            if (
+                state is not None and state.provider_revisions
+                and board not in self.list_only_boards and not self.capture_detail_deadline
+            ):
+                light = self._collect_light_index(target, url, state)
+                if light is not None:
+                    return light
             if board in self.list_only_boards:
                 # A reclaimed invalid board cost one GET. No retries, redirects or detail calls.
                 with httpx.Client(
@@ -135,6 +147,8 @@ class GreenhouseCollector:
                     )
             else:
                 response = self._get(url, params={"content": "true"})
+            self.last_counts["http_requests"] += 1
+            self.last_counts["http_body_bytes"] += len(response.content)
             if board in self.list_only_boards and response.status_code == 206:
                 return self._failure(target, CollectionStatus.PROVIDER_ERROR, "incomplete index")
             if response.status_code == 404:
@@ -158,7 +172,13 @@ class GreenhouseCollector:
                     target, CollectionStatus.PROVIDER_ERROR, f"HTTP {response.status_code}"
                 )
             response.raise_for_status()
-            payload = _Payload.model_validate(response.json())
+            if response.status_code != 200:
+                return self._failure(target, CollectionStatus.PROVIDER_ERROR, f"HTTP {response.status_code}")
+            raw = response.json()
+            payload = _Payload.model_validate(raw)
+            meta = raw.get("meta")
+            total = meta.get("total") if isinstance(meta, dict) else None
+            ids = {row.get("id") for row in payload.jobs if isinstance(row, dict) and type(row.get("id")) is int}
             self.last_counts["raw_received"] = len(payload.jobs)
             jobs: list[Job] = []
             errors: list[str] = []
@@ -200,6 +220,8 @@ class GreenhouseCollector:
 
                     self.last_counts["detail_requests"] += 1
                     detail_response = self._get(f"{url}/{item.id}")
+                    self.last_counts["http_requests"] += 1
+                    self.last_counts["http_body_bytes"] += len(detail_response.content)
                     if detail_response.status_code in {404, 410}:
                         # Vanished postings are terminal evidence for this index row.
                         # They must not consume the hydration cap, otherwise a run can
@@ -295,6 +317,8 @@ class GreenhouseCollector:
                 errors.append(
                     "incremental detail hydration cap reached; deferred unseen postings"
                 )
+            if not errors and not self.last_counts["vanished"] and type(total) is int and total == len(payload.jobs) == len(ids):
+                self.last_counts["full_board_payload"] = 1
             self.last_counts["normalized"] = len(jobs)
             return CollectionResult(
                 source=self.source,
@@ -318,6 +342,102 @@ class GreenhouseCollector:
             return self._failure(
                 target, CollectionStatus.PROVIDER_ERROR, f"HTTP {exc.response.status_code}"
             )
+
+    @staticmethod
+    def _revision(item: _GreenhouseJob) -> str | None:
+        return greenhouse_index_revision(
+            item.updated_at, item.title, item.location.name if item.location else None,
+            str(item.absolute_url),
+        )
+
+    def _collect_light_index(
+        self, target: SourceTarget, url: str, state: IncrementalTargetState,
+    ) -> CollectionResult | None:
+        """Use the public description-free index on a warm, low-churn board."""
+        response = self._get(url, params={"content": "false"})
+        self.last_counts["http_requests"] += 1
+        self.last_counts["http_body_bytes"] += len(response.content)
+        # Do not retry via the alternate representation to work around a
+        # provider denial, partial response, or throttling.
+        if response.status_code != 200:
+            status = {
+                404: CollectionStatus.INVALID_TARGET,
+                401: CollectionStatus.AUTHENTICATION_FAILURE,
+                403: CollectionStatus.RATE_LIMITED if "retry-after" in response.headers else CollectionStatus.FORBIDDEN,
+                429: CollectionStatus.RATE_LIMITED,
+            }.get(response.status_code, CollectionStatus.PROVIDER_ERROR)
+            return self._failure(target, status, f"lightweight index HTTP {response.status_code}")
+
+        try:
+            raw = response.json()
+            payload = _Payload.model_validate(raw)
+            total = raw.get("meta", {}).get("total")
+            items = [_GreenhouseJob.model_validate(row) for row in payload.jobs]
+            indexed = {item.id: item for item in items}
+        except (AttributeError, ValueError, ValidationError):
+            return None
+        if type(total) is not int or total != len(indexed) or total != len(payload.jobs):
+            # A missing/duplicate/paginated list cannot close any posting.
+            return None
+        known = set(state.known_source_job_ids)
+        stale = {
+            str(pid) for pid, item in indexed.items()
+            if str(pid) in known and item.first_published is not None
+            and self._outside_incremental_overlap(item.first_published)
+        }
+        revisions = {str(pid): self._revision(item) for pid, item in indexed.items() if str(pid) not in stale}
+        # A conflicting publication token takes precedence over a matching edit signal.
+        for pid, item in indexed.items():
+            if str(pid) in stale:
+                continue
+            claimed = state.active_posted_at_by_source_job_id.get(str(pid))
+            if item.first_published is None or item.first_published != claimed:
+                revisions[str(pid)] = None
+        details, retained = select_index_details(self.source, revisions, state.provider_revisions)
+        # One bulk response is cheaper than a detail-request storm. Keep the
+        # original path on high-churn or incompletely seeded boards.
+        if len(details) > min(8, self.incremental_detail_limit, max(1, total // 4)):
+            return None
+        jobs: list[Job] = []
+        for pid in details:
+            response = self._get(f"{url}/{pid}")
+            self.last_counts["http_requests"] += 1
+            self.last_counts["http_body_bytes"] += len(response.content)
+            self.last_counts["detail_requests"] += 1
+            if response.status_code != 200:
+                status = {
+                    401: CollectionStatus.AUTHENTICATION_FAILURE,
+                    403: CollectionStatus.RATE_LIMITED if "retry-after" in response.headers else CollectionStatus.FORBIDDEN,
+                    429: CollectionStatus.RATE_LIMITED,
+                }.get(response.status_code, CollectionStatus.PROVIDER_ERROR)
+                return self._failure(target, status, f"lightweight detail HTTP {response.status_code}")
+            try:
+                detail = _GreenhouseJob.model_validate(response.json())
+                index = indexed[int(pid)]
+                if not {"content", "departments", "offices", "metadata"}.issubset(detail.model_fields_set):
+                    # The public detail API need not disclose office/department
+                    # evidence. Preserve full normalization in that case.
+                    return None
+                if (
+                    detail.id != index.id or detail.absolute_url != index.absolute_url
+                    or self._revision(detail) != self._revision(index)
+                    or (index.first_published is not None and detail.first_published != index.first_published)
+                ):
+                    raise ValueError("detail changed during index read")
+                if detail.first_published is None and pid in state.active_posted_at_by_source_job_id:
+                    detail = detail.model_copy(update={"first_published": state.active_posted_at_by_source_job_id[pid]})
+                jobs.append(self._normalize(detail, target))
+            except (ValueError, ValidationError) as exc:
+                return self._failure(target, CollectionStatus.PARSE_FAILURE, f"lightweight detail rejected: {exc}")
+        self.last_retained_revisions = retained
+        self.last_counts.update(
+            raw_received=total, normalized=len(jobs), lightweight_index=1,
+            suppressed_known_stale=len(stale),
+        )
+        return CollectionResult(
+            source=self.source, target=target, status=CollectionStatus.SUCCESS,
+            raw_postings_received=total, jobs=jobs,
+        )
 
     @staticmethod
     def _detail_deadline(

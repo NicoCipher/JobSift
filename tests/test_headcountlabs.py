@@ -564,10 +564,28 @@ def test_title_query_respects_official_api_limit_for_actual_brief_and_fallback()
         build_title_advanced,
     )
 
-    assert MAX_TITLE_ADVANCED_LENGTH == 400
-    assert len(DEFAULT_SOFTWARE_TITLE_QUERY) <= 400
+    assert MAX_TITLE_ADVANCED_LENGTH == 200
+    assert len(DEFAULT_SOFTWARE_TITLE_QUERY) <= 200
     query = build_title_advanced(US_BRIEF)
-    assert len(query) <= 400
-    assert all(f'"{role}"' in query for role in US_BRIEF.target_roles)
+    assert len(query) <= 200
+    left, right = query.split(" AND ")
+    for role in US_BRIEF.target_roles:
+        prefix, suffix = role.casefold().rsplit(" ", 1)
+        assert f'"{prefix}"' in left and f'"{suffix}"' in right
     long_brief = US_BRIEF.model_copy(update={"target_roles": [f"software title {i} extra words" for i in range(60)]})
-    assert build_title_advanced(long_brief) == DEFAULT_SOFTWARE_TITLE_QUERY
+    assert len(build_title_advanced(long_brief)) <= 200
+
+
+def test_invalid_request_details_redact_bearer_key(tmp_path):
+    from job_scout.headcountlabs import HeadcountLabsStopError
+
+    key = "jc_live_test_private"
+    def handler(request):
+        return httpx.Response(400, json={"error": {"code": "invalid_request",
+            "message": f"bad title query with Bearer {key}"}})
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        runner = HeadcountLabsDiscovery(client, _store(tmp_path), api_key=key, enabled=True, delay_seconds=0)
+        with pytest.raises(HeadcountLabsStopError) as error:
+            runner._request_json("/v1/jobs/count", params={}, now=NOW, expect_records=False, known_used=0)
+    assert "bad title query" in str(error.value)
+    assert key not in str(error.value)

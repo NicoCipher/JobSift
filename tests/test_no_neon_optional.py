@@ -1,5 +1,5 @@
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -183,3 +183,58 @@ def test_gem_list_network_has_no_invented_list_or_budget_counts():
     assert report["status"] == "network_failure"
     assert report["raw_rows"] is None
     assert report["review_gap_counts"] == {"list_network": 1}
+
+
+def test_gem_stale_list_post_avoids_detail_body_but_keeps_fresh_and_unknown_checks(monkeypatch):
+    from validation.gem_job_board_v1.review import GemReviewCollector
+
+    def listing(post, date):
+        return {
+            "id": post, "absolute_url": f"https://jobs.gem.com/fixture/{post}",
+            "internal_job_id": f"internal-{post}", "requisition_id": f"R-{post}", "title": TITLE,
+            "first_published_at": date, "location": {"name": "United States"},
+            "location_type": "remote", "content": "<p>Fully remote in United States</p>" + ("x" * 5_000),
+        }
+
+    # Place the unknown entry last so its pre-existing evidence stop has the same
+    # outcome on both runs. Exactly 72 hours is still inside the review window.
+    rows = [
+        listing("fresh", (NOW - timedelta(hours=72)).isoformat()),
+        listing("stale", (NOW - timedelta(hours=72, seconds=1)).isoformat()),
+        listing("unknown", None),
+    ]
+    calls = []
+    bytes_received = []
+
+    def serve(request):
+        path = request.url.path
+        calls.append(path)
+        result = httpx.Response(200, json=rows if path.endswith("/") else
+                                next(row for row in rows if row["id"] == path.rsplit("/", 1)[1]))
+        bytes_received.append(len(result.content))
+        return result
+
+    def run():
+        return collect_optional("gem", BRIEF, NOW, approved_boards={"gem": TARGET},
+                                make_transport=lambda: httpx.MockTransport(serve))
+
+    current = run()
+    assert current["requests"] == 3 and current["response_bytes"] == sum(bytes_received)
+    warm_bytes = sum(bytes_received)
+    assert not any(path.endswith("/stale") for path in calls)
+    assert any(path.endswith("/unknown") for path in calls)
+    assert current["stale_detail_skips"] == 1
+    assert current["status"] == "partial_evidence"
+    assert len(current["review_only"]) == 1
+    original = GemReviewCollector.__init__
+
+    def legacy(self, *args, **kwargs):
+        original(self, *args, **(kwargs | {"skip_stale_details": False}))
+
+    bytes_received.clear()
+    calls.clear()
+    monkeypatch.setattr(GemReviewCollector, "__init__", legacy)
+    baseline = run()
+    assert baseline["requests"] == 4 and baseline["response_bytes"] == sum(bytes_received)
+    assert baseline["response_bytes"] - warm_bytes == bytes_received[2]
+    assert baseline["review_only"] == current["review_only"]

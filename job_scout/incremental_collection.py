@@ -6,9 +6,11 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from job_scout.domain.models import Job
 from job_scout.incremental_funnel import (
+    CONDITIONAL_BOARD_SOURCES,
     BoardCheckpoint,
     IncrementalCheckpointStore,
     PostingCheckpointRecord,
+    strong_board_etag,
 )
 from job_scout.production_registry import ProductionSourceRegistry
 
@@ -24,14 +26,24 @@ class IncrementalTargetState(BaseModel):
     board_id: str
     known_source_job_ids: list[str] = Field(default_factory=list)
     active_posted_at_by_source_job_id: dict[str, datetime] = Field(default_factory=dict)
+    provider_revisions: dict[str, str] = Field(default_factory=dict)
+    board_etag: str | None = None
 
     @model_validator(mode="after")
     def validate_state(self) -> IncrementalTargetState:
+        if self.board_etag is not None and (
+            self.source not in CONDITIONAL_BOARD_SOURCES
+            or strong_board_etag(self.board_etag) != self.board_etag
+            or self.known_source_job_ids or self.provider_revisions
+        ):
+            raise ValueError("invalid conditional employer board state")
         known = self.known_source_job_ids
         if known != sorted(set(known)):
             raise ValueError("known provider ids must be unique and sorted")
         if not set(self.active_posted_at_by_source_job_id).issubset(known):
             raise ValueError("active freshness evidence must belong to a known provider id")
+        if not set(self.provider_revisions).issubset(known):
+            raise ValueError("provider revisions must belong to known provider identities")
         return self
 
 
@@ -49,8 +61,10 @@ def snapshot_incremental_target_state(
         for target in registry.targets
         if target.source in INCREMENTAL_SOURCES
     }
-    if not approved:
-        return []
+    conditional = {
+        (target.source, target.source_target().board_id.strip())
+        for target in registry.targets if target.source in CONDITIONAL_BOARD_SOURCES
+    }
 
     now = (observed_at or datetime.now(UTC)).astimezone(UTC)
     cached_states = []
@@ -73,14 +87,34 @@ def snapshot_incremental_target_state(
                 }
                 if any(stamp.utcoffset() is None or stamp > now for stamp in publications.values()):
                     continue
+                full_payload = datetime.fromisoformat(old.last_full_payload_at) if old.last_full_payload_at else None
+                can_reuse = (
+                    full_payload is not None and full_payload.utcoffset() is not None
+                    and now - timedelta(hours=24) <= full_payload <= checked
+                )
                 cached_states.append(IncrementalTargetState(
                     source=source, board_id=board_id,
                     known_source_job_ids=sorted(old.postings),
                     active_posted_at_by_source_job_id=publications,
+                    provider_revisions={
+                        pid: record.rev for pid, record in sorted(old.postings.items())
+                        if can_reuse and record.status == "active" and record.rev
+                    },
                 ))
             except (TypeError, ValueError):
                 continue
         approved -= {(state.source, state.board_id) for state in cached_states}
+        for source, board_id in sorted(conditional):
+            previous = checkpoint.get(source, board_id)
+            if previous is None or not previous.index_sha256 or not previous.last_full_payload_at:
+                continue
+            etag = strong_board_etag(previous.etag)
+            try:
+                full_payload = datetime.fromisoformat(previous.last_full_payload_at)
+                if etag is not None and now - timedelta(hours=24) <= full_payload <= now:
+                    cached_states.append(IncrementalTargetState(source=source, board_id=board_id, board_etag=etag))
+            except (TypeError, ValueError):
+                continue
     if metrics is not None:
         metrics.update(checkpoint_targets=len(cached_states), database_targets=len(approved))
     if not approved:

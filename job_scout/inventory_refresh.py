@@ -26,7 +26,7 @@ from job_scout.incremental_collection import (
     IncrementalTargetState,
     snapshot_incremental_target_state,
 )
-from job_scout.incremental_funnel import IncrementalCheckpointStore
+from job_scout.incremental_funnel import CONDITIONAL_BOARD_SOURCES, IncrementalCheckpointStore
 from job_scout.production_registry import (
     PROVIDERS,
     CollectionShardManifest,
@@ -1247,26 +1247,28 @@ def build_refresh_plan(
         registry_keys = {
             (target.source, target.source_target().board_id.strip())
             for target in registry.targets
-            if target.source in INCREMENTAL_SOURCES
+            if target.source in (INCREMENTAL_SOURCES | CONDITIONAL_BOARD_SOURCES)
         }
         selected_keys = {
             (target.source, target.source_target().board_id.strip())
             for target in subset.targets
-            if target.source in INCREMENTAL_SOURCES
+            if target.source in (INCREMENTAL_SOURCES | CONDITIONAL_BOARD_SOURCES)
         }
         states_by_key: dict[tuple[str, str], IncrementalTargetState] = {}
         for state in incremental_target_state:
             key = (state.source, state.board_id)
             if key not in registry_keys:
                 raise ValueError("incremental target state is outside production registry")
+            if state.source in CONDITIONAL_BOARD_SOURCES and state.board_etag is None:
+                raise ValueError("conditional board state requires a validator")
             if key in states_by_key:
                 raise ValueError("duplicate incremental target state")
             states_by_key[key] = state
-        missing = selected_keys.difference(states_by_key)
+        missing = {key for key in selected_keys if key[0] in INCREMENTAL_SOURCES}.difference(states_by_key)
         if missing:
             raise ValueError("incremental target state is missing a selected target")
         planned_incremental_state = [
-            states_by_key[key] for key in sorted(selected_keys)
+            states_by_key[key] for key in sorted(selected_keys & states_by_key.keys())
         ]
 
     matrix = {
@@ -1337,7 +1339,13 @@ def _refresh_collector_factory(
         return collector
     if incremental_target_state is not None and source == "smartrecruiters":
         return SmartRecruitersCollector(incremental_states=incremental_target_state)
-    return default_collector_factory(source)
+    collector = default_collector_factory(source)
+    if incremental_target_state is not None and source in CONDITIONAL_BOARD_SOURCES:
+        collector.board_etags = {
+            state.board_id: state.board_etag for state in incremental_target_state
+            if state.source == source and state.board_etag
+        }
+    return collector
 
 
 def collect_refresh_shard(
