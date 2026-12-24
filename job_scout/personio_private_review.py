@@ -203,19 +203,24 @@ def _remote_country(detail, description):
     return code, country
 
 
-def _typed_observation(page, *, board, post, url, brief, now, capture_publication=None, page_sha256=None):
+def _typed_observation(page, *, board, post, url, brief, now, capture_publication=None, page_sha256=None, diagnostic=None):
+    def fail(status, reason):
+        if diagnostic is not None:
+            diagnostic(reason)
+        return status, None
+
     scope = _region_scope(brief)
     if scope is None or page.chunk is not None or len(page.jobs) != 1 or page.has_base:
-        return "unavailable", None
+        return fail("unavailable", "structured_posting_unproven")
     if len(page.canonical) != 1 or exact_personio_coordinates(page.canonical[0]) != (board, post):
-        return "unavailable", None
+        return fail("unavailable", "posting_identity_unproven")
     canonical = page.canonical[0]
     model = _ssr_observation(page.flight)
     if model is None or model.get("currentHost") != board or model.get("preview_id") not in (None, "$undefined"):
-        return "unavailable", None
+        return fail("unavailable", "ssr_identity_unproven")
     raw, settings = model["job"], model.get("careerSiteSettings")
     if not isinstance(settings, dict):
-        return "unavailable", None
+        return fail("unavailable", "ssr_identity_unproven")
     company_id = _decimal(settings.get("company_id"))
     detail = page.jobs[0]
     identifier, organization = detail.get("identifier"), detail.get("hiringOrganization")
@@ -227,49 +232,49 @@ def _typed_observation(page, *, board, post, url, brief, now, capture_publicatio
         or identifier.get("name") != employer or settings.get("company_name") != employer
         or detail.get("url") not in (None, canonical, url)
     ):
-        return "unavailable", None
+        return fail("unavailable", "posting_identity_unproven")
     title, description = detail.get("title"), detail.get("description")
     if not isinstance(title, str) or raw.get("name") != title or not title.strip() or not isinstance(description, str):
-        return "unavailable", None
+        return fail("unavailable", "role_content_unproven")
     published, created = (_publication_timestamp(raw.get(key)) for key in ("published_at", "created_at"))
     if (
         published is None or created is None or not created <= published <= now
         or detail.get("datePosted") != published.date().isoformat()
     ):
-        return "unavailable", None
+        return fail("unavailable", "publication_time_unproven")
     max_age = timedelta(hours=min(brief.posting_freshness.max_age_hours or 72, 72))
     if now - published > max_age or (now - published == max_age and capture_publication is None):
-        return "held", None
+        return fail("held", "stale_publication")
     deadline = None
     if detail.get("validThrough") is not None:
         deadline = _publication_timestamp(detail["validThrough"])
         if deadline is None:
-            return "unavailable", None
+            return fail("unavailable", "deadline_time_unproven")
         if deadline <= now:
-            return "held", None
+            return fail("held", "expired_deadline")
     changed = None
     if raw.get("updated_at") is not None:
         changed = _publication_timestamp(raw["updated_at"])
         if changed is None or not created <= changed <= now:
-            return "unavailable", None
+            return fail("unavailable", "edit_time_unproven")
     links = [urljoin(url, href) for href in page.visible_links if "/apply" in href]
     if not links or any(
         exact_personio_coordinates(link, allow_application=True) != (board, post)
         or urlsplit(link).path != f"/job/{post}/apply" for link in links
     ):
-        return "unavailable", None
+        return fail("unavailable", "exact_application_route_unproven")
     description_text = html_to_text(description)
     geography = _remote_country(detail, description_text)
     if geography is None:
-        return "unavailable", None
+        return fail("unavailable", "remote_country_unproven")
     code, country = geography
     # SSR Remote office must corroborate the structured remote country.
     office = raw.get("main_office")
     if office not in {f"Remote ({country})", "Remote (Deutschland)" if code == "DE" else f"Remote ({country})"}:
-        return "unavailable", None
+        return fail("unavailable", "remote_office_unproven")
     region, allowed = scope
     if code not in allowed:
-        return "held", None
+        return fail("held", "explicit_wrong_country")
     content_identity = hashlib.sha256(description_text.encode()).hexdigest()
     job = Job(
         id=f"personio-review:{board}:{post}", source="personio", source_job_id=post,
@@ -279,8 +284,9 @@ def _typed_observation(page, *, board, post, url, brief, now, capture_publicatio
         discovered_at=now, last_seen_at=now, content_fingerprint=content_identity,
         raw_metadata={"review_only": True},
     )
-    if match_job(job, brief).decision is not MatchDecision.STRONG_MATCH:
-        return "held", None
+    decision = match_job(job, brief).decision
+    if decision is not MatchDecision.STRONG_MATCH:
+        return fail("held", "explicit_match_rejected" if decision is MatchDecision.REJECT else "match_unproven")
     if (capture_publication is not None and page_sha256 and len(set(links)) == 1
             and detail.get("jobLocationType") in (None,"TELECOMMUTE")
             and (not page.published or len(page.published)==1 and _publication_timestamp(page.published[0])==published)
@@ -309,22 +315,27 @@ def _typed_observation(page, *, board, post, url, brief, now, capture_publicatio
     )
 
 
-def observe_exact_personio_review(*, posting_url, brief, now, client, capture_publication=None, publication_boards=None):
+def observe_exact_personio_review(*, posting_url, brief, now, client, capture_publication=None, publication_boards=None, diagnostic=None):
     """One bounded read-only exact page, never follow redirects or apply."""
+    def fail(status, reason, requests):
+        if diagnostic is not None:
+            diagnostic(reason)
+        return status, None, requests
+
     coordinates = approved_personio_coordinates(posting_url) if publication_boards is None else exact_personio_coordinates(posting_url)
     if (coordinates is None or now.utcoffset() is None or _region_scope(brief) is None
             or publication_boards is not None and coordinates[0] not in publication_boards):
-        return "unavailable", None, 0
+        return fail("unavailable", "scope_unproven", 0)
     try:
         request = httpx.Request("GET", posting_url, headers={"Accept": "text/html", "Accept-Encoding": "identity"})
         response = client.send(request, stream=True, follow_redirects=False, auth=None)
         try:
             if response.history or str(response.url) != posting_url:
-                return "unavailable", None, 1
+                return fail("unavailable", "response_identity_unproven", 1)
             if response.status_code in (404, 410):
-                return "held", None, 1
+                return fail("held", "exact_posting_gone" if response.status_code == 410 else "exact_posting_not_found", 1)
             if response.status_code in (403, 429) or response.status_code >= 500 or "retry-after" in response.headers:
-                return "retry", None, 1
+                return fail("retry", "provider_retry", 1)
             lengths = response.headers.get_list("content-length")
             if (
                 response.status_code != 200
@@ -337,28 +348,28 @@ def observe_exact_personio_review(*, posting_url, brief, now, client, capture_pu
                     or "transfer-encoding" in response.headers
                 )
             ):
-                return "unavailable", None, 1
+                return fail("unavailable", "response_contract_unproven", 1)
             body = bytearray()
             for chunk in response.iter_bytes():
                 if len(body)+len(chunk) > _MAX_BYTES:
-                    return "unavailable", None, 1
+                    return fail("unavailable", "response_body_unproven", 1)
                 body.extend(chunk)
             if not body or lengths and len(body) != int(lengths[0]):
-                return "unavailable", None, 1
+                return fail("unavailable", "response_body_unproven", 1)
             page = _PersonioPage()
             page.feed(body.decode("utf-8"))
             page.close()
             status, evidence = _typed_observation(
                 page, board=coordinates[0], post=coordinates[1], url=posting_url, brief=brief, now=now,
-                capture_publication=capture_publication, page_sha256=hashlib.sha256(body).hexdigest(),
+                capture_publication=capture_publication, page_sha256=hashlib.sha256(body).hexdigest(), diagnostic=diagnostic,
             )
             return status, evidence, 1
         finally:
             response.close()
     except httpx.HTTPError:
-        return "retry", None, 1
+        return fail("retry", "transport_retry", 1)
     except (UnicodeError, ValueError, TypeError, RecursionError):
-        return "unavailable", None, 1
+        return fail("unavailable", "response_parse_unproven", 1)
 
 
 def run_manual_personio_review(

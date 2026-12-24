@@ -98,6 +98,43 @@ def parse_scopes(raw):
         raise ValueError("evidence cap exceeded")
     return scopes
 
+# Bounded diagnostic vocabulary. Never interpret broad held/unavailable,
+# wrong brief, missing proof or transport failures as confirmed ineligibility.
+_OBSERVER_REASONS = frozenset({
+    "scope_unproven", "structured_posting_unproven", "posting_identity_unproven",
+    "ssr_identity_unproven", "exact_application_route_unproven", "role_content_unproven",
+    "publication_time_unproven", "stale_publication", "deadline_time_unproven",
+    "expired_deadline", "explicit_nonremote", "remote_authority_unproven",
+    "country_scope_unproven", "explicit_wrong_country", "explicit_match_rejected",
+    "match_unproven", "edit_time_unproven", "remote_country_unproven", "remote_office_unproven",
+    "publication_capture_unproven",
+    "response_identity_unproven", "exact_posting_gone", "exact_posting_not_found", "provider_retry",
+    "response_contract_unproven", "response_body_unproven", "transport_retry", "response_parse_unproven",
+})
+_DEFINITE_INELIGIBLE = frozenset({
+    "stale_publication", "stale_posting", "expired_deadline", "explicit_nonremote",
+    "explicit_wrong_country", "exact_posting_gone", "exact_endpoint_gone", "form_closed_signal",
+})
+_VERIFIER_REASONS = frozenset({
+    "held", "unavailable", "identity_unproven", "exact_form_route_unproven", "known_edit_or_contradiction",
+    "rejected_brief", "retry", "closed", "stale_posting", "publication_unproven", "publication_unknown",
+    "publication_cutoff_uncertain", "publication_future_uncertain", "publication_clock_unproven",
+    "budget_held", "observation_expired", "form_closed_signal", "form_controls_unproven",
+    "form_rate_limited", "form_request_held", "form_identity_unproven",
+})
+
+
+def _first_failure(status, diagnostics, http_statuses):
+    if diagnostics and diagnostics[0] in _OBSERVER_REASONS:
+        return diagnostics[0]
+    # The exact verifier may return closed for HTTP404 or HTTP410. Only the
+    # explicit gone response is definite; a not-found can be transient.
+    if status == "closed":
+        return "exact_endpoint_gone" if http_statuses and http_statuses[-1] == 410 else "exact_endpoint_not_found"
+    if status == "form_closed_signal" and http_statuses and http_statuses[-1] == 404:
+        return "exact_form_not_found"
+    return status if status in _VERIFIER_REASONS else "evidence_held"
+
 
 def _order(lead):
     stamp=getattr(lead,"advertised_at",None) or getattr(lead,"feed_added_at",None)
@@ -143,38 +180,62 @@ def run_evidence(raw_scopes,*,now=None,client_factory=None):
                 if response.status_code in (403,429) or "Retry-After" in response.headers:
                     state["blocked"]=True
             result={"provider":scope.provider,"board":scope.board,"country":scope.country,"board_status":"unobserved",
-                    "status":"held","matching_hints":0,"verified":False}
+                    "status":"held","matching_hints":0,"verified":False,
+                    "attempted_candidates":0,"unattempted_hints":0,
+                    "definitely_ineligible":0,"evidence_held":0,"first_failure":None}
             with (client_factory or httpx.Client)(timeout=20.0,follow_redirects=False,trust_env=False,
                     cookies=public_cookie_jar(),
                     event_hooks={"request":[fence],"response":[throttle]}) as client:
                 cache={}
+                before_attempt=None
                 try:
                     status,leads=collect(scope.board,brief=brief,now=current,client=client,
                                          **({"cache":cache} if scope.provider=="workable" else {}))
                     result.update(board_status=status,matching_hints=len(leads),status=status)
                     if status=="observed" and not state["blocked"]:
                         result["status"]="no_matching_board_hint"
+                        # Preserve the exact existing one-candidate sample and
+                        # request plan. Other hints were not checked.
                         for lead in sorted(leads,key=_order)[:1]:
                             coord=parser(lead.private_review_url)
                             if coord is None or coord[0]!=scope.board or lead.source_platform!=scope.provider:
                                 result["status"]="identity_unproven"
+                                result["first_failure"]="posting_identity_unproven"
                                 continue
                             allowed.clear()
                             allowed.update(scoped_job_get_urls(scope.provider,coord,lead.private_review_url))
                             observed=lambda: current if now is not None else datetime.now(UTC)
                             extra={"observation_clock":observed} if scope.provider=="recruitee" else (
                                 {"cache":cache,"observation_clock":observed} if scope.provider=="workable" else {})
+                            diagnostics=[]
+                            if scope.provider in {"personio","breezy"}:
+                                extra["capture_diagnostic"]=diagnostics.append
+                            before_attempt=state["used"]
+                            result["first_failure"]=None
+                            first_http_status=len(state["http_statuses"])
                             status,_,job,proof=verify(lead,brief,now=observed(),client=client,repository=repo,
                                 authorized_boards=frozenset({scope.board}),remaining_requests=scope.cap-state["used"],**extra)
                             result["status"]=status
+                            result["attempted_candidates"]=int(state["used"]>before_attempt)
                             if (job is not None and proof is not None and proof.matches(job)
                                     and match_job(job,brief).decision is MatchDecision.STRONG_MATCH
                                     and delivery_posting_freshness_disposition(job=job,proof=proof,require_original_proof=True,
                                         max_age_hours=72,unknown_policy=UnknownEligibilityPolicy.REJECT,evaluated_at=observed()) is None):
                                 result.update(verified=True,title=job.title,employer=job.company,link=str(job.apply_url),
                                               proof_type=type(proof).__name__,published_at=job.posted_at.isoformat() if job.posted_at else None)
+                            else:
+                                result["first_failure"]=_first_failure(status,diagnostics,state["http_statuses"][first_http_status:])
+                            break
                 except (httpx.HTTPError,ValueError,TypeError):
                     result["status"]="evidence_held"
+                    result["attempted_candidates"]=int(before_attempt is not None and state["used"]>before_attempt)
+                    result["first_failure"]="evidence_held"
+            result["unattempted_hints"]=result["matching_hints"]-result["attempted_candidates"]
+            if result["attempted_candidates"] and not result["verified"]:
+                if result["first_failure"] in _DEFINITE_INELIGIBLE:
+                    result["definitely_ineligible"]=1
+                else:
+                    result["evidence_held"]=1
             result.update(requests=state["used"], request_holds=state["request_holds"], http_statuses=state["http_statuses"])
             results.append(result)
         # A disposable diagnostic cannot be an alternate inventory or publisher.
@@ -184,7 +245,10 @@ def run_evidence(raw_scopes,*,now=None,client_factory=None):
                     raise RuntimeError("disposable evidence unexpectedly staged records")
     return {"mode":"optional_board_publication_evidence","production_writes":False,
             "confirmed_deliveries":0,"external_requests":total,"request_cap":sum(scope.cap for scope in scopes),
-            "verified_candidates":sum(row["verified"] for row in results),"boards":results}
+            "verified_candidates":sum(row["verified"] for row in results),
+            **{key:sum(row[key] for row in results) for key in (
+                "matching_hints","attempted_candidates","unattempted_hints","definitely_ineligible","evidence_held")},
+            "boards":results}
 
 
 def main():

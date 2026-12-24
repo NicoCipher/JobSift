@@ -50,7 +50,7 @@ def optional_page_history_hold(c, job, *, batch_id=None):
     return any(row["batch_id"]!=batch_id for row in c.execute(q,(job.source_board_id,company,job.source_job_id,content)))
 
 
-def _verify(lead, brief, *, now, client, repository, authorized_boards, remaining_requests, provider, capture_review=None):
+def _verify(lead, brief, *, now, client, repository, authorized_boards, remaining_requests, provider, capture_review=None, capture_diagnostic=None):
     parser, observe, proof_type = {
         "personio":(exact_personio_coordinates,observe_exact_personio_review,PersonioPublicationProof),
         "breezy":(exact_breezy_coordinates,observe_exact_breezy_review,BreezyPublicationProof),
@@ -80,12 +80,15 @@ def _verify(lead, brief, *, now, client, repository, authorized_boards, remainin
             return "identity_unproven",0,None,None
     captures=[]
     status,evidence,requests=observe(posting_url=url,brief=brief,now=now,client=client,
-                                    capture_publication=captures.append,publication_boards=authorized_boards)
+                                    capture_publication=captures.append,publication_boards=authorized_boards,
+                                    diagnostic=capture_diagnostic)
     if status!="review":
         return status,requests,None,None
     if capture_review is not None and evidence is not None:
         capture_review(evidence)
     if len(captures)!=1:
+        if capture_diagnostic is not None:
+            capture_diagnostic("publication_capture_unproven")
         return "exact_form_route_unproven",requests,None,None
     job=captures[0]
     if board_lead and job.title.strip().casefold()!=lead.title.strip().casefold():
