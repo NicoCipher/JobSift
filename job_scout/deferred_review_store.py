@@ -293,6 +293,15 @@ class DeferredReviewStore:
                 if identity not in by_id and identity not in holds:
                     by_id[identity] = item
                     added.add(identity)
+                elif identity in by_id and identity not in holds and (
+                    by_id[identity].provider == item.provider == "ashby"
+                    and by_id[identity].advertised_source == "headcountlabs_source_posted_at_unverified"
+                    and item.advertised_source == "ashby_public_board_latest_publication"
+                ):
+                    # Stronger employer observation replaces index-only evidence
+                    # but cannot reset the existing uncertainty's expiry or count.
+                    expiry = min(by_id[identity].expires_at, item.expires_at)
+                    by_id[identity] = item.model_copy(update={"expires_at": expiry})
             ranked = sorted(by_id.values(), key=lambda i: (i.observed_at, self._id(i)), reverse=True)
             kept, evicted = ranked[:_MAX_ITEMS], ranked[_MAX_ITEMS:]
             # A capacity eviction must not reset six-hour eligibility when

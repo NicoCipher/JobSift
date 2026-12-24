@@ -84,3 +84,40 @@ ad-hoc replay, explicit remote source evidence changes that role from review to 
 explicit Hybrid changes another ClickHouse role from review to reject. All matcher and
 dedupe source bytes remain frozen. Citizenship restrictions remain a human decision
 under this operator-style brief.
+
+## Optional exact employer-backed uncertain Review
+
+Ashby's public endpoint is a board list, not an exact-posting request. Its
+documented `publishedAt` means latest publication; it cannot prove original
+vacancy age, and a supplied application URL does not prove form acceptance.
+Accordingly the optional targeted fallback never inserts verified inventory
+or delivery rows, never declares a missing posting closed, and never ingests
+unrelated board jobs.
+
+The normal discovery CLI's `--enable-ashby-board-review` requires explicit
+Headcount discovery and an authorized existing private Review scope. The
+board must already be in the admitted registry; no employer is inferred
+from the index. A disposable verification can explicitly pass one or more
+`--ashby-review-board BOARD` options (at most three). Both are disabled by
+default. The shared per-run observation caches at most three public board
+GETs, with at most 4 MiB and 1,000 rows per board; no redirects, credentials,
+form submission, or repeat fetches. Each actual GET consumes existing
+employer request capacity, including regional sharing. HTTP throttling
+stops new board requests.
+
+Only the requested canonical board and UUID can qualify; duplicate or
+contradictory identities, unlisted/unknown, stale/undated, or nonmatching
+roles/workplace/countries remain held. The existing normalizer and strict
+brief matcher check official employer fields. Qualifying rows use
+`ashby_public_board_latest_publication` evidence in the existing encrypted
+Review store, with both original-publication and application-acceptance
+flags still false. A stronger observation can replace an existing
+index-only uncertain item but cannot extend its expiry or count as a new
+link. A disposable rehearsal reports employer-backed uncertain Review
+counts separately from its eligible verified Review selection.
+
+The preserved employer excerpts in `tests/fixtures/ashby_audit_examples.json`
+provide only three historical job records, not the full archived boards.
+Each is held by the actual strict matcher in the offline replay; no real
+new eligible link is claimed. Positive bounded-path and budget tests use
+synthetic employer responses.
