@@ -42,3 +42,53 @@ documents a requisition relationship when the employer enables it; and Recruitee
 [restricted audit logs](https://docs.recruitee.com/docs/audit-logs). These are not public
 discovery routes. None establishes complete historic lineage by itself: observing an event
 after subscription does not show that the vacancy was never published before.
+
+### Recruitee scoped calendar publication proof (default off)
+
+An isolated public SkyCell listing and its exact `/c/new` form were read on
+December 24, 2026. Their public hydrated offer state, published page and
+integration identifiers agreed: company ID 131599, internal offer ID 2141270,
+external offer ID 2886556, offer GUID h24le and details page ID 397422. The
+structured ad date was December 21 (day only); applicant countries were
+Poland, Spain and Romania. An exact same-offer candidate form exposed name,
+email, labeled keyboard-focusable CV upload and submit controls. No
+application was submitted. At observation its earliest possible civil-day
+instant was outside 72 hours, so this actual example is **held**, not a
+verified or delivered vacancy.
+
+The explicit Recruitee proof route uses only the same employer's bounded
+public exact listing and documented same-offer form, not a full-board or
+feed refresh. It binds all observed numeric IDs and GUID, exact offer slug,
+structured applicant scope, visible form controls and evidence hashes. The
+calendar date uses UTC+14 start through UTC-12 end; an explicitly published
+and open same-offer form constrains the upper bound only to a trusted
+post-response observation time. A run-start clock alone does not justify
+clipping the interval; such callers require the entire possible day. The
+explicit scoped entrypoint can accept a post-response clock and advances the
+shared batch evaluation time to that bound.
+The normal source-discovery entrypoint accepts Recruitee as an exact board
+scope of the existing shared publication preparation grant. One active
+registered managed Review profile and expiring shared request budget may
+include Teamtailor, Pinpoint, Gem (US only), and Recruitee. No separate grant,
+storage or source Sheet gateway is created. Selected proof keys advance
+the source cursor only after an immutable prepared batch is committed;
+unselected or capped leads stay pending. Production callers use the real
+post-form response clock; fixed run-start-only callers must prove the entire
+civil-day interval. Separate managed release rechecks the exact profile,
+brief revision, destination, history and proof expiration. Mixed synthetic
+US and EU tests exercise one durable batch, shared cap and lost append
+reconciliation without real Sheet writes.
+
+Both bounds must be credible and the earliest must be within 72 hours at
+selection and immediately before delivery. The shared request carries a
+typed interval; `Job.posted_at` and exact age remain null. The existing
+receipt/journal, strict matcher and known exact ID/content-copy/history
+guards still apply. Form visibility is not a successful submission.
+
+The public offer IDs do not establish unseen cross-ID parent-vacancy lineage.
+No activation policy, schedule, real employer enrollment, storage schema,
+or production destination is changed by this evidence capability. Current
+positive route and receipt tests use synthetic dates and sanitized observed
+field shapes. The raw XML endpoint remains unverified, and a known changed
+or closed identity or copy remains held until independent authoritative
+event/lineage evidence is available.

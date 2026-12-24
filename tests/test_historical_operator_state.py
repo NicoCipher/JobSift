@@ -262,6 +262,8 @@ _OPTIONAL_IDENTITIES = [
      "https://acme.breezy.hr/p/a12b34c56d-software-engineer", "/apply"),
     ("personio", "acme.jobs.personio.de", "12345",
      "https://acme.jobs.personio.de/job/12345", ""),
+    ("recruitee", "acme", "software-engineer",
+     "https://acme.recruitee.com/o/software-engineer", "/c/new"),
 ]
 
 
@@ -286,6 +288,7 @@ def test_optional_provider_history_is_exact_and_does_not_infer_aliases(source, b
     other_post = url.replace(posting, {
         "workable": "WORKABLE002", "pinpoint": "1c7db8b0-e70a-42f8-9c96-bd680f404401",
         "teamtailor": "12346", "breezy": "a12b34c56e", "personio": "12346",
+        "recruitee": "another-engineer",
     }[source])
     assert source_identity(other_board) != identity
     assert source_identity(other_post) != identity
@@ -302,10 +305,10 @@ def test_optional_provider_alias_suppression_uses_actual_historical_delivery_sel
     assert repo.is_historically_surfaced(candidate, "taiwo", "csv")
     assert not repo.is_historically_surfaced(candidate, "another-client", "csv")
     assert repo.select_deliveries([candidate], "taiwo", "csv") == []
-    # The typed Teamtailor and Pinpoint proofs are mandatory, so the legacy CSV path
+    # The typed Teamtailor, Pinpoint, and Recruitee proofs are mandatory, so the legacy CSV path
     # must also hold the otherwise history-clean other-client candidate.
     assert repo.select_deliveries([candidate], "another-client", "csv") == (
-        [] if source in {"teamtailor", "pinpoint"} else [candidate]
+        [] if source in {"teamtailor", "pinpoint", "recruitee"} else [candidate]
     )
     # Same provider token on a different exact employer must not inherit
     # another tenant's history.
@@ -325,11 +328,24 @@ def test_optional_provider_only_documented_route_variations_are_equivalent():
     assert source_identity("https://acme.jobs.personio.com/job/12345") == (
         "personio", "acme.jobs.personio.com", "12345",
     )
+    # Exact board+slug is a history alias, not the employer's numeric ATS ID.
+    # The public page and separately observed same-offer form are equivalent.
+    identity = ("recruitee", "acme", "software-engineer")
+    assert source_identity("https://acme.recruitee.com/o/software-engineer") == identity
+    assert source_identity("https://acme.recruitee.com/o/software-engineer/c/new") == identity
+    from job_scout.recruitee_identity import numeric_id
+
+    assert numeric_id(identity[2]) is None
+    assert source_identity("https://acme.recruitee.com/o/12345") != identity
     for unknown in (
         "https://apply.workable.com/j/WORKABLE001",
         "https://acme.jobs.personio.de/job/12345/apply",
-        "https://acme.recruitee.com/o/software-engineer",
-        "https://acme.recruitee.com/o/software-engineer/c/new",
+        "https://acme.recruitee.com/o/software-engineer/apply",
+        "https://acme.recruitee.com/o/software-engineer/c/new/another",
+        "https://acme.recruitee.com:443/o/software-engineer",
+        "https://acme.recruitee.com.evil.example/o/software-engineer",
+        "https://acme.recruitee.com/o/software%2Dengineer",
+        "https://acme.recruitee.com/o/software-engineer/c/new?other=1",
         "https://apply.workable.com:443/acme/j/WORKABLE001",
         "https://acme.pinpointhq.com.evil.example/en/postings/0c7db8b0-e70a-42f8-9c96-bd680f404401",
         "https://acme.jobs.personio.de:443/job/12345",

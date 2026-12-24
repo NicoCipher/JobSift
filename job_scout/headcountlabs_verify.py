@@ -630,6 +630,12 @@ def persist_admitted_verified_leads(
             {"us", "eu"},
         ),
     }
+    if teamtailor_preparation is not None and "recruitee" in teamtailor_preparation.providers:
+        from job_scout.recruitee_identity import exact_recruitee_coordinates, numeric_id
+
+        private_providers["recruitee"] = (
+            exact_recruitee_coordinates, lambda *_: None, None, {"us", "eu"},
+        )
     scope = _region_scope(brief)
     review_authorized = None
     contradictions = {
@@ -691,9 +697,17 @@ def persist_admitted_verified_leads(
             outcome = check.get("result") if isinstance(check, dict) else None
             countries = index.get("observed_country_codes")
             if (
-                coordinates is None or coordinates[1] != lead.provider_posting_id
+                coordinates is None
+                or (provider != "recruitee" and (
+                    coordinates[1] != lead.provider_posting_id
+                    or index.get("source_posting_id") not in (None, coordinates[1])
+                ))
+                or (provider == "recruitee" and (
+                    not teamtailor_preparation.includes(provider, coordinates[0])
+                    or numeric_id(index.get("source_posting_id")) is None
+                    or numeric_id(index.get("source_posting_id")) != lead.provider_posting_id
+                ))
                 or index.get("source_platform") != provider or index.get("posting_status") != "listed"
-                or index.get("source_posting_id") not in (None, coordinates[1])
                 or (provider in {"pinpoint", "teamtailor", "breezy", "workable"}
                     and index.get("source_posting_id") != coordinates[1])
                 or (provider == "workable" and (
@@ -740,15 +754,17 @@ def persist_admitted_verified_leads(
                 if retry:
                     counts["retry_required"] += 1
                     retry_lead_keys.add(lead_key)
-                if status == "employer_publication_verified":
+                if status in {"employer_publication_verified", "employer_calendar_publication_verified"}:
                     counts[f"{provider}_publication_verified"] += 1
                     counts["verified_jobs"] += 1
                 elif status in {"retry", "form_rate_limited", "form_request_held"}:
                     private_throttled.add(provider)
-                elif status in {"held", "form_closed_signal", "known_edit_or_contradiction"}:
+                elif provider != "recruitee" and status in {"held", "form_closed_signal", "known_edit_or_contradiction"}:
                     withdrawals.add((identity, posting))
                 elif evidence is not None and len(pending_review) < 60:
                     pending_review.setdefault((identity, posting), evidence)
+                continue
+            if observe is None:  # Recruitee has no independent uncertain Review observer.
                 continue
             seen.add(key)
             status, evidence, requests = observe(
@@ -976,7 +992,7 @@ def persist_admitted_verified_leads(
         **dict(counts),
         "verified_jobs": counts["verified_jobs"],
         "employer_requests_sent": counts["employer_requests_sent"],
-        "persisted_jobs": persisted + sum(counts[f"{provider}_publication_verified"] for provider in ("teamtailor", "pinpoint", "gem")),
+        "persisted_jobs": persisted + sum(counts[f"{provider}_publication_verified"] for provider in ("teamtailor", "pinpoint", "gem", "recruitee")),
         **({"_retry_lead_keys": sorted(retry_lead_keys)} if track_retry_leads else {}),
     }
 
@@ -998,6 +1014,8 @@ def verify_and_route_leads(
     accept_ashby_publication: bool = False,
     employer_publication_gem_boards: frozenset[str] = frozenset(),
     employer_publication_teamtailor_boards: frozenset[str] = frozenset(),
+    employer_publication_recruitee_boards: frozenset[str] = frozenset(),
+    recruitee_observation_clock: Callable[[], datetime] | None = None,
 ) -> dict[str, Any]:
     """Verify preserved leads individually and route only verified matches into Review."""
     if accept_ashby_publication and (ashby_review_state is None or not ashby_review_boards):
@@ -1025,6 +1043,18 @@ def verify_and_route_leads(
         publication_scopes["teamtailor"] = (
             employer_publication_teamtailor_boards, exact_teamtailor_coordinates,
             verify_teamtailor_publication, stage_teamtailor_publication,
+        )
+    if employer_publication_recruitee_boards:
+        from job_scout.recruitee_identity import _BOARD, exact_recruitee_coordinates
+        from job_scout.recruitee_publication import (
+            stage_recruitee_publication,
+            verify_recruitee_publication,
+        )
+        if any(not _BOARD.fullmatch(board) for board in employer_publication_recruitee_boards):
+            raise ValueError("Recruitee publication requires exact scoped board coordinates")
+        publication_scopes["recruitee"] = (
+            employer_publication_recruitee_boards, exact_recruitee_coordinates,
+            verify_recruitee_publication, stage_recruitee_publication,
         )
     if publication_scopes:
         DailyBatchStore(repository)
@@ -1072,7 +1102,7 @@ def verify_and_route_leads(
         exact = publication_scopes[provider][1](candidate.private_review_url)
         if provider == "gem":  # preserve the existing Gem index negative contract
             publication_negatives.add((provider, candidate.provider_posting_id))
-        elif exact is not None and exact[1] == candidate.provider_posting_id:
+        elif exact is not None and (provider == "recruitee" or exact[1] == candidate.provider_posting_id):
             publication_negatives.add((provider, exact))
     for lead in leads:
         if lead.source_platform in publication_scopes:
@@ -1093,6 +1123,7 @@ def verify_and_route_leads(
                     lead, brief, now=aware_now, client=client, repository=repository,
                     authorized_boards=boards,
                     remaining_requests=detail_request_cap-employer_requests,
+                    **({"observation_clock": recruitee_observation_clock} if source == "recruitee" else {}),
                 )
             if requests and coord:
                 publication_seen.add(identity)
@@ -1100,7 +1131,7 @@ def verify_and_route_leads(
             if status in {"retry", "form_rate_limited"}:
                 publication_throttled.add(source)
             if job is not None and proof is not None:
-                if stage_publication(repository, job, brief, proof, now=aware_now):
+                if stage_publication(repository, job, brief, proof, now=proof.verified_at if source == "recruitee" else aware_now):
                     match = match_job(job, brief)
                     matches_by_job_id[job.id] = match
                     verified_jobs.append(job)
@@ -1254,6 +1285,10 @@ def verify_and_route_leads(
     if verified_jobs:
         candidate_ids = tuple(dict.fromkeys(j.id for j in verified_jobs))
         evidence_digest = DailyBatchStore(repository).evidence_digest(target_client_id, candidate_ids)
+        batch_evaluated_at = max(
+            [aware_now] + [proof.verified_at for proof in employer_publication_proofs.values()
+                          if proof.source == "recruitee"],
+        )
         batch_result = prepare_daily_batch(
             repository=repository,
             request=DailyBatchRequest(
@@ -1266,7 +1301,7 @@ def verify_and_route_leads(
                 employer_cooldown_days=brief.delivery_policy.employer_cooldown_days,
                 max_posting_age_hours=MAX_AGE_HOURS,
                 unknown_posting_age_policy="reject",
-                freshness_evaluated_at=aware_now,
+                freshness_evaluated_at=batch_evaluated_at,
                 evidence_scope_id="headcountlabs-job-verify",
                 evaluation_id=idempotency_key,
                 candidate_job_ids=candidate_ids,

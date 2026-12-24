@@ -247,7 +247,7 @@ class DailyBatchStore:
                     "WHERE d.client_id=? AND d.destination=? AND ("
                     "(d.source=j.source AND d.source_board_id=j.source_board_id "
                     "AND d.source_job_id=j.source_job_id) "
-                    "OR d.normalized_url=j.canonical_url))"
+                    "OR d.normalized_url=j.canonical_url OR (j.source='recruitee' AND d.normalized_url=j.canonical_url || '/c/new')))"
                 )
                 parameters.extend([client_id, destination])
             peer = paired_delivery_peer(client_id, destination)
@@ -260,7 +260,7 @@ class DailyBatchStore:
                     "WHERE ((p.client_id=? AND substr(p.destination,1,15)='client-sheet://') OR "
                     "(p.client_id IN (?,?) AND substr(p.destination,1,7)='gsheet:')) AND ("
                     "(p.source=j.source AND p.source_board_id=j.source_board_id "
-                    "AND p.source_job_id=j.source_job_id) OR p.normalized_url=j.canonical_url))"
+                    "AND p.source_job_id=j.source_job_id) OR p.normalized_url=j.canonical_url OR (j.source='recruitee' AND p.normalized_url=j.canonical_url || '/c/new')))"
                 )
                 parameters.extend([peer, client_id, peer])
             rows = c.execute(
@@ -271,7 +271,7 @@ class DailyBatchStore:
                 f"WHERE {history_scope} AND ("
                 "(h.source=j.source AND h.source_board_id=j.source_board_id "
                 "AND h.source_job_id=j.source_job_id) "
-                "OR h.normalized_url=j.canonical_url))"
+                "OR h.normalized_url=j.canonical_url OR (j.source='recruitee' AND h.normalized_url=j.canonical_url || '/c/new')))"
                 f"{destination_clause})",
                 parameters,
             ).fetchall()
@@ -796,7 +796,7 @@ class DailyBatchStore:
                 if stored_request_json != request_json:
                     raise BatchConflict("idempotency key reused with incompatible request")
                 return self._load(c, old["batch_id"])
-            self._verify_managed_teamtailor_scope(c, request)
+            self._verify_managed_publication_scope(c, request)
             if request.include_needs_review and request.destination_id is not None:
                 # Mode transitions and new batch creation share this write lock.
                 # The runner may have selected review mode from a stale snapshot.
@@ -942,6 +942,10 @@ class DailyBatchStore:
             from job_scout.gem_publication import gem_history_hold
 
             return gem_history_hold(c, job, batch_id=batch_id)
+        if job.source == "recruitee":
+            from job_scout.recruitee_publication import recruitee_history_hold
+
+            return recruitee_history_hold(c, job, batch_id=batch_id)
         if job.source in {"teamtailor", "pinpoint"}:
             from job_scout.teamtailor_publication import exact_ad_history_hold
 
@@ -1018,13 +1022,13 @@ class DailyBatchStore:
                 )
 
     @staticmethod
-    def _verify_managed_teamtailor_scope(c, request):
+    def _verify_managed_publication_scope(c, request):
         # Only the new managed producer path pins an actual operator revision.
         # Disposable legacy proof fixtures and ordinary batches are unchanged.
         if (
             not request.destination.startswith("client-sheet://")
             or not (request.brief_revision_id or "").startswith("operator-r")
-            or not any(p.source in {"teamtailor", "pinpoint"} for p in request.employer_publication_proofs or ())
+            or not any(p.source in {"teamtailor", "pinpoint", "gem", "recruitee"} for p in request.employer_publication_proofs or ())
         ):
             return
         from job_scout.operator_clients import provisioning_payload_sha256
@@ -1058,7 +1062,7 @@ class DailyBatchStore:
             raise _OriginalPublicationHeld("prepared posting is no longer fresh at delivery: managed proof scope changed")
 
     def _verify_selected(self, c, result):
-        self._verify_managed_teamtailor_scope(c, result.request)
+        self._verify_managed_publication_scope(c, result.request)
         self._verify_observation_window(result)
         candidates = self._candidates(
             c,
@@ -1433,7 +1437,7 @@ class DailyBatchStore:
                                     raise _StrictPreSendHold(str(error)) from None
                             if require_original_proof:
                                 try:
-                                    self._verify_managed_teamtailor_scope(c, result.request)
+                                    self._verify_managed_publication_scope(c, result.request)
                                 except _OriginalPublicationHeld as refusal:
                                     raise _StrictPreSendHold(str(refusal)) from None
                                 if current == after:

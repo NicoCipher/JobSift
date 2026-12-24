@@ -89,10 +89,10 @@ def test_optional_ats_keeps_missing_and_wrong_opening_proof_out_of_delivery(
             ),
         ),
     )
-    # Workable remains canary-gated. Gem, Teamtailor and Pinpoint require typed employer
+    # Workable remains canary-gated. Gem, Teamtailor, Pinpoint and Recruitee require typed employer
     # publication AND exact application evidence; an original-only
     # synthetic attestation must not bypass that new mandatory proof.
-    if provider in {"workable", "gem", "teamtailor", "pinpoint"}:
+    if provider in {"workable", "gem", "teamtailor", "pinpoint", "recruitee"}:
         assert batch.selected_count == 0
         assert batch.counts.provider_paused_suppressed_groups == len(jobs)
         assert batch.counts.historically_suppressed_groups == 0

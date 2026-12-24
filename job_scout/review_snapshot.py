@@ -163,6 +163,8 @@ def review_snapshot(repository, *, profile_id: str, batch_id: str) -> dict[str, 
             warnings.append("Posting age is unknown and the client policy does not allow unknown age.")
         elif freshness == "posting_time_invalid":
             warnings.append("The posting time is invalid for delivery.")
+        if job.source == "recruitee" and requires_proof and proof is not None and freshness is None:
+            warnings.append("Employer publication day is verified within the freshness window; exact posting time and age are unknown.")
         if candidate.historical or job.id in employer_history_held:
             warnings.append("This job now appears in the client's prior-surfacing history.")
         if candidate.group_id in delivered_groups:

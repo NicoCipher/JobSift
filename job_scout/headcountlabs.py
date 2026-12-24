@@ -29,6 +29,11 @@ from job_scout.breezy_identity import breezy_canonical_url, exact_breezy_coordin
 from job_scout.europe_brief_policy import EUROPE_REGION_COUNTRIES, explicit_europe_countries
 from job_scout.gem_identity import exact_gem_coordinates
 from job_scout.pinpoint_identity import exact_pinpoint_coordinates, pinpoint_url
+from job_scout.recruitee_identity import (
+    exact_recruitee_coordinates,
+    numeric_id,
+    recruitee_canonical_url,
+)
 from job_scout.search_brief import SearchBrief, load_search_brief
 from job_scout.storage.source_discovery import SourceDiscoveryStore
 from job_scout.teamtailor_identity import exact_teamtailor_coordinates, teamtailor_canonical_url
@@ -453,7 +458,7 @@ def _posting_evidence(
             and arrangement in {"remote", "hybrid", "onsite", "on_site"} else None
         ),
     }
-    if posting is not None and posting.get("source") in {"gem", "pinpoint", "teamtailor", "breezy", "workable"}:
+    if posting is not None and posting.get("source") in {"gem", "pinpoint", "teamtailor", "breezy", "workable", "recruitee"}:
         evidence["observed_currentness"] = record.get("currentness")
         evidence["observed_stale"] = record.get("stale")
     if posting is not None and posting.get("source") == "ashby":
@@ -556,6 +561,17 @@ def _teamtailor_private_url(posting):
     return canonical[0]
 
 
+def _recruitee_private_url(posting):
+    if posting.get("source") != "recruitee" or numeric_id(posting.get("source_posting_id")) is None:
+        return None
+    urls = [value for field in ("application_url", "posting_url")
+            if (value := unwrap_field(posting.get(field))) is not None]
+    canonical = [recruitee_canonical_url(url) for url in urls]
+    if not canonical or canonical[0] is None or any(url != canonical[0] for url in canonical):
+        return None
+    return canonical[0]
+
+
 def _breezy_private_url(posting):
     """Do not accept a different friendly slug or a contradictory stable code."""
     if posting.get("source") != "breezy":
@@ -619,7 +635,7 @@ def extract_headcountlabs_lead(
                 if isinstance(value, str) and 1 <= len(value) <= 2048:
                     private_url = value.strip()
                     break
-        if first_posting and first_source in {"gem", "pinpoint", "teamtailor", "breezy", "workable"} and sum(
+        if first_posting and first_source in {"gem", "pinpoint", "teamtailor", "breezy", "workable", "recruitee"} and sum(
             isinstance(p, dict) and p.get("source") == first_source for p in postings
         ) == 1:
             resolver = {
@@ -627,6 +643,7 @@ def extract_headcountlabs_lead(
                 "teamtailor": _teamtailor_private_url,
                 "breezy": _breezy_private_url,
                 "workable": _workable_private_url,
+                "recruitee": _recruitee_private_url,
             }[first_source]
             private_url = resolver(first_posting)
         return HeadcountLabsLead(
@@ -688,7 +705,7 @@ def extract_headcountlabs_lead(
                 saw_url = url
             # Explicit private-only provider: never allow a future general
             # extractor to route this source into the board-admission queue.
-            if source_platform in {"pinpoint", "teamtailor", "breezy"}:
+            if source_platform in {"pinpoint", "teamtailor", "breezy", "recruitee"}:
                 continue
             candidate = extractor(url) or _workable_candidate(url)
             if candidate is not None:
@@ -736,6 +753,7 @@ def extract_headcountlabs_lead(
         ("pinpoint", _pinpoint_private_url, exact_pinpoint_coordinates),
         ("teamtailor", _teamtailor_private_url, exact_teamtailor_coordinates),
         ("breezy", _breezy_private_url, exact_breezy_coordinates),
+        ("recruitee", _recruitee_private_url, exact_recruitee_coordinates),
     ):
         candidates = [p for p in postings if isinstance(p, dict) and p.get("source") == provider]
         if len(candidates) != 1:
@@ -752,7 +770,7 @@ def extract_headcountlabs_lead(
                 job_id=job_id, region=region, employer_name=employer_name, title=title,
                 source_platform=provider, discovered_url=saw_url, ats_candidate=None,
                 rejection_reason="unsupported_source", private_review_url=private_url,
-                provider_posting_id=coordinates[1],
+                provider_posting_id=(numeric_id(posting.get("source_posting_id")) if provider == "recruitee" else coordinates[1]),
                 source_posting_evidence=_posting_evidence(
                     record, posting, url=private_url, url_field=None,
                 ),

@@ -61,7 +61,7 @@ class PublicationPreparationGrant:
 
 
 class TeamtailorDiscoveryPreparation:
-    def __init__(self, repository, grant, private_store, *, database, clock):
+    def __init__(self, repository, grant, private_store, *, database, clock, observation_clock=None):
         if type(grant) not in (TeamtailorPreparationGrant, PinpointPreparationGrant, PublicationPreparationGrant):
             raise ValueError("invalid Teamtailor preparation grant")
         config = grant.config
@@ -95,6 +95,11 @@ class TeamtailorDiscoveryPreparation:
             stage_pinpoint_publication,
             verify_pinpoint_publication,
         )
+        from job_scout.recruitee_identity import _BOARD, exact_recruitee_coordinates
+        from job_scout.recruitee_publication import (
+            stage_recruitee_publication,
+            verify_recruitee_publication,
+        )
         from job_scout.teamtailor_private_review import TEAMTAILOR_PRIVATE_REVIEW_ALLOWED_BOARDS
 
         adapters = {
@@ -106,6 +111,10 @@ class TeamtailorDiscoveryPreparation:
                          stage_pinpoint_publication),
             "gem": (GEM_PRIVATE_REVIEW_ALLOWED_BOARDS, exact_gem_coordinates,
                     approved_gem_coordinates, verify_gem_publication, stage_gem_publication),
+            # Recruitee has no private Review observer allowlist; its explicit
+            # exact managed preparation grant is the board authorization.
+            "recruitee": (None, exact_recruitee_coordinates, exact_recruitee_coordinates,
+                         verify_recruitee_publication, stage_recruitee_publication),
         }
         if type(grant) is PublicationPreparationGrant:
             scopes = grant.provider_boards
@@ -121,13 +130,17 @@ class TeamtailorDiscoveryPreparation:
             if (
                 not isinstance(provider, str) or provider in self.providers or provider not in adapters
                 or type(boards) is not frozenset or not 1 <= len(boards) <= 3
-                or not boards <= adapters[provider][0]
+                or (provider != "recruitee" and not boards <= adapters[provider][0])
+                or (provider == "recruitee" and not all(
+                    isinstance(board, str) and _BOARD.fullmatch(board) for board in boards
+                ))
             ):
                 raise ValueError("provider boards lack existing scoped Review authorization")
             self.providers[provider] = boards
         self.adapters = {provider: adapters[provider][1:] for provider in self.providers}
         self.prepared_counts = Counter()
         self.repository, self.grant, self.store, self.clock = repository, grant, private_store, clock
+        self.observation_clock = observation_clock
         self.started_at = now
         self.spent = 0
         self.page = {}
@@ -202,6 +215,8 @@ class TeamtailorDiscoveryPreparation:
         if provider == "gem":
             board, post = coordinates
             allowed_urls = (f"https://api.gem.com/job_board/v0/{board}/job_posts/{post}", expected)
+        elif provider == "recruitee":
+            allowed_urls = (expected, expected + "/c/new")
         else:
             allowed_urls = (expected, expected + "/applications/new")
         actual = 0
@@ -236,7 +251,8 @@ class TeamtailorDiscoveryPreparation:
             status, _count, job, proof = verifier(
                 lead, brief, now=now, client=client, repository=self.repository,
                 authorized_boards=self.providers[provider], remaining_requests=cap,
-                capture_review=evidence.append,
+                **({"observation_clock": self.observation_clock} if provider == "recruitee"
+                   else {"capture_review": evidence.append}),
             )
         except (*PRIVATE_REVIEW_ERRORS, BatchConflict, RuntimeError):
             status, job, proof = "form_request_held", None, None
@@ -261,7 +277,7 @@ class TeamtailorDiscoveryPreparation:
             return "known_edit_or_contradiction", None, actual, False
         if status in {"form_closed_signal", "held", "known_edit_or_contradiction"}:
             return status, None, actual, False
-        retry = blocked or status in {"retry", "form_rate_limited", "form_request_held", "budget_held"}
+        retry = blocked or status in {"retry", "form_rate_limited", "form_request_held", "budget_held", "publication_clock_unproven"}
         # Do not fetch a second page just to recover an uncertain Review card.
         return status, evidence[0] if len(evidence) == 1 else None, actual, retry
 
