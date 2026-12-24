@@ -1341,7 +1341,12 @@ class HeadcountLabsDiscovery:
                             and isinstance(pending, list) and 0 < len(pending) <= MAX_JOBS_PAGE_LIMIT
                             and all(isinstance(k, str) and re.fullmatch(r"[0-9a-f]{64}", k) for k in pending)
                             and type(page_limit) is int and 1 <= page_limit <= MAX_JOBS_PAGE_LIMIT
-                            and timedelta(0) <= now - datetime.fromisoformat(saved["saved_at"]) <= timedelta(hours=6)
+                            # Paired regional slots return after 16h, with a
+                            # 2h admitted execution window. This marker only
+                            # filters an unchanged page; it is never freshness
+                            # evidence or authority to make employer requests.
+                            and timedelta(0) <= now - datetime.fromisoformat(saved["saved_at"])
+                            <= timedelta(hours=18 if self.only_region is not None else 6)
                         ):
                             page_progress = saved
                     if saved is not None and page_progress is None:

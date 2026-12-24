@@ -324,3 +324,11 @@ unchanged. This is alternating regional coverage, not simultaneous optional
 publication for two profiles, and actual provider enrollment, registered
 destinations, current employer/form evidence and live authorization remain
 separate. The policy is not configured by this release.
+For this explicit paired mode only, an unchanged, exactly scoped pending-page
+marker may survive 18 hours (16 hours to the next regional slot plus its
+existing two-hour execution window). The old six-hour marker would expire
+before every next regional slot, repeating completed employer checks and
+potentially starving pending candidates. A changed scope/page or older marker
+restarts safely; the marker is not publication proof and pending vacancies
+are still fully verified against the current 72-hour rule. Legacy manual and
+single-scope retention remains six hours.
