@@ -11,6 +11,7 @@ const applicantLink = "https://jobs.ashbyhq.com/fixture/01234567-89ab-4cde-8fab-
 const workableLink = "https://apply.workable.com/flosum/j/WORKABLE001";
 const gemLink = "https://jobs.gem.com/gem-fixture/post_001";
 const pinpointLink = "https://fixture.pinpointhq.com/en/postings/01234567-89ab-4cde-8fab-0123456789ab";
+const teamtailorLink = "https://fixture.teamtailor.com/jobs/123456-software-engineer";
 const domain = "http://127.0.0.1:3000";
 const githubToken = "no-network-fixture";
 const key = Buffer.alloc(32, 31);
@@ -23,6 +24,7 @@ function fakeGitHub() {
   let exactWorkableLink = workableLink;
   let exactGemLink: string | null = null;
   let exactPinpointLink: string | null = null;
+  let exactTeamtailorLink: string | null = null;
   return {
     get reads() { return reads; },
     get requestId() { return requestId; },
@@ -31,6 +33,7 @@ function fakeGitHub() {
     set workableUrl(value: string) { exactWorkableLink = value; },
     set gemUrl(value: string | null) { exactGemLink = value; },
     set pinpointUrl(value: string | null) { exactPinpointLink = value; },
+    set teamtailorUrl(value: string | null) { exactTeamtailorLink = value; },
     fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
       reads++;
       const url = String(input);
@@ -64,6 +67,9 @@ function fakeGitHub() {
           }]), ...(exactPinpointLink === null ? [] : [{
             title: "Pinpoint Software Engineer", company: "Pinpoint account: fixture",
             application_link: exactPinpointLink, expires_at: new Date(Date.now() + 600_000).toISOString(),
+          }]), ...(exactTeamtailorLink === null ? [] : [{
+            title: "Teamtailor Software Engineer", company: "Teamtailor account: fixture",
+            application_link: exactTeamtailorLink, expires_at: new Date(Date.now() + 600_000).toISOString(),
           }])],
         };
         const nonce = Buffer.alloc(12, 8);
@@ -166,6 +172,20 @@ test("signed owner request reads only its explicitly matched deferred profile; w
       expect((await lookup()).status).toBe(502);
     }
     fake.pinpointUrl = null;
+    fake.teamtailorUrl = teamtailorLink;
+    const withTeamtailor = await lookup();
+    expect(withTeamtailor.status).toBe(200);
+    expect((await withTeamtailor.json()).data.deferred.items.map((item: { application_link: string }) => item.application_link))
+      .toEqual([applicantLink, workableLink, teamtailorLink]);
+    for (const invalid of [
+      teamtailorLink.replace(".teamtailor.com", ".teamtailor.com.external.invalid"),
+      teamtailorLink + "?ref=fixture", teamtailorLink + "/applications/new", " " + teamtailorLink,
+      teamtailorLink + "/", teamtailorLink.replace("123456-", "0-"), teamtailorLink.replace("123456-", "001-"),
+    ]) {
+      fake.teamtailorUrl = invalid;
+      expect((await lookup()).status).toBe(502);
+    }
+    fake.teamtailorUrl = null;
     expect(body.data.deferred.items[0].release_ready).toBeUndefined();
     expect(body.data.deferred.items[0].posted_at).toBeUndefined();
     fake.profile = other;

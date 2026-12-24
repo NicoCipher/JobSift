@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 from datetime import UTC, datetime, timedelta
-from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urljoin
 
@@ -15,6 +13,7 @@ import httpx
 from job_scout.collectors.pinpoint import _geography
 from job_scout.deferred_review_store import PRIVATE_REVIEW_ERRORS, DeferredReviewStore
 from job_scout.domain.models import Job, MatchDecision, RemoteStatus
+from job_scout.exact_jobposting_page import _ExactPage
 from job_scout.matching.matcher import match_job
 from job_scout.normalization.core import html_to_text
 from job_scout.normalization.country_codes import country_name
@@ -27,78 +26,6 @@ from job_scout.workable_private_review import _aware_utc, _region_scope
 # No employers are approved by shipping this private Review adapter.
 PINPOINT_PRIVATE_REVIEW_ALLOWED_BOARDS: frozenset[str] = frozenset()
 _MAX_BYTES = 2_000_000
-
-
-def _unique_pairs(pairs):
-    fields = {}
-    for key, value in pairs:
-        if key in fields:
-            raise ValueError("ambiguous Pinpoint JSON-LD")
-        fields[key] = value
-    return fields
-
-
-class _ExactPage(HTMLParser):
-    """Require an unambiguous structured job, plus its explicit application route."""
-
-    def __init__(self):
-        super().__init__()
-        self.chunk: list[str] | None = None
-        self.jobs: list[dict] = []
-        self.links: list[str] = []
-
-    def handle_starttag(self, tag, attrs):
-        attr = dict(attrs)
-        if tag in {"a", "script"} and len(attr) != len(attrs):
-            raise ValueError("ambiguous Pinpoint HTML attributes")
-        if tag == "a" and isinstance(attr.get("href"), str):
-            self.links.append(attr["href"])
-        if tag == "script" and attr.get("type") == "application/ld+json":
-            if self.chunk is not None:
-                raise ValueError("ambiguous Pinpoint script")
-            self.chunk = []
-
-    def handle_data(self, data):
-        if self.chunk is not None:
-            self.chunk.append(data)
-
-    def handle_endtag(self, tag):
-        if tag == "script" and self.chunk is not None:
-            payload, self.chunk = "".join(self.chunk), None
-            result = json.loads(payload, object_pairs_hook=_unique_pairs)
-            # Accept only the known direct JobPosting shape (including direct
-            # list/graph items), but inspect *all* nested objects so a second
-            # job in another shape cannot disappear behind a valid first one.
-            stack = [(result, True)]
-            while stack:
-                detail, direct = stack.pop()
-                if isinstance(detail, list):
-                    stack.extend((item, direct) for item in detail)
-                    continue
-                if not isinstance(detail, dict):
-                    continue
-                declared_type = detail.get("@type")
-                if "@type" in detail and not (
-                    isinstance(declared_type, str)
-                    or isinstance(declared_type, list) and all(isinstance(t, str) for t in declared_type)
-                ):
-                    raise ValueError("ambiguous Pinpoint JSON-LD type")
-                types = declared_type if isinstance(declared_type, list) else [declared_type]
-                is_job = any(
-                    isinstance(t, str) and (
-                        t == "JobPosting" or t.endswith(("/JobPosting", "#JobPosting", ":JobPosting"))
-                    )
-                    for t in types
-                )
-                if is_job:
-                    if not direct or declared_type != "JobPosting":
-                        raise ValueError("unsupported Pinpoint JobPosting syntax")
-                    self.jobs.append(detail)
-                for key, value in detail.items():
-                    if isinstance(value, (dict, list)):
-                        # A graph object/list can contain other nested entities;
-                        # only direct graph arrays have the known supported shape.
-                        stack.append((value, direct and key == "@graph" and isinstance(value, list)))
 
 
 def approved_pinpoint_coordinates(url: object) -> tuple[str, str] | None:

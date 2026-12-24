@@ -64,6 +64,20 @@ for retry. With no registered
 private store, approved account or compatible exact identity, it makes zero Gem
 requests. Direct manual and scoped discovery use the same evidence and store.
 
+## Manual and scoped Headcount Teamtailor exact observation (disabled)
+
+The explicit `review-teamtailor-exact` and registered private discovery path
+share the same one-request observer; no Teamtailor accounts are approved by
+this release. Only an exact supported hosted job URL with numeric posting ID
+can qualify, and Headcount must declare that same source ID. Require a unique
+structured JobPosting and matching aware `datePosted` and article publication
+signal; a recent modification never refreshes an older posting. Require
+explicit remote status and applicant country scope; office locations and prose
+cannot widen those countries. A directApply declaration is only a signal, not
+proof the form accepts applications. Parent-vacancy publication remains
+unverified; private Review only, with exact negative withdrawal, shared
+request budget and no board admission, delivery or scheduling.
+
 ## Bounded same-table storage
 
 An explicitly injected writer accepts a currently active, managed profile

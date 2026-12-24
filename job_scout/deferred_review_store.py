@@ -23,10 +23,12 @@ from job_scout.review_evidence import (
     GemReviewEvidence,
     PinpointReviewEvidence,
     ReviewEvidence,
+    TeamtailorReviewEvidence,
     WorkableReviewEvidence,
     _stable_brief_fingerprint,
 )
 from job_scout.storage.source_discovery import _begin_write
+from job_scout.teamtailor_identity import valid_teamtailor_identity
 
 _NS = "private-deferred-review-v1"
 _MAX_CHARS = 65536
@@ -35,7 +37,7 @@ _MAX_TOMBSTONES = 120
 _PROFILE = re.compile(r"[0-9a-f]{16}")
 _EVIDENCE_TYPES = {
     "ashby": ReviewEvidence, "workable": WorkableReviewEvidence, "gem": GemReviewEvidence,
-    "pinpoint": PinpointReviewEvidence,
+    "pinpoint": PinpointReviewEvidence, "teamtailor": TeamtailorReviewEvidence,
 }
 
 
@@ -181,6 +183,10 @@ class DeferredReviewStore:
             if exact_pinpoint_coordinates(pinpoint_url(name, token)) != (name, token):
                 raise ValueError("invalid Pinpoint review identity")
             return token
+        if board.startswith("teamtailor:"):
+            if not valid_teamtailor_identity(board.removeprefix("teamtailor:"), token):
+                raise ValueError("invalid Teamtailor review identity")
+            return token
         return str(UUID(token))
 
     @staticmethod
@@ -202,6 +208,8 @@ class DeferredReviewStore:
                 parameters.extend(("gem", board.removeprefix("gem:"), token))
             elif board.startswith("pinpoint:"):
                 parameters.extend(("pinpoint", board.removeprefix("pinpoint:"), token))
+            elif board.startswith("teamtailor:"):
+                parameters.extend(("teamtailor", board.removeprefix("teamtailor:"), token))
             else:
                 parameters.extend(("ashby", board, token))
         return {

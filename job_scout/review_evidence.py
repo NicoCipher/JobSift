@@ -29,6 +29,7 @@ from job_scout.history import source_identity
 from job_scout.matching.matcher import _management_title_kind
 from job_scout.operator_transport import seal_evidence, transport_key
 from job_scout.pinpoint_identity import exact_pinpoint_coordinates
+from job_scout.teamtailor_identity import exact_teamtailor_coordinates
 
 if TYPE_CHECKING:
     from job_scout.headcountlabs import HeadcountLabsLead
@@ -147,6 +148,22 @@ class PinpointReviewEvidence(ReviewEvidence):
 
     def _exact_canonical_link(self) -> bool:
         return exact_pinpoint_coordinates(self.canonical_url) == (self.board, str(self.provider_posting_id))
+
+
+class TeamtailorReviewEvidence(ReviewEvidence):
+    """Employer-declared advert date, not original parent-vacancy publication."""
+
+    provider: Literal["teamtailor"] = "teamtailor"
+    provider_posting_id: str = Field(min_length=1, max_length=20)
+    attribution: Literal["Observed on the employer’s Teamtailor posting"] = (
+        "Observed on the employer’s Teamtailor posting"
+    )
+    advertised_source: Literal["teamtailor_public_page_advertised_at"] = (
+        "teamtailor_public_page_advertised_at"
+    )
+
+    def _exact_canonical_link(self) -> bool:
+        return exact_teamtailor_coordinates(self.canonical_url) == (self.board, self.provider_posting_id)
 
 
 def _compact(value: str, limit: int) -> str:
