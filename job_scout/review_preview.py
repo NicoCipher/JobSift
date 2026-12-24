@@ -165,6 +165,14 @@ class _PreviewGate:
         ).fetchone()
         if hit or known_duplicate_or_stale_posting(provider, board, posting):
             raise RetryableDestinationConflict("Review posting already known to inventory or held")
+        # Review-eligible identities are retained here only for prior
+        # authoritative stale deletion or confirmed delivery. Use the exact
+        # indexed provider/board/posting tuple; do not scan or infer aliases.
+        if c.execute(
+            "SELECT 1 FROM job_identity_ledger WHERE source=? AND source_board_id=? "
+            "AND source_job_id=? LIMIT 1", (provider, board, posting),
+        ).fetchone():
+            raise RetryableDestinationConflict("Review posting already known to retained inventory")
         for table in ("historical_job_links", "destination_observed_links"):
             hit = c.execute(
                 f"SELECT 1 FROM {table} WHERE client_id IN (?,?) AND "
