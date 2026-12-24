@@ -156,15 +156,24 @@ def test_optional_summary_only_exposes_proven_public_links(tmp_path,monkeypatch,
     summary=tmp_path/"summary.py"
     summary.write_text("\n".join(line[10:] for line in script.splitlines()))
     report=tmp_path/"report.json"
-    report.write_text(json.dumps({"verified_candidates":1,"external_requests":4,"request_cap":6,"boards":[
+    report.write_text(json.dumps({"verified_candidates":1,"external_requests":4,"request_cap":6,
+        "matching_hints":5,"attempted_candidates":2,"unattempted_hints":3,"definitely_ineligible":0,"evidence_held":1,"boards":[
         {"provider":"gem","board":"fixture","country":"US","status":"employer_publication_verified","requests":3,"matching_hints":1,"verified":True,
-         "title":"<unsafe> [label](https://not-a-job.example)","link":"https://jobs.gem.com/fixture/post_001"},
-        {"provider":"breezy","board":"fixture","country":"US","status":"held","requests":1,"matching_hints":1,"verified":False,"link":"https://unproven.example/never"}]}))
+         "title":"<unsafe> [label](https://not-a-job.example)","link":"https://jobs.gem.com/fixture/post_001",
+         "attempted_candidates":1,"unattempted_hints":0,"definitely_ineligible":0,"evidence_held":0},
+        {"provider":"breezy","board":"fixture","country":"US","status":"held","requests":1,
+         "matching_hints":4,"verified":False,"link":"https://unproven.example/never",
+         "title":"PRIVATE-UNPROVEN-TITLE","provider_posting_id":"PRIVATE-UNPROVEN-ID",
+         "first_failure":"publication_time_unproven","attempted_candidates":1,"unattempted_hints":3,
+         "definitely_ineligible":0,"evidence_held":1}]}))
     monkeypatch.setattr(sys,"argv",["summary",str(report)])
     runpy.run_path(str(summary))
     out=capsys.readouterr().out
     assert "<code>&lt;unsafe&gt;" in out and "https://jobs.gem.com/fixture/post_001" in out
-    assert "unproven.example" not in out
+    assert "unproven.example" not in out and "PRIVATE-UNPROVEN" not in out
+    assert "exact candidates attempted: 2; not attempted: 3" in out
+    assert "Attempt outcomes: 1 verified; 0 definitely ineligible; 1 held for evidence." in out
+    assert "First gate: publication_time_unproven" in out
 
 
 @pytest.mark.parametrize("separator", [";", "\n"])
@@ -241,3 +250,78 @@ def test_scoped_stateless_cookie_jar_preserves_prior_session_and_explicit_header
         assert result["boards"][0]["request_holds"] == ["credential_header"]
         assert result["boards"][0]["http_statuses"] == []
     assert calls == []
+
+
+@pytest.mark.parametrize(("scenario","reason","ineligible","held","requests"), [
+    ("undated", "publication_time_unproven", 0, 1, 2),
+    ("stale", "stale_publication", 1, 0, 2),
+    ("hybrid", "explicit_nonremote", 1, 0, 2),
+    ("wrong_country", "explicit_wrong_country", 1, 0, 2),
+    ("form_404", "exact_form_not_found", 0, 1, 3),
+    ("form_410", "form_closed_signal", 1, 0, 3),
+    ("good", None, 0, 0, 3),
+])
+def test_breezy_four_hints_one_attempt_truthful_first_failure(monkeypatch, scenario, reason, ineligible, held, requests):
+    from datetime import timedelta
+
+    monkeypatch.setattr(evidence, "load_us_brief", lambda: US_BRIEF)
+    calls=[]
+    extra_ids=["1abc12345678","2abc12345678","3abc12345678"]
+
+    def respond(req):
+        url=str(req.url)
+        calls.append(url)
+        if url==BREEZY_FEED:
+            return httpx.Response(200,json=[
+                {"id":post,"friendly_id":post+"-software-engineer","name":"Senior Software Engineer",
+                 "locations":[{"is_remote":True}]}
+                for post in [BREEZY_POST,*extra_ids]
+            ])
+        if url==BREEZY_URL:
+            detail={**BREEZY_DETAIL,"hiringOrganization":{"name":"Breezy Fixture"},
+                    "jobLocation":{"address":{"addressCountry":"US"}},
+                    "applicantLocationRequirements":{"@type":"Country","name":"United States"}}
+            if scenario=="undated":detail.pop("datePosted")
+            if scenario=="stale":detail["datePosted"]=(NOW-timedelta(hours=73)).isoformat()
+            if scenario=="hybrid":detail["jobLocationType"]="HYBRID"
+            if scenario=="wrong_country":detail["applicantLocationRequirements"]={"@type":"Country","name":"Poland"}
+            return breezy_page(detail,link=BREEZY_APPLY)
+        if url==BREEZY_APPLY:
+            return httpx.Response({"form_404":404,"form_410":410}.get(scenario,200),
+                                  text=FORM,headers={"content-type":"text/html"})
+        pytest.fail("unattempted candidate was requested")
+
+    result=evidence.run_evidence([f"breezy|{BREEZY_BOARD}|US"],now=NOW,
+        client_factory=lambda **kwargs:httpx.Client(transport=httpx.MockTransport(respond),**kwargs))
+    row=result["boards"][0]
+    assert result["request_cap"]==3 and result["external_requests"]==requests==len(calls)
+    assert row["matching_hints"]==4 and row["attempted_candidates"]==1 and row["unattempted_hints"]==3
+    assert row["first_failure"]==reason and row["definitely_ineligible"]==ineligible and row["evidence_held"]==held
+    assert row["verified"]==(scenario=="good")
+    assert result["attempted_candidates"]==result["verified_candidates"]+result["definitely_ineligible"]+result["evidence_held"]
+    assert all(post not in str(result) for post in extra_ids)
+    if not row["verified"]:assert "link" not in row and "title" not in row
+
+
+@pytest.mark.parametrize(("age","reason","held","ineligible"), [
+    (73,"stale_publication",0,1), (1,None,0,0),
+])
+def test_personio_first_failure_preserves_exact_proof(monkeypatch, age, reason, held, ineligible):
+    monkeypatch.setattr(evidence, "load_us_brief", lambda: US_BRIEF)
+    calls=[]
+
+    def response(req):
+        url=str(req.url)
+        calls.append(url)
+        if url==PERSONIO_FEED:
+            return httpx.Response(200,text="<workzag-jobs><position><id>1234567</id><name>Senior Software Engineer</name></position></workzag-jobs>")
+        if url==PERSONIO_URL:return personio_page(age=age,country="US")
+        if url==PERSONIO_APPLY:return httpx.Response(200,text=FORM,headers={"content-type":"text/html"})
+        pytest.fail("unexpected request")
+
+    result=evidence.run_evidence([f"personio|{PERSONIO_BOARD}|US"],now=NOW,
+        client_factory=lambda **kwargs:httpx.Client(transport=httpx.MockTransport(response),**kwargs))
+    row=result["boards"][0]
+    assert row["first_failure"]==reason and row["evidence_held"]==held and row["definitely_ineligible"]==ineligible
+    assert row["attempted_candidates"]==1 and row["unattempted_hints"]==0
+    assert len(calls)==(2 if age==73 else 3)

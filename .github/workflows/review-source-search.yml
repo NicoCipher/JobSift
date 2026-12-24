@@ -168,10 +168,17 @@ jobs:
               report = json.load(f)
           print("### Disposable optional employer publication evidence")
           print(f"Verified candidates: {report['verified_candidates']}; employer GETs: {report['external_requests']} / {report['request_cap']}")
+          if "attempted_candidates" in report:
+              print(f"Matching hints: {report['matching_hints']}; exact candidates attempted: {report['attempted_candidates']}; not attempted: {report['unattempted_hints']}")
+              print(f"Attempt outcomes: {report['verified_candidates']} verified; {report['definitely_ineligible']} definitely ineligible; {report['evidence_held']} held for evidence.")
           for row in report["boards"]:
               name = html.escape(row["provider"] + " / " + row["board"] + " / " + row["country"])
               status = html.escape(row["status"])
               print(f"- {name}: {status}; {row['matching_hints']} matching hints; {row['requests']} GETs")
+              if "attempted_candidates" in row:
+                  print(f"  - Attempted: {row['attempted_candidates']}; not attempted: {row['unattempted_hints']}; definitely ineligible: {row['definitely_ineligible']}; held for evidence: {row['evidence_held']}")
+              if row.get("first_failure"):
+                  print(f"  - First gate: {html.escape(row['first_failure'])}")
               if row.get("http_statuses") or row.get("request_holds"):
                   codes = ", ".join(str(int(code)) for code in row.get("http_statuses", [])) or "none"
                   holds = ", ".join(html.escape(reason) for reason in row.get("request_holds", [])) or "none"

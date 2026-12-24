@@ -89,13 +89,18 @@ def known_breezy_withdrawal(lead, brief) -> tuple[str, str] | None:
     return (f"breezy:{coordinates[0]}", coordinates[1]) if negative else None
 
 
-def _typed_observation(page, *, board, post, url, brief, now, capture_publication=None, page_sha256=None):
+def _typed_observation(page, *, board, post, url, brief, now, capture_publication=None, page_sha256=None, diagnostic=None):
+    def fail(status, reason):
+        if diagnostic is not None:
+            diagnostic(reason)
+        return status, None
+
     scope = _region_scope(brief)
     if scope is None:
-        return "unavailable", None
+        return fail("unavailable", "scope_unproven")
     # An anchor identifies a route, not proof the form accepts applications.
     if page.chunk is not None or len(page.jobs) != 1:
-        return "unavailable", None
+        return fail("unavailable", "structured_posting_unproven")
     detail = page.jobs[0]
     identifier, structured_url = detail.get("identifier"), detail.get("url")
     # Unlike the board reader, this exact observer has no list row to
@@ -109,49 +114,49 @@ def _typed_observation(page, *, board, post, url, brief, now, capture_publicatio
         or (identifier is None and structured_url is None)
         or page.canonical not in ([], [url])
     ):
-        return "unavailable", None
+        return fail("unavailable", "posting_identity_unproven")
     if not any(
         isinstance(href, str) and not any(ord(ch) <= 32 or ch == "\\" for ch in href)
         and exact_breezy_coordinates(urljoin(url, href), allow_application=True) == (board, post)
         and urljoin(url, href) == url + "/apply"
         for href in page.links
     ):
-        return "unavailable", None
+        return fail("unavailable", "exact_application_route_unproven")
     title, description = detail.get("title"), detail.get("description")
     if not isinstance(title, str) or not title.strip() or not isinstance(description, str):
-        return "unavailable", None
+        return fail("unavailable", "role_content_unproven")
     description_text = html_to_text(description)
     if not description_text:
-        return "unavailable", None
+        return fail("unavailable", "role_content_unproven")
     advertised = _aware_utc(detail.get("datePosted"))
     max_age = timedelta(hours=min(brief.posting_freshness.max_age_hours or 72, 72))
     if advertised is None or advertised > now:
-        return "unavailable", None
+        return fail("unavailable", "publication_time_unproven")
     # Only a timezone-aware structured page date is accepted. Neither a
     # feed activation date nor a date-only hint proves freshness. The parent
     # vacancy and genuine repost identity remain unbound.
     if now - advertised > max_age or (now - advertised == max_age and capture_publication is None):
-        return "held", None
+        return fail("held", "stale_publication")
     deadline = None
     if detail.get("validThrough") is not None:
         deadline = _aware_utc(detail["validThrough"])
         if deadline is None:
-            return "unavailable", None
+            return fail("unavailable", "deadline_time_unproven")
         if deadline <= now:
-            return "held", None
+            return fail("held", "expired_deadline")
     if detail.get("jobLocationType") != "TELECOMMUTE":
-        return ("held" if detail.get("jobLocationType") in ("HYBRID", "ONSITE", "ON_SITE")
-                else "unavailable"), None
+        return (fail("held", "explicit_nonremote") if detail.get("jobLocationType") in ("HYBRID", "ONSITE", "ON_SITE")
+                else fail("unavailable", "remote_authority_unproven"))
     raw_countries = detail.get("applicantLocationRequirements")
     if isinstance(raw_countries, list) and len(raw_countries) > 40:
-        return "unavailable", None
+        return fail("unavailable", "country_scope_unproven")
     observed = _applicant_countries(detail)
     if not observed:
-        return "unavailable", None
+        return fail("unavailable", "country_scope_unproven")
     region, eligible_scope = scope
     matched = tuple(sorted(code for code in eligible_scope if country_name(code) in observed))
     if not matched or len(matched) > 40:
-        return "held", None
+        return fail("held", "explicit_wrong_country" if not matched else "country_scope_unproven")
     job = Job(
         id=f"breezy-private:{board}:{post}", source="breezy", source_job_id=post,
         source_board_id=board, title=title, company=f"Breezy account: {board}",
@@ -163,8 +168,9 @@ def _typed_observation(page, *, board, post, url, brief, now, capture_publicatio
         raw_metadata={"review_only": True},
     )
     # Transient matcher object only. Never persist or use as verified freshness.
-    if match_job(job, brief).decision is not MatchDecision.STRONG_MATCH:
-        return "held", None
+    decision = match_job(job, brief).decision
+    if decision is not MatchDecision.STRONG_MATCH:
+        return fail("held", "explicit_match_rejected" if decision is MatchDecision.REJECT else "match_unproven")
     if capture_publication is not None:
         from job_scout.teamtailor_private_review import _publication_timestamp
 
@@ -200,12 +206,17 @@ def _typed_observation(page, *, board, post, url, brief, now, capture_publicatio
     )
 
 
-def observe_exact_breezy_review(*, posting_url, brief, now, client, capture_publication=None, publication_boards=None):
+def observe_exact_breezy_review(*, posting_url, brief, now, client, capture_publication=None, publication_boards=None, diagnostic=None):
     """One no-redirect GET to the exact vacancy. No board or form traversal."""
+    def fail(status, reason, requests):
+        if diagnostic is not None:
+            diagnostic(reason)
+        return status, None, requests
+
     coordinates = approved_breezy_coordinates(posting_url) if publication_boards is None else exact_breezy_coordinates(posting_url)
     if (coordinates is None or now.utcoffset() is None or _region_scope(brief) is None
             or publication_boards is not None and coordinates[0] not in publication_boards):
-        return "unavailable", None, 0
+        return fail("unavailable", "scope_unproven", 0)
     board, post = coordinates
     try:
         # Publication proof requires an unencoded, bounded response body.
@@ -214,15 +225,15 @@ def observe_exact_breezy_review(*, posting_url, brief, now, client, capture_publ
                            **({"headers": {"Accept-Encoding": "identity"}, "auth": None}
                               if capture_publication is not None else {})) as response:
             if response.history or str(response.url) != posting_url:
-                return "unavailable", None, 1
+                return fail("unavailable", "response_identity_unproven", 1)
             if response.status_code == 410:
-                return "held", None, 1
+                return fail("held", "exact_posting_gone", 1)
             if response.status_code in (403, 429) or response.status_code >= 500 or "retry-after" in response.headers:
-                return "retry", None, 1
+                return fail("retry", "provider_retry", 1)
             if response.status_code != 200 or response.headers.get(
                 "content-type", ""
             ).split(";")[0].strip().lower() != "text/html":
-                return "unavailable", None, 1
+                return fail("unavailable", "response_contract_unproven", 1)
             lengths = response.headers.get_list("content-length")
             if capture_publication is not None and (
                 response.headers.get("content-encoding", "identity").strip().lower() != "identity"
@@ -230,15 +241,15 @@ def observe_exact_breezy_review(*, posting_url, brief, now, client, capture_publ
                     len(lengths)!=1 or not lengths[0].isascii() or not lengths[0].isdecimal()
                     or len(lengths[0])>8 or not 0<int(lengths[0])<=_MAX_BYTES or "transfer-encoding" in response.headers)
             ):
-                return "unavailable",None,1
+                return fail("unavailable", "response_contract_unproven", 1)
             body = bytearray()
             for chunk in response.iter_bytes():
                 body.extend(chunk)
                 if len(body) > _MAX_BYTES:
-                    return "unavailable", None, 1
+                    return fail("unavailable", "response_body_unproven", 1)
             if capture_publication is not None:
                 if not body or lengths and len(body)!=int(lengths[0]):
-                    return "unavailable",None,1
+                    return fail("unavailable", "response_body_unproven", 1)
                 from job_scout.teamtailor_private_review import _TeamtailorPage
 
                 page = _TeamtailorPage(capture_visibility=True)
@@ -247,12 +258,12 @@ def observe_exact_breezy_review(*, posting_url, brief, now, client, capture_publ
             page.feed(body.decode("utf-8"))
             page.close()
             status, evidence = _typed_observation(page, board=board, post=post, url=posting_url, brief=brief, now=now,
-                                                  capture_publication=capture_publication,page_sha256=hashlib.sha256(body).hexdigest())
+                                                  capture_publication=capture_publication,page_sha256=hashlib.sha256(body).hexdigest(),diagnostic=diagnostic)
             return status, evidence, 1
     except httpx.HTTPError:
-        return "retry", None, 1
+        return fail("retry", "transport_retry", 1)
     except (UnicodeError, ValueError, TypeError, RecursionError):
-        return "unavailable", None, 1
+        return fail("unavailable", "response_parse_unproven", 1)
 
 
 def run_manual_breezy_review(
