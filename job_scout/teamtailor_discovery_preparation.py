@@ -306,7 +306,7 @@ class TeamtailorDiscoveryPreparation:
             required=3 if coordinates[0] in self.workable_widgets else 4
         if cap < required or not self.active(brief):
             return "deferred_request_budget", None, 0, True
-        from job_scout.scoped_provider_requests import scoped_job_get_urls
+        from job_scout.scoped_provider_requests import public_stateless_cookies, scoped_job_get_urls
 
         allowed_urls = scoped_job_get_urls(provider, coordinates, lead.private_review_url)
         actual = 0
@@ -338,21 +338,22 @@ class TeamtailorDiscoveryPreparation:
         client.event_hooks["request"].append(fence)
         client.event_hooks["response"].append(throttle)
         try:
-            if provider == "ashby":
-                status, uncertain, _count, job, proof = verifier(
-                    lead, brief, employer=ashby_employer, now=now, client=client,
-                    repository=self.repository, state=ashby_state, remaining_requests=cap,
-                )
-                if uncertain is not None:
-                    evidence.append(uncertain)
-            else:
-                status, _count, job, proof = verifier(
-                    lead, brief, now=now, client=client, repository=self.repository,
-                    authorized_boards=self.providers[provider], remaining_requests=cap,
-                    **({"observation_clock": self.observation_clock} if provider == "recruitee"
-                       else {"cache":self.workable_widgets,"observation_clock":self.clock} if provider=="workable"
-                       else {"capture_review": evidence.append}),
-                )
+            with public_stateless_cookies(client):
+                if provider == "ashby":
+                    status, uncertain, _count, job, proof = verifier(
+                        lead, brief, employer=ashby_employer, now=now, client=client,
+                        repository=self.repository, state=ashby_state, remaining_requests=cap,
+                    )
+                    if uncertain is not None:
+                        evidence.append(uncertain)
+                else:
+                    status, _count, job, proof = verifier(
+                        lead, brief, now=now, client=client, repository=self.repository,
+                        authorized_boards=self.providers[provider], remaining_requests=cap,
+                        **({"observation_clock": self.observation_clock} if provider == "recruitee"
+                           else {"cache":self.workable_widgets,"observation_clock":self.clock} if provider=="workable"
+                           else {"capture_review": evidence.append}),
+                    )
         except (*PRIVATE_REVIEW_ERRORS, BatchConflict, RuntimeError):
             status, job, proof = "form_request_held", None, None
         finally:
@@ -484,10 +485,13 @@ class TeamtailorDiscoveryPreparation:
                 raise httpx.RequestError("scoped board request held", request=request)
             used += 1
 
+        from job_scout.scoped_provider_requests import public_stateless_cookies
+
         client.event_hooks["request"].append(fence)
         try:
-            status, leads = collect(board, brief=brief, now=self.clock(), client=client,
-                                    **({"cache":self.workable_widgets} if provider=="workable" else {}))
+            with public_stateless_cookies(client):
+                status, leads = collect(board, brief=brief, now=self.clock(), client=client,
+                                        **({"cache":self.workable_widgets} if provider=="workable" else {}))
         finally:
             client.event_hooks["request"].remove(fence)
             self.spent += used

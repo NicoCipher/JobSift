@@ -191,3 +191,53 @@ def test_dispatch_scope_separator_preserves_exact_request_plan(tmp_path, separat
     assert args == ["-m", "validation.optional_publication_evidence", *[value for scope in scopes for value in ("--scope", scope)]]
     plan = evidence.parse_scopes(args[3::2])
     assert len(plan) == 7 and sum(scope.cap for scope in plan) == 22
+
+
+def test_public_board_cookie_does_not_starve_exact_pinpoint_proof(monkeypatch):
+    monkeypatch.setattr(evidence, "load_us_brief", lambda: US_BRIEF)
+    calls = []
+
+    def respond(req):
+        calls.append(str(req.url))
+        assert "cookie" not in req.headers and "authorization" not in req.headers
+        if str(req.url) == PIN_FEED:
+            return httpx.Response(200, headers={"Set-Cookie": "anonymous_session=fixture; Path=/; Secure"},
+                json={"data":[{"path":f"/en/postings/{PIN_POST}", "url":PIN_URL, "title":PIN_DETAIL["title"],
+                "job":{"id":"123"}, "workplace_type":"remote"}]})
+        if str(req.url) == PIN_URL:
+            response = pin_page({**PIN_DETAIL, "hiringOrganization":{"name":"Fixture"}}, link=PIN_APPLY)
+            response.headers["Set-Cookie"] = "another_anonymous_session=fixture; Path=/; Secure"
+            return response
+        if str(req.url) == PIN_APPLY:
+            return httpx.Response(200, text=PIN_FORM, headers={"content-type":"text/html"})
+        pytest.fail("unexpected request")
+
+    result = evidence.run_evidence([f"pinpoint|{PIN_BOARD}|US"], now=NOW,
+        client_factory=lambda **kwargs:httpx.Client(transport=httpx.MockTransport(respond), **kwargs))
+    assert calls == [PIN_FEED, PIN_URL, PIN_APPLY], result
+    assert result["verified_candidates"] == 1 and result["external_requests"] == 3
+    assert result["boards"][0]["http_statuses"] == [200, 200, 200]
+    assert result["boards"][0]["request_holds"] == []
+
+
+def test_scoped_stateless_cookie_jar_preserves_prior_session_and_explicit_headers():
+    from job_scout.scoped_provider_requests import public_stateless_cookies
+    with httpx.Client() as client:
+        client.cookies.set("prior", "unrelated", domain="example.test", path="/")
+        with public_stateless_cookies(client):
+            assert not client.cookies
+            with pytest.raises(RuntimeError), public_stateless_cookies(client):
+                raise RuntimeError("simulated failure")
+            assert not client.cookies
+        assert client.cookies.get("prior", domain="example.test", path="/") == "unrelated"
+    calls = []
+    def denied(req):
+        calls.append(req)
+        pytest.fail("explicit credential must be held before transport")
+    for header in ({"Cookie":"explicit=fixture"}, {"Authorization":"Bearer fixture"}):
+        result = evidence.run_evidence([f"pinpoint|{PIN_BOARD}|US"], now=NOW,
+            client_factory=lambda header=header, **kwargs:httpx.Client(headers=header, transport=httpx.MockTransport(denied), **kwargs))
+        assert result["external_requests"] == 0 and result["verified_candidates"] == 0
+        assert result["boards"][0]["request_holds"] == ["credential_header"]
+        assert result["boards"][0]["http_statuses"] == []
+    assert calls == []

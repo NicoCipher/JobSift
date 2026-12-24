@@ -167,6 +167,10 @@ jobs:
               name = html.escape(row["provider"] + " / " + row["board"] + " / " + row["country"])
               status = html.escape(row["status"])
               print(f"- {name}: {status}; {row['matching_hints']} matching hints; {row['requests']} GETs")
+              if row.get("http_statuses") or row.get("request_holds"):
+                  codes = ", ".join(str(int(code)) for code in row.get("http_statuses", [])) or "none"
+                  holds = ", ".join(html.escape(reason) for reason in row.get("request_holds", [])) or "none"
+                  print(f"  - HTTP statuses: {codes}; local holds: {holds}")
               if row["verified"]:
                   title = html.escape(" ".join(row["title"].split()))
                   link = html.escape(row["link"])

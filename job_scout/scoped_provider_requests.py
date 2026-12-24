@@ -1,5 +1,32 @@
 """Exact employer GET targets shared by production fences and disposable proof checks."""
+from contextlib import contextmanager
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from urllib.parse import quote
+
+
+class _PublicNoCookiePolicy(DefaultCookiePolicy):
+    # Public proof requests are intentionally stateless. Never retain cookies
+    # from a public response and never transmit a stored session cookie.
+    def set_ok(self, cookie, request):
+        return False
+
+    def return_ok(self, cookie, request):
+        return False
+
+
+def public_cookie_jar():
+    return CookieJar(policy=_PublicNoCookiePolicy())
+
+
+@contextmanager
+def public_stateless_cookies(client):
+    """Scope only cookie-jar handling; request fences still reject explicit credentials."""
+    previous = client.cookies
+    client.cookies = public_cookie_jar()
+    try:
+        yield
+    finally:
+        client.cookies = previous
 
 
 def scoped_job_get_urls(provider, coordinates, expected):
