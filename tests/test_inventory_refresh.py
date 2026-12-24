@@ -860,8 +860,16 @@ def test_live_refresh_workflow_uses_refresh_collector_contract():
     assert "JOBSIFT_PERSISTENCE_BACKEND: postgres" in workflow
     assert "NEON_DATABASE_URL" in workflow
     assert "TURSO_DATABASE_URL" not in workflow
-    assert workflow.count("group: jobsift-client-delivery-mutation") == 1
-    assert workflow.count("queue: max") == 2
+    # Both mutually exclusive consumers take the same existing mutation lock.
+    # Idle proof recovery is not permitted to run the inventory producer.
+    assert workflow.count("group: jobsift-client-delivery-mutation") == 2
+    ordinary = workflow.split("  persist-and-deliver:", 1)[1].split("  consume-prepared-auto-proof:", 1)[0]
+    idle = workflow.split("  consume-prepared-auto-proof:", 1)[1].split("  operator-snapshot:", 1)[0]
+    assert "group: jobsift-client-delivery-mutation" in ordinary and "needs.plan.outputs.should_run == 'true'" in ordinary
+    assert "group: jobsift-client-delivery-mutation" in idle and "needs.plan.outputs.should_run == 'false'" in idle
+    assert "needs.plan.outputs.proof_receipt_due == 'true'" in idle
+    assert workflow.count("queue: max") == 3
+    assert "queue: max" in ordinary and "queue: max" in idle
     assert "group: jobsift-live-inventory-refresh" in workflow
     persist_job = workflow.index("persist-and-deliver:")
     mutation_lock = workflow.index("group: jobsift-client-delivery-mutation")

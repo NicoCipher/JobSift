@@ -87,6 +87,7 @@ jobs:
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       should_run: ${{ steps.matrix.outputs.should_run }}
+      proof_receipt_due: ${{ steps.schedule.outputs.proof_receipt_due }}
       cohort: ${{ steps.schedule.outputs.cohort }}
       mode: ${{ steps.trigger.outputs.mode }}
     steps:
@@ -118,16 +119,22 @@ jobs:
 
       - name: Resolve logical refresh cohort
         id: schedule
+        env:
+          CHECK_AUTO_PROOFS: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && vars.JOBSIFT_SCHEDULED_PUBLICATION_ENABLED == 'true' }}
         run: |
           test -n "$NEON_DATABASE_URL" || { echo "Missing NEON_DATABASE_URL secret"; exit 1; }
           mkdir -p refresh-plan
+          proof_receipt_due=false
           if [ "${{ steps.trigger.outputs.mode }}" = "scheduled" ]; then
-            python -m job_scout.inventory_refresh schedule-prepare \
+            proof_args=()
+            if [ "$CHECK_AUTO_PROOFS" = true ]; then proof_args+=(--check-auto-proof-receipts); fi
+            python -m job_scout.inventory_refresh schedule-prepare "${proof_args[@]}" \
               --database "$JOBSIFT_DATABASE" \
               --max-lag-hours 24 \
               --output refresh-plan/schedule.json \
               --recovery-output refresh-plan/schedule-recovery.json
             should_run="$(python -c 'import json; print(str(json.load(open("refresh-plan/schedule.json"))["should_run"]).lower())')"
+            proof_receipt_due="$(python -c 'import json; print(str(json.load(open("refresh-plan/schedule.json")).get("proof_receipt_due",False)).lower())')"
             cohort="$(python -c 'import json; v=json.load(open("refresh-plan/schedule.json"))["cohort"]; print("" if v is None else v)')"
           else
             should_run=true
@@ -135,6 +142,7 @@ jobs:
             python -c 'import json,sys; json.dump({"should_run": True, "cohort": int(sys.argv[1]), "trigger": "workflow_dispatch"}, open("refresh-plan/schedule.json","w"), indent=2)' "$cohort"
           fi
           echo "should_run=$should_run" >> "$GITHUB_OUTPUT"
+          echo "proof_receipt_due=$proof_receipt_due" >> "$GITHUB_OUTPUT"
           echo "cohort=$cohort" >> "$GITHUB_OUTPUT"
 
       # An early failure produces no worker plan. Preserve a small proof
@@ -468,6 +476,42 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+
+  consume-prepared-auto-proof:
+    # When the native hour is already complete, the protected publication
+    # feature may have prepared an independent exact receipt since that run.
+    # Consume only the signaled receipt; never run collection or matching.
+    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.should_run == 'false' && needs.plan.outputs.proof_receipt_due == 'true' && needs.plan.outputs.mode == 'scheduled' && github.event_name == 'schedule' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && vars.JOBSIFT_SCHEDULED_PUBLICATION_ENABLED == 'true' }}
+    needs: [plan]
+    concurrency:
+      group: jobsift-client-delivery-mutation
+      queue: max
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      JOBSIFT_DATABASE: /tmp/jobsift-idle-proof.sqlite3
+      JOBSIFT_PERSISTENCE_BACKEND: postgres
+      JOBSIFT_IDLE_PROOF_AUTHORIZED: "true"
+      NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+      GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install JobSift
+        run: python -m pip install -e '.[sheets,postgres]'
+      - name: Consume exact previously prepared automatic proof receipts
+        run: |
+          test -n "$NEON_DATABASE_URL" || { echo "Missing NEON_DATABASE_URL secret"; exit 1; }
+          test -n "$GOOGLE_SERVICE_ACCOUNT_JSON" || { echo "Missing GOOGLE_SERVICE_ACCOUNT_JSON secret"; exit 1; }
+          printf '%s' "$GOOGLE_SERVICE_ACCOUNT_JSON" > "$RUNNER_TEMP/google-service-account.json"
+          chmod 600 "$RUNNER_TEMP/google-service-account.json"
+          export GOOGLE_APPLICATION_CREDENTIALS="$RUNNER_TEMP/google-service-account.json"
+          trap 'rm -f "$GOOGLE_APPLICATION_CREDENTIALS"' EXIT
+          python -m job_scout.pending_auto_proofs --database "$JOBSIFT_DATABASE"
 
   operator-snapshot:
     # A snapshot is useful only when planning succeeded and selected real work.
