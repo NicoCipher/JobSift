@@ -2,7 +2,7 @@
 
 import json
 import re
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from uuid import UUID
@@ -78,3 +78,42 @@ def load_publication_grant(
         tuple((provider, frozenset(boards)) for provider, boards in scopes),
         expires, policy["max_requests"], str(identity), digest,
     )
+
+
+def scheduled_slot_policy(raw: bytes, *, now: datetime) -> bytes:
+    """Derive one immutable grant for a previously authorized discovery slot.
+
+    A pinned recurring scope never authorizes additional slots or requests.
+    Changing its contents cannot reset the existing slot reservation.
+    """
+    policy = json.loads(raw, object_pairs_hook=_unique)
+    expected = (_FIELDS - {"grant_id", "expires_at"}) | {"valid_from", "valid_until"}
+    if (
+        not isinstance(policy, dict) or set(policy) != expected
+        or policy["version"] != "publication-preparation-recurring-v1"
+        or now.utcoffset() is None
+        or not all(isinstance(policy[name], str) for name in ("valid_from", "valid_until"))
+    ):
+        raise ValueError("invalid recurring publication policy")
+    begin = datetime.fromisoformat(policy["valid_from"])
+    end = datetime.fromisoformat(policy["valid_until"])
+    if (
+        begin.utcoffset() is None or end.utcoffset() is None
+        or not begin <= now < end or end - begin > timedelta(days=31)
+    ):
+        raise ValueError("recurring publication authority unavailable")
+    current = now.astimezone(UTC)
+    # These are the *existing* 00:43, 08:43, 16:43 UTC slots. A delayed
+    # invocation may use at most the first two hours of its current slot.
+    slot = current.replace(hour=(current.hour // 8) * 8, minute=43, second=0, microsecond=0)
+    if not begin <= slot <= current < slot + timedelta(hours=2):
+        raise ValueError("outside authorized publication slot")
+    expiry = min(end, slot + timedelta(hours=2))
+    # Global per-repository slot identity: switching client, board list, or
+    # policy hash cannot buy another grant in that slot. UUID format matches
+    # the existing durable claim contract; no second storage or scheduler.
+    identity = UUID(bytes=sha256(f"jobsift-scheduled-publication-v1:{slot.isoformat()}".encode()).digest()[:16],
+                    version=4)
+    one_use = {key: value for key, value in policy.items() if key not in {"valid_from", "valid_until"}}
+    one_use.update(version="publication-preparation-v1", grant_id=str(identity), expires_at=expiry.isoformat())
+    return json.dumps(one_use, sort_keys=True, separators=(",", ":")).encode()

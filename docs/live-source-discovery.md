@@ -159,3 +159,25 @@ identity/timestamp rows for the affected providers, not stored descriptions.
 The new path is feature-gated and does not change the workflow schedules.
 Production traffic and Sheet yield require a separately authorized run; the
 disposable regressions establish routing, not a production volume promise.
+
+### Scheduled scoped publication preparation (default off)
+
+The same existing discovery cron can use a separately authorized recurring
+scope, without adding a workflow, cadence, second store, or Sheet writer.
+Only the first attempt of an existing main-branch scheduled slot may use it;
+`JOBSIFT_SCHEDULED_PUBLICATION_ENABLED` is default-off. The private recurring
+policy and digest must both be supplied via separately configured secrets.
+The scope pins one registered client/profile/destination, exact brief and
+destination digests, existing permitted boards, a UTC validity interval of at
+most 31 days, and the existing 2–15 request cap. Missing, expired, malformed,
+changed, unauthorized or conflicting evidence fails closed; it cannot silently
+fall back to unscoped publication. A scheduled run uses only the first two
+hours of its existing slot. The derived grant ID is stable for the entire slot
+regardless of policy or profile changes; the existing durable reservation must
+win before any discovery traffic. A rerun or replay cannot refill that budget.
+
+The normal registered-profile Review receipt and independent finalizer remain
+unchanged. This only connects the supported scoped index provider observation
+path to an existing automatic entrypoint. It does not admit new employer boards,
+activate live sourcing, authorize a real profile, or prove all provider routes.
+No secrets, workflow settings, or production data are changed by this patch.

@@ -8,6 +8,11 @@ on:
         required: false
         type: boolean
         default: false
+      publication_preparation_v1:
+        description: "Explicitly authorized private single-use publication preparation"
+        required: false
+        type: boolean
+        default: false
   schedule:
     # Three 300-target passes daily to refresh admitted-source health within the 48h freshness window.
     - cron: "43 0,8,16 * * *"
@@ -44,6 +49,7 @@ jobs:
           test -n "$NEON_DATABASE_URL" || { echo "Missing NEON_DATABASE_URL secret"; exit 1; }
 
       - name: Discover and health-gate ATS targets
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.publication_preparation_v1 == true) && !(github.event_name == 'schedule' && vars.JOBSIFT_SCHEDULED_PUBLICATION_ENABLED == 'true') }}
         env:
           REVIEWED_GREENHOUSE_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.reviewed_greenhouse_v1 == true }}
           REVIEWED_GREENHOUSE_AUTHORIZED: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.run_attempt == '1' }}
@@ -74,6 +80,55 @@ jobs:
             --max-health-checks 300 \
             --admission-max-age-hours 48 \
             --output source-discovery-result/report.json "${reviewed_args[@]}"
+
+
+      - name: Authorize private publication mode
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publication_preparation_v1 == true }}
+        env:
+          JOBSIFT_REVIEWED_GREENHOUSE_REQUESTED: ${{ inputs.reviewed_greenhouse_v1 == true }}
+          JOBSIFT_HEADCOUNTLABS_ENABLED: ${{ vars.JOBSIFT_HEADCOUNTLABS_ENABLED }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || "$GITHUB_REF" != refs/heads/main || "$GITHUB_RUN_ATTEMPT" != 1 || "$JOBSIFT_REVIEWED_GREENHOUSE_REQUESTED" != false || "${JOBSIFT_HEADCOUNTLABS_ENABLED,,}" != true ]]; then
+            echo "Private publication mode requires a first manual dispatch on main, no reviewed pilot and enabled Headcount." >&2
+            exit 2
+          fi
+
+      - name: Prepare explicitly authorized publication
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publication_preparation_v1 == true && github.ref == 'refs/heads/main' && github.run_attempt == '1' && inputs.reviewed_greenhouse_v1 != true }}
+        env:
+          JOBSIFT_PUBLICATION_REQUESTED: ${{ inputs.publication_preparation_v1 == true }}
+          JOBSIFT_REVIEWED_GREENHOUSE_REQUESTED: ${{ inputs.reviewed_greenhouse_v1 == true }}
+          JOBSIFT_HEADCOUNTLABS_ENABLED: ${{ vars.JOBSIFT_HEADCOUNTLABS_ENABLED }}
+          HEADCOUNTLABS_API_KEY: ${{ secrets.HEADCOUNTLABS_API_KEY }}
+          JOBSIFT_PROVISIONING_KEY: ${{ secrets.JOBSIFT_PROVISIONING_KEY }}
+          JOBSIFT_PUBLICATION_POLICY_B64: ${{ secrets.JOBSIFT_PUBLICATION_POLICY_B64 }}
+          JOBSIFT_PUBLICATION_POLICY_SHA256: ${{ secrets.JOBSIFT_PUBLICATION_POLICY_SHA256 }}
+        run: python -m job_scout.scoped_publication_workflow
+
+      - name: Authorize scheduled private publication mode
+        if: ${{ github.event_name == 'schedule' && vars.JOBSIFT_SCHEDULED_PUBLICATION_ENABLED == 'true' }}
+        env:
+          JOBSIFT_DISCOVERY_CRON: ${{ github.event.schedule }}
+          JOBSIFT_HEADCOUNTLABS_ENABLED: ${{ vars.JOBSIFT_HEADCOUNTLABS_ENABLED }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" != schedule || "$GITHUB_REF" != refs/heads/main || "$GITHUB_RUN_ATTEMPT" != 1 || "$JOBSIFT_DISCOVERY_CRON" != '43 0,8,16 * * *' || "${JOBSIFT_HEADCOUNTLABS_ENABLED,,}" != true ]]; then
+            echo "Scheduled publication mode requires the existing first-attempt main discovery slot and enabled Headcount." >&2
+            exit 2
+          fi
+
+      - name: Prepare scheduled authorized publication
+        if: ${{ github.event_name == 'schedule' && vars.JOBSIFT_SCHEDULED_PUBLICATION_ENABLED == 'true' && github.ref == 'refs/heads/main' && github.run_attempt == '1' }}
+        env:
+          JOBSIFT_PUBLICATION_REQUESTED: "false"
+          JOBSIFT_REVIEWED_GREENHOUSE_REQUESTED: "false"
+          JOBSIFT_DISCOVERY_CRON: ${{ github.event.schedule }}
+          JOBSIFT_SCHEDULED_PUBLICATION_ENABLED: ${{ vars.JOBSIFT_SCHEDULED_PUBLICATION_ENABLED }}
+          JOBSIFT_HEADCOUNTLABS_ENABLED: ${{ vars.JOBSIFT_HEADCOUNTLABS_ENABLED }}
+          HEADCOUNTLABS_API_KEY: ${{ secrets.HEADCOUNTLABS_API_KEY }}
+          JOBSIFT_PROVISIONING_KEY: ${{ secrets.JOBSIFT_PROVISIONING_KEY }}
+          JOBSIFT_PUBLICATION_POLICY_B64: ${{ secrets.JOBSIFT_SCHEDULED_PUBLICATION_POLICY_B64 }}
+          JOBSIFT_PUBLICATION_POLICY_SHA256: ${{ secrets.JOBSIFT_SCHEDULED_PUBLICATION_POLICY_SHA256 }}
+        run: python -m job_scout.scoped_publication_workflow
 
       - name: Summarize source coverage
         if: always()

@@ -4,9 +4,11 @@ import json
 import sqlite3
 import sys
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from hashlib import sha256
 from multiprocessing import get_context
+from pathlib import Path
+from stat import S_IMODE
 from uuid import uuid4
 
 import httpx
@@ -113,7 +115,8 @@ def test_native_postgres_cross_process_grant_claim(migration_database):  # noqa:
     )
 
 
-def test_exact_cli_prepares_and_independent_release_never_replays_grant(repo, monkeypatch, tmp_path):  # noqa: F811
+@pytest.mark.parametrize("hosted", [False, True])
+def test_exact_cli_prepares_and_independent_release_never_replays_grant(repo, monkeypatch, tmp_path, hosted):  # noqa: F811
     brief, sheet, dest, grant = mixed_setup(repo, monkeypatch, tmp_path, cap=3)
     grant = replace(grant, provider_boards=(("teamtailor", frozenset({BOARD})),))
     policy = {
@@ -161,14 +164,54 @@ def test_exact_cli_prepares_and_independent_release_never_replays_grant(repo, mo
           "--private-deferred-review-client",brief.client_id,
           "--private-deferred-review-profile",grant.profile_id,
           "--publication-preparation-policy",str(path),"--publication-preparation-sha256"]
+    if hosted:
+        # The hosted entrypoint still uses the existing CLI. Inject a disposable
+        # SQLite repository behind the explicitly hosted DB config; no real PG
+        # or secrets are contacted here.
+        (tmp_path / "config").symlink_to(Path("config").resolve(), target_is_directory=True)
+        monkeypatch.chdir(tmp_path)
+        for name, value in {
+            "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/main",
+            "GITHUB_RUN_ATTEMPT": "1", "JOBSIFT_PUBLICATION_REQUESTED": "true",
+            "JOBSIFT_REVIEWED_GREENHOUSE_REQUESTED": "false",
+            "JOBSIFT_HEADCOUNTLABS_ENABLED": "true", "JOBSIFT_PERSISTENCE_BACKEND": "postgres",
+            "NEON_DATABASE_URL": "postgresql://fixture.invalid/never",
+            "RUNNER_TEMP": str(tmp_path), "JOBSIFT_DATABASE": str(repo.path),
+        }.items():
+            monkeypatch.setenv(name, value)
+        monkeypatch.setattr(source_discovery, "create_repository", lambda _: repo)
+        from job_scout import scoped_publication_workflow as hosted_workflow
+
+        original_load = hosted_workflow.load_publication_grant
+
+        def private_exact_file(filename, pinned, **kwargs):
+            assert S_IMODE(filename.stat().st_mode) == 0o600
+            assert S_IMODE(filename.parent.stat().st_mode) == 0o700
+            assert filename.read_bytes() == path.read_bytes()
+            return original_load(filename, pinned, **kwargs)
+
+        monkeypatch.setattr(hosted_workflow, "load_publication_grant", private_exact_file)
+
+    def invoke():
+        if not hosted:
+            return source_discovery.main()
+        from job_scout.scoped_publication_workflow import main
+
+        monkeypatch.setenv("JOBSIFT_PUBLICATION_POLICY_B64", base64.b64encode(path.read_bytes()).decode("ascii"))
+        monkeypatch.setenv("JOBSIFT_PUBLICATION_POLICY_SHA256", sys.argv[-1])
+        try:
+            return main()
+        finally:
+            assert not list(tmp_path.glob("jobsift-publication-*"))
+
     monkeypatch.setattr(sys,"argv",argv+["0"*64])
-    with pytest.raises(SystemExit): source_discovery.main()
+    with pytest.raises(SystemExit): invoke()
     assert calls==[]
     # Auth scope must be verified before spending the nonce.
     bad=dict(policy,destination_sha256="a"*64)
     path.write_text(json.dumps(bad))
     monkeypatch.setattr(sys,"argv",argv+[sha256(path.read_bytes()).hexdigest()])
-    with pytest.raises(SystemExit): source_discovery.main()
+    with pytest.raises(SystemExit): invoke()
     store=SourceDiscoveryStore(repo)
     assert store.get_cursor(discovery_source="publication-grant-v1",query_id=policy["grant_id"]) is None
     assert not calls
@@ -182,8 +225,8 @@ def test_exact_cli_prepares_and_independent_release_never_replays_grant(repo, mo
         raise sqlite3.OperationalError("synthetic lost commit response")
     with monkeypatch.context() as scoped:
         scoped.setattr(SourceDiscoveryStore,"claim_publication_grant",uncertain_commit)
-        with pytest.raises(SystemExit): source_discovery.main()
-    with pytest.raises(SystemExit): source_discovery.main()
+        with pytest.raises(SystemExit): invoke()
+    with pytest.raises(SystemExit): invoke()
     assert not calls
 
     # Only a separately issued, new nonce can authorize a fresh attempt.
@@ -191,15 +234,19 @@ def test_exact_cli_prepares_and_independent_release_never_replays_grant(repo, mo
     path.write_text(json.dumps(policy))
     digest=sha256(path.read_bytes()).hexdigest()
     monkeypatch.setattr(sys,"argv",argv+[digest])
-    source_discovery.main()
+    invoke()
     assert [url for url in calls if "teamtailor.com" in url]==[URL,APPLY]
     assert sheet.append_calls==0
+    if hosted:
+        rendered = Path("source-discovery-result/report.json").read_text()
+        for private in (URL, APPLY, grant.profile_id, digest, policy["grant_id"], brief.client_id):
+            assert private not in rendered
     independent=SQLiteRepository(repo.path,initialized_only=True)
     batch=DailyBatchStore(independent).recover_unresolved(brief.client_id,dest.logical_uri)
     assert batch.selected_count==1
     assert finalize_daily_batch(repository=independent,batch_id=batch.batch_id,sheets_gateway=sheet).status=="delivered"
     before=list(calls)
-    with pytest.raises(SystemExit): source_discovery.main()
+    with pytest.raises(SystemExit): invoke()
     assert calls==before and sheet.append_calls==1
 
     # Same consumed nonce under the other valid registered region cannot replay.
@@ -233,5 +280,98 @@ def test_exact_cli_prepares_and_independent_release_never_replays_grant(repo, mo
         attempts.append(kwargs["grant_id"])
         return original_claim(self, **kwargs)
     monkeypatch.setattr(SourceDiscoveryStore,"claim_publication_grant",colliding_claim)
-    with pytest.raises(SystemExit): source_discovery.main()
+    with pytest.raises(SystemExit): invoke()
     assert attempts==[policy["grant_id"]] and calls==before and _eu_sheet.append_calls==0
+
+
+def test_scheduled_entrypoint_prepares_real_disposable_batch_once(repo, monkeypatch, tmp_path):  # noqa: F811
+    """Existing scheduled wrapper -> real CLI -> mock employer -> durable Review."""
+    from job_scout import scoped_publication_workflow
+    from job_scout.publication_grant_policy import scheduled_slot_policy
+    from job_scout.storage import daily_batches, sqlite
+
+    now = NOW + timedelta(minutes=50)
+
+    class SlotDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz else now.replace(tzinfo=None)
+
+    monkeypatch.setattr(daily_batches, "datetime", SlotDateTime)
+    monkeypatch.setattr(sqlite, "datetime", SlotDateTime)
+    brief, sheet, dest, grant = mixed_setup(repo, monkeypatch, tmp_path, cap=3)
+    policy = {
+        "version": "publication-preparation-recurring-v1", "client_id": grant.client_id,
+        "profile_id": grant.profile_id, "destination_id": dest.destination_id,
+        "brief_sha256": grant.brief_sha256, "destination_sha256": dest.config_sha256,
+        "provider_boards": [["teamtailor", [BOARD]]], "max_requests": 3,
+        "valid_from": NOW.isoformat(), "valid_until": (NOW + timedelta(days=1)).isoformat(),
+    }
+    raw = json.dumps(policy).encode()
+    slot_grant = json.loads(scheduled_slot_policy(raw, now=now))
+    (tmp_path / "config").symlink_to(Path("config").resolve(), target_is_directory=True)
+    monkeypatch.chdir(tmp_path)
+    for name, value in {
+        "GITHUB_EVENT_NAME": "schedule", "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ATTEMPT": "1",
+        "JOBSIFT_PUBLICATION_REQUESTED": "false", "JOBSIFT_DISCOVERY_CRON": "43 0,8,16 * * *",
+        "JOBSIFT_SCHEDULED_PUBLICATION_ENABLED": "true", "JOBSIFT_REVIEWED_GREENHOUSE_REQUESTED": "false",
+        "JOBSIFT_HEADCOUNTLABS_ENABLED": "true", "JOBSIFT_PERSISTENCE_BACKEND": "postgres",
+        "JOBSIFT_PROVISIONING_KEY": base64.urlsafe_b64encode(KEY).decode().rstrip("="),
+        "NEON_DATABASE_URL": "postgresql://fixture.invalid/never", "RUNNER_TEMP": str(tmp_path),
+        "JOBSIFT_DATABASE": str(repo.path),
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(source_discovery, "utc_now", lambda: now)
+    monkeypatch.setattr(source_discovery, "create_repository", lambda _: repo)
+    record = _hcl_record("fixture-scheduled-teamtailor", URL, "teamtailor", country="US", source_posting_id=POST)
+    record["postings"][0]["application_url"]["value"] = APPLY
+    detail = {**DETAIL, "applicantLocationRequirements": {"@type": "Country", "name": "United States"}}
+    calls = []
+
+    def respond(req):
+        calls.append(str(req.url))
+        assert req.method == "GET"
+        if str(req.url) == URL:
+            return page(detail, extra=ANCHOR)
+        if str(req.url) == APPLY:
+            return httpx.Response(200, text=FORM, headers={"content-type": "text/html"})
+        assert req.url.host == "api.headcountlabs.com"
+        if req.url.path == "/v1/usage/analytics":
+            return httpx.Response(200, json={"data": []})
+        if req.url.path == "/v1/jobs/count":
+            return httpx.Response(200, json={"count": 1})
+        assert req.url.path == "/v1/jobs"
+        return httpx.Response(200, json={"data": [record], "next_cursor": None})
+
+    monkeypatch.setattr(source_discovery.httpx, "Client",
+                        lambda **kw: REAL_CLIENT(transport=httpx.MockTransport(respond), **kw))
+    real = source_discovery.run_once
+
+    def runner(*args, **kwargs):
+        return headcountlabs.HeadcountLabsDiscovery(*args, **kwargs, us_brief=brief,
+                                                    delay_seconds=0, clock=lambda: now)
+
+    def run_once(**kwargs):
+        return real(**kwargs, now=now, headcountlabs_factory=runner,
+                    discovery_factory=lambda *_a, **_k: type("NoCC", (), {"discover": lambda self, **__: {}})())
+
+    monkeypatch.setattr(source_discovery, "run_once", run_once)
+
+    def invoke():
+        monkeypatch.setenv("JOBSIFT_PUBLICATION_POLICY_B64", base64.b64encode(raw).decode())
+        monkeypatch.setenv("JOBSIFT_PUBLICATION_POLICY_SHA256", sha256(raw).hexdigest())
+        return scoped_publication_workflow.main()
+
+    invoke()
+    assert [url for url in calls if "teamtailor.com" in url] == [URL, APPLY]
+    assert SourceDiscoveryStore(repo).get_cursor(discovery_source="publication-grant-v1", query_id=slot_grant["grant_id"])
+    assert sheet.append_calls == 0
+    independent = SQLiteRepository(repo.path, initialized_only=True)
+    batch = DailyBatchStore(independent).recover_unresolved(brief.client_id, dest.logical_uri)
+    assert batch.selected_count == 1
+    assert finalize_daily_batch(repository=independent, batch_id=batch.batch_id, sheets_gateway=sheet).status == "delivered"
+    before = list(calls)
+    with pytest.raises(SystemExit, match="rejected or failed"):
+        invoke()
+    assert calls == before and sheet.append_calls == 1
+    assert not list(tmp_path.glob("jobsift-publication-*"))
