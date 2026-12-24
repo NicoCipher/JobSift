@@ -133,6 +133,14 @@ class ShardTargetResult(BaseModel):
             or "full_board_etag" in self.telemetry
         ):
             raise ValueError("invalid conditional board observation")
+        if self.telemetry.get("lightweight_detail_shape_miss") is not None and (
+            self.source != "greenhouse" or self.telemetry.get("lightweight_detail_shape_miss") != 1
+            or type(self.telemetry.get("detail_requests")) is not int
+            or self.telemetry["detail_requests"] < 1
+            or self.telemetry.get("lightweight_index") or self.retained_revisions
+            or self.telemetry.get("lightweight_detail_shape_backoff")
+        ):
+            raise ValueError("invalid lightweight detail shape observation")
         phase = self.telemetry.get("local_authorization_hold")
         if self.authorization_held:
             if (

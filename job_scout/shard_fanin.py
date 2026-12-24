@@ -354,11 +354,11 @@ def _observe_committed_artifacts(
                 if record is None or record.status != "active" or record.rev != token:
                     raise ValueError("retained posting revision did not match the committed checkpoint")
                 retained.append(PostingSnapshot(pid, record.pub, record.sig, provider_revision=token))
-                # Preserve the collector's existing scoped 26-hour overlap;
-                # the shared recent-inventory reader still applies its own
-                # independent retention/freshness gate.
-                if record.pub and datetime.fromisoformat(record.pub) >= max(
-                    target.completed_at - timedelta(hours=26),
+                # Match the existing 72-hour publication gate; legacy
+                # offsetless checkpoint dates cannot prove eligibility.
+                publication = datetime.fromisoformat(record.pub) if record.pub else None
+                if publication is not None and publication.utcoffset() is not None and publication >= max(
+                    target.completed_at - timedelta(hours=72),
                     retention_cutoff or datetime.min.replace(tzinfo=UTC),
                 ):
                     retained_memberships.append((target.target_identity, target.source, board, pid, target.started_at))
@@ -411,6 +411,17 @@ def _observe_committed_artifacts(
                 and (current := store.get(target.source, board)) is not None
             ):
                 store.put(replace(current, last_lightweight_pub_miss_at=target.completed_at.isoformat()))
+            if (
+                target.source == "greenhouse" and complete
+                and target.telemetry.get("lightweight_detail_shape_miss") == 1
+                and target.telemetry.get("full_board_payload") == 1
+                and not target.telemetry.get("lightweight_index")
+                and not target.telemetry.get("lightweight_detail_shape_backoff")
+                and (current := store.get(target.source, board)) is not None
+            ):
+                # This records the one observed miss only after the existing
+                # authoritative fallback. The checkpoint is saved after fan-in.
+                store.put(replace(current, last_lightweight_detail_shape_miss_at=target.completed_at.isoformat()))
             if target.source in {"ashby", "lever"}:
                 # Never carry a previous representation's validator forward
                 # after a changed, partial or paginated response.

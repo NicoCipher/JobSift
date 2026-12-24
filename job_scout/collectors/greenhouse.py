@@ -7,7 +7,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, ValidationError, field_validator
 
 from job_scout.domain.models import (
     CollectionResult,
@@ -79,6 +79,17 @@ class _GreenhouseJob(BaseModel):
     offices: list[_Office] = Field(default_factory=list)
     metadata: Any = None
 
+    @field_validator("first_published", mode="before")
+    @classmethod
+    def _aware_publication(cls, value: Any) -> datetime | None:
+        if not isinstance(value, str):
+            return None
+        try:
+            stamp = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+        return stamp if stamp.utcoffset() is not None else None
+
 
 class _Payload(BaseModel):
     jobs: list[Any]
@@ -87,7 +98,8 @@ class _Payload(BaseModel):
 class GreenhouseCollector:
     source = "greenhouse"
     base_url = "https://boards-api.greenhouse.io/v1/boards"
-    incremental_overlap = timedelta(hours=26)
+    # Match the existing 72-hour delivery gate, including the boundary.
+    incremental_overlap = timedelta(hours=72)
 
     def __init__(
         self,
@@ -211,7 +223,10 @@ class GreenhouseCollector:
 
                     self._validate_hosted_coordinates(item, board)
                     previous_posted_at = active_posted.get(source_job_id)
-                    if item.first_published is None and previous_posted_at is not None:
+                    if (
+                        item.first_published is None and raw_job.get("first_published") is None
+                        and previous_posted_at is not None and previous_posted_at.utcoffset() is not None
+                    ):
                         item = item.model_copy(update={"first_published": previous_posted_at})
                         self.last_counts["reused_posted_at"] += 1
 
@@ -222,6 +237,12 @@ class GreenhouseCollector:
                         ):
                             self.last_counts["suppressed_known_stale"] += 1
                             continue
+                        jobs.append(self._normalize(item, target))
+                        continue
+
+                    if source_job_id in known_ids and raw_job.get("first_published") is not None:
+                        # Explicit offsetless publication is never recovered from stale
+                        # history. Keep the observed identity, but record unknown age.
                         jobs.append(self._normalize(item, target))
                         continue
 
@@ -394,6 +415,10 @@ class GreenhouseCollector:
             total = raw.get("meta", {}).get("total")
             items = [_GreenhouseJob.model_validate(row) for row in payload.jobs]
             indexed = {item.id: item for item in items}
+            explicitly_invalid_pub = {
+                item.id for row, item in zip(payload.jobs, items, strict=True)
+                if row.get("first_published") is not None and item.first_published is None
+            }
         except (AttributeError, ValueError, ValidationError):
             return None
         if type(total) is not int or total != len(indexed) or total != len(payload.jobs):
@@ -436,6 +461,14 @@ class GreenhouseCollector:
             if known_revision_without_publication:
                 self.last_counts["lightweight_pub_miss"] = 1
             return None
+        missed = state.lightweight_detail_shape_miss_at
+        now = datetime.now(UTC)
+        if details and missed is not None and now - timedelta(hours=24) < missed <= now:
+            # The exact detail API previously omitted matching evidence. Keep
+            # cheap unchanged-index reads but bypass known futile details when
+            # a changed row would require full normalization.
+            self.last_counts["lightweight_detail_shape_backoff"] = 1
+            return None
         jobs: list[Job] = []
         for pid in details:
             response = self._get(f"{url}/{pid}")
@@ -450,11 +483,23 @@ class GreenhouseCollector:
                 }.get(response.status_code, CollectionStatus.PROVIDER_ERROR)
                 return self._failure(target, status, f"lightweight detail HTTP {response.status_code}")
             try:
-                detail = _GreenhouseJob.model_validate(response.json())
+                raw_detail = response.json()
+                detail = _GreenhouseJob.model_validate(raw_detail)
                 index = indexed[int(pid)]
                 if not {"content", "departments", "offices", "metadata"}.issubset(detail.model_fields_set):
                     # The public detail API need not disclose office/department
                     # evidence. Preserve full normalization in that case.
+                    # Only a bound, well-dated exact row establishes the shape
+                    # incompatibility, not an ambiguous or contradicted reply.
+                    index_revision = self._revision(index)
+                    if (
+                        response.url == httpx.URL(f"{url}/{pid}") and not response.history
+                        and detail.id == index.id and detail.absolute_url == index.absolute_url
+                        and index_revision is not None and self._revision(detail) == index_revision
+                        and index.first_published is not None
+                        and detail.first_published == index.first_published
+                    ):
+                        self.last_counts["lightweight_detail_shape_miss"] = 1
                     return None
                 if (
                     detail.id != index.id or detail.absolute_url != index.absolute_url
@@ -462,8 +507,12 @@ class GreenhouseCollector:
                     or (index.first_published is not None and detail.first_published != index.first_published)
                 ):
                     raise ValueError("detail changed during index read")
-                if detail.first_published is None and pid in state.active_posted_at_by_source_job_id:
-                    detail = detail.model_copy(update={"first_published": state.active_posted_at_by_source_job_id[pid]})
+                prior = state.active_posted_at_by_source_job_id.get(pid)
+                if (
+                    detail.first_published is None and prior is not None and prior.utcoffset() is not None
+                    and raw_detail.get("first_published") is None and int(pid) not in explicitly_invalid_pub
+                ):
+                    detail = detail.model_copy(update={"first_published": prior})
                 jobs.append(self._normalize(detail, target))
             except (ValueError, ValidationError) as exc:
                 return self._failure(target, CollectionStatus.PARSE_FAILURE, f"lightweight detail rejected: {exc}")

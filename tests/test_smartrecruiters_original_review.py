@@ -340,3 +340,235 @@ def test_old_smartrecruiters_proof_can_reconcile_confirmed_after_image(repositor
         repository=repository, batch_id=prepared.batch_id, sheets_gateway=gateway,
     )
     assert reconciled.status == "delivered" and gateway.append_calls == 1
+
+
+def test_incremental_refresh_restores_unseen_and_rereleased_26_to_72h_candidates(repository, tmp_path, monkeypatch):
+    """Use the actual refresh planner, collector, artifact fan-in and prior identities."""
+    from test_smartrecruiters import detail, posting
+
+    from job_scout import inventory_refresh
+    from job_scout.collectors import smartrecruiters
+    from job_scout.collectors.smartrecruiters import _PostingDetails
+    from job_scout.domain.models import Job, UnknownEligibilityPolicy
+    from job_scout.incremental_funnel import IncrementalCheckpointStore
+    from job_scout.posting_freshness import (
+        delivery_posting_freshness_disposition,
+        posting_freshness_disposition,
+    )
+    from job_scout.shard_fanin import persist_shard_artifacts
+    from job_scout.storage.inventory_runs import InventoryRunStore
+
+    now = datetime.now(UTC)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now if tz is not None else now.replace(tzinfo=None)
+
+    monkeypatch.setattr(smartrecruiters, "datetime", Clock)
+    registry = ProductionSourceRegistry(
+        registry_id="sr-publication-window-fixture",
+        target_universe_git_blob_sha="a" * 40, health_manifest_sha256="b" * 64,
+        health_evidence_updated_at=now.isoformat(), target_counts_by_source={"smartrecruiters": 1},
+        targets=[ProductionTarget(
+            target_identity="smartrecruiters:acme", source="smartrecruiters",
+            coordinates={"board": "acme"}, company_hint="Acme Inc",
+        )],
+    )
+    target = registry.targets[0].source_target()
+    stamp_48 = now - timedelta(hours=48)
+    prior = {
+        "1": stamp_48,                 # retained, same publication
+        "2": now - timedelta(days=9),  # retained, advertised re-release below
+        "3": now - timedelta(hours=36),# absent from current index, no closure proof
+        "4": now - timedelta(days=9),  # ledger only, current release within window
+        "5": None,                     # known unknown age, no new evidence
+    }
+
+    def payload(raw, pid, stamp):
+        return {**raw(pid), "name": "Backend Software Engineer",
+                "location": {"country": "us", "remote": True},
+                "releasedDate": stamp.isoformat() if stamp is not None else None}
+
+    with httpx.Client(transport=httpx.MockTransport(lambda _: pytest.fail("unexpected seed request"))) as client:
+        collector = SmartRecruitersCollector(client)
+        for pid, stamp in prior.items():
+            job = collector._normalize(_PostingDetails.model_validate(payload(detail, pid, stamp)), target, board="acme")
+            if pid == "4":
+                repository.record_pruned_identities([job], pruned_at=now)
+            else:
+                repository.upsert_job(job)
+    with repository.connect() as connection:
+        assert connection.execute(
+            "SELECT source_job_id FROM job_identity_ledger WHERE source='smartrecruiters' AND source_board_id='acme' AND source_job_id='4'"
+        ).fetchone()[0] == "4"
+        saved = {
+            row["source_job_id"]: row["payload_json"] for row in connection.execute(
+                "SELECT source_job_id,payload_json FROM jobs WHERE source='smartrecruiters'"
+            ).fetchall()
+        }
+
+    releases = {
+        "1": stamp_48,
+        "2": stamp_48,  # explicit newer employer release; not original-parent proof
+        "4": stamp_48,  # known ledger, no live payload
+        "5": None,
+        "6": now - timedelta(hours=26, seconds=1),
+        "7": now - timedelta(hours=72),
+        "8": now - timedelta(hours=72, seconds=1),
+        "9": stamp_48,
+        "10": None,  # unknown both index and detail
+        "11": None,  # unknown index, authoritative detail date
+    }
+    rows = [payload(posting, pid, stamp) for pid, stamp in releases.items()]
+    details = {pid: payload(detail, pid, stamp) for pid, stamp in releases.items()}
+    details["11"] = payload(detail, "11", now - timedelta(hours=10))
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        assert request.method == "GET" and request.url.host == "api.smartrecruiters.com"
+        base = "/v1/companies/acme/postings"
+        if request.url.path == base:
+            return httpx.Response(200, json={
+                "limit": 100, "offset": 0, "totalFound": len(rows), "content": rows,
+            })
+        assert request.url.path.startswith(base + "/")
+        return httpx.Response(200, json=details[request.url.path.rsplit("/", 1)[-1]])
+
+    def factory(*args, **kwargs):
+        return SmartRecruitersCollector(httpx.Client(transport=httpx.MockTransport(handler)), **kwargs)
+
+    monkeypatch.setattr(inventory_refresh, "SmartRecruitersCollector", factory)
+    checkpoint_path = tmp_path / "sr-window.json"
+    checkpoint = IncrementalCheckpointStore.load(checkpoint_path)
+    states = snapshot_incremental_target_state(repository, registry, checkpoint=checkpoint, observed_at=now)
+    assert set(states[0].known_source_job_ids) == set(prior)
+    assert "4" not in states[0].active_posted_at_by_source_job_id
+    checkpoint.save_atomic(checkpoint_path)
+    plan, subset, manifest = inventory_refresh.build_refresh_plan(
+        registry=registry, cohort=0, incremental_target_state=states,
+    )
+    artifacts = [inventory_refresh.collect_refresh_shard(
+        registry=subset, manifest=manifest, plan=plan, shard_id=shard.shard_id,
+    ) for shard in manifest.shards]
+    observed = artifacts[0].targets[0]
+    assert observed.status is CollectionStatus.SUCCESS
+    expected = {"2", "4", "6", "7", "9", "10", "11"}
+    assert {job.source_job_id for job in observed.jobs} == expected
+    assert set(calls[1:]) == {f"/v1/companies/acme/postings/{pid}" for pid in expected}
+    assert len(calls) == 1 + len(expected)
+    assert observed.telemetry["incremental_stale_suppressed"] == 1
+    assert observed.telemetry["incremental_known_unknown_age_suppressed"] == 1
+    assert observed.telemetry["incremental_retained_overlap_suppressed"] == 1
+
+    # The cold nonincremental collector is the reference for the exact
+    # normalized matching evidence. Incremental narrowing changes no fields
+    # or age/dedup rules for those same observed identities.
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        cold = SmartRecruitersCollector(client).collect(target)
+    assert cold.status is CollectionStatus.SUCCESS
+    def by_id(jobs):
+        return {
+            job.source_job_id: job.model_dump(mode="json", exclude={"last_seen_at", "discovered_at"})
+            for job in jobs if job.source_job_id in expected
+        }
+    assert by_id(observed.jobs) == by_id(cold.jobs)
+    brief = SearchBrief(
+        client_id="sr-window-fixture", target_roles=["Software Engineer"],
+        target_market={"intent": "must", "countries": ["United States"], "unknown_policy": "reject"},
+        work_mode={"intent": "must", "modes": ["remote"], "unknown_policy": "reject"},
+    )
+    for job in observed.jobs:
+        disposition = posting_freshness_disposition(
+            posted_at=job.posted_at, max_age_hours=72, unknown_policy=UnknownEligibilityPolicy.REJECT,
+            evaluated_at=now,
+        )
+        assert match_job(job, brief).decision in {MatchDecision.STRONG_MATCH, MatchDecision.POSSIBLE_MATCH}
+        assert disposition == ("posting_age_unknown" if job.source_job_id == "10" else None)
+        # This finding restores collection only, not original-publication
+        # authority. The optional original-evidence gate remains intact.
+        assert delivery_posting_freshness_disposition(
+            job=job, proof=None, require_original_proof=True,
+            max_age_hours=72, unknown_policy=UnknownEligibilityPolicy.REJECT, evaluated_at=now,
+        ) == "posting_age_unknown"
+    stale = next(job for job in cold.jobs if job.source_job_id == "8")
+    assert posting_freshness_disposition(
+        posted_at=stale.posted_at, max_age_hours=72, unknown_policy=UnknownEligibilityPolicy.REJECT,
+        evaluated_at=now,
+    ) == "stale_posting"
+
+    # The existing filtered SR observation does not prove closure for
+    # previously retained identities. New/released and ledger-only jobs
+    # reach the normal inventory membership without resetting first seen.
+    report = persist_shard_artifacts(
+        repository=repository, registry=subset, manifest=manifest, artifacts=artifacts,
+        checkpoint_path=checkpoint_path,
+    )
+    assert report.status == "success" and report.metrics.inventory_memberships == len(expected)
+    assert set(InventoryRunStore(repository).job_ids(report.run_id)) == {job.id for job in observed.jobs}
+    with repository.connect() as connection:
+        retained = {row["source_job_id"]: row for row in connection.execute(
+            "SELECT source_job_id,payload_json,lifecycle FROM jobs WHERE source='smartrecruiters'"
+        ).fetchall()}
+    for pid in ("1", "3", "5"):
+        assert retained[pid]["payload_json"] == saved[pid]
+        assert retained[pid]["lifecycle"] != "closed"
+    assert Job.model_validate_json(retained["2"]["payload_json"]).posted_at == stamp_48
+    assert Job.model_validate_json(retained["4"]["payload_json"]).posted_at == stamp_48
+    assert Job.model_validate_json(retained["10"]["payload_json"]).posted_at is None
+    assert "8" not in retained
+    snapshot = IncrementalCheckpointStore.load(checkpoint_path).get("smartrecruiters", "acme")
+    assert snapshot.postings["1"].status == snapshot.postings["3"].status == "active"
+    assert snapshot.postings["2"].pub == stamp_48.isoformat() == snapshot.postings["4"].pub
+
+
+@pytest.mark.parametrize("invalid", ["2026-12-23", "2026-12-23T12:00:00", 1798027200, "1798027200"])
+@pytest.mark.parametrize("detail_proves_date", [False, True])
+def test_incremental_smartrecruiters_malformed_release_never_inherits_prior(invalid, detail_proves_date):
+    from test_smartrecruiters import detail, posting, target
+
+    from job_scout.domain.models import UnknownEligibilityPolicy
+    from job_scout.incremental_collection import IncrementalTargetState
+    from job_scout.posting_freshness import posting_freshness_disposition
+
+    now = datetime.now(UTC)
+    stamp = now - timedelta(hours=2)
+    state = IncrementalTargetState(
+        source="smartrecruiters", board_id="acme", known_source_job_ids=["1"],
+        active_posted_at_by_source_job_id={"1": now - timedelta(hours=48)},
+    )
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        if request.url.path.endswith("/postings"):
+            return httpx.Response(200, json={
+                "limit": 100, "offset": 0, "totalFound": 2, "content": [
+                    {**posting("1"), "releasedDate": invalid},
+                    {**posting("2"), "releasedDate": stamp.isoformat()},
+                ],
+            })
+        pid = request.url.path.rsplit("/", 1)[-1]
+        # A malformed index can be repaired only by an exact aware detail.
+        # Conversely, an explicitly malformed detail must not inherit a
+        # valid index timestamp and appear fresh.
+        release = stamp.isoformat() if pid == "1" and detail_proves_date else invalid
+        return httpx.Response(200, json={**detail(pid), "releasedDate": release})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = SmartRecruitersCollector(client, incremental_states=[state]).collect(target())
+    assert result.status is CollectionStatus.SUCCESS
+    assert [job.source_job_id for job in result.jobs] == ["1", "2"]
+    assert result.jobs[0].posted_at == (stamp if detail_proves_date else None)
+    assert result.jobs[1].posted_at is None
+    for job in result.jobs:
+        assert posting_freshness_disposition(
+            posted_at=job.posted_at, max_age_hours=72,
+            unknown_policy=UnknownEligibilityPolicy.REJECT, evaluated_at=now,
+        ) == (None if job.source_job_id == "1" and detail_proves_date else "posting_age_unknown")
+    assert calls == [
+        "/v1/companies/acme/postings",
+        "/v1/companies/acme/postings/1",
+        "/v1/companies/acme/postings/2",
+    ]

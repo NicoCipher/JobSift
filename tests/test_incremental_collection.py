@@ -669,3 +669,42 @@ def test_warm_checkpoint_replaces_planner_database_reads(tmp_path):
                                              observed_at=now + timedelta(hours=49), metrics=metrics)
     assert again == seed
     assert metrics == {"checkpoint_targets": 0, "database_targets": 1}
+
+@pytest.mark.parametrize("change", [
+    {"source": "smartrecruiters"},
+    {"provider_revisions": {}},
+    {"lightweight_detail_shape_miss_at": datetime(2026, 1, 1)},
+])
+def test_detail_shape_backoff_state_is_only_for_timezone_bound_greenhouse_revisions(change):
+    valid = {
+        "source": "greenhouse", "board_id": "acme", "known_source_job_ids": ["101"],
+        "provider_revisions": {"101": "1" * 16},
+        "lightweight_detail_shape_miss_at": datetime.now(UTC),
+    }
+    assert IncrementalTargetState(**valid).lightweight_detail_shape_miss_at is not None
+    with pytest.raises(ValueError, match="invalid lightweight detail shape evidence"):
+        IncrementalTargetState(**{**valid, **change})
+
+
+@pytest.mark.parametrize("invalid", ["2026-12-23", "2026-12-23T12:00:00", 1798027200, "1798027200"])
+@pytest.mark.parametrize("warm", [False, True])
+def test_greenhouse_offsetless_publication_remains_unknown(invalid, warm):
+    row = greenhouse_job(1, first_published=invalid)
+    row["metadata"] = []
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        value = row if request.url.path.endswith("/1") else {"jobs": [row], "meta": {"total": 1}}
+        return httpx.Response(200, json=value)
+
+    state = IncrementalTargetState(
+        source="greenhouse", board_id="acme", known_source_job_ids=["1"],
+        active_posted_at_by_source_job_id={"1": datetime.now(UTC)},
+    )
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        collector = GreenhouseCollector(client, incremental_states=[state] if warm else None)
+        result = collector.collect(target())
+    assert result.status is CollectionStatus.SUCCESS
+    assert [job.source_job_id for job in result.jobs] == ["1"]
+    assert result.jobs[0].posted_at is None

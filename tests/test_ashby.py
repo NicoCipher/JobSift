@@ -86,6 +86,129 @@ def test_valid_public_board_and_identity():
     assert str(job.apply_url) == VACANCY + "/application"
 
 
+
+@pytest.mark.parametrize(("published", "known"), [
+    ("2026-12-22", False),
+    ("2026-12-22T00:00:00", False),
+    ("2026-12-22T00:00:00Z", True),
+    ("2026-12-22T01:00:00+01:00", True),
+    # The same instant encoded as epoch seconds/milliseconds is not the
+    # documented ISO string, even though Pydantic would otherwise coerce it.
+    (1797897600, False),
+    (1797897600000, False),
+    (1797897600.0, False),
+    ("1797897600", False),
+    ("1797897600000", False),
+    (True, False),
+    (False, False),
+    ({}, False),
+    ([], False),
+    ("invalid", False),
+    (None, False),
+])
+def test_publication_requires_aware_timestamp_preserving_identity(published, known):
+    from datetime import UTC, datetime
+
+    from job_scout.domain.models import UnknownEligibilityPolicy
+    from job_scout.posting_freshness import delivery_posting_freshness_disposition
+
+    result = collector([raw_job(publishedAt=published)]).collect(TARGET)
+    assert result.status == "success" and not result.errors
+    job, = result.jobs
+    assert job.source_job_id == PROVIDER_ID and str(job.canonical_url) == VACANCY
+    assert str(job.apply_url) == VACANCY + "/application"
+    assert job.raw_metadata["isListed"] is True
+    assert job.posted_at == (datetime(2026, 12, 22, tzinfo=UTC) if known else None)
+    assert delivery_posting_freshness_disposition(
+        job=job, proof=None, require_original_proof=False, max_age_hours=72,
+        unknown_policy=UnknownEligibilityPolicy.REJECT,
+        evaluated_at=datetime(2026, 12, 24, tzinfo=UTC),
+    ) == (None if known else "posting_age_unknown")
+
+
+def test_unknown_publication_stays_unknown_on_conditional_runtime(tmp_path, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    from job_scout import inventory_refresh
+    from job_scout.domain.models import Job, UnknownEligibilityPolicy
+    from job_scout.incremental_collection import snapshot_incremental_target_state
+    from job_scout.incremental_funnel import IncrementalCheckpointStore
+    from job_scout.posting_freshness import delivery_posting_freshness_disposition
+    from job_scout.production_registry import build_production_registry
+    from job_scout.shard_fanin import persist_shard_artifacts
+
+    stamp = datetime.now(UTC) - timedelta(hours=48)
+    target_id = "ashby:acme"
+    registry = build_production_registry(
+        universe={"target_records": [{
+            "target_identity": target_id, "source": "ashby", "coordinates": {"board": "acme"},
+            "company_hint": "Acme",
+        }]},
+        health={"manifest_sha256": "a" * 64, "updated_at": stamp.isoformat(), "results": [{
+            "target_identity": target_id, "source": "ashby", "classification": "active",
+            "current_postings": 1, "inventory_exact": True, "manifest_sha256": "a" * 64,
+        }]},
+        target_universe_git_blob_sha="b" * 40, registry_id="ashby-unknown-publication-runtime",
+    )
+    repo = SQLiteRepository(tmp_path / "runtime.sqlite3")
+    checkpoint_path = tmp_path / "checkpoint.json"
+    payload = raw_job(publishedAt=stamp.replace(tzinfo=None).isoformat())
+    tag = '"fixture-naive"'
+    calls = []
+
+    def handler(request):
+        status = 304 if request.headers.get("if-none-match") == tag else 200
+        calls.append(status)
+        return (httpx.Response(304, headers={"ETag": tag}) if status == 304 else
+                httpx.Response(200, json={"jobs": [payload]}, headers={"ETag": tag}))
+
+    def factory(source):
+        assert source == "ashby"
+        return AshbyCollector(httpx.Client(transport=httpx.MockTransport(handler)))
+
+    monkeypatch.setattr(inventory_refresh, "default_collector_factory", factory)
+
+    def run():
+        checkpoint = IncrementalCheckpointStore.load(checkpoint_path)
+        states = snapshot_incremental_target_state(repo, registry, checkpoint=checkpoint)
+        checkpoint.save_atomic(checkpoint_path)
+        plan, subset, manifest = inventory_refresh.build_refresh_plan(
+            registry=registry, cohort=0, incremental_target_state=states,
+        )
+        artifacts = [inventory_refresh.collect_refresh_shard(
+            registry=subset, manifest=manifest, plan=plan, shard_id=shard.shard_id,
+        ) for shard in manifest.shards]
+        report = persist_shard_artifacts(
+            repository=repo, registry=subset, manifest=manifest, artifacts=artifacts,
+            checkpoint_path=checkpoint_path,
+        )
+        assert report.status == "success" and report.metrics.inventory_memberships == 1
+        checkpoint = IncrementalCheckpointStore.load(checkpoint_path).get("ashby", "acme")
+        with repo.connect() as c:
+            row = c.execute("SELECT payload_json,lifecycle FROM jobs WHERE source_job_id=?", (PROVIDER_ID,)).fetchone()
+        assert row["lifecycle"] != "closed"
+        job = Job.model_validate_json(row["payload_json"])
+        assert job.source_job_id == PROVIDER_ID and str(job.canonical_url) == VACANCY
+        return job, checkpoint.postings[PROVIDER_ID].pub, report.metrics.normalized_job_records
+
+    for normalized_count in (1, 0):
+        job, publication, count = run()
+        assert job.posted_at is publication is None and count == normalized_count
+        assert delivery_posting_freshness_disposition(
+            job=job, proof=None, require_original_proof=False, max_age_hours=72,
+            unknown_policy=UnknownEligibilityPolicy.REJECT, evaluated_at=datetime.now(UTC),
+        ) == "posting_age_unknown"
+    payload["publishedAt"] = stamp.isoformat()
+    tag = '"fixture-aware"'
+    for normalized_count in (1, 0):
+        job, publication, count = run()
+        assert job.posted_at == stamp and publication == stamp.isoformat() and count == normalized_count
+        assert delivery_posting_freshness_disposition(
+            job=job, proof=None, require_original_proof=False, max_age_hours=72,
+            unknown_policy=UnknownEligibilityPolicy.REJECT, evaluated_at=datetime.now(UTC),
+        ) is None
+    assert calls == [200, 304, 200, 304]
+
 @pytest.mark.parametrize("provider_id", [None, "", "  ", {}, False])
 def test_job_url_identity_fallback(provider_id):
     job = normalized(id=provider_id)
