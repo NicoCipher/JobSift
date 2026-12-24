@@ -1,0 +1,96 @@
+"""Direct employer and indexed lead routes share one review and delivery receipt."""
+from dataclasses import replace
+from datetime import timedelta
+from email.utils import format_datetime
+from pathlib import Path
+from uuid import uuid4
+
+import httpx
+import pytest
+from test_ashby_publication_proof import repo  # noqa: F401
+from test_headcountlabs_verify import NOW, _hcl_record
+from test_mixed_publication_preparation import REAL_CLIENT, mixed_setup
+from test_teamtailor_private_review import BOARD, DETAIL, POST, URL, page
+from test_teamtailor_publication_proof import ANCHOR, APPLY, FORM
+from test_workable_private_review import KEY
+
+from job_scout import headcountlabs, source_discovery
+from job_scout.orchestration.daily_batch import finalize_daily_batch
+from job_scout.storage.daily_batches import DailyBatchStore
+from job_scout.storage.sqlite import SQLiteRepository
+
+FEED = f"https://{BOARD}.teamtailor.com/jobs.rss"
+OTHER_URL = URL.replace(POST, "123457")
+OTHER_APPLY = OTHER_URL + "/applications/new"
+
+
+def feed_item(url, *, remote="fully", hours=1):
+    return (f"<item><guid>{uuid4()}</guid><link>{url}</link><title>Software Engineer</title>"
+            f"<pubDate>{format_datetime(NOW-timedelta(hours=hours))}</pubDate>"
+            f"<remoteStatus>{remote}</remoteStatus></item>")
+
+
+@pytest.mark.parametrize("scenario", ["board_only", "both", "same_post", "stale", "stale_detail", "closed", "throttle", "index_throttle"])
+def test_existing_discovery_combines_both_methods_safely(repo, monkeypatch, tmp_path, scenario):  # noqa: F811
+    brief, sheet, dest, grant = mixed_setup(repo, monkeypatch, tmp_path, cap=7)
+    grant = replace(grant, provider_boards=(("teamtailor", frozenset({BOARD})),), board_discovery_enabled=True)
+    has_index = scenario in {"both", "same_post", "index_throttle"}
+    record = _hcl_record("indexed", URL, "teamtailor", country="US", source_posting_id=POST)
+    record["postings"][0]["application_url"]["value"] = APPLY
+    calls = []
+    def respond(req):
+        calls.append(str(req.url))
+        assert req.method == "GET"
+        if str(req.url) == FEED:
+            if scenario == "throttle":
+                return httpx.Response(429, headers={"Retry-After": "120"})
+            url = URL if scenario == "same_post" else OTHER_URL
+            return httpx.Response(200, text="<rss><channel>" + feed_item(url, hours=73 if scenario == "stale" else 1)
+                                  + feed_item(URL.replace(POST,"999999"), remote="hybrid") + "</channel></rss>")
+        if str(req.url) == URL:
+            if scenario == "index_throttle":
+                return httpx.Response(429, headers={"Retry-After":"120"})
+            return page(DETAIL, extra=ANCHOR)
+        if str(req.url) == OTHER_URL:
+            date = (NOW-timedelta(hours=73)).isoformat() if scenario == "stale_detail" else DETAIL["datePosted"]
+            return page({**DETAIL, "identifier": {**DETAIL["identifier"], "value": "123457"},
+                         "datePosted":date,
+                         "description": "<p>Build distributed backend systems. All team sessions are virtual.</p>"},
+                        published=date, extra=f'<a href="{OTHER_APPLY}">Apply</a>')
+        if str(req.url) in {OTHER_APPLY, APPLY}:
+            return httpx.Response(410) if scenario == "closed" else httpx.Response(200,text=FORM,headers={"content-type":"text/html"})
+        assert req.url.host == "api.headcountlabs.com"
+        if req.url.path == "/v1/usage/analytics":
+            return httpx.Response(200,json={"data":[]})
+        if req.url.path == "/v1/jobs/count":
+            return httpx.Response(200,json={"count":1 if has_index else 0})
+        return httpx.Response(200,json={"data":[record] if has_index else [],"next_cursor":None})
+    monkeypatch.setattr(source_discovery.httpx,"Client",lambda **kw:REAL_CLIENT(transport=httpx.MockTransport(respond),**kw))
+    monkeypatch.setattr(source_discovery,"create_repository",lambda _:repo)
+    def runner(*args,**kwargs):
+        return headcountlabs.HeadcountLabsDiscovery(*args,**kwargs,us_brief=brief,delay_seconds=0,clock=lambda:NOW)
+    report = source_discovery.run_once(
+        database=Path(repo.path),base_registry_path=Path("config/source_registries/production_active_v1.json"),
+        output=tmp_path/"report.json",max_health_checks=28,enable_headcountlabs=True,now=NOW,
+        headcountlabs_factory=runner,discovery_factory=lambda *_a,**_k:type("NoCC",(),{"discover":lambda self,**_: {}})(),
+        deferred_review_binding=(grant.client_id,grant.profile_id,KEY),publication_preparation_grant=grant,
+    )
+    expected = {"board_only":1,"both":2,"same_post":1,"stale":0,"stale_detail":0,"closed":0,"throttle":0,"index_throttle":0}[scenario]
+    assert calls.count(FEED)==(0 if scenario == "index_throttle" else 1)
+    assert len([url for url in calls if "teamtailor.com" in url]) <= grant.max_requests
+    assert report["headcountlabs"]["teamtailor_publication_prepared"] == expected
+    assert sheet.append_calls == 0
+    if expected:
+        independent = SQLiteRepository(repo.path,initialized_only=True)
+        batch = DailyBatchStore(independent).recover_unresolved(brief.client_id,dest.logical_uri)
+        assert batch.selected_count == expected
+        assert finalize_daily_batch(repository=independent,batch_id=batch.batch_id,sheets_gateway=sheet).status=="delivered"
+        assert sheet.append_calls==1
+    if scenario == "same_post":
+        assert calls.count(URL)==calls.count(APPLY)==1
+    if scenario in {"stale","throttle"}:
+        assert not any(url in calls for url in (URL,APPLY,OTHER_URL,OTHER_APPLY))
+    if scenario == "stale_detail":
+        assert OTHER_URL in calls and OTHER_APPLY not in calls
+    if scenario == "index_throttle":
+        assert URL in calls and all(url not in calls for url in (FEED, APPLY, OTHER_URL, OTHER_APPLY))

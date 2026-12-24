@@ -902,6 +902,7 @@ def run_once(
                 ashby_review_state = AshbyBoardReviewState() if enable_ashby_board_review else None
                 direct_requests = 0
                 ashby_review_counts: Counter[str] = Counter()
+                board_publication_counts: Counter[str] = Counter()
 
                 # Count direct verification against the existing health-check budget.
                 direct_limit = min(60, max_health_checks // 4)
@@ -954,8 +955,35 @@ def run_once(
                         teamtailor_preparation=teamtailor_preparation,
                     )
                     if teamtailor_preparation is not None and brief is not None:
+                        from job_scout.gem_identity import exact_gem_coordinates
+                        from job_scout.pinpoint_identity import exact_pinpoint_coordinates
+                        from job_scout.recruitee_identity import exact_recruitee_coordinates
                         from job_scout.storage.daily_batches import BatchConflict
+                        from job_scout.teamtailor_identity import exact_teamtailor_coordinates
 
+                        coordinate_parsers = {"teamtailor": exact_teamtailor_coordinates,
+                                              "pinpoint": exact_pinpoint_coordinates,
+                                              "gem": exact_gem_coordinates,
+                                              "recruitee": exact_recruitee_coordinates}
+                        # Never repeat an indexed coordinate just because it
+                        # also appears in an employer list.
+                        indexed_coordinates = {
+                            (lead.source_platform, *coordinates) for lead in leads
+                            if lead.source_platform in coordinate_parsers
+                            and (coordinates := coordinate_parsers[lead.source_platform](lead.private_review_url))
+                        }
+                        if getattr(teamtailor_preparation, "board_budget", 0):
+                            board_checks, board_verified = teamtailor_preparation.collect_board(
+                                brief, client=client,
+                                remaining_requests=direct_limit - direct_requests - result["employer_requests_sent"],
+                                excluded=indexed_coordinates,
+                                held_providers=private_review_throttled_sources,
+                            )
+                            if teamtailor_preparation.board_throttled_provider:
+                                private_review_throttled_sources.add(teamtailor_preparation.board_throttled_provider)
+                            result["employer_requests_sent"] += board_checks
+                            board_publication_counts["board_publication_requests"] += board_checks
+                            board_publication_counts["board_publication_verified"] += board_verified
                         try:
                             completed, selected = teamtailor_preparation.prepare_page(brief)
                         except (*PRIVATE_REVIEW_ERRORS, BatchConflict, RuntimeError):
@@ -989,9 +1017,25 @@ def run_once(
                     base_target_identities=set(approved),
                     observed_at=current,
                 )
+                if (teamtailor_preparation is not None
+                        and getattr(teamtailor_preparation, "board_budget", 0)
+                        and not teamtailor_preparation.board_attempted):
+                    # Index has no page for this authorized brief; the second
+                    # discovery route can still prepare using its own exact RSS.
+                    brief = teamtailor_preparation.registration.brief
+                    board_checks, board_verified = teamtailor_preparation.collect_board(
+                        brief, client=client, remaining_requests=direct_limit - direct_requests, excluded=set(),
+                        held_providers=private_review_throttled_sources,
+                    )
+                    direct_requests += board_checks
+                    headcountlabs_report["employer_requests_sent"] = direct_requests
+                    board_publication_counts["board_publication_requests"] += board_checks
+                    board_publication_counts["board_publication_verified"] += board_verified
+                    teamtailor_preparation.prepare_page(brief)
                 if enable_ashby_board_review:
                     headcountlabs_report["ashby_board_review_counts"] = dict(ashby_review_counts)
                 if teamtailor_preparation is not None:
+                    headcountlabs_report.update(board_publication_counts)
                     for provider in teamtailor_preparation.providers:
                         headcountlabs_report[f"{provider}_publication_prepared"] = teamtailor_preparation.prepared_counts[provider]
             except (httpx.HTTPError, RuntimeError, TypeError, ValueError) as exc:

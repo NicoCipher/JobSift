@@ -21,21 +21,30 @@ def verify_pinpoint_publication(
     """One exact page + shared bounded same-vacancy form probe; no persistent side effects."""
     url = lead.private_review_url
     coordinates = exact_pinpoint_coordinates(url)
-    index = lead.source_posting_evidence
+    from job_scout.optional_board_publication import PinpointBoardLead
+
     scope = _region_scope(brief)
-    check = index.get("latest_application_check")
-    outcome = check.get("result") if isinstance(check, dict) else None
-    if (
-        coordinates is None or coordinates[0] not in authorized_boards or remaining_requests < 1
-        or scope is None or scope[0] != lead.region or lead.source_platform != "pinpoint"
-        or lead.rejection_reason != "unsupported_source" or lead.ats_candidate is not None
-        or index.get("source_platform") != "pinpoint" or index.get("source_posting_id") != coordinates[1]
-        or coordinates[1] != lead.provider_posting_id
-        or index.get("posting_status") != "listed" or index.get("known_index_contradiction") is True
-        or outcome not in (None, "available", "unknown", "unchecked")
-        or index.get("observed_work_arrangement") != "remote"
-    ):
-        return "identity_unproven", 0, None, None
+    board_lead = type(lead) is PinpointBoardLead
+    if board_lead:
+        if (coordinates is None or coordinates != (lead.board, lead.provider_posting_id)
+                or coordinates[0] not in authorized_boards or remaining_requests < 1
+                or scope is None or scope[0] != lead.region or lead.source_platform != "pinpoint"):
+            return "identity_unproven", 0, None, None
+    else:
+        index = lead.source_posting_evidence
+        check = index.get("latest_application_check")
+        outcome = check.get("result") if isinstance(check, dict) else None
+        if (
+            coordinates is None or coordinates[0] not in authorized_boards or remaining_requests < 1
+            or scope is None or scope[0] != lead.region or lead.source_platform != "pinpoint"
+            or lead.rejection_reason != "unsupported_source" or lead.ats_candidate is not None
+            or index.get("source_platform") != "pinpoint" or index.get("source_posting_id") != coordinates[1]
+            or coordinates[1] != lead.provider_posting_id
+            or index.get("posting_status") != "listed" or index.get("known_index_contradiction") is True
+            or outcome not in (None, "available", "unknown", "unchecked")
+            or index.get("observed_work_arrangement") != "remote"
+        ):
+            return "identity_unproven", 0, None, None
     captures = []
     status, review, requests = observe_exact_pinpoint_review(
         posting_url=url, brief=brief, now=now, client=client,
@@ -48,6 +57,8 @@ def verify_pinpoint_publication(
     if len(captures) != 1:
         return "exact_form_route_unproven", requests, None, None
     job = captures[0]
+    if board_lead and job.title.strip().casefold() != lead.title.strip().casefold():
+        return "identity_unproven", requests, None, None
     if match_job(job, brief).decision is not MatchDecision.STRONG_MATCH:
         return "rejected_brief", requests, None, None
     with repository.connect() as c:

@@ -62,6 +62,7 @@ class PublicationPreparationGrant:
     max_requests: int
     reservation_id: str | None = None
     reservation_sha256: str | None = None
+    board_discovery_enabled: bool = False
 
 
 class TeamtailorDiscoveryPreparation:
@@ -158,11 +159,22 @@ class TeamtailorDiscoveryPreparation:
         self.observation_clock = observation_clock
         self.started_at = now
         self.spent = 0
+        self.board_attempted = False
+        self.board_throttled_provider = None
         self.page = {}
         self.prepared = False
         self.registration = self._registration()
         if self.registration is None:
             raise ValueError("Teamtailor preparation scope not registered")
+        from job_scout.workable_private_review import _region_scope
+
+        region = _region_scope(self.registration.brief)
+        board_providers = {"teamtailor", "pinpoint", "recruitee"} | ({"gem"} if region and region[0] == "us" else set())
+        self.board_budget = (
+            max(3, grant.max_requests // 2) if type(grant) is PublicationPreparationGrant
+            and grant.board_discovery_enabled is True and set(self.providers) & board_providers
+            and grant.max_requests >= 5 else 0
+        )
 
     def _registration(self):
         granted = self.grant
@@ -232,7 +244,8 @@ class TeamtailorDiscoveryPreparation:
             coordinates = approved_coordinates(lead.private_review_url)
         if coordinates is None or not self.includes(provider, coordinates[0]):
             return "identity_unproven", None, 0, False
-        cap = min(remaining_requests, self.grant.max_requests - self.spent)
+        reserve = self.board_budget if not self.board_attempted else 0
+        cap = min(remaining_requests, self.grant.max_requests - self.spent - reserve)
         # An already captured Ashby board requires at most one new exact
         # form request. Cold captures still need both slots within the cap.
         required = 1 if provider == "ashby" and coordinates[0] in ashby_state.captures else 2
@@ -331,6 +344,89 @@ class TeamtailorDiscoveryPreparation:
         )
         # Do not fetch a second page just to recover an uncertain Review card.
         return status, evidence[0] if len(evidence) == 1 else None, actual, retry
+
+    def collect_board(self, brief, *, client, remaining_requests, excluded, held_providers=()):
+        """Spend one reserved slice on a targeted board, before shared prepare.
+
+        A list entry only selects a candidate. Its exact employer page and
+        form pass the very same proof and history gates as an indexed lead.
+        """
+        from job_scout.optional_board_publication import collect_gem_board, collect_pinpoint_board
+        from job_scout.recruitee_board_publication import collect_recruitee_board
+        from job_scout.teamtailor_board_publication import collect_teamtailor_board
+        from job_scout.workable_private_review import _region_scope
+
+        if not self.board_budget or self.board_attempted or not self.active(brief):
+            return 0, 0
+        self.board_attempted = True
+        budget = min(self.board_budget, remaining_requests, self.grant.max_requests - self.spent)
+        if budget < 3:
+            return 0, 0
+        collectors = {
+            "teamtailor": (collect_teamtailor_board, "https://{board}.teamtailor.com/jobs.rss"),
+            "pinpoint": (collect_pinpoint_board, "https://{board}.pinpointhq.com/postings.json"),
+            "gem": (collect_gem_board, "https://api.gem.com/job_board/v0/{board}/job_posts/"),
+            "recruitee": (collect_recruitee_board, "https://{board}.recruitee.com/api/feeds/offers.xml"),
+        }
+        scope = _region_scope(brief)
+        boards = sorted((provider, board) for provider, names in self.providers.items()
+                        if provider in collectors and (provider != "gem" or scope[0] == "us")
+                        for board in names) if scope else []
+        if not boards:
+            return 0, 0
+        # Rotate predictably across approved boards using UTC time, not yield.
+        provider, board = boards[int(self.clock().timestamp()) // (8 * 3600) % len(boards)]
+        if provider in held_providers:
+            self.board_throttled_provider = provider
+            return 0, 0
+        collect, template = collectors[provider]
+        url = template.format(board=board)
+        used = 0
+
+        def fence(request):
+            nonlocal used
+            if (used or not self.active(brief) or request.method != "GET"
+                    or str(request.url) != url or "authorization" in request.headers or "cookie" in request.headers):
+                raise httpx.RequestError("scoped board request held", request=request)
+            used += 1
+
+        client.event_hooks["request"].append(fence)
+        try:
+            status, leads = collect(board, brief=brief, now=self.clock(), client=client)
+        finally:
+            client.event_hooks["request"].remove(fence)
+            self.spent += used
+        if status != "observed":
+            self.board_throttled_provider = provider if status == "rate_limited" else None
+            return used, 0
+        verified = 0
+        if provider in {"pinpoint", "recruitee"} and leads:
+            # The list supplies no publication times; rotate the detail slice
+            # instead of repeatedly spending on the same first jobs.
+            offset = int(self.clock().timestamp()) // (8 * 3600) % len(leads)
+            leads = leads[offset:] + leads[:offset]
+        for lead in leads:
+            if budget - used < 2 or not self.active(brief):
+                break
+            posting = (lead.private_review_url.rsplit("/", 1)[-1] if provider == "recruitee"
+                       else lead.provider_posting_id)
+            coordinate = (provider, board, posting)
+            if coordinate in excluded or any(
+                job.source == provider and job.source_board_id == board
+                and job.source_job_id == posting for job, _ in self.page.values()
+            ):
+                continue
+            key = f"direct-board:{provider}:{board}:{lead.provider_posting_id}"
+            result, _, requests, _ = self.verify(
+                lead, brief, now=self.clock(), client=client, remaining_requests=budget - used, lead_key=key,
+            )
+            used += requests
+            if result == "employer_publication_verified":
+                verified += 1
+            if result in {"retry", "form_rate_limited", "form_request_held"}:
+                self.board_throttled_provider = provider
+                break
+        return used, verified
 
     def prepare_page(self, brief):
         keys = set(self.page)

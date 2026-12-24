@@ -1,6 +1,6 @@
 """Default-off Teamtailor exact per-advert publication proof, existing shared delivery."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from job_scout.application_proof import probe_application
 from job_scout.domain.models import MatchDecision, UnknownEligibilityPolicy
@@ -103,21 +103,33 @@ def verify_teamtailor_publication(
     """One exact page + shared bounded same-vacancy form probe; no persistent side effects."""
     url = lead.private_review_url
     coordinates = exact_teamtailor_coordinates(url)
-    index = lead.source_posting_evidence
+    from job_scout.teamtailor_board_publication import TeamtailorBoardLead
+
     scope = _region_scope(brief)
-    check = index.get("latest_application_check")
-    outcome = check.get("result") if isinstance(check, dict) else None
-    if (
-        coordinates is None or coordinates[0] not in authorized_boards or remaining_requests < 1
-        or scope is None or scope[0] != lead.region or lead.source_platform != "teamtailor"
-        or lead.rejection_reason != "unsupported_source" or lead.ats_candidate is not None
-        or index.get("source_platform") != "teamtailor" or index.get("source_posting_id") != coordinates[1]
-        or coordinates[1] != lead.provider_posting_id
-        or index.get("posting_status") != "listed" or index.get("known_index_contradiction") is True
-        or outcome not in (None, "available", "unknown", "unchecked")
-        or index.get("observed_work_arrangement") != "remote"
-    ):
-        return "identity_unproven", 0, None, None
+    if type(lead) is TeamtailorBoardLead:
+        # A public feed provides an exact coordinate and a remote/date hint,
+        # never a verified timestamp, regional proof, or accepting form.
+        if (coordinates is None or coordinates != (lead.board, lead.provider_posting_id)
+                or coordinates[0] not in authorized_boards or remaining_requests < 1
+                or scope is None or scope[0] != lead.region
+                or lead.source_platform != "teamtailor" or lead.advertised_at.utcoffset() is None
+                or not now - timedelta(hours=72) <= lead.advertised_at <= now):
+            return "identity_unproven", 0, None, None
+    else:
+        index = lead.source_posting_evidence
+        check = index.get("latest_application_check")
+        outcome = check.get("result") if isinstance(check, dict) else None
+        if (
+            coordinates is None or coordinates[0] not in authorized_boards or remaining_requests < 1
+            or scope is None or scope[0] != lead.region or lead.source_platform != "teamtailor"
+            or lead.rejection_reason != "unsupported_source" or lead.ats_candidate is not None
+            or index.get("source_platform") != "teamtailor" or index.get("source_posting_id") != coordinates[1]
+            or coordinates[1] != lead.provider_posting_id
+            or index.get("posting_status") != "listed" or index.get("known_index_contradiction") is True
+            or outcome not in (None, "available", "unknown", "unchecked")
+            or index.get("observed_work_arrangement") != "remote"
+        ):
+            return "identity_unproven", 0, None, None
     captures = []
     status, review, requests = observe_exact_teamtailor_review(
         posting_url=url, brief=brief, now=now, client=client,
