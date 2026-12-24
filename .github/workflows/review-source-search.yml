@@ -17,6 +17,16 @@ on:
         required: false
         type: boolean
         default: false
+      headcountlabs_europe_rehearsal:
+        description: Optional explicit Europe rehearsal ISO countries (for example DE,PL,GB; blank keeps US-only)
+        required: false
+        type: string
+        default: ""
+      headcountlabs_form_check:
+        description: Also check exact supported application controls within the same request cap
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -42,11 +52,20 @@ jobs:
         if: ${{ inputs.headcountlabs_check == true }}
         env:
           HEADCOUNTLABS_API_KEY: ${{ secrets.HEADCOUNTLABS_API_KEY }}
+          EUROPE_REHEARSAL: ${{ inputs.headcountlabs_europe_rehearsal }}
+          FORM_CHECK: ${{ inputs.headcountlabs_form_check }}
         run: |
           set -euo pipefail
           report="$(mktemp)"
           trap 'rm -f "$report"' EXIT
-          python -m job_scout.headcountlabs_verify verify-live \
+          args=()
+          if [[ -n "$EUROPE_REHEARSAL" ]]; then
+            args+=(--europe-rehearsal-countries "$EUROPE_REHEARSAL")
+          fi
+          if [[ "$FORM_CHECK" == "true" ]]; then
+            args+=(--check-application-forms)
+          fi
+          python -m job_scout.headcountlabs_verify verify-live "${args[@]}" \
             --max-records 25 \
             --max-employer-requests 15 \
             --output "$report" > /dev/null
@@ -61,6 +80,19 @@ jobs:
           print(f"- API requests sent: {r.get('api_requests_sent', 0)}")
           print(f"- API records consumed: {r.get('api_records_consumed', 0)}")
           print(f"- Monthly records used / cap: {r.get('monthly_records_used', 'unknown')} / {r.get('monthly_record_cap', 90000)}")
+          if r.get("mode") == "headcountlabs_dual_region_rehearsal":
+              print(f"- Raw discovery status: {r.get('discovery_status')}")
+              print(f"- Explicit Europe rehearsal countries: {r.get('europe_rehearsal_countries', [])}")
+              for region, result in r.get("regions", {}).items():
+                  # Aggregate only. Exact posting IDs are retained separately in the
+                  # disposable report but are intentionally not printed in this summary.
+                  result = {k: v for k, v in result.items() if k != "application_proof_postings"}
+                  print(f"- {region.upper()} rehearsal: {result}")
+              print(f"- Shared employer requests: {r.get('employer_requests_sent', 0)} / {r.get('employer_request_cap', 15)}")
+              print("No production registration or delivery. Counts are per region, not delivered yield.")
+              if r.get("status") not in {"success", "bounded_complete"}:
+                  raise SystemExit("Isolated dual-region Headcount check did not complete successfully.")
+              raise SystemExit(0)
           print(f"- Role-first free count (US remote software, all sources): {r.get('provider_counts_us_remote_software', {})}")
           print(f"- Employer single-posting requests sent: {r.get('employer_requests_sent', 0)}")
           print(f"- Raw indexed leads: {r.get('raw_indexed_leads', 0)}")
@@ -70,6 +102,9 @@ jobs:
           print(f"- Deferred counts: {r.get('deferred_counts', {})}")
           print(f"- Dispositions: {r.get('dispositions', {})}")
           print(f"- Negative controls: {r.get('negative_controls', {})}")
+          if "application_proofs" in r:
+              from collections import Counter
+              print(f"- Optional form evidence: {dict(Counter(r['application_proofs'].values()))}")
           if r.get("stop_reason") or r.get("reason"):
               print(f"- Stop reason: {r.get('stop_reason') or r.get('reason')} (HTTP {r.get('stop_http_status') or r.get('http_status')})")
           if r.get("stop_detail"):

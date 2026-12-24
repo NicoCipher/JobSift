@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import tempfile
 from collections import Counter
@@ -25,6 +26,7 @@ from urllib.parse import quote, urlsplit
 import httpx
 from pydantic import ValidationError
 
+from job_scout.application_proof import probe_application
 from job_scout.collectors.greenhouse import GreenhouseCollector, _GreenhouseJob
 from job_scout.collectors.lever import LeverCollector, _LeverJob
 from job_scout.collectors.smartrecruiters import (
@@ -44,6 +46,11 @@ from job_scout.domain.models import (
     SourceTarget,
     WorkdayTargetConfig,
 )
+from job_scout.europe_brief_policy import (
+    EUROPE_CLIENT_ID,
+    approved_europe_brief,
+    explicit_europe_countries,
+)
 from job_scout.greenhouse_request import GreenhouseAttemptDenied, greenhouse_request
 from job_scout.headcountlabs import (
     EUROPE_REGION_COUNTRIES,
@@ -60,6 +67,7 @@ from job_scout.headcountlabs import (
     resolve_api_key,
 )
 from job_scout.matching.matcher import match_job
+from job_scout.normalization.country_codes import country_name
 from job_scout.orchestration.daily_batch import prepare_daily_batch
 from job_scout.review_evidence import (
     PrivateReviewHandoff,
@@ -892,6 +900,7 @@ def verify_and_route_leads(
     client_id: str | None = None,
     destination: Path | None = None,
     idempotency_key: str = "headcountlabs-review",
+    check_application_forms: bool = False,
 ) -> dict[str, Any]:
     """Verify preserved leads individually and route only verified matches into Review."""
     aware_now = now.astimezone(UTC)
@@ -905,13 +914,25 @@ def verify_and_route_leads(
     disposition_counts: Counter[str] = Counter()
     deferred_counts: Counter[str] = Counter()
 
+    # In the explicitly requested disposable form audit, protect a small
+    # part of the existing shared cap from the detail loop. A one-request
+    # run can only verify a listing; a two-request run can try one form GET.
+    form_reserve = 0
+    if check_application_forms and max_employer_requests >= 2 and any(
+        lead.rejection_reason is None and lead.ats_candidate is not None
+        and lead.ats_candidate.get("source") in {"smartrecruiters", "lever"}
+        for lead in leads
+    ):
+        form_reserve = min(3, max(1, max_employer_requests // 3))
+    detail_request_cap = max_employer_requests - form_reserve
+
     workable_deferred = False
     for lead in leads:
         if (
             lead.rejection_reason is None
             and lead.ats_candidate is not None
             and str(lead.ats_candidate["source"]) in SINGLE_POSTING_PROVIDERS
-            and employer_requests >= max_employer_requests
+            and employer_requests >= detail_request_cap
         ):
             deferred = LeadVerificationResult(
                 headcountlabs_job_id=lead.job_id,
@@ -1013,7 +1034,26 @@ def verify_and_route_leads(
         disposition_counts[res.review_disposition or "unknown"] += 1
         finalized_results.append(res)
 
+    # Optional disposable evidence only. Existing selection/history is unchanged,
+    # and probes share the original employer request cap. No production call site
+    # enables this option or treats a form as verified delivery.
+    application_proofs: dict[str, str] = {}
+    if check_application_forms:
+        halted = any(res.verification_status == "rate_limited" for res in finalized_results)
+        for job in verified_jobs:
+            if job.id not in batch_selected_ids or job.id in application_proofs:
+                continue
+            if halted:
+                application_proofs[job.id] = "form_rate_limit_held"
+                continue
+            proof = probe_application(job, client, remaining_requests=max_employer_requests - employer_requests)
+            employer_requests += proof.requests
+            application_proofs[job.id] = proof.status
+            if proof.status == "form_rate_limited":
+                halted = True
+
     return {
+        **({"application_proofs": application_proofs} if check_application_forms else {}),
         "total_leads": len(finalized_results),
         "employer_requests_sent": employer_requests,
         "verified_at_employer": len(verified_jobs),
@@ -1060,6 +1100,181 @@ def _make_control_lead(
     )
 
 
+def _europe_rehearsal_brief(
+    us_brief: SearchBrief, countries: Sequence[str],
+) -> SearchBrief:
+    # No implicit European scope, no production profile or destination lookup.
+    codes = tuple(countries)
+    if (
+        not codes or len(set(codes)) != len(codes)
+        or any(code not in EUROPE_REGION_COUNTRIES for code in codes)
+    ):
+        raise ValueError("Europe rehearsal requires distinct explicit European ISO country codes")
+    data = us_brief.model_dump(mode="json")
+    data["client_id"] = EUROPE_CLIENT_ID
+    data["target_market"]["countries"] = [country_name(code) for code in codes]
+    brief = SearchBrief.model_validate(data)
+    if not approved_europe_brief(brief):
+        raise ValueError("Europe rehearsal requires the existing strict paired brief")
+    return brief
+
+
+def _dual_discovery_status(raw: dict[str, Any], record_cap: int) -> str:
+    """Distinguish successful bounded sampling from interrupted discovery."""
+    status = raw["status"]
+    if status not in {"success", "partial"}:
+        return status
+    if raw.get("reason") or raw.get("error") or raw.get("http_status"):
+        return "partial"
+    bounded = False
+    for name in ("us", "eu"):
+        region = raw.get("regions", {}).get(name, {})
+        region_status = region.get("status")
+        if region.get("error"):
+            return "partial"
+        if (
+            region_status == "success" and not region.get("reason")
+            and not region.get("stopped_reason") and region.get("countries_queried")
+        ):
+            continue
+        if (
+            region_status == "partial" and not region.get("reason")
+            and region.get("stopped_reason") == "quota_or_run_record_cap"
+            and region.get("records_consumed", 0) > 0 and region.get("countries_queried")
+        ):
+            bounded = True
+            continue
+        if (
+            region_status == "skipped" and region.get("reason") == "run_record_cap"
+            and not region.get("stopped_reason") and raw.get("records_consumed") == record_cap
+        ):
+            bounded = True
+            continue
+        return "partial"
+    if bounded:
+        # A true provider quota stop is not a deliberately bounded run, even
+        # when the regional loop reports a combined quota/run-budget reason.
+        if (
+            status == "partial" and isinstance(raw.get("monthly_records_remaining_in_cap"), int)
+            and raw["monthly_records_remaining_in_cap"] > 0
+        ):
+            return "bounded_complete"
+        return "partial"
+    return status
+
+
+def _run_dual_region_rehearsal(
+    *, repository: Any, directory: Path, us_brief: SearchBrief, eu_brief: SearchBrief,
+    hcl_client: httpx.Client, ats_client: httpx.Client, api_key: str, now: datetime,
+    max_records: int, max_employer_requests: int, check_application_forms: bool,
+) -> dict[str, Any]:
+    """Collect through real regional discovery and reuse disposable Review routing."""
+    leads: dict[str, list[HeadcountLabsLead]] = {"us": [], "eu": []}
+
+    def collect(found: Sequence[HeadcountLabsLead], brief: SearchBrief | None, _at: datetime) -> dict[str, int]:
+        if brief is None or brief.client_id not in {us_brief.client_id, eu_brief.client_id}:
+            raise ValueError("Invalid rehearsal brief scope")
+        region = "us" if brief.client_id == us_brief.client_id else "eu"
+        leads[region].extend(found)
+        return {}
+
+    record_cap = min(max_records, 25)
+    employer_cap = min(max_employer_requests, 15)
+    raw = HeadcountLabsDiscovery(
+        hcl_client, SourceDiscoveryStore(repository), api_key=api_key, enabled=True,
+        monthly_record_cap=MONTHLY_RECORD_CAP, max_records_per_run=record_cap,
+        max_requests_per_run=12, us_brief=us_brief, eu_brief=eu_brief,
+        allow_unconfigured_europe=False, lead_handler=collect,
+    ).discover(base_target_identities=set(), observed_at=now)
+    if raw["records_consumed"] > record_cap:
+        raise ValueError("Provider exceeded isolated record allowance")
+
+    remaining = employer_cap
+    halted = False
+    verification_interrupted = False
+    regions: dict[str, dict[str, Any]] = {}
+    for region, brief in (("us", us_brief), ("eu", eu_brief)):
+        # The peer receives unused capacity; neither can exceed the total cap.
+        cap = min(remaining, (employer_cap + 1) // 2) if region == "us" else remaining
+        routing = verify_and_route_leads(
+            leads[region], repository=repository, brief=brief, now=now,
+            client=ats_client, max_employer_requests=0 if halted else cap,
+            destination=directory / f"{region}-rehearsal.csv",
+            idempotency_key=f"hcl-dual-rehearsal-{region}",
+            check_application_forms=check_application_forms,
+        )
+        remaining -= routing["employer_requests_sent"]
+        if remaining < 0:
+            raise ValueError("Isolated employer request cap exceeded")
+        proofs = Counter(routing.get("application_proofs", {}).values())
+        halted = halted or bool(
+            proofs.get("form_rate_limited")
+            or any(job["verification_status"] == "rate_limited" for job in routing["jobs"])
+        )
+        verification_interrupted = verification_interrupted or bool(
+            halted or any(
+                job["verification_status"] in {"network_error", "provider_error", "malformed_response"}
+                for job in routing["jobs"]
+            ) or any(
+                disposition == "form_request_held" or disposition.startswith("form_http_")
+                for disposition in proofs
+            )
+        )
+        # Exact identity mapping in the private/saved aggregate report contains
+        # only supported provider IDs, no board names, job links or raw text.
+        proof_postings = []
+        if check_application_forms:
+            with repository.connect() as connection:
+                for job_id, status in routing["application_proofs"].items():
+                    row = connection.execute(
+                        "SELECT source, source_job_id FROM jobs WHERE id=?", (job_id,),
+                    ).fetchone()
+                    if row and row["source"] in SINGLE_POSTING_PROVIDERS and re.fullmatch(
+                        r"[A-Za-z0-9_-]{1,100}", row["source_job_id"]
+                    ):
+                        proof_postings.append({
+                            "source": row["source"], "posting_id": row["source_job_id"], "status": status,
+                        })
+        regions[region] = {
+            "search_status": raw.get("regions", {}).get(region, {}).get("status", "not_reached"),
+            "search_stop_reason": (raw.get("regions", {}).get(region, {}).get("stopped_reason")
+                                   or raw.get("regions", {}).get(region, {}).get("reason")),
+            "indexed_leads": len(leads[region]),
+            "employer_requests_sent": routing["employer_requests_sent"],
+            "verified_at_employer": routing["verified_at_employer"],
+            "eligible_review_count": routing["selected_for_review"],
+            "deferred_counts": routing["deferred_counts"],
+            "dispositions": routing["dispositions"],
+            **({
+                "application_proofs": dict(sorted(proofs.items())),
+                "application_proof_postings": proof_postings,
+            } if check_application_forms else {}),
+        }
+
+    # Counts are per region, not a de-duplicated delivered yield. Never return
+    # raw posting data/URLs or provider exception text in this rehearsal mode.
+    discovery_status = _dual_discovery_status(raw, record_cap)
+    status = ("partial" if verification_interrupted and discovery_status in {"success", "bounded_complete"}
+              else discovery_status)
+    return {
+        "mode": "headcountlabs_dual_region_rehearsal",
+        "status": status,
+        "discovery_status": raw["status"],
+        "reason": raw.get("reason") or ("employer_verification_incomplete" if verification_interrupted else None),
+        "production_writes": False,
+        "attribution": HEADCOUNTLABS_ATTRIBUTION,
+        "api_requests_sent": raw["requests_sent"],
+        "api_records_consumed": raw["records_consumed"],
+        "monthly_records_used": raw.get("monthly_records_used"),
+        "monthly_record_cap": MONTHLY_RECORD_CAP,
+        "europe_rehearsal_countries": list(explicit_europe_countries(eu_brief)),
+        "record_cap": record_cap,
+        "employer_request_cap": employer_cap,
+        "employer_requests_sent": employer_cap - remaining,
+        "regions": regions,
+    }
+
+
 def run_live_job_level_check(
     *,
     max_records: int = 25,
@@ -1069,16 +1284,24 @@ def run_live_job_level_check(
     now: datetime | None = None,
     hcl_client: httpx.Client | None = None,
     ats_client: httpx.Client | None = None,
+    check_application_forms: bool = False,
+    europe_rehearsal_countries: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Bounded, free-tier live auth/count/job-level check into disposable SQLite Review.
 
     Never writes to Neon, Sheets, or any production destination.
     """
     current = (now or datetime.now(UTC)).astimezone(UTC)
+    eu_brief = None
+    if europe_rehearsal_countries is not None:
+        rehearsal_us = load_us_brief()
+        assert rehearsal_us is not None
+        eu_brief = _europe_rehearsal_brief(rehearsal_us, europe_rehearsal_countries)
     key = resolve_api_key(api_key)
     if key is None:
         return {
-            "mode": "headcountlabs_live_job_check",
+            "mode": ("headcountlabs_dual_region_rehearsal" if eu_brief is not None
+                     else "headcountlabs_live_job_check"),
             "status": "skipped",
             "reason": "missing_api_key",
             "production_writes": False,
@@ -1106,6 +1329,17 @@ def run_live_job_level_check(
             timeout=httpx.Timeout(20.0), headers={"User-Agent": _USER_AGENT}
         )
         try:
+            if eu_brief is not None:
+                report = _run_dual_region_rehearsal(
+                    repository=repo, directory=tmp_dir, us_brief=us_brief, eu_brief=eu_brief,
+                    hcl_client=client_hcl, ats_client=client_ats, api_key=key, now=current,
+                    max_records=safe_max_records, max_employer_requests=safe_max_employer,
+                    check_application_forms=check_application_forms,
+                )
+                if output is not None:
+                    output.parent.mkdir(parents=True, exist_ok=True)
+                    output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                return report
             discovery = HeadcountLabsDiscovery(
                 client_hcl,
                 store,
@@ -1188,6 +1422,7 @@ def run_live_job_level_check(
                 max_employer_requests=safe_max_employer,
                 destination=tmp_dir / "review_batch_1.csv",
                 idempotency_key="hcl-live-check-1",
+                check_application_forms=check_application_forms,
             )
 
             # Repeat control: replay exact same verified job IDs through a second Review prepare.
@@ -1295,6 +1530,7 @@ def run_live_job_level_check(
                     "selected_for_review": controls["selected_for_review"],
                     "dispositions": controls["dispositions"],
                 },
+                **({"application_proofs": routing["application_proofs"]} if check_application_forms else {}),
                 "jobs": routing["jobs"],
             }
             if output is not None:
@@ -1315,6 +1551,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     live.add_argument("--max-records", type=int, default=25)
     live.add_argument("--max-employer-requests", type=int, default=15)
     live.add_argument("--output", type=Path, default=None)
+    live.add_argument("--europe-rehearsal-countries", metavar="DE,PL,GB", default=None,
+                      help="Explicit European ISO codes for a bounded disposable dual-region rehearsal")
+    live.add_argument("--check-application-forms", action="store_true",
+                      help="Optional exact ATS application controls; shares employer request limit")
     for provider in ("workable", "gem", "pinpoint", "teamtailor", "breezy"):
         private = sub.add_parser(
             f"review-{provider}-exact", help=f"Inspect one approved exact {provider} posting for private Review",
@@ -1373,6 +1613,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_records=args.max_records,
         max_employer_requests=args.max_employer_requests,
         output=args.output,
+        check_application_forms=args.check_application_forms,
+        europe_rehearsal_countries=(args.europe_rehearsal_countries.split(",")
+                                    if args.europe_rehearsal_countries is not None else None),
     )
     print(json.dumps(report, sort_keys=True))
     return 0
