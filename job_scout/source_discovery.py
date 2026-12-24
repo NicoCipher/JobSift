@@ -838,12 +838,22 @@ def run_once(
                     for target in [*admitted, *base.targets]
                 }
 
-                def handle_leads(leads, brief, observed_at):
+                from job_scout.headcountlabs import _lead_resume_key
+                resume_context = sha256_json({
+                    "approved": approved,
+                    "ashby_review_enabled": enable_ashby_board_review,
+                    "review_profiles": {
+                        key: value.profile_id for key, value in (deferred_review_stores or {}).items()
+                    },
+                })
+
+                def handle_leads(leads, brief, observed_at, resume_pending=None):
                     nonlocal direct_requests
                     if brief is not None:
                         pending_direct.extend(
                             (lead, brief) for lead in leads
-                            if not lead.rejection_reason and lead.ats_candidate
+                            if (resume_pending is None or _lead_resume_key(lead) in resume_pending)
+                            and not lead.rejection_reason and lead.ats_candidate
                             and lead.ats_candidate["target_identity"] not in approved
                             and lead.ats_candidate["source"] in {"greenhouse", "smartrecruiters", "workday", "lever"}
                         )
@@ -859,6 +869,7 @@ def run_once(
                         deferred_review_store=(deferred_review_stores or {}).get(brief.client_id) if brief else None,
                         ashby_review_state=ashby_review_state,
                         ashby_remaining_requests=direct_limit - direct_requests,
+                        resume_pending=resume_pending, track_retry_leads=True,
                     )
                     direct_requests += result["employer_requests_sent"]
                     ashby_review_counts.update({
@@ -876,6 +887,7 @@ def run_once(
                     ),
                     allow_unconfigured_europe=False,
                     lead_handler=handle_leads if direct_limit else None,
+                    resume_context=resume_context if direct_limit else None,
                 )
                 headcountlabs_report = hcl_runner.discover(
                     base_target_identities=set(approved),
