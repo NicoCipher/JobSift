@@ -575,7 +575,7 @@ test("unverified latest operator state locks state-dependent controls", async ({
       body: JSON.stringify({
         data: {
           accepted: true,
-          control_request_id: "33333333-3333-4333-8333-333333333333",
+          control_request_id: route.request().postDataJSON().control_request_id,
         },
       }),
     });
@@ -727,7 +727,7 @@ test("failed status refresh locks actions from the previous verified snapshot", 
 });
 
 test("a newer authoritative snapshot can prove a dispatched command was superseded", async ({ page }) => {
-  const requestedId = "11111111-1111-4111-8111-111111111111";
+  let requestedId = "";
   const newerId = "22222222-2222-4222-8222-222222222222";
   let commandAccepted = false;
 
@@ -757,6 +757,10 @@ test("a newer authoritative snapshot can prove a dispatched command was supersed
               : "2026-10-06T20:00:00Z",
             control_request_id: commandAccepted ? newerId : null,
             confirmed_control_request_id: commandAccepted ? requestedId : null,
+            confirmed_run: commandAccepted ? {
+              status: "completed", conclusion: "success",
+              run_number: 1, url: "https://github.com/NicoCipher/JobSift/actions/runs/1",
+            } : null,
             state_error: null,
             run: {
               id: commandAccepted ? 2 : 1,
@@ -780,6 +784,7 @@ test("a newer authoritative snapshot can prove a dispatched command was supersed
 
   await page.route("**/api/control/dispatch", async (route) => {
     commandAccepted = true;
+    requestedId = route.request().postDataJSON().control_request_id;
     await route.fulfill({
       status: 202,
       contentType: "application/json",
@@ -978,8 +983,7 @@ test("client Sheet controls keep listed and manual targets explicit", async ({ p
   await page.route("**/api/control/dispatch", async (route) => {
     dispatched.push(route.request().postDataJSON() as Record<string, unknown>);
     stateVersion += 1;
-    lastControlRequestId =
-      `00000000-0000-4000-8000-${String(stateVersion).padStart(12, "0")}`;
+    lastControlRequestId = route.request().postDataJSON().control_request_id;
     await route.fulfill({
       status: 202,
       contentType: "application/json",
@@ -1533,7 +1537,7 @@ test("Review shows authoritative evidence and sends only kept jobs", async ({ pa
       body: JSON.stringify({
         data: {
           accepted: true,
-          control_request_id: "22222222-2222-4222-8222-222222222222",
+          control_request_id: route.request().postDataJSON().control_request_id,
         },
       }),
     });
