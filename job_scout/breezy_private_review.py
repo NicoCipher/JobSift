@@ -208,7 +208,11 @@ def observe_exact_breezy_review(*, posting_url, brief, now, client, capture_publ
         return "unavailable", None, 0
     board, post = coordinates
     try:
-        with client.stream("GET", posting_url, follow_redirects=False) as response:
+        # Publication proof requires an unencoded, bounded response body.
+        # Ask for the format we actually accept, as the other ATSs do.
+        with client.stream("GET", posting_url, follow_redirects=False,
+                           **({"headers": {"Accept-Encoding": "identity"}, "auth": None}
+                              if capture_publication is not None else {})) as response:
             if response.history or str(response.url) != posting_url:
                 return "unavailable", None, 1
             if response.status_code == 410:

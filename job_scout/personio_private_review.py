@@ -185,7 +185,17 @@ def _remote_country(detail, description):
         r"\s+(?:from\s+)?(?:anywhere|throughout)\s+(?:in\s+)?(?:the\s+)?" + names + r"\b",
         description,
     )
-    if not explicit or re.search(
+    # Employer-localized copy can explicitly establish the same nationwide
+    # remote scope. Recognize only the unambiguous German phrase, with the
+    # existing structured location and SSR office corroboration unchanged.
+    german_explicit = code == "DE" and re.search(
+        r"(?i)\b(?:die\s+)?Vollzeit[- ]Anstellung\s+ist\s+(?:ab sofort,\s*)?"
+        r"remote aus ganz Deutschland verfügbar(?:[.!]|$)", description,
+    ) and not re.search(
+        r"(?i)\b(?:hybrid|Präsenzpflicht|Büropflicht|vor Ort|Anwesenheitspflicht|Bürotage)\b"
+        r"|\b(?:nicht|kein(?:e|en|er|es)?)\s+(?:vollständig\s+)?remote\b", description,
+    )
+    if (not explicit and not german_explicit) or re.search(
         r"(?i)\b(?:cannot|can't|must not|not permitted to|not allowed to|unable to|may not)"
         r"\s+(?:work from home|work remotely|work remote)\b", description,
     ):

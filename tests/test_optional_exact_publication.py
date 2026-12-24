@@ -1,4 +1,5 @@
 """Precise employer publication plus actual-form-shaped fixture, not live proof."""
+import gzip
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
@@ -40,7 +41,7 @@ BREEZY_APPLY=BREEZY_URL+"/apply"
 
 @pytest.mark.parametrize("board_only",[False,True])
 @pytest.mark.parametrize("provider,scenario",[("personio","good"),("personio","cutoff"),("personio","stale"),("personio","date_conflict"),("personio","wrong_form"),("personio","closed"),
-    ("breezy","good"),("breezy","cutoff"),("breezy","undated"),("breezy","stale"),("breezy","hidden_form"),("breezy","closed")])
+    ("breezy","good"),("breezy","gzip_negotiated"),("breezy","gzip_ignored"),("breezy","cutoff"),("breezy","undated"),("breezy","stale"),("breezy","hidden_form"),("breezy","closed")])
 def test_discovery_scoped_provider_exact_proof(repo,monkeypatch,tmp_path,provider,scenario,board_only,eu=False):  # noqa: F811
     brief,sheet,dest,grant=mixed_setup(repo,monkeypatch,tmp_path,cap=7 if board_only else 4,eu=eu)
     country = "DE" if eu and provider=="personio" else "PL" if eu else "US"
@@ -72,15 +73,25 @@ def test_discovery_scoped_provider_exact_proof(repo,monkeypatch,tmp_path,provide
                 "name":"Senior Software Engineer","locations":[{"is_remote":True}],"published_date":"2026-12-01T10:00:00Z"}])
         if str(req.url)==url:
             if provider=="personio":
+                change={"datePosted":"1900-01-01"} if scenario=="date_conflict" else None
+                if scenario in {"german_remote","german_negative","german_hybrid","german_question"}:
+                    phrase="Die Vollzeit-Anstellung ist ab sofort, remote aus ganz Deutschland verfügbar."
+                    if scenario=="german_negative":phrase=phrase.replace("remote", "nicht remote")
+                    if scenario=="german_hybrid":phrase+=" Es besteht Präsenzpflicht im Büro."
+                    if scenario=="german_question":phrase=phrase.removesuffix(".")+"? Nein."
+                    change={"description":"Develop software applications. "+phrase+" All meetings virtual."}
                 return personio_page(age=73 if scenario=="stale" else 72 if scenario=="cutoff" else 1,
-                                     detail_change={"datePosted":"1900-01-01"} if scenario=="date_conflict" else None,country=country)
+                                     detail_change=change,country=country)
             detail={**BREEZY_DETAIL,"hiringOrganization":{"name":"Breezy Fixture"},
                     "jobLocation":{"address":{"addressCountry":country}},
                     "applicantLocationRequirements":{"@type":"Country","name":"Poland" if eu else "United States"}}
             if scenario=="stale":detail["datePosted"]=(NOW-timedelta(hours=73)).isoformat()
             if scenario=="cutoff":detail["datePosted"]=(NOW-timedelta(hours=72)).isoformat()
             if scenario=="undated":detail.pop("datePosted")
-            return breezy_page(detail,link=apply)
+            response=breezy_page(detail,link=apply)
+            if scenario=="gzip_ignored" or scenario=="gzip_negotiated" and req.headers.get("Accept-Encoding")!="identity":
+                return httpx.Response(200,content=gzip.compress(response.content),headers={"content-type":"text/html","content-encoding":"gzip"})
+            return response
         if str(req.url)==apply:
             if scenario=="closed":return httpx.Response(410)
             markup=FORM
@@ -100,7 +111,7 @@ def test_discovery_scoped_provider_exact_proof(repo,monkeypatch,tmp_path,provide
         output=tmp_path/"report.json",max_health_checks=28 if board_only else 16,enable_headcountlabs=True,now=NOW,
         headcountlabs_factory=runner,discovery_factory=lambda *_a,**_k:type("NoCC",(),{"discover":lambda self,**_: {}})(),
         deferred_review_binding=(grant.client_id,grant.profile_id,KEY),publication_preparation_grant=grant)
-    expected=1 if scenario in {"good","cutoff"} else 0
+    expected=1 if scenario in {"good","cutoff","gzip_negotiated","german_remote"} else 0
     assert result["headcountlabs"][f"{provider}_publication_prepared"]==expected, calls
     assert sheet.append_calls==0
     if expected:
@@ -112,7 +123,7 @@ def test_discovery_scoped_provider_exact_proof(repo,monkeypatch,tmp_path,provide
         assert sheet.append_calls==1
     else:
         assert DailyBatchStore(repo).recover_unresolved(brief.client_id,dest.logical_uri) is None
-        if scenario in {"stale","date_conflict","undated"}:assert apply not in calls
+        if scenario in {"stale","date_conflict","undated","gzip_ignored","german_negative","german_hybrid","german_question"}:assert apply not in calls
 
 
 @pytest.mark.parametrize("provider",["personio","breezy"])
@@ -144,3 +155,9 @@ def test_personio_company_alias_holds_across_de_and_com(repo,monkeypatch,tmp_pat
             "apply_url":str(job.apply_url).replace(job.source_board_id,other),
             "raw_metadata":{**job.raw_metadata,"board":other}})
         assert optional_page_history_hold(c,alias)
+
+
+@pytest.mark.parametrize("scenario",["german_remote","german_negative","german_hybrid","german_question"])
+@pytest.mark.parametrize("board_only",[False,True])
+def test_personio_explicit_german_remote_scope(repo,monkeypatch,tmp_path,scenario,board_only):  # noqa: F811
+    test_discovery_scoped_provider_exact_proof(repo,monkeypatch,tmp_path,"personio",scenario,board_only,eu=True)
