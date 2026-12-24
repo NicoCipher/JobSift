@@ -4,9 +4,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 
 from job_scout.deferred_review_store import PRIVATE_REVIEW_ERRORS
+from job_scout.delivery_destinations import ClientSheetDestinationStore
 from job_scout.delivery_profiles import ClientDeliveryProfileStore
 from job_scout.export.batch_sheets import GoogleSheetsGateway
 from job_scout.orchestration.daily_batch import finalize_daily_batch
@@ -27,8 +29,11 @@ def _eligible_sql(connection, columns, limit):
         "ON b.client_id=p.client_id AND b.destination=('client-sheet://' || p.destination_id) "
         "JOIN client_sheet_destinations d ON p.client_id=d.client_id AND p.destination_id=d.destination_id "
         "WHERE b.purpose='verified' AND b.selected_count>0 AND b.generation_id IS NOT NULL "
-        "AND b.status!='delivered' AND (b.status='prepared' OR b.export_after_sha256 IS NOT NULL) "
-        "AND p.status='active' AND p.delivery_mode='auto' AND d.status='ready' AND d.purpose='verified' "
+        "AND b.status!='delivered' "
+        "AND ((p.status='active' AND p.delivery_mode='auto' AND "
+        "(b.status='prepared' OR b.export_after_sha256 IS NOT NULL)) OR "
+        "(b.delivered_at IS NULL AND b.export_before_sha256 IS NOT NULL AND b.export_after_sha256 IS NOT NULL)) "
+        "AND d.status='ready' AND d.purpose='verified' "
         f"AND {mode}='auto' ORDER BY b.assembled_at,b.batch_id LIMIT ?",(limit,))
 
 
@@ -61,7 +66,33 @@ def consume_pending_auto_proofs(repository,*,gateway_factory=GoogleSheetsGateway
                 continue
             profile=profiles.get(batch.request.client_id,batch.request.destination_id)
             if profile.status!="active" or profile.delivery_mode!="auto":
-                outcomes.append("held")
+                # A pause or mode change must stop all new sends. It does
+                # not erase an earlier possibly landed automatic append.
+                # Check its exact journal and registration before obtaining
+                # a gateway; use confirmed-only recovery without importing
+                # other visible links or authorizing a new append.
+                before, after = store.export_journal(
+                    batch.batch_id, expected_generation_id=batch.generation_id,
+                )
+                if (before == after or not all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
+                                               for value in (before, after))):
+                    outcomes.append("held")
+                    continue
+                destination = ClientSheetDestinationStore(repository, initialize=False).get(
+                    profile.client_id, profile.destination_id,
+                )
+                if (destination.status != "ready" or destination.purpose != "verified"
+                        or destination.config_sha256 != batch.request.destination_config_sha256):
+                    outcomes.append("held")
+                    continue
+                if gateway is None:
+                    gateway = gateway_factory()
+                recovered = finalize_daily_batch(
+                    repository=repository, batch_id=batch.batch_id,
+                    expected_generation_id=identity["generation_id"], sheets_gateway=gateway,
+                    reconcile_only=True, confirmed_existing_only=True,
+                )
+                outcomes.append("delivered" if recovered.status == "delivered" else "held")
                 continue
             if gateway is None:gateway=gateway_factory()
             checked,_,_=profiles.guard_batch_release(profile,batch.batch_id,gateway=gateway)

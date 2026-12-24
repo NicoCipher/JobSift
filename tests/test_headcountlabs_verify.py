@@ -1406,3 +1406,103 @@ def test_lever_index_route_respects_explicit_official_market_codes(
     assert result["jobs"][0]["freshness_status"] == "fresh_72h"
     assert result["jobs"][0]["match_decision"] == expected_decision
     assert result["selected_for_review"] == expected_selected
+
+
+def test_core_detail_seam_keeps_headcount_evidence_and_resume_identity():
+    from job_scout.exact_core_posting import (
+        ExactPostingRequest,
+        fetch_exact_core_posting,
+        source_target,
+    )
+    from job_scout.headcountlabs import _lead_resume_key
+
+    link = "https://job-boards.greenhouse.io/acme/jobs/123"
+    lead = extract_headcountlabs_lead(
+        _hcl_record("shared", link, "greenhouse"),
+        region="us", allowed_countries={"US"}, brief=US_BRIEF,
+    )
+    assert lead.ats_candidate is not None
+    request = ExactPostingRequest(
+        ats_candidate=lead.ats_candidate, employer_name=lead.employer_name,
+        provider_posting_id=lead.provider_posting_id, external_path=lead.external_path,
+    )
+    published = NOW - timedelta(hours=12)
+    calls = []
+    resume = _lead_resume_key(lead)
+
+    def handler(http_request):
+        calls.append(str(http_request.url))
+        return httpx.Response(200, json={
+            "id": 123, "title": "Software Engineer", "absolute_url": link,
+            "location": {"name": "Remote, United States"},
+            "content": "<p>Build backend software.</p>",
+            "first_published": published.isoformat(),
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        neutral, status, attempts, error = fetch_exact_core_posting(request, source_target(request), client)
+        hcl = verify_single_posting(lead, client=client, now=NOW)
+
+    assert neutral is not None and hcl.job is not None
+    assert (status, attempts, error) == ("verified", 1, None)
+    assert (hcl.verification_status, hcl.employer_requests, hcl.error) == (status, attempts, error)
+    assert calls == ["https://boards-api.greenhouse.io/v1/boards/acme/jobs/123"] * 2
+    assert hcl.job.posted_at == neutral.posted_at == published
+    assert "headcountlabs_discovery" not in neutral.raw_metadata
+    assert hcl.job.raw_metadata == {
+        **neutral.raw_metadata, "headcountlabs_discovery": lead.source_posting_evidence,
+    }
+    assert hcl.discovery_evidence == lead.source_posting_evidence
+    assert hcl.public_summary()["headcountlabs_job_id"] == "shared"
+    assert _lead_resume_key(lead) == resume
+    omit = {"discovered_at", "last_seen_at", "raw_metadata"}
+    assert hcl.job.model_dump_json(exclude=omit) == neutral.model_dump_json(exclude=omit)
+
+
+def test_workday_same_advertised_requisition_distinct_paths_are_independent(tmp_path):
+    from job_scout.headcountlabs_verify import (
+        DirectVerificationRunState,
+        persist_admitted_verified_leads,
+    )
+
+    first = "/job/Remote-US/Software-Engineer_R-99"
+    second = "/job/Remote-US/Backend-Engineer_R-99"
+    links = tuple("https://acme.wd5.myworkdayjobs.com/Careers" + path for path in (first, second))
+    leads = [
+        extract_headcountlabs_lead(
+            _hcl_record(f"same-requisition-{i}", link, "workday"),
+            region="us", allowed_countries={"US"}, brief=US_BRIEF,
+        )
+        for i, link in enumerate(links)
+    ]
+    assert all(item.ats_candidate is not None for item in leads)
+    assert {item.provider_posting_id for item in leads} == {"R-99"}
+    assert {item.external_path for item in leads} == {first, second}
+    identity = leads[0].ats_candidate["target_identity"]
+    assert identity == leads[1].ats_candidate["target_identity"]
+    calls = []
+
+    def handler(request):
+        calls.append(str(request.url))
+        return httpx.Response(404)
+
+    repo = create_repository(tmp_path / "exact-path.sqlite3")
+    run = DirectVerificationRunState()
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        def observe(batch):
+            return persist_admitted_verified_leads(
+                batch, repository=repo, brief=US_BRIEF, now=NOW, client=client,
+                approved_companies={identity: "Acme"}, direct_verification_state=run,
+                track_retry_leads=True,
+            )
+        result = observe(leads)
+        assert result["employer_requests_sent"] == 2
+        assert result["verified_jobs"] == result["persisted_jobs"] == 0
+        assert result["_retry_lead_keys"] == []
+        repeat = observe(leads)
+        assert repeat["employer_requests_sent"] == 0
+    prefix = "https://acme.wd5.myworkdayjobs.com/wday/cxs/acme/Careers"
+    assert calls == [prefix + first, prefix + second]
+    assert {key[2] for key in run.observations} == {first, second}
+    with repo.connect() as connection:
+        assert connection.execute("SELECT count(*) FROM jobs").fetchone()[0] == 0

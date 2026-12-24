@@ -43,6 +43,12 @@ on:
         type: boolean
         default: false
 
+      optional_publication_kreative_identity:
+        description: One fixed unverified Kreative Breezy posting, structural identity only (max one GET, no form or delivery)
+        required: false
+        type: boolean
+        default: false
+
 permissions:
   contents: read
 
@@ -64,7 +70,7 @@ jobs:
       - name: Install JobSift without delivery extras
         run: python -m pip install -e .
       - name: Check Headcount Labs job-level auth and routing (no Neon/Sheets)
-        if: ${{ inputs.headcountlabs_check == true && inputs.optional_publication_scopes == '' && inputs.headcountlabs_optional_index_check != true && inputs.optional_publication_kreative_four != true }}
+        if: ${{ inputs.headcountlabs_check == true && inputs.optional_publication_scopes == '' && inputs.headcountlabs_optional_index_check != true && inputs.optional_publication_kreative_four != true && inputs.optional_publication_kreative_identity != true }}
         env:
           HEADCOUNTLABS_API_KEY: ${{ secrets.HEADCOUNTLABS_API_KEY }}
           EUROPE_REHEARSAL: ${{ inputs.headcountlabs_europe_rehearsal }}
@@ -142,7 +148,7 @@ jobs:
               raise SystemExit("Isolated Headcount API check did not complete successfully.")
           PY
       - name: Check exact optional employer publication and application form (no Neon/Sheets)
-        if: ${{ (inputs.optional_publication_scopes != '' && inputs.headcountlabs_optional_index_check != true) || inputs.optional_publication_kreative_four == true }}
+        if: ${{ ((inputs.optional_publication_scopes != '' && inputs.headcountlabs_optional_index_check != true) || inputs.optional_publication_kreative_four == true) && inputs.optional_publication_kreative_identity != true }}
         env:
           SCOPES: ${{ inputs.optional_publication_scopes }}
           KREATIVE_FOUR: ${{ inputs.optional_publication_kreative_four }}
@@ -207,7 +213,7 @@ jobs:
           print("No production admission, real history checks, database/Sheets writes, application submissions, or delivery. Valid candidates are not confirmed new Sheet links.")
           PY
       - name: Search public sources and show only aggregate evidence
-        if: ${{ inputs.headcountlabs_check != true && inputs.optional_publication_scopes == '' && inputs.headcountlabs_optional_index_check != true && inputs.optional_publication_kreative_four != true }}
+        if: ${{ inputs.headcountlabs_check != true && inputs.optional_publication_scopes == '' && inputs.headcountlabs_optional_index_check != true && inputs.optional_publication_kreative_four != true && inputs.optional_publication_kreative_identity != true }}
         env:
           BOARD_URLS: ${{ inputs.board_urls }}
           KNOWN_BOARD_REVIEW: ${{ inputs.known_board_review }}
@@ -285,7 +291,7 @@ jobs:
           print("No production admission, client delivery, delivery-history check, or uploads.")
           PY
       - name: Check indexed optional employer evidence (no Neon/Sheets)
-        if: ${{ inputs.headcountlabs_optional_index_check == true && inputs.optional_publication_kreative_four != true }}
+        if: ${{ inputs.headcountlabs_optional_index_check == true && inputs.optional_publication_kreative_four != true && inputs.optional_publication_kreative_identity != true }}
         env:
           HEADCOUNTLABS_API_KEY: ${{ secrets.HEADCOUNTLABS_API_KEY }}
           HEADCOUNT_CHECK: ${{ inputs.headcountlabs_check }}
@@ -335,3 +341,22 @@ jobs:
           if report["status"] not in {"success", "bounded_complete"}:
               raise SystemExit("Disposable indexed discovery stopped or was incomplete.")
           PY
+
+      - name: Inspect fixed Breezy identity structure (one GET, no form)
+        if: ${{ inputs.optional_publication_kreative_identity == true }}
+        env:
+          SCOPES: ${{ inputs.optional_publication_scopes }}
+          KREATIVE_FOUR: ${{ inputs.optional_publication_kreative_four }}
+          INDEX_CHECK: ${{ inputs.headcountlabs_optional_index_check }}
+          HEADCOUNT_CHECK: ${{ inputs.headcountlabs_check }}
+          FORM_CHECK: ${{ inputs.headcountlabs_form_check }}
+          EUROPE_REHEARSAL: ${{ inputs.headcountlabs_europe_rehearsal }}
+          KNOWN_BOARD_REVIEW: ${{ inputs.known_board_review }}
+          BOARD_URLS: ${{ inputs.board_urls }}
+        run: |
+          set -euo pipefail
+          if [[ "$HEADCOUNT_CHECK" != "false" || "$FORM_CHECK" != "false" || -n "$EUROPE_REHEARSAL" || "$KNOWN_BOARD_REVIEW" != "false" || -n "$BOARD_URLS" || "$INDEX_CHECK" != "false" || "$KREATIVE_FOUR" != "false" || -n "$SCOPES" ]]; then
+            echo "Choose only one isolated validation mode." >&2
+            exit 2
+          fi
+          python -m validation.breezy_identity_structure --fixed-kreative-identity >> "$GITHUB_STEP_SUMMARY"

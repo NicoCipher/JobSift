@@ -25,8 +25,8 @@ from job_scout.delivery_profiles import (
     ClientDeliveryProfile,
     ClientDeliveryProfileStore,
     delivery_profile_control_id,
+    frozen_delivered_links,
 )
-from job_scout.normalization.core import canonicalize_url
 from job_scout.operator_transport import seal_evidence, transport_key
 from job_scout.storage.daily_batches import DailyBatchStore
 from job_scout.storage.factory import create_repository
@@ -96,34 +96,6 @@ def _day_window(
     return start_local.astimezone(UTC), end_local.astimezone(UTC)
 
 
-# Only the frozen application URL contributes to this display count. Keep the
-# original row if its JSON cannot be safely projected, including Python-valid
-# values (e.g. an escaped NUL in an unrelated description) unsupported by JSONB.
-_DELIVERED_ROWS_SQL = """
-SELECT i.export_row_json FROM daily_batch_items i
-JOIN daily_batches b ON b.batch_id=i.batch_id
-WHERE b.client_id=? AND b.destination=? AND b.status='delivered'
-AND b.delivered_at>=? AND b.delivered_at<?
-"""
-_POSTGRES_DELIVERED_ROWS_SQL = """
-SELECT CASE
-    WHEN jsonb_typeof(decoded.payload) = 'object'
-      AND jsonb_typeof(decoded.payload->'Job Link') = 'string'
-    THEN jsonb_build_object('Job Link', decoded.payload->'Job Link')::text
-    ELSE i.export_row_json
-END AS export_row_json
-FROM daily_batch_items i
-JOIN daily_batches b ON b.batch_id=i.batch_id
-CROSS JOIN LATERAL (
-    SELECT CASE WHEN pg_input_is_valid(i.export_row_json, 'jsonb')
-        THEN i.export_row_json::jsonb END AS payload
-    OFFSET 0
-) decoded
-WHERE b.client_id=? AND b.destination=? AND b.status='delivered'
-AND b.delivered_at>=? AND b.delivered_at<?
-"""
-
-
 def _delivered_today(
     connection,
     *,
@@ -146,20 +118,8 @@ def _delivered_today(
             ),
         ).fetchall()
     }
-    for row in connection.execute(
-        _POSTGRES_DELIVERED_ROWS_SQL
-        if getattr(connection, "is_postgres", False) else _DELIVERED_ROWS_SQL,
-        (
-            profile.client_id,
-            destination,
-            start.isoformat(),
-            end.isoformat(),
-        ),
-    ).fetchall():
-        export = json.loads(row["export_row_json"])
-        link = str(export.get("Job Link", "")).strip()
-        if link:
-            links.add(canonicalize_url(link))
+    links.update(frozen_delivered_links(connection, client_id=profile.client_id,
+                                        destination=destination, start=start, end=end))
     return len(links)
 
 
