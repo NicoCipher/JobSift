@@ -796,6 +796,7 @@ class DailyBatchStore:
                 if stored_request_json != request_json:
                     raise BatchConflict("idempotency key reused with incompatible request")
                 return self._load(c, old["batch_id"])
+            self._verify_managed_teamtailor_scope(c, request)
             if request.include_needs_review and request.destination_id is not None:
                 # Mode transitions and new batch creation share this write lock.
                 # The runner may have selected review mode from a stale snapshot.
@@ -1016,7 +1017,48 @@ class DailyBatchStore:
                     "paired Sheet has an overlapping uncertain append; reconcile it first"
                 )
 
+    @staticmethod
+    def _verify_managed_teamtailor_scope(c, request):
+        # Only the new managed producer path pins an actual operator revision.
+        # Disposable legacy proof fixtures and ordinary batches are unchanged.
+        if (
+            not request.destination.startswith("client-sheet://")
+            or not (request.brief_revision_id or "").startswith("operator-r")
+            or not any(p.source == "teamtailor" for p in request.employer_publication_proofs or ())
+        ):
+            return
+        from job_scout.operator_clients import provisioning_payload_sha256
+
+        managed = c.execute(
+            "SELECT client_id,destination_id,sourcing_plan_id,brief_revision,brief_sha256,search_brief_json "
+            "FROM operator_clients WHERE client_id=? AND destination_id=?",
+            (request.client_id, request.destination_id),
+        ).fetchone()
+        profile = c.execute(
+            "SELECT sourcing_plan_id,status,delivery_mode FROM client_delivery_profiles "
+            "WHERE client_id=? AND destination_id=?",
+            (request.client_id, request.destination_id),
+        ).fetchone()
+        destination = c.execute(
+            "SELECT config_sha256,status,purpose FROM client_sheet_destinations "
+            "WHERE client_id=? AND destination_id=?",
+            (request.client_id, request.destination_id),
+        ).fetchone()
+        if (
+            managed is None or profile is None or destination is None
+            or request.brief_revision_id != f"operator-r{managed['brief_revision']}"
+            or request.brief_sha256 != managed["brief_sha256"]
+            or provisioning_payload_sha256(json.loads(managed["search_brief_json"])) != request.brief_sha256
+            or managed["sourcing_plan_id"] != profile["sourcing_plan_id"]
+            or not (request.evidence_scope_id or "").startswith(managed["sourcing_plan_id"] + ":")
+            or profile["status"] != "active" or profile["delivery_mode"] != "review"
+            or destination["status"] != "ready" or destination["purpose"] != "verified"
+            or destination["config_sha256"] != request.destination_config_sha256
+        ):
+            raise _OriginalPublicationHeld("prepared posting is no longer fresh at delivery: managed proof scope changed")
+
     def _verify_selected(self, c, result):
+        self._verify_managed_teamtailor_scope(c, result.request)
         self._verify_observation_window(result)
         candidates = self._candidates(
             c,
@@ -1390,6 +1432,10 @@ class DailyBatchStore:
                                     # The publisher invokes this before its write.
                                     raise _StrictPreSendHold(str(error)) from None
                             if require_original_proof:
+                                try:
+                                    self._verify_managed_teamtailor_scope(c, result.request)
+                                except _OriginalPublicationHeld as refusal:
+                                    raise _StrictPreSendHold(str(refusal)) from None
                                 if current == after:
                                     raise RetryableDestinationConflict(
                                         "confirmed export changed; reconcile before retry"

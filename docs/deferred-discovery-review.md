@@ -161,3 +161,32 @@ and an exact closure blocks every friendly slug of the same provider/board/code,
 not a peer provider. No account, source, workflow, production inventory,
 Sheet or shared Workable/Breezy live canary slot is activated. A fixture
 positive is not proof of a real fresh vacancy.
+
+### Explicit Teamtailor source-to-prepared-batch handoff (inactive by default)
+
+The code-only trusted in-process `TeamtailorPreparationGrant` binds one existing
+active managed Review profile, exact registered destination and current brief
+digest, already reviewed Teamtailor accounts, a short expiry and a bounded
+employer-request allowance. No scheduled or CLI invocation currently issues
+this grant. The exact employer page and same-vacancy form must both be
+verified by the existing typed proof route; uncertainty stays in encrypted
+Review. All extra GETs count inside the existing shared direct-request cap.
+
+The scoped source handler stages the verified jobs and invokes the normal
+preparation-only runner **before acknowledging the Headcount page**. The
+existing `DailyBatchRequest` freezes the typed proofs and existing receipt
+scope; no new proof mailbox, secret, table, description copy, publisher, or
+Sheet access is introduced. A later independent normal registered Review
+release consumes that same batch. Managed Teamtailor scope is rechecked under
+the existing writer lock before a new append; a previously confirmed append
+can still reconcile if the profile or brief subsequently changed.
+
+Only one unresolved batch can exist for the profile. The first page with
+selected proofs occupies that slot; capped or pending subsequent candidates
+remain pending for a matching authorized discovery invocation after the
+operator resolves the batch. Unselected groups remain pending for a later run
+within freshness; the normal runner discards an empty Review batch. This
+deliberately limits per-run throughput, and is not a promise of continuous
+automatic delivery. Existing unscoped scheduled discovery and delivery
+remain unchanged. New scoped proof acquisition requires the explicit grant,
+not a cursor, cached metadata, or uncertain Review card by itself.
