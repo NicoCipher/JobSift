@@ -1,0 +1,167 @@
+"""All seven exact employer-board evidence routes use only disposable state."""
+from pathlib import Path
+
+import httpx
+import pytest
+from test_breezy_private_review import BOARD as BREEZY_BOARD
+from test_breezy_private_review import DETAIL as BREEZY_DETAIL
+from test_breezy_private_review import POST as BREEZY_POST
+from test_breezy_private_review import URL as BREEZY_URL
+from test_breezy_private_review import page as breezy_page
+from test_gem_private_review import API as GEM_API
+from test_gem_private_review import PAYLOAD as GEM_PAYLOAD
+from test_gem_private_review import URL as GEM_URL
+from test_gem_publication_proof import FORM as GEM_FORM
+from test_headcountlabs_verify import NOW, US_BRIEF
+from test_optional_board_publication import GEM_FEED, PIN_APPLY, PIN_FEED
+from test_optional_exact_publication import (
+    BREEZY_APPLY,
+    FORM,
+    PERSONIO_APPLY,
+    PERSONIO_BOARD,
+    PERSONIO_URL,
+    personio_page,
+)
+from test_pinpoint_discovery_preparation import FORM as PIN_FORM
+from test_pinpoint_private_review import BOARD as PIN_BOARD
+from test_pinpoint_private_review import DETAIL as PIN_DETAIL
+from test_pinpoint_private_review import POST as PIN_POST
+from test_pinpoint_private_review import URL as PIN_URL
+from test_pinpoint_private_review import page as pin_page
+from test_recruitee_board_publication import FEED as REC_FEED
+from test_recruitee_publication_proof import APPLY as REC_APPLY
+from test_recruitee_publication_proof import BOARD as REC_BOARD
+from test_recruitee_publication_proof import FORM as REC_FORM
+from test_recruitee_publication_proof import URL as REC_URL
+from test_recruitee_publication_proof import html as rec_page
+from test_teamtailor_board_publication import feed_item
+from test_teamtailor_private_review import BOARD as TT_BOARD
+from test_teamtailor_private_review import DETAIL as TT_DETAIL
+from test_teamtailor_private_review import URL as TT_URL
+from test_teamtailor_private_review import page as tt_page
+from test_teamtailor_publication_proof import ANCHOR
+from test_teamtailor_publication_proof import APPLY as TT_APPLY
+from test_teamtailor_publication_proof import FORM as TT_FORM
+from test_workable_publication_proof import DETAIL as WK_DETAIL
+from test_workable_publication_proof import URL as WK_URL
+from test_workable_publication_proof import WIDGET as WK_WIDGET
+from test_workable_publication_proof import Fixture
+
+from validation import optional_publication_evidence as evidence
+
+SCOPES=[f"pinpoint|{PIN_BOARD}|US","gem|gem-fixture|US",f"teamtailor|{TT_BOARD}|US",
+        f"recruitee|{REC_BOARD}|PL",f"personio|{PERSONIO_BOARD}|US",f"breezy|{BREEZY_BOARD}|US","workable|flosum|US"]
+TT_FEED=f"https://{TT_BOARD}.teamtailor.com/jobs.rss"
+PERSONIO_FEED=f"https://{PERSONIO_BOARD}/xml?language=en"
+BREEZY_FEED=f"https://{BREEZY_BOARD}.breezy.hr/json"
+
+
+@pytest.mark.parametrize("scenario",["all_open","throttle_and_undated"])
+def test_exact_all_seven_official_provider_probes_no_staged_records(monkeypatch,scenario):
+    monkeypatch.setattr(evidence,"load_us_brief",lambda:US_BRIEF)
+    fixture=Fixture();calls=[]
+    def respond(req):
+        url=str(req.url);calls.append(url);assert req.method=="GET"
+        assert "authorization" not in req.headers and "cookie" not in req.headers
+        if url==PIN_FEED:return httpx.Response(200,json={"data":[{"path":f"/en/postings/{PIN_POST}","url":PIN_URL,"title":PIN_DETAIL["title"],"job":{"id":"123"},"workplace_type":"remote"}]})
+        if url==PIN_URL:return pin_page({**PIN_DETAIL,"hiringOrganization":{"name":"Fixture"}},link=PIN_APPLY)
+        if url==PIN_APPLY:return httpx.Response(200,text=PIN_FORM,headers={"content-type":"text/html"})
+        if url==GEM_FEED:
+            if scenario=="throttle_and_undated":return httpx.Response(429,headers={"Retry-After":"60"})
+            return httpx.Response(200,json=[GEM_PAYLOAD])
+        if url==GEM_API:return httpx.Response(200,json=GEM_PAYLOAD)
+        if url==GEM_URL:return httpx.Response(200,text=GEM_FORM,headers={"content-type":"text/html"})
+        if url==TT_FEED:return httpx.Response(200,text="<rss><channel>"+feed_item(TT_URL)+"</channel></rss>")
+        if url==TT_URL:return tt_page(TT_DETAIL,extra=ANCHOR)
+        if url==TT_APPLY:return httpx.Response(200,text=TT_FORM,headers={"content-type":"text/html"})
+        if url==REC_FEED:return httpx.Response(200,text=f"<jobs><job><reference>offer-synthetic:2886556</reference><company_id>131599</company_id><title>Full-Stack Software Engineer</title><remote>true</remote><hybrid>false</hybrid><url>{REC_URL}</url><posted>2026-12-22T07:00:00+00:00</posted></job></jobs>")
+        if url in {REC_URL,REC_APPLY}:return httpx.Response(200,text=rec_page(day="2026-12-21",extra=REC_FORM if url==REC_APPLY else ""),headers={"content-type":"text/html"})
+        if url==PERSONIO_FEED:return httpx.Response(200,text="<workzag-jobs><position><id>1234567</id><name>Senior Software Engineer</name></position></workzag-jobs>")
+        if url==PERSONIO_URL:return personio_page(age=1,country="US")
+        if url==PERSONIO_APPLY:return httpx.Response(200,text=FORM,headers={"content-type":"text/html"})
+        if url==BREEZY_FEED:return httpx.Response(200,json=[{"id":BREEZY_POST,"friendly_id":BREEZY_POST+"-software-engineer","name":"Senior Software Engineer","locations":[{"is_remote":True}]}])
+        if url==BREEZY_URL:
+            detail={**BREEZY_DETAIL,"hiringOrganization":{"name":"Breezy Fixture"},"jobLocation":{"address":{"addressCountry":"US"}},"applicantLocationRequirements":{"@type":"Country","name":"United States"}}
+            if scenario=="throttle_and_undated":detail.pop("datePosted")
+            return breezy_page(detail,link=BREEZY_APPLY)
+        if url==BREEZY_APPLY:return httpx.Response(200,text=FORM,headers={"content-type":"text/html"})
+        if url in {WK_WIDGET,WK_DETAIL,WK_URL,WK_URL+"/apply"}:return fixture.handler(req)
+        raise AssertionError("unexpected employer request")
+    def client(**kwargs):return httpx.Client(transport=httpx.MockTransport(respond),**kwargs)
+    result=evidence.run_evidence(SCOPES,now=NOW,client_factory=client)
+    rows={row["provider"]:row for row in result["boards"]}
+    assert result["production_writes"] is False and result["confirmed_deliveries"]==0
+    assert result["request_cap"]==22
+    assert result["verified_candidates"]==(7 if scenario=="all_open" else 5), rows
+    assert result["external_requests"]==len(calls)==(22 if scenario=="all_open" else 19)
+    assert all("link" in row for row in rows.values() if row["verified"])
+    assert all("link" not in row for row in rows.values() if not row["verified"])
+    if scenario=="throttle_and_undated":assert GEM_API not in calls and BREEZY_APPLY not in calls
+
+
+@pytest.mark.parametrize("scopes",[["personio|attacker.example|US"],["gem|gem-fixture|PL"],["workable|unapproved|US"],
+    ["pinpoint|a|US","pinpoint|b|US"],[],["recruitee|abc@evil.com|US"]])
+def test_invalid_scope_has_no_http(scopes):
+    with pytest.raises(ValueError):evidence.run_evidence(scopes,client_factory=lambda **_:pytest.fail("HTTP must not be created"))
+
+
+def test_remote_environment_is_refused_before_any_client(monkeypatch):
+    monkeypatch.setenv("TURSO_DATABASE_URL","libsql://fixture.invalid")
+    with pytest.raises(ValueError,match="remote database"):evidence.run_evidence(SCOPES,client_factory=lambda **_:pytest.fail("HTTP must not be created"))
+
+
+def test_existing_workflow_mode_exclusive_and_no_secrets():
+    text=Path(".github/workflows/review-source-search.yml").read_text()
+    assert 'optional_publication_scopes:' in text and "default: \"\"" in text
+    step=text.split("- name: Check exact optional employer publication",1)[1].split("- name: Search public sources",1)[0]
+    assert "secrets." not in step and "python -m validation.optional_publication_evidence" in step
+    assert 'Choose only one isolated validation mode.' in step
+    assert text.count("inputs.optional_publication_scopes == ''")==2
+
+
+def test_redirect_does_not_access_an_unapproved_host(monkeypatch):
+    monkeypatch.setattr(evidence,"load_us_brief",lambda:US_BRIEF)
+    calls=[]
+    def respond(req):
+        calls.append(str(req.url))
+        if str(req.url)==GEM_FEED:return httpx.Response(200,json=[GEM_PAYLOAD])
+        if str(req.url)==GEM_API:return httpx.Response(302,headers={"Location":"https://unapproved.example/form"})
+        pytest.fail("unexpected request")
+    result=evidence.run_evidence(["gem|gem-fixture|US"],now=NOW,
+        client_factory=lambda **kwargs:httpx.Client(transport=httpx.MockTransport(respond),**kwargs))
+    assert calls==[GEM_FEED,GEM_API]
+    assert result["verified_candidates"]==0 and result["external_requests"]==2
+
+
+def test_mixed_workflow_inputs_rejected_before_any_probe():
+    import os
+    import subprocess
+    from textwrap import dedent
+    text=Path(".github/workflows/review-source-search.yml").read_text()
+    step=text.split("- name: Check exact optional employer publication",1)[1].split("- name: Search public sources",1)[0]
+    script=dedent(step.split("run: |",1)[1])
+    result=subprocess.run(["bash","-e","-c",script],env={**os.environ,"SCOPES":"gem|gem-fixture|US",
+        "HEADCOUNT_CHECK":"true","FORM_CHECK":"false","EUROPE_REHEARSAL":"","KNOWN_BOARD_REVIEW":"false","BOARD_URLS":""},capture_output=True,check=False)
+    assert result.returncode==2
+    assert b"Choose only one isolated validation mode" in result.stderr
+
+
+def test_optional_summary_only_exposes_proven_public_links(tmp_path,monkeypatch,capsys):
+    import json
+    import runpy
+    import sys
+    text=Path(".github/workflows/review-source-search.yml").read_text()
+    step=text.split("- name: Check exact optional employer publication",1)[1].split("- name: Search public sources",1)[0]
+    script=step.split('python - "$report" <<\'PY\' >> "$GITHUB_STEP_SUMMARY"\n',1)[1].split("\n          PY",1)[0]
+    summary=tmp_path/"summary.py"
+    summary.write_text("\n".join(line[10:] for line in script.splitlines()))
+    report=tmp_path/"report.json"
+    report.write_text(json.dumps({"verified_candidates":1,"external_requests":4,"request_cap":6,"boards":[
+        {"provider":"gem","board":"fixture","country":"US","status":"employer_publication_verified","requests":3,"matching_hints":1,"verified":True,
+         "title":"<unsafe> [label](https://not-a-job.example)","link":"https://jobs.gem.com/fixture/post_001"},
+        {"provider":"breezy","board":"fixture","country":"US","status":"held","requests":1,"matching_hints":1,"verified":False,"link":"https://unproven.example/never"}]}))
+    monkeypatch.setattr(sys,"argv",["summary",str(report)])
+    runpy.run_path(str(summary))
+    out=capsys.readouterr().out
+    assert "<code>&lt;unsafe&gt;" in out and "https://jobs.gem.com/fixture/post_001" in out
+    assert "unproven.example" not in out

@@ -27,6 +27,11 @@ on:
         required: false
         type: boolean
         default: false
+      optional_publication_scopes:
+        description: Explicit isolated optional employer coordinates, one provider|board|country per line (max seven, no delivery)
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -49,7 +54,7 @@ jobs:
       - name: Install JobSift without delivery extras
         run: python -m pip install -e .
       - name: Check Headcount Labs job-level auth and routing (no Neon/Sheets)
-        if: ${{ inputs.headcountlabs_check == true }}
+        if: ${{ inputs.headcountlabs_check == true && inputs.optional_publication_scopes == '' }}
         env:
           HEADCOUNTLABS_API_KEY: ${{ secrets.HEADCOUNTLABS_API_KEY }}
           EUROPE_REHEARSAL: ${{ inputs.headcountlabs_europe_rehearsal }}
@@ -126,8 +131,49 @@ jobs:
           if r.get("status") != "success":
               raise SystemExit("Isolated Headcount API check did not complete successfully.")
           PY
+      - name: Check exact optional employer publication and application form (no Neon/Sheets)
+        if: ${{ inputs.optional_publication_scopes != '' }}
+        env:
+          SCOPES: ${{ inputs.optional_publication_scopes }}
+          HEADCOUNT_CHECK: ${{ inputs.headcountlabs_check }}
+          FORM_CHECK: ${{ inputs.headcountlabs_form_check }}
+          EUROPE_REHEARSAL: ${{ inputs.headcountlabs_europe_rehearsal }}
+          KNOWN_BOARD_REVIEW: ${{ inputs.known_board_review }}
+          BOARD_URLS: ${{ inputs.board_urls }}
+        run: |
+          set -euo pipefail
+          if [[ "$HEADCOUNT_CHECK" != "false" || "$FORM_CHECK" != "false" || -n "$EUROPE_REHEARSAL" || "$KNOWN_BOARD_REVIEW" != "false" || -n "$BOARD_URLS" ]]; then
+            echo "Choose only one isolated validation mode." >&2
+            exit 2
+          fi
+          report="$(mktemp)"
+          trap 'rm -f "$report"' EXIT
+          args=()
+          while IFS= read -r row; do
+            row="${row%$'\r'}"
+            if [[ -n "$row" ]]; then args+=(--scope "$row"); fi
+          done <<< "$SCOPES"
+          python -m validation.optional_publication_evidence "${args[@]}" > "$report"
+          python - "$report" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import html
+          import json
+          import sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              report = json.load(f)
+          print("### Disposable optional employer publication evidence")
+          print(f"Verified candidates: {report['verified_candidates']}; employer GETs: {report['external_requests']} / {report['request_cap']}")
+          for row in report["boards"]:
+              name = html.escape(row["provider"] + " / " + row["board"] + " / " + row["country"])
+              status = html.escape(row["status"])
+              print(f"- {name}: {status}; {row['matching_hints']} matching hints; {row['requests']} GETs")
+              if row["verified"]:
+                  title = html.escape(" ".join(row["title"].split()))
+                  link = html.escape(row["link"])
+                  print(f"  - <code>{title}</code>: <{link}>")
+          print("No production admission, real history checks, database/Sheets writes, application submissions, or delivery. Valid candidates are not confirmed new Sheet links.")
+          PY
       - name: Search public sources and show only aggregate evidence
-        if: ${{ inputs.headcountlabs_check != true }}
+        if: ${{ inputs.headcountlabs_check != true && inputs.optional_publication_scopes == '' }}
         env:
           BOARD_URLS: ${{ inputs.board_urls }}
           KNOWN_BOARD_REVIEW: ${{ inputs.known_board_review }}

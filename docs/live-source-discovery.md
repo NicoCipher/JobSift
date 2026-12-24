@@ -332,3 +332,21 @@ potentially starving pending candidates. A changed scope/page or older marker
 restarts safely; the marker is not publication proof and pending vacancies
 are still fully verified against the current 72-hour rule. Legacy manual and
 single-scope retention remains six hours.
+
+For actual provider evidence before any enrollment, the existing manual
+Review source search workflow optionally accepts `optional_publication_scopes`
+(one explicit provider|board|country line per provider, up to seven). This is
+not a scheduled or production sourcing path. The isolated diagnostic refuses
+remote database configuration, never initializes a production client/profile,
+uses the existing board and exact-publication/form verifiers against a disposable
+SQLite repository, and never stages inventory or calls a Sheet publisher. It
+shares exact employer GET endpoint construction with the runtime fence and
+does not follow redirects, authenticate to employers, submit forms, or use the
+Headcount API. It uses at most 22 GETs (three per non-Workable scope, four for
+an existing approved Workable canary board), selecting one matching board hint
+per scope. A blocked or undated job is not a verified job; absence of a match
+in this bounded sample is not proof an entire employer is unsuitable. The
+summary shows only public employer-post evidence and proven link candidates,
+not deliveries or actual delivery-history proof. Mixing this explicit evidence
+mode with another discovery mode is refused before any employer request. No
+scope or actual live test is authorized merely by adding the code.
