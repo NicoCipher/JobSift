@@ -1,4 +1,4 @@
-"""Explicit Teamtailor discovery-to-existing-Review preparation authority.
+"""Explicit provider discovery-to-existing-Review preparation authority.
 
 The durable handoff is the ordinary prepared DailyBatchRequest, not a new
 mailbox, storage system, or a conversion of encrypted uncertain Review cards.
@@ -6,6 +6,7 @@ mailbox, storage system, or a conversion of encrypted uncertain Review cards.
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 
@@ -45,9 +46,23 @@ class PinpointPreparationGrant(TeamtailorPreparationGrant):
     """Same trusted preparation authority, scoped to Pinpoint variants."""
 
 
+@dataclass(frozen=True)
+class PublicationPreparationGrant:
+    """One trusted profile and shared budget, with immutable provider scopes."""
+
+    config: LiveRunnerConfig
+    client_id: str
+    profile_id: str
+    brief_sha256: str
+    destination_sha256: str
+    provider_boards: tuple[tuple[str, frozenset[str]], ...]
+    expires_at: datetime
+    max_requests: int
+
+
 class TeamtailorDiscoveryPreparation:
     def __init__(self, repository, grant, private_store, *, database, clock):
-        if type(grant) not in (TeamtailorPreparationGrant, PinpointPreparationGrant):
+        if type(grant) not in (TeamtailorPreparationGrant, PinpointPreparationGrant, PublicationPreparationGrant):
             raise ValueError("invalid Teamtailor preparation grant")
         config = grant.config
         now = clock()
@@ -63,32 +78,55 @@ class TeamtailorDiscoveryPreparation:
             or not isinstance(grant.expires_at, datetime) or grant.expires_at.utcoffset() is None
             or not now < grant.expires_at <= now + timedelta(hours=6)
             or type(grant.max_requests) is not int or not 2 <= grant.max_requests <= 15
-            or type(grant.boards) is not frozenset or not 1 <= len(grant.boards) <= 3
         ):
             raise ValueError("invalid Teamtailor preparation grant")
+        from job_scout.gem_identity import exact_gem_coordinates
+        from job_scout.gem_private_review import (
+            GEM_PRIVATE_REVIEW_ALLOWED_BOARDS,
+            approved_gem_coordinates,
+        )
+        from job_scout.gem_publication import stage_gem_publication, verify_gem_publication
+        from job_scout.pinpoint_identity import exact_pinpoint_coordinates
+        from job_scout.pinpoint_private_review import (
+            PINPOINT_PRIVATE_REVIEW_ALLOWED_BOARDS,
+            approved_pinpoint_coordinates,
+        )
+        from job_scout.pinpoint_publication import (
+            stage_pinpoint_publication,
+            verify_pinpoint_publication,
+        )
         from job_scout.teamtailor_private_review import TEAMTAILOR_PRIVATE_REVIEW_ALLOWED_BOARDS
 
-        self.provider = "teamtailor" if type(grant) is TeamtailorPreparationGrant else "pinpoint"
-        if self.provider == "pinpoint":
-            from job_scout.pinpoint_identity import exact_pinpoint_coordinates
-            from job_scout.pinpoint_private_review import (
-                PINPOINT_PRIVATE_REVIEW_ALLOWED_BOARDS,
-                approved_pinpoint_coordinates,
-            )
-            from job_scout.pinpoint_publication import (
-                stage_pinpoint_publication,
-                verify_pinpoint_publication,
-            )
-
-            allowed = PINPOINT_PRIVATE_REVIEW_ALLOWED_BOARDS
-            self.coordinates, self.approved_coordinates = exact_pinpoint_coordinates, approved_pinpoint_coordinates
-            self.verify_publication, self.stage_publication = verify_pinpoint_publication, stage_pinpoint_publication
+        adapters = {
+            "teamtailor": (TEAMTAILOR_PRIVATE_REVIEW_ALLOWED_BOARDS, exact_teamtailor_coordinates,
+                           approved_teamtailor_coordinates, verify_teamtailor_publication,
+                           stage_teamtailor_publication),
+            "pinpoint": (PINPOINT_PRIVATE_REVIEW_ALLOWED_BOARDS, exact_pinpoint_coordinates,
+                         approved_pinpoint_coordinates, verify_pinpoint_publication,
+                         stage_pinpoint_publication),
+            "gem": (GEM_PRIVATE_REVIEW_ALLOWED_BOARDS, exact_gem_coordinates,
+                    approved_gem_coordinates, verify_gem_publication, stage_gem_publication),
+        }
+        if type(grant) is PublicationPreparationGrant:
+            scopes = grant.provider_boards
+            if type(scopes) is not tuple or not 1 <= len(scopes) <= len(adapters):
+                raise ValueError("invalid provider preparation scopes")
         else:
-            allowed = TEAMTAILOR_PRIVATE_REVIEW_ALLOWED_BOARDS
-            self.coordinates, self.approved_coordinates = exact_teamtailor_coordinates, approved_teamtailor_coordinates
-            self.verify_publication, self.stage_publication = verify_teamtailor_publication, stage_teamtailor_publication
-        if not grant.boards <= allowed:
-            raise ValueError("Teamtailor boards lack existing scoped Review authorization")
+            scopes = (("teamtailor" if type(grant) is TeamtailorPreparationGrant else "pinpoint", grant.boards),)
+        self.providers = {}
+        for scope in scopes:
+            if type(scope) is not tuple or len(scope) != 2:
+                raise ValueError("invalid provider preparation scope")
+            provider, boards = scope
+            if (
+                not isinstance(provider, str) or provider in self.providers or provider not in adapters
+                or type(boards) is not frozenset or not 1 <= len(boards) <= 3
+                or not boards <= adapters[provider][0]
+            ):
+                raise ValueError("provider boards lack existing scoped Review authorization")
+            self.providers[provider] = boards
+        self.adapters = {provider: adapters[provider][1:] for provider in self.providers}
+        self.prepared_counts = Counter()
         self.repository, self.grant, self.store, self.clock = repository, grant, private_store, clock
         self.started_at = now
         self.spent = 0
@@ -146,14 +184,26 @@ class TeamtailorDiscoveryPreparation:
         except (*PRIVATE_REVIEW_ERRORS, BatchConflict, RuntimeError):
             return False
 
+    def includes(self, provider, board):
+        return board in self.providers.get(provider, frozenset())
+
     def verify(self, lead, brief, *, now, client, remaining_requests, lead_key):
-        coordinates = self.approved_coordinates(lead.private_review_url)
-        if coordinates is None or coordinates[0] not in self.grant.boards:
+        provider = lead.source_platform
+        if provider not in self.adapters or (provider == "gem" and lead.region != "us"):
+            return "identity_unproven", None, 0, False
+        coordinate_parser, approved_coordinates, verifier, stager = self.adapters[provider]
+        coordinates = approved_coordinates(lead.private_review_url)
+        if coordinates is None or not self.includes(provider, coordinates[0]):
             return "identity_unproven", None, 0, False
         cap = min(remaining_requests, self.grant.max_requests - self.spent)
         if cap < 2 or not self.active(brief):
             return "deferred_request_budget", None, 0, True
         expected = lead.private_review_url
+        if provider == "gem":
+            board, post = coordinates
+            allowed_urls = (f"https://api.gem.com/job_board/v0/{board}/job_posts/{post}", expected)
+        else:
+            allowed_urls = (expected, expected + "/applications/new")
         actual = 0
         blocked = False
 
@@ -165,8 +215,8 @@ class TeamtailorDiscoveryPreparation:
                 or (actual > 0 and not self.active(brief))
                 or request.method != "GET"
                 or "authorization" in request.headers or "cookie" in request.headers
-                or str(request.url) not in (expected, expected + "/applications/new")
-                or self.coordinates(str(request.url), allow_application=True) != coordinates
+                or str(request.url) not in allowed_urls
+                or (provider != "gem" and coordinate_parser(str(request.url), allow_application=True) != coordinates)
             ):
                 raise httpx.RequestError("scoped employer request held", request=request)
             actual += 1
@@ -183,9 +233,9 @@ class TeamtailorDiscoveryPreparation:
         client.event_hooks["request"].append(fence)
         client.event_hooks["response"].append(throttle)
         try:
-            status, _count, job, proof = self.verify_publication(
+            status, _count, job, proof = verifier(
                 lead, brief, now=now, client=client, repository=self.repository,
-                authorized_boards=self.grant.boards, remaining_requests=cap,
+                authorized_boards=self.providers[provider], remaining_requests=cap,
                 capture_review=evidence.append,
             )
         except (*PRIVATE_REVIEW_ERRORS, BatchConflict, RuntimeError):
@@ -202,7 +252,7 @@ class TeamtailorDiscoveryPreparation:
             if not self.active(brief):
                 return "deferred_publication_scope", None, actual, True
             try:
-                staged = self.stage_publication(self.repository, job, brief, proof, now=self.clock())
+                staged = stager(self.repository, job, brief, proof, now=self.clock())
             except (*PRIVATE_REVIEW_ERRORS, BatchConflict, RuntimeError):
                 return "deferred_publication_scope", None, actual, True
             if staged:
@@ -247,4 +297,5 @@ class TeamtailorDiscoveryPreparation:
             return set(), 0
         self.prepared = True
         selected = {item.representative_job_id for item in batch.items}
+        self.prepared_counts.update(job.source for job, _ in page.values() if job.id in selected)
         return {key for key, (job, _) in page.items() if job.id in selected}, len(selected)

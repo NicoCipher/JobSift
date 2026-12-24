@@ -93,7 +93,7 @@ def gem_history_hold(c, job, *, batch_id=None):
     return False
 
 
-def verify_gem_publication(lead, brief, *, now, client, repository, authorized_boards, remaining_requests):
+def verify_gem_publication(lead, brief, *, now, client, repository, authorized_boards, remaining_requests, capture_review=None):
     """Index lead -> exact employer observation + same-post visible form; no save."""
     url = lead.private_review_url
     coordinates = exact_gem_coordinates(url)
@@ -112,11 +112,13 @@ def verify_gem_publication(lead, brief, *, now, client, repository, authorized_b
         or not lead.employer_name.strip()
     ):
         return "identity_unproven", 0, None, None
-    status, _, requests, job = _observe_exact_gem_posting(
+    status, review, requests, job = _observe_exact_gem_posting(
         posting_url=url, brief=brief, now=now, client=client, authorized_boards=authorized_boards, for_publication=True,
     )
     if status != "review" or job is None:
         return status, requests, None, None
+    if capture_review is not None and review is not None:
+        capture_review(review)
     with repository.connect() as c:
         if gem_history_hold(c, job):
             return "known_edit_or_contradiction", requests, None, None
