@@ -37,6 +37,13 @@ def _exact(job: Job, url: str) -> bool:
     except ValueError:
         return False
     segments = p.path.removeprefix("/").removesuffix("/").split("/")
+    if job.source == "pinpoint":
+        from job_scout.pinpoint_identity import exact_pinpoint_coordinates
+
+        return (
+            url == str(job.canonical_url) + "/applications/new"
+            and exact_pinpoint_coordinates(url, allow_application=True) == (job.source_board_id, job.source_job_id)
+        )
     if job.source == "teamtailor":
         from job_scout.teamtailor_identity import (
             exact_teamtailor_coordinates,
@@ -126,11 +133,23 @@ class _ApplicationForm(HTMLParser):
                 self.invalid = True
             if not disabled:
                 action = a.get("action") or self.url
-                if _exact(self.job, urljoin(self.url, action)):
+                resolved = urljoin(self.url, action)
+                if (
+                    self.job.source == "pinpoint"
+                    and _exact(self.job, self.url)
+                    and (a.get("method") or "").lower() == "post"
+                    and resolved == str(self.job.canonical_url) + "/applications"
+                ) or (self.job.source != "pinpoint" and _exact(self.job, resolved)):
                     self.controls = set()
         elif self.controls is not None and not disabled and tag in {"input", "button"}:
             kind = (a.get("type") or ("submit" if tag == "button" else "text")).lower()
             name = re.sub(r"[^a-z]", "", (a.get("name") or a.get("id") or "").lower())
+            if self.job.source == "pinpoint":
+                name = {
+                    "applicationformapplicationfirstname": "firstname",
+                    "applicationformapplicationlastname": "lastname",
+                    "applicationformapplicationemail": "email",
+                }.get(name, name)
             # Controls explicitly associated with other forms or another action
             # cannot establish the current exact candidate application path.
             if "form" in a or "formaction" in a or "readonly" in a or kind == "hidden":
@@ -249,7 +268,7 @@ def probe_application(job: Job, client: httpx.Client, *, remaining_requests: int
                 parser.feed(raw.decode("utf-8"))
                 parser.close()
                 status = parser.status()
-                if job.source in {"ashby", "gem", "workable", "teamtailor"} and status == "visible_application_controls":
+                if job.source in {"ashby", "gem", "workable", "teamtailor", "pinpoint"} and status == "visible_application_controls":
                     return ApplicationProof(status, calls, url, hashlib.sha256(raw).hexdigest())
                 return ApplicationProof(status, calls)
             finally:

@@ -190,3 +190,21 @@ deliberately limits per-run throughput, and is not a promise of continuous
 automatic delivery. Existing unscoped scheduled discovery and delivery
 remain unchanged. New scoped proof acquisition requires the explicit grant,
 not a cursor, cached metadata, or uncertain Review card by itself.
+
+Pinpoint has an explicitly scoped exact-variant preparation grant using the
+same durable managed Review receipt as Teamtailor (one active batch, no
+automatic release or new storage). A precise employer-declared JobPosting
+`datePosted` and exact listed UUID may supply publication evidence under the
+common 72-hour rule only with a separately observed same-UUID application
+form, matching country/role, clean history, and unexpired deadline. The
+form probe issues only GET to the observed `/applications/new` route;
+it checks the form's same-UUID POST action but never submits. No full
+`postings.json` board or inferred numeric parent is required. Known
+same-ad conflicts, edits, same-board exact-content copies and prior
+delivery remain held. Unknown parent-requisition lineage is not proven:
+the scoped rule is per exact public advert, not an assertion that distinct
+unobserved variants are unique vacancies. Existing allowlists remain empty,
+no operational grant issuer or workflow activation is introduced, and
+a real fresh accepting employer posting has not yet been independently
+validated for this provider. The archived Davies page is stale even though
+the separately archived form contains real application controls.

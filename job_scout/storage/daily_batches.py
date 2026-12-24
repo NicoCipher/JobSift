@@ -942,10 +942,10 @@ class DailyBatchStore:
             from job_scout.gem_publication import gem_history_hold
 
             return gem_history_hold(c, job, batch_id=batch_id)
-        if job.source == "teamtailor":
-            from job_scout.teamtailor_publication import teamtailor_history_hold
+        if job.source in {"teamtailor", "pinpoint"}:
+            from job_scout.teamtailor_publication import exact_ad_history_hold
 
-            return teamtailor_history_hold(c, job, batch_id=batch_id)
+            return exact_ad_history_hold(c, job, batch_id=batch_id)
         if requires_workable_employer_proof(job):
             from job_scout.workable_publication import workable_history_hold
 
@@ -1024,7 +1024,7 @@ class DailyBatchStore:
         if (
             not request.destination.startswith("client-sheet://")
             or not (request.brief_revision_id or "").startswith("operator-r")
-            or not any(p.source == "teamtailor" for p in request.employer_publication_proofs or ())
+            or not any(p.source in {"teamtailor", "pinpoint"} for p in request.employer_publication_proofs or ())
         ):
             return
         from job_scout.operator_clients import provisioning_payload_sha256

@@ -12,7 +12,7 @@ from urllib.parse import unquote, urlsplit
 
 from job_scout.breezy_identity import exact_breezy_coordinates
 from job_scout.normalization.core import canonicalize_url
-from job_scout.pinpoint_identity import exact_pinpoint_coordinates
+from job_scout.pinpoint_identity import pinpoint_history_coordinates
 from job_scout.target_universe import (
     _xlsx_rows,
     _xlsx_shared_strings,
@@ -67,7 +67,7 @@ def source_identity(url: str) -> tuple[str | None, str | None, str | None]:
     # redirects, credentials, or unrelated application destinations.
     for source, coordinates in (
         ("workable", exact_workable_coordinates(url)),
-        ("pinpoint", exact_pinpoint_coordinates(url, allow_application=True)),
+        ("pinpoint", pinpoint_history_coordinates(url)),
         ("teamtailor", exact_teamtailor_coordinates(url, allow_application=True)),
         ("breezy", exact_breezy_coordinates(url, allow_application=True)),
     ):

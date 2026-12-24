@@ -14,13 +14,15 @@ from job_scout.teamtailor_private_review import observe_exact_teamtailor_review
 from job_scout.workable_private_review import _region_scope
 
 
-def teamtailor_history_hold(c, job, *, batch_id=None):
+def exact_ad_history_hold(c, job, *, batch_id=None):
     """Refuse known exact posting conflicts and same-board exact-content copies.
 
     Public ads do not expose parent requisition identity. Never claim an
     unobserved parent is new, or infer title-based aliases. Existing selected
     proof receipts preserve known copies after compacted observations.
     """
+    if job.source not in {"teamtailor", "pinpoint"}:
+        return True
     identity = job.raw_metadata.get("content_identity")
     if not isinstance(identity, str):
         return True
@@ -33,9 +35,9 @@ def teamtailor_history_hold(c, job, *, batch_id=None):
     rows = c.execute(
         "SELECT source_job_id,lifecycle,content_fingerprint,"
         + ",".join(f"{field(name)} AS {name}" for name in ("content_identity", "published_at"))
-        + " FROM jobs WHERE source='teamtailor' AND source_board_id=? AND "
+        + " FROM jobs WHERE source=? AND source_board_id=? AND "
         f"(source_job_id=? OR content_fingerprint=? OR {field('content_identity')}=?)",
-        (job.source_board_id, job.source_job_id, job.content_fingerprint, identity),
+        (job.source, job.source_board_id, job.source_job_id, job.content_fingerprint, identity),
     ).fetchall()
     for row in rows:
         if (row["source_job_id"], row["content_identity"], row["content_fingerprint"]) != (
@@ -49,9 +51,9 @@ def teamtailor_history_hold(c, job, *, batch_id=None):
         if previous.utcoffset() is None or previous != job.posted_at:
             return True
     if c.execute(
-        "SELECT 1 FROM job_identity_ledger WHERE source='teamtailor' AND source_board_id=? "
+        "SELECT 1 FROM job_identity_ledger WHERE source=? AND source_board_id=? "
         "AND source_job_id=? AND was_delivered=1",
-        (job.source_board_id, job.source_job_id),
+        (job.source, job.source_board_id, job.source_job_id),
     ).fetchone():
         return True
 
@@ -69,12 +71,12 @@ def teamtailor_history_hold(c, job, *, batch_id=None):
     query = (
         "SELECT b.batch_id,b.status,b.export_after_sha256,"
         + ",".join(f"{field_expr(name)} AS {name}" for name in fields)
-        + f" FROM {relation} WHERE b.selected_count>0 AND {field_expr('source')}='teamtailor' "
+        + f" FROM {relation} WHERE b.selected_count>0 AND {field_expr('source')}=? "
         + f"AND {field_expr('board')}=? AND EXISTS (SELECT 1 FROM daily_batch_items i "
         + f"WHERE i.batch_id=b.batch_id AND i.representative_job_id={field_expr('job_id')}) "
         + f"AND ({field_expr('provider_posting_id')}=? OR {field_expr('content_identity')}=?)"
     )
-    for row in c.execute(query, (job.source_board_id, job.source_job_id, identity)):
+    for row in c.execute(query, (job.source, job.source_board_id, job.source_job_id, identity)):
         if row["batch_id"] == batch_id:
             continue
         if (row["provider_posting_id"], row["content_identity"], row["content_fingerprint"]) != (
@@ -88,6 +90,10 @@ def teamtailor_history_hold(c, job, *, batch_id=None):
         if previous.utcoffset() is None or previous != job.posted_at:
             return True
     return False
+
+
+def teamtailor_history_hold(c, job, *, batch_id=None):
+    return job.source != "teamtailor" or exact_ad_history_hold(c, job, batch_id=batch_id)
 
 
 def verify_teamtailor_publication(
