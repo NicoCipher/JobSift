@@ -519,7 +519,8 @@ def run_once(
             config.database_path,
             binding,
             plan_path=config.plan_path if brief_override is None else None,
-            reconciliation_allowed=not config.discard_prepared,
+            reconciliation_allowed=(not config.discard_prepared and ashby_publication_proofs is None
+                                    and employer_publication_proofs is None),
         )
         if preflight is not None:
             return preflight

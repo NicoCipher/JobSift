@@ -735,6 +735,7 @@ def run_once(
     deferred_review_stores: Mapping[str, DeferredReviewStore] | None = None,
     deferred_review_binding: tuple[str, str, bytes] | None = None,
     enable_ashby_board_review: bool = False,
+    teamtailor_publication_grant=None,
 ) -> dict[str, Any]:
     if include_reviewed_greenhouse_v1 is True and (
         not 1 <= max_health_checks <= 300 or not 1 <= admission_max_age_hours <= 48
@@ -776,6 +777,24 @@ def run_once(
         not enable_headcountlabs or skip_discovery or not deferred_review_stores or max_health_checks < 4
     ):
         raise ValueError("Ashby board Review requires explicit Headcount and authorized private Review")
+    teamtailor_preparation = None
+    if teamtailor_publication_grant is not None:
+        if deferred_review_binding is None or not enable_headcountlabs or skip_discovery:
+            raise PrivateReviewUnavailable()
+        from job_scout.teamtailor_discovery_preparation import TeamtailorDiscoveryPreparation
+
+        try:
+            if (scoped_client, scoped_profile) != (
+                teamtailor_publication_grant.client_id, teamtailor_publication_grant.profile_id,
+            ):
+                raise ValueError("publication grant profile mismatch")
+            teamtailor_preparation = TeamtailorDiscoveryPreparation(
+                repository, teamtailor_publication_grant, private_review, database=database,
+                clock=(lambda: current) if now is not None else utc_now,
+            )
+        except (*PRIVATE_REVIEW_ERRORS, RuntimeError):
+            raise PrivateReviewUnavailable() from None
+
     base = load_production_registry(base_registry_path)
     base_target_identities = {target.target_identity for target in base.targets}
 
@@ -829,6 +848,7 @@ def run_once(
                 ashby_review_state = AshbyBoardReviewState() if enable_ashby_board_review else None
                 direct_requests = 0
                 ashby_review_counts: Counter[str] = Counter()
+                teamtailor_prepared_count = 0
 
                 # Count direct verification against the existing health-check budget.
                 direct_limit = min(60, max_health_checks // 4)
@@ -845,10 +865,16 @@ def run_once(
                     "review_profiles": {
                         key: value.profile_id for key, value in (deferred_review_stores or {}).items()
                     },
+                    **({"teamtailor_publication": {
+                        "profile": teamtailor_publication_grant.profile_id,
+                        "brief": teamtailor_publication_grant.brief_sha256,
+                        "destination": teamtailor_publication_grant.destination_sha256,
+                        "boards": sorted(teamtailor_publication_grant.boards),
+                    }} if teamtailor_preparation is not None else {}),
                 })
 
                 def handle_leads(leads, brief, observed_at, resume_pending=None):
-                    nonlocal direct_requests
+                    nonlocal direct_requests, teamtailor_prepared_count
                     if brief is not None:
                         pending_direct.extend(
                             (lead, brief) for lead in leads
@@ -870,7 +896,21 @@ def run_once(
                         ashby_review_state=ashby_review_state,
                         ashby_remaining_requests=direct_limit - direct_requests,
                         resume_pending=resume_pending, track_retry_leads=True,
+                        teamtailor_preparation=teamtailor_preparation,
                     )
+                    if teamtailor_preparation is not None and brief is not None:
+                        from job_scout.storage.daily_batches import BatchConflict
+
+                        try:
+                            completed, selected = teamtailor_preparation.prepare_page(brief)
+                        except (*PRIVATE_REVIEW_ERRORS, BatchConflict, RuntimeError):
+                            completed, selected = set(), 0
+                        teamtailor_prepared_count += selected
+                        retry = set(result.get("_retry_lead_keys", ()))
+                        removed = len(retry & completed)
+                        result["_retry_lead_keys"] = sorted(retry - completed)
+                        result["retry_required"] = max(0, result.get("retry_required", 0) - removed)
+                        result["teamtailor_publication_prepared"] = selected
                     direct_requests += result["employer_requests_sent"]
                     ashby_review_counts.update({
                         key: value for key, value in result.items() if key.startswith("ashby_review_")
@@ -895,6 +935,8 @@ def run_once(
                 )
                 if enable_ashby_board_review:
                     headcountlabs_report["ashby_board_review_counts"] = dict(ashby_review_counts)
+                if teamtailor_preparation is not None:
+                    headcountlabs_report["teamtailor_publication_prepared"] = teamtailor_prepared_count
             except (httpx.HTTPError, RuntimeError, TypeError, ValueError) as exc:
                 # Headcount Labs is discovery-only; its failure never blocks
                 # Common Crawl results or health-gated admission.
@@ -1076,6 +1118,12 @@ def run_once(
                     brief=candidates[0][1], now=current if now is not None else utc_now(),
                     client=client, approved_companies=now_approved,
                     direct_verification_state=direct_verification_state,
+                    **({
+                        "teamtailor_preparation": teamtailor_preparation,
+                        "ashby_remaining_requests": max(
+                            0, direct_limit - headcountlabs_report.get("employer_requests_sent", 0)
+                        ),
+                    } if teamtailor_preparation is not None else {}),
                 )
                 post_admission = headcountlabs_report.setdefault("post_admission_verification", {})
                 for key, value in report.items():

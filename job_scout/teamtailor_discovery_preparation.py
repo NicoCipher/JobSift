@@ -1,0 +1,226 @@
+"""Explicit Teamtailor discovery-to-existing-Review preparation authority.
+
+The durable handoff is the ordinary prepared DailyBatchRequest, not a new
+mailbox, storage system, or a conversion of encrypted uncertain Review cards.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
+
+import httpx
+
+from job_scout.delivery_destinations import ClientSheetDestinationStore
+from job_scout.delivery_profiles import ClientDeliveryProfileStore
+from job_scout.live_runner import LiveRunnerConfig, run_once
+from job_scout.operator_clients import OperatorClientStore
+from job_scout.review_evidence import _stable_brief_fingerprint
+from job_scout.sourcing_plan import RecentInventorySnapshot
+from job_scout.storage.daily_batches import DailyBatchStore
+from job_scout.teamtailor_identity import exact_teamtailor_coordinates
+from job_scout.teamtailor_private_review import approved_teamtailor_coordinates
+from job_scout.teamtailor_publication import (
+    stage_teamtailor_publication,
+    verify_teamtailor_publication,
+)
+
+
+@dataclass(frozen=True)
+class TeamtailorPreparationGrant:
+    """Trusted caller only; normal scheduled discovery has no grant."""
+
+    config: LiveRunnerConfig
+    client_id: str
+    profile_id: str
+    brief_sha256: str
+    destination_sha256: str
+    boards: frozenset[str]
+    expires_at: datetime
+    max_requests: int
+
+
+class TeamtailorDiscoveryPreparation:
+    def __init__(self, repository, grant, private_store, *, database, clock):
+        if type(grant) is not TeamtailorPreparationGrant:
+            raise ValueError("invalid Teamtailor preparation grant")
+        config = grant.config
+        now = clock()
+        if (
+            type(config) is not LiveRunnerConfig
+            or not config.run_once or not config.profile_managed
+            or config.validation_only or config.auto_release or config.source_before_delivery
+            or config.manual_export or config.discard_prepared
+            or config.degraded_refresh is not None or config.priority_greenhouse_evidence is not None
+            or config.spreadsheet_id is not None or config.sheet_tab is not None
+            or not config.destination_id or config.database_path.resolve() != database.resolve()
+            or private_store.repository is not repository or private_store.profile_id != grant.profile_id
+            or not isinstance(grant.expires_at, datetime) or grant.expires_at.utcoffset() is None
+            or not now < grant.expires_at <= now + timedelta(hours=6)
+            or type(grant.max_requests) is not int or not 2 <= grant.max_requests <= 15
+            or type(grant.boards) is not frozenset or not 1 <= len(grant.boards) <= 3
+        ):
+            raise ValueError("invalid Teamtailor preparation grant")
+        from job_scout.teamtailor_private_review import TEAMTAILOR_PRIVATE_REVIEW_ALLOWED_BOARDS
+
+        if not grant.boards <= TEAMTAILOR_PRIVATE_REVIEW_ALLOWED_BOARDS:
+            raise ValueError("Teamtailor boards lack existing scoped Review authorization")
+        self.repository, self.grant, self.store, self.clock = repository, grant, private_store, clock
+        self.started_at = now
+        self.spent = 0
+        self.page = {}
+        self.prepared = False
+        self.registration = self._registration()
+        if self.registration is None:
+            raise ValueError("Teamtailor preparation scope not registered")
+
+    def _registration(self):
+        granted = self.grant
+        profile_store = ClientDeliveryProfileStore(self.repository)
+        profile = profile_store.get(granted.client_id, granted.config.destination_id)
+        managed = OperatorClientStore(self.repository).get_for_profile(granted.client_id, granted.config.destination_id)
+        destination = ClientSheetDestinationStore(self.repository).get(granted.client_id, granted.config.destination_id)
+        registered = self.store.load_registered_brief(granted.client_id)
+        if (
+            managed is None or managed.brief.client_id != granted.client_id
+            or managed.brief_sha256 != granted.brief_sha256
+            or _stable_brief_fingerprint(registered) != _stable_brief_fingerprint(managed.brief)
+            or managed.sourcing_plan_id != profile.sourcing_plan_id
+            or profile.status != "active" or profile.delivery_mode != "review"
+            or destination.config_sha256 != granted.destination_sha256
+            or profile_store.remaining_today(profile, now=self.clock()) <= 0
+        ):
+            return None
+        return managed
+
+    def active(self, brief):
+        now = self.clock()
+        if not self.started_at <= now < self.grant.expires_at or self.prepared:
+            return False
+        if (
+            brief.client_id != self.grant.client_id
+            or _stable_brief_fingerprint(brief) != _stable_brief_fingerprint(self.registration.brief)
+        ):
+            return False
+        from job_scout.deferred_review_store import PRIVATE_REVIEW_ERRORS
+        from job_scout.storage.daily_batches import BatchConflict
+
+        try:
+            current = self._registration()
+            if current is None or current.brief_revision != self.registration.brief_revision:
+                return False
+            destination = f"client-sheet://{self.grant.config.destination_id}"
+            # Do not reconcile or discard any existing pending batch here.
+            with self.repository.connect() as c:
+                return c.execute(
+                    "SELECT 1 FROM daily_batches WHERE client_id=? AND destination=? "
+                    "AND status!='delivered' AND (status='prepared' OR export_before_sha256 IS NOT NULL "
+                    "OR export_after_sha256 IS NOT NULL OR (status='failed' AND delivered_at IS NULL "
+                    "AND error LIKE 'prepared posting is no longer fresh at delivery:%')) LIMIT 1",
+                    (brief.client_id, destination),
+                ).fetchone() is None
+        except (*PRIVATE_REVIEW_ERRORS, BatchConflict, RuntimeError):
+            return False
+
+    def verify(self, lead, brief, *, now, client, remaining_requests, lead_key):
+        coordinates = approved_teamtailor_coordinates(lead.private_review_url)
+        if coordinates is None or coordinates[0] not in self.grant.boards:
+            return "identity_unproven", None, 0, False
+        cap = min(remaining_requests, self.grant.max_requests - self.spent)
+        if cap < 2 or not self.active(brief):
+            return "deferred_request_budget", None, 0, True
+        expected = lead.private_review_url
+        actual = 0
+        blocked = False
+
+        def fence(request):
+            nonlocal actual
+            if (
+                blocked or actual >= cap
+                or not self.started_at <= self.clock() < self.grant.expires_at
+                or (actual > 0 and not self.active(brief))
+                or request.method != "GET"
+                or "authorization" in request.headers or "cookie" in request.headers
+                or str(request.url) not in (expected, expected + "/applications/new")
+                or exact_teamtailor_coordinates(str(request.url), allow_application=True) != coordinates
+            ):
+                raise httpx.RequestError("scoped employer request held", request=request)
+            actual += 1
+
+        def throttle(response):
+            nonlocal blocked
+            if response.status_code in (403, 429) or "retry-after" in response.headers:
+                blocked = True
+
+        from job_scout.deferred_review_store import PRIVATE_REVIEW_ERRORS
+        from job_scout.storage.daily_batches import BatchConflict
+
+        evidence = []
+        client.event_hooks["request"].append(fence)
+        client.event_hooks["response"].append(throttle)
+        try:
+            status, _count, job, proof = verify_teamtailor_publication(
+                lead, brief, now=now, client=client, repository=self.repository,
+                authorized_boards=self.grant.boards, remaining_requests=cap,
+                capture_review=evidence.append,
+            )
+        except (*PRIVATE_REVIEW_ERRORS, BatchConflict, RuntimeError):
+            status, job, proof = "form_request_held", None, None
+        finally:
+            client.event_hooks["request"].remove(fence)
+            client.event_hooks["response"].remove(throttle)
+            self.spent += actual
+        if job is not None and proof is not None:
+            if self.repository.is_historically_surfaced(
+                job, brief.client_id, f"client-sheet://{self.grant.config.destination_id}",
+            ):
+                return "known_delivery_history", None, actual, False
+            if not self.active(brief):
+                return "deferred_publication_scope", None, actual, True
+            try:
+                staged = stage_teamtailor_publication(self.repository, job, brief, proof, now=self.clock())
+            except (*PRIVATE_REVIEW_ERRORS, BatchConflict, RuntimeError):
+                return "deferred_publication_scope", None, actual, True
+            if staged:
+                self.page[lead_key] = (job, proof)
+                return status, None, actual, True  # Require a durable prepared receipt first.
+            return "known_edit_or_contradiction", None, actual, False
+        if status in {"form_closed_signal", "held", "known_edit_or_contradiction"}:
+            return status, None, actual, False
+        retry = blocked or status in {"retry", "form_rate_limited", "form_request_held", "budget_held"}
+        # Do not fetch a second page just to recover an uncertain Review card.
+        return status, evidence[0] if len(evidence) == 1 else None, actual, retry
+
+    def prepare_page(self, brief):
+        keys = set(self.page)
+        if not keys:
+            return set(), 0
+        page = self.page
+        self.page = {}
+        if not self.active(brief):
+            return set(), 0
+        jobs = tuple(value[0] for value in page.values())
+        proofs = tuple(value[1] for value in page.values())
+        config = replace(self.grant.config, include_delivered_selected_jobs=False)
+        result = run_once(
+            config, repository=self.repository, brief_override=brief,
+            plan_id_override=self.registration.sourcing_plan_id,
+            brief_revision_id_override=f"operator-r{self.registration.brief_revision}",
+            brief_sha256_override=self.registration.brief_sha256,
+            recent_inventory_snapshot=RecentInventorySnapshot(
+                evaluated_at=self.clock(), retention_hours=config.inventory_retention_hours, jobs=jobs,
+            ),
+            employer_publication_proofs=proofs,
+        )
+        if result.get("action") != "prepared":
+            return set(), 0
+        store = DailyBatchStore(self.repository)
+        batch = store.get(result["batch_id"])
+        if batch.request.employer_publication_proofs != tuple(sorted(proofs, key=lambda proof: proof.job_id)):
+            return set(), 0
+        # The existing runner discards empty Review batches itself.
+        if batch.selected_count == 0 or batch.status != "prepared":
+            return set(), 0
+        self.prepared = True
+        selected = {item.representative_job_id for item in batch.items}
+        return {key for key, (job, _) in page.items() if job.id in selected}, len(selected)

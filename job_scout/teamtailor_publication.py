@@ -90,7 +90,10 @@ def teamtailor_history_hold(c, job, *, batch_id=None):
     return False
 
 
-def verify_teamtailor_publication(lead, brief, *, now, client, repository, authorized_boards, remaining_requests):
+def verify_teamtailor_publication(
+    lead, brief, *, now, client, repository, authorized_boards, remaining_requests,
+    capture_review=None,
+):
     """One exact page + shared bounded same-vacancy form probe; no persistent side effects."""
     url = lead.private_review_url
     coordinates = exact_teamtailor_coordinates(url)
@@ -110,12 +113,14 @@ def verify_teamtailor_publication(lead, brief, *, now, client, repository, autho
     ):
         return "identity_unproven", 0, None, None
     captures = []
-    status, _, requests = observe_exact_teamtailor_review(
+    status, review, requests = observe_exact_teamtailor_review(
         posting_url=url, brief=brief, now=now, client=client,
         capture_publication=captures.append, publication_boards=authorized_boards,
     )
     if status != "review":
         return status, requests, None, None
+    if capture_review is not None and review is not None:
+        capture_review(review)
     if len(captures) != 1:
         return "exact_form_route_unproven", requests, None, None
     observation = captures[0]

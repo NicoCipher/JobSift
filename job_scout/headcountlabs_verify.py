@@ -542,6 +542,7 @@ def persist_admitted_verified_leads(
     ashby_remaining_requests: int = 0,
     resume_pending: frozenset[str] | None = None,
     track_retry_leads: bool = False,
+    teamtailor_preparation=None,
 ) -> dict[str, Any]:
     """Feed exact, fresh, eligible jobs on authorized boards into shared inventory.
 
@@ -720,6 +721,36 @@ def persist_admitted_verified_leads(
                 counts["retry_required"] += 1
                 retry_lead_keys.add(lead_key)
                 continue
+            if teamtailor_preparation is not None and (
+                ashby_remaining_requests - counts["employer_requests_sent"] <= 0
+            ):
+                counts["retry_required"] += 1
+                retry_lead_keys.add(lead_key)
+                continue
+            if (
+                teamtailor_preparation is not None and provider == "teamtailor"
+                and board in teamtailor_preparation.grant.boards
+            ):
+                status, evidence, requests, retry = teamtailor_preparation.verify(
+                    lead, brief, now=now, client=client, lead_key=lead_key,
+                    remaining_requests=ashby_remaining_requests - counts["employer_requests_sent"],
+                )
+                counts["employer_requests_sent"] += requests
+                if requests:
+                    seen.add(key)
+                if retry:
+                    counts["retry_required"] += 1
+                    retry_lead_keys.add(lead_key)
+                if status == "employer_publication_verified":
+                    counts["teamtailor_publication_verified"] += 1
+                    counts["verified_jobs"] += 1
+                elif status in {"retry", "form_rate_limited", "form_request_held"}:
+                    private_throttled.add(provider)
+                elif status in {"held", "form_closed_signal", "known_edit_or_contradiction"}:
+                    withdrawals.add((identity, posting))
+                elif evidence is not None and len(pending_review) < 60:
+                    pending_review.setdefault((identity, posting), evidence)
+                continue
             seen.add(key)
             status, evidence, requests = observe(
                 posting_url=lead.private_review_url, brief=brief, now=now, client=client,
@@ -812,6 +843,12 @@ def persist_admitted_verified_leads(
                 legacy_direct_seen is not None and key in legacy_direct_seen
             ):
                 counts["duplicate_leads"] += 1
+                continue
+            if teamtailor_preparation is not None and (
+                ashby_remaining_requests - counts["employer_requests_sent"] <= 0
+            ):
+                counts["retry_required"] += 1
+                retry_lead_keys.add(lead_key)
                 continue
             direct.attempted.add(request_key)
             if legacy_direct_seen is not None:
@@ -940,7 +977,7 @@ def persist_admitted_verified_leads(
         **dict(counts),
         "verified_jobs": counts["verified_jobs"],
         "employer_requests_sent": counts["employer_requests_sent"],
-        "persisted_jobs": persisted,
+        "persisted_jobs": persisted + counts["teamtailor_publication_verified"],
         **({"_retry_lead_keys": sorted(retry_lead_keys)} if track_retry_leads else {}),
     }
 
