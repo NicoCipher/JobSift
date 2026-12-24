@@ -1061,12 +1061,19 @@ def prepare_scheduled_cohort(
     repository: SQLiteRepository,
     max_lag_hours: int = 24,
     now: datetime | None = None,
+    check_auto_proof_receipts: bool = False,
 ) -> dict[str, object]:
-    """Recover obsolete schedule slots and resolve the next cohort in one process."""
+    """Recover obsolete slots and optionally signal a narrow idle proof receipt."""
     store = InventoryRefreshScheduleStore(repository)
     recovery = store.recover_stale_backlog(max_lag_hours=max_lag_hours, now=now)
     decision = store.next_due(now=now)
+    proof_due = False
+    if check_auto_proof_receipts and not decision.should_run:
+        from job_scout.pending_auto_proofs import has_pending_auto_proofs
+
+        proof_due = has_pending_auto_proofs(repository)
     return {
+        **({"proof_receipt_due": proof_due} if check_auto_proof_receipts else {}),
         "should_run": decision.should_run,
         "cohort": decision.cohort,
         "current_cohort": decision.current_cohort,
@@ -1556,6 +1563,7 @@ def main() -> None:
     schedule_prepare.add_argument("--output", type=Path, required=True)
     schedule_prepare.add_argument("--recovery-output", type=Path, required=True)
     schedule_prepare.add_argument("--max-lag-hours", type=int, default=24)
+    schedule_prepare.add_argument("--check-auto-proof-receipts", action="store_true")
 
     schedule_next = commands.add_parser("schedule-next")
     schedule_next.add_argument("--database", type=Path, required=True)
@@ -1586,6 +1594,7 @@ def main() -> None:
                 payload = prepare_scheduled_cohort(
                     repository=repository,
                     max_lag_hours=args.max_lag_hours,
+                    check_auto_proof_receipts=args.check_auto_proof_receipts,
                 )
             except ScheduleRecoveryBlocked as exc:
                 _write_json(args.recovery_output, {

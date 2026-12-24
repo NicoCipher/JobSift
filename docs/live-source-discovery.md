@@ -335,7 +335,8 @@ single-scope retention remains six hours.
 
 For actual provider evidence before any enrollment, the existing manual
 Review source search workflow optionally accepts `optional_publication_scopes`
-(one explicit provider|board|country line per provider, up to seven). This is
+(one explicit provider|board|country per provider, up to seven, separated by
+semicolons in GitHub’s single-line dispatch form or newlines when using the API). This is
 not a scheduled or production sourcing path. The isolated diagnostic refuses
 remote database configuration, never initializes a production client/profile,
 uses the existing board and exact-publication/form verifiers against a disposable
@@ -350,3 +351,22 @@ summary shows only public employer-post evidence and proven link candidates,
 not deliveries or actual delivery-history proof. Mixing this explicit evidence
 mode with another discovery mode is refused before any employer request. No
 scope or actual live test is authorized merely by adding the code.
+
+The protected scheduled publication feature can also consume existing exact
+automatic proof receipts on a no-work inventory tick. No cron or logical
+cohort is added. When the usual inventory plan reports no new work and the
+existing scheduled-publication opt-in is present on main/first genuine
+schedule attempt, its planner returns one Boolean existence signal for
+pending verified automatic receipts. The optional job, under the same existing
+delivery mutation lock, reads at most two exact batch/generation IDs, checks
+active profile mode and destination, then reuses the existing quota/history
+guard and exactly-once finalizer. No source requests, inventory refresh,
+matching, new batch, or gateway when none are ready. This does not release
+manual, Review, uncertain, unbound, paused or changed-scope receipts. A
+journaled append with lost response may reconcile through the same writer.
+A disposable timeline demonstrates a source receipt near the 72-hour boundary
+prepared at :43, ordinarily skipped at :49, then stale by the next eligible
+:19 inventory consumer; the idle proof path consumes it at :49 with one fake
+append. This tests code behavior, not a guarantee of real GitHub execution
+delay. The existing scheduled publication opt-in stays unconfigured/off; no
+production activation or scheduler setting is changed.

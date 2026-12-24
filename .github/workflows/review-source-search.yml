@@ -28,7 +28,7 @@ on:
         type: boolean
         default: false
       optional_publication_scopes:
-        description: Explicit isolated optional employer coordinates, one provider|board|country per line (max seven, no delivery)
+        description: Explicit isolated optional employer coordinates, provider|board|country separated by semicolons or newlines (max seven, no delivery)
         required: false
         type: string
         default: ""
@@ -152,7 +152,8 @@ jobs:
           while IFS= read -r row; do
             row="${row%$'\r'}"
             if [[ -n "$row" ]]; then args+=(--scope "$row"); fi
-          done <<< "$SCOPES"
+          # GitHub uses a single-line workflow input; semicolons preserve scope boundaries.
+          done <<< "${SCOPES//;/$'\n'}"
           python -m validation.optional_publication_evidence "${args[@]}" > "$report"
           python - "$report" <<'PY' >> "$GITHUB_STEP_SUMMARY"
           import html

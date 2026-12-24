@@ -165,3 +165,29 @@ def test_optional_summary_only_exposes_proven_public_links(tmp_path,monkeypatch,
     out=capsys.readouterr().out
     assert "<code>&lt;unsafe&gt;" in out and "https://jobs.gem.com/fixture/post_001" in out
     assert "unproven.example" not in out
+
+
+@pytest.mark.parametrize("separator", [";", "\n"])
+def test_dispatch_scope_separator_preserves_exact_request_plan(tmp_path, separator):
+    import os
+    import subprocess
+    from textwrap import dedent
+
+    scopes = ["pinpoint|grasshopper|US", "breezy|climavision|US", "gem|fabrichealth|US",
+              "teamtailor|bunnynet|PL", "personio|polarise.jobs.personio.de|DE",
+              "recruitee|skycellag|PL", "workable|flosum|US"]
+    text = Path(".github/workflows/review-source-search.yml").read_text()
+    step = text.split("- name: Check exact optional employer publication", 1)[1].split("- name: Search public sources", 1)[0]
+    script = dedent(step.split("run: |", 1)[1]).split('python - "$report"', 1)[0]
+    fake = tmp_path / "python"
+    fake.write_text('#!/bin/bash\nprintf "%s\\n" "$@" > "$CAPTURE"\n')
+    fake.chmod(0o755)
+    capture = tmp_path / "args"
+    result = subprocess.run(["bash", "-e", "-c", script], env={**os.environ, "SCOPES":separator.join(scopes),
+        "HEADCOUNT_CHECK":"false", "FORM_CHECK":"false", "EUROPE_REHEARSAL":"", "KNOWN_BOARD_REVIEW":"false",
+        "BOARD_URLS":"", "CAPTURE":str(capture), "PATH":f"{tmp_path}:{os.environ['PATH']}"}, capture_output=True, check=False)
+    assert result.returncode == 0, result.stderr
+    args = capture.read_text().splitlines()
+    assert args == ["-m", "validation.optional_publication_evidence", *[value for scope in scopes for value in ("--scope", scope)]]
+    plan = evidence.parse_scopes(args[3::2])
+    assert len(plan) == 7 and sum(scope.cap for scope in plan) == 22
