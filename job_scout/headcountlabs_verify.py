@@ -67,6 +67,7 @@ from job_scout.headcountlabs import (
     HeadcountLabsDiscovery,
     HeadcountLabsLead,
     HeadcountLabsStopError,
+    _lead_resume_key,
     build_title_advanced,
     extract_headcountlabs_lead,
     load_us_brief,
@@ -539,7 +540,9 @@ def persist_admitted_verified_leads(
     deferred_review_store: DeferredReviewStore | None = None,
     ashby_review_state: AshbyBoardReviewState | None = None,
     ashby_remaining_requests: int = 0,
-) -> dict[str, int]:
+    resume_pending: frozenset[str] | None = None,
+    track_retry_leads: bool = False,
+) -> dict[str, Any]:
     """Feed exact, fresh, eligible jobs on authorized boards into shared inventory.
 
     Unadmitted employers still use the existing health-gated board fallback.
@@ -548,6 +551,7 @@ def persist_admitted_verified_leads(
     seen_postings separately per private Review registration.
     """
     counts: Counter[str] = Counter()
+    retry_lead_keys: set[str] = set()
     jobs: dict[tuple[str, str, str], Job] = {}
     seen: set[tuple[str, str, str]] = seen_postings if seen_postings is not None else set()
     direct = direct_verification_state or DirectVerificationRunState()
@@ -664,6 +668,9 @@ def persist_admitted_verified_leads(
             withdrawals.update(exact_negatives)
 
     for lead in leads:
+        lead_key = _lead_resume_key(lead) if track_retry_leads else ""
+        if resume_pending is not None and lead_key not in resume_pending:
+            continue
         provider = lead.source_platform
         if (
             deferred_review_store is not None and provider in private_providers
@@ -711,6 +718,7 @@ def persist_admitted_verified_leads(
                 continue
             if provider in private_throttled:
                 counts["retry_required"] += 1
+                retry_lead_keys.add(lead_key)
                 continue
             seen.add(key)
             status, evidence, requests = observe(
@@ -719,6 +727,7 @@ def persist_admitted_verified_leads(
             counts["employer_requests_sent"] += requests
             if status == "retry":
                 counts["retry_required"] += 1
+                retry_lead_keys.add(lead_key)
                 private_throttled.add(provider)
             elif status == "review" and evidence is not None:
                 if len(pending_review) < 60:
@@ -758,8 +767,11 @@ def persist_admitted_verified_leads(
                         else:
                             ashby_review_state.reviewed_scopes.add(scoped_review)
                     counts[f"ashby_review_{status}"] += 1
-                    if status in {"rate_limited", "network_error", "deferred_provider_throttled"}:
+                    if status in {"rate_limited", "network_error", "deferred_provider_throttled"} or (
+                        track_retry_leads and status == "deferred_request_budget"
+                    ):
                         counts["retry_required"] += 1
+                        retry_lead_keys.add(lead_key)
                     if status in {"rejected_unlisted", "rejected_freshness", "rejected_brief"}:
                         withdrawals.add((board, posting))
                     # Never fall back to index-only evidence after an explicit
@@ -794,6 +806,7 @@ def persist_admitted_verified_leads(
         if observation is None:
             if source in direct.throttled_sources or request_key in direct.retry_required:
                 counts["retry_required"] += 1
+                retry_lead_keys.add(lead_key)
                 continue
             if request_key in direct.attempted or (
                 legacy_direct_seen is not None and key in legacy_direct_seen
@@ -824,6 +837,7 @@ def persist_admitted_verified_leads(
                 (result.error or "").startswith("HTTP 5")
             ):
                 counts["retry_required"] += 1
+                retry_lead_keys.add(lead_key)
                 direct.retry_required.add(request_key)
             if result.verification_status == "rate_limited":
                 direct.throttled_sources.add(source)
@@ -884,6 +898,11 @@ def persist_admitted_verified_leads(
             # This optional Review failure must not affect verified inventory
             # or put private backend exception text in the discovery report.
             counts["private_deferred_review_unavailable"] += 1
+            if track_retry_leads:
+                # Storage did not commit. All attempted page leads must be
+                # replayed (including withdrawals); no terminal proof cached.
+                retry_lead_keys.update(_lead_resume_key(lead) for lead in leads)
+                counts["retry_required"] += 1
 
     persisted = 0
     if jobs:
@@ -922,6 +941,7 @@ def persist_admitted_verified_leads(
         "verified_jobs": counts["verified_jobs"],
         "employer_requests_sent": counts["employer_requests_sent"],
         "persisted_jobs": persisted,
+        **({"_retry_lead_keys": sorted(retry_lead_keys)} if track_retry_leads else {}),
     }
 
 

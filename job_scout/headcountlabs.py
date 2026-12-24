@@ -9,13 +9,14 @@ or ``job_updated_at``) as proof of employer publication.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -147,6 +148,15 @@ class HeadcountLabsLead:
     source_url_field: str | None = None
     source_posting_evidence: dict[str, Any] = field(default_factory=dict)
     private_review_url: str | None = field(default=None, repr=False)
+
+
+def _digest_json(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _lead_resume_key(lead: HeadcountLabsLead) -> str:
+    """Hash the complete normalized lead; never persist the source payload."""
+    return _digest_json(asdict(lead))
 
 
 def is_enabled(explicit: bool | None = None) -> bool:
@@ -768,7 +778,8 @@ class HeadcountLabsDiscovery:
         eu_brief: SearchBrief | None = None,
         allow_unconfigured_europe: bool = True,
         candidate_extractor: Callable[[str], dict[str, Any] | None] | None = None,
-        lead_handler: Callable[[Sequence[HeadcountLabsLead], SearchBrief | None, datetime], dict[str, int]] | None = None,
+        lead_handler: Callable[..., dict[str, Any]] | None = None,
+        resume_context: str | None = None,
         clock: Callable[[], datetime] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -795,6 +806,7 @@ class HeadcountLabsDiscovery:
         )
         self.candidate_extractor = candidate_extractor or _default_candidate_extractor
         self.lead_handler = lead_handler
+        self.resume_context = resume_context
         self._clock = clock or (lambda: datetime.now(UTC))
         self._sleep = sleep_fn
         self._requests_sent = 0
@@ -1242,6 +1254,7 @@ class HeadcountLabsDiscovery:
         chunk_index = 0
         cursor = None
         page_limit = None
+        page_progress = None
         expected_scope = {"countries": list(countries), "title": build_title_advanced(brief)}
         if state.get("mode") == "filtered-list-v1" and state.get("scope") == expected_scope:
             try:
@@ -1254,19 +1267,51 @@ class HeadcountLabsDiscovery:
                     chunk_index = int(state["chunk"])
                     cursor = state.get("cursor")
                     page_limit = state.get("page_limit")
+                    saved = state.get("page_progress")
+                    if isinstance(saved, dict) and self.resume_context and self.lead_handler:
+                        from job_scout.review_evidence import _stable_brief_fingerprint
+                        expected_context = [self.resume_context, _stable_brief_fingerprint(brief) if brief else None]
+                        pending = saved.get("pending")
+                        if (
+                            saved.get("context") == expected_context
+                            and isinstance(saved.get("page_hash"), str)
+                            and re.fullmatch(r"[0-9a-f]{64}", saved["page_hash"])
+                            and isinstance(pending, list) and 0 < len(pending) <= MAX_JOBS_PAGE_LIMIT
+                            and all(isinstance(k, str) and re.fullmatch(r"[0-9a-f]{64}", k) for k in pending)
+                            and type(page_limit) is int and 1 <= page_limit <= MAX_JOBS_PAGE_LIMIT
+                            and timedelta(0) <= now - datetime.fromisoformat(saved["saved_at"]) <= timedelta(hours=6)
+                        ):
+                            page_progress = saved
+                    if saved is not None and page_progress is None:
+                        # Changed authorization or expired progress: restart the
+                        # same chunk under its original search window.
+                        cursor, page_limit = None, None
                     if not 0 <= chunk_index < len(chunks):
                         raise ValueError("invalid chunk")
                     if cursor and (not isinstance(cursor, str) or not isinstance(page_limit, int)
                                    or not 1 <= page_limit <= MAX_JOBS_PAGE_LIMIT):
                         raise ValueError("invalid page cursor")
             except (ValueError, TypeError, KeyError):
-                started, previous, chunk_index, cursor, page_limit = now, None, 0, None, None
+                started, previous, chunk_index, cursor, page_limit, page_progress = now, None, 0, None, None, None
         # A very old search is no longer useful within the delivery freshness
         # window. Reseed recent listings rather than resurrecting an expired cursor.
         if started > now or now - started > timedelta(hours=72) or (
             previous is not None and (previous > started or now - previous > timedelta(hours=72))
         ):
-            started, previous, chunk_index, cursor, page_limit = now, None, 0, None, None
+            started, previous, chunk_index, cursor, page_limit, page_progress = now, None, 0, None, None, None
+
+        # A discovery-only invocation cannot consume a pending verification
+        # page. Keep its cursor/markers intact until the scoped handler is back.
+        if state.get("page_progress") and not (self.resume_context and self.lead_handler):
+            return {
+                **{key: 0 for key in (
+                    "raw_leads", "canonical_ats_leads", "new_targets",
+                    "evidence_rows_inserted", "duplicates_suppressed", "already_in_frozen_registry",
+                )},
+                "region": region, "mode": "filtered_list", "records_consumed": 0,
+                "stopped_reason": "employer_verification_pending", "retry_required": 1,
+                "failures_by_reason": {}, "supported_urls_by_source": {},
+            }, month_used, remaining_run_records
 
         # First region gets a bounded share. A previously pinned cursor page
         # must fit unchanged, including a legacy page larger than that share.
@@ -1274,7 +1319,7 @@ class HeadcountLabsDiscovery:
         # a one-record run cap) cannot permanently starve its peer.
         reserved_for_peer = 0
         if fair_share is not None:
-            required = page_limit if cursor and page_limit else 0
+            required = page_limit if (cursor or page_progress) and page_limit else 0
             allocation = min(remaining_run_records, max(fair_share, required))
             reserved_for_peer = remaining_run_records - allocation
             remaining_run_records = allocation
@@ -1296,13 +1341,14 @@ class HeadcountLabsDiscovery:
                 "cursor": cursor,
                 "page_limit": page_limit,
                 "complete": complete,
+                **({"page_progress": page_progress} if page_progress is not None and not complete else {}),
             }, updated_at=now)
 
         # This marks progress after each ingested page, never before persistence.
         # A failed page will be replayed under the ordinary quota safeguards.
         while chunk_index < len(chunks):
             budget = min(remaining_run_records, self.monthly_record_cap - month_used, MAX_JOBS_PAGE_LIMIT)
-            if budget < 1 or (cursor and page_limit and page_limit > budget):
+            if budget < 1 or ((cursor or page_progress) and page_limit and page_limit > budget):
                 stopped = "quota_or_run_record_cap"
                 break
             country_chunk = chunks[chunk_index]
@@ -1318,7 +1364,11 @@ class HeadcountLabsDiscovery:
             if previous is not None:
                 filters["updated_since"] = (previous - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
             try:
-                if not cursor:
+                # Replaying a pinned page spends its full Headcount Labs
+                # record debit again. Only employer requests are reduced:
+                # changing the query or limit cannot safely recover the
+                # original pending postings from the provider's cursor.
+                if not cursor and not page_progress:
                     count, month_used = self._request_json(
                         "/v1/jobs/count", params=filters, now=now, expect_records=False, known_used=month_used
                     )
@@ -1345,9 +1395,9 @@ class HeadcountLabsDiscovery:
                     "/v1/jobs", params=params, now=now, expect_records=True, known_used=month_used
                 )
             except HeadcountLabsStopError as exc:
-                if cursor and exc.reason == "invalid_request":
+                if (cursor or page_progress) and exc.reason == "invalid_request":
                     # Expired cursor: restart this exact chunk, not the next one.
-                    cursor, page_limit = None, None
+                    cursor, page_limit, page_progress = None, None, None
                     save_position()
                 if not consumed:
                     raise
@@ -1375,7 +1425,48 @@ class HeadcountLabsDiscovery:
             )
             leads = ingested.pop("_leads", [])
             if self.lead_handler is not None:
-                ingested.update(self.lead_handler(leads, brief, now))
+                if self.resume_context:
+                    from job_scout.review_evidence import _stable_brief_fingerprint
+                    context = [self.resume_context, _stable_brief_fingerprint(brief) if brief else None]
+                    # The catalog-wide snapshot watermark can change without
+                    # any change to this exact page. Bind all raw records and
+                    # multiplicity (plus the pinned request/scope above), not
+                    # unrelated catalog refreshes. The response's fresh next
+                    # cursor is used only after terminal processing.
+                    page_hash = _digest_json(sorted(_digest_json(record) for record in page))
+                    known_keys = {_lead_resume_key(lead) for lead in leads}
+                    pending_keys = None
+                    if (page_progress and page_progress["page_hash"] == page_hash
+                            and set(page_progress["pending"]) <= known_keys):
+                        pending_keys = frozenset(page_progress["pending"])
+                    if page_progress and pending_keys is None and cursor:
+                        # The index no longer returned the pinned continuation
+                        # page. Restart its chunk; never move past missing leads.
+                        cursor, page_limit, page_progress = None, None, None
+                        save_position()
+                        stopped = "employer_verification_pending"
+                        totals["retry_required"] += 1
+                        break
+                    prior_progress = page_progress if pending_keys is not None else None
+                    # Full page still enters the handler for contradiction and
+                    # withdrawal checks; only terminal requests are suppressed.
+                    result = self.lead_handler(leads, brief, now, pending_keys)
+                    pending_result = result.pop("_retry_lead_keys", None)
+                    page_progress = None
+                    if (result.get("retry_required") and isinstance(pending_result, list)
+                            and pending_result and set(pending_result) <= known_keys
+                            and len(pending_result) <= MAX_JOBS_PAGE_LIMIT):
+                        page_progress = {
+                            "context": context, "page_hash": page_hash,
+                            "pending": sorted(set(pending_result)),
+                            "saved_at": prior_progress["saved_at"] if prior_progress else now.isoformat(),
+                        }
+                        save_position()
+                    elif result.get("retry_required") and prior_progress:
+                        save_position()
+                    ingested.update(result)
+                else:
+                    ingested.update(self.lead_handler(leads, brief, now))
             failures.update(ingested.pop("failures_by_reason", {}))
             sources.update(ingested.pop("supported_urls_by_source", {}))
             totals.update({k: v for k, v in ingested.items() if type(v) is int})
