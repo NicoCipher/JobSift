@@ -248,3 +248,85 @@ def test_11107_row_reconciliation_import_is_supported(tmp_path):
             ).fetchall()
         )
     assert counts == {"applied": 9714, "not_applied": 967, "unknown": 426}
+
+
+# Exact optional-provider identities only; no new provider is approved to publish.
+_OPTIONAL_IDENTITIES = [
+    ("workable", "acme", "WORKABLE001",
+     "https://apply.workable.com/acme/j/WORKABLE001", "/apply"),
+    ("pinpoint", "acme", "0c7db8b0-e70a-42f8-9c96-bd680f404401",
+     "https://acme.pinpointhq.com/en/postings/0c7db8b0-e70a-42f8-9c96-bd680f404401", "/applications/new"),
+    ("teamtailor", "acme", "12345",
+     "https://acme.teamtailor.com/jobs/12345-software-engineer", "/applications/new"),
+    ("breezy", "acme", "a12b34c56d",
+     "https://acme.breezy.hr/p/a12b34c56d-software-engineer", "/apply"),
+    ("personio", "acme.jobs.personio.de", "12345",
+     "https://acme.jobs.personio.de/job/12345", ""),
+]
+
+
+@pytest.mark.parametrize("source,board,posting,url,form", _OPTIONAL_IDENTITIES)
+def test_optional_provider_history_is_exact_and_does_not_infer_aliases(source, board, posting, url, form):
+    identity = (source, board, posting)
+    assert source_identity(url) == source_identity(url + form) == identity
+    for invalid in (
+        url.replace("https://", "http://"),
+        url.replace("https://", "https://user@"),
+        url.replace("/", "%2F", 2),
+        url.replace("https://", "https://evil.example/"),
+        url + "?tracking=foo",
+        url + "#application",
+        url + "/unrelated",
+        url.replace(posting, "%2F" + posting),
+        url.replace(posting, posting + "%2fapply"),
+        url.replace("https://", "https://\t"),
+    ):
+        assert source_identity(invalid) == (None, None, None)
+    other_board = url.replace("acme", "other")
+    other_post = url.replace(posting, {
+        "workable": "WORKABLE002", "pinpoint": "1c7db8b0-e70a-42f8-9c96-bd680f404401",
+        "teamtailor": "12346", "breezy": "a12b34c56e", "personio": "12346",
+    }[source])
+    assert source_identity(other_board) != identity
+    assert source_identity(other_post) != identity
+
+
+@pytest.mark.parametrize("source,board,posting,url,form", _OPTIONAL_IDENTITIES)
+def test_optional_provider_alias_suppression_uses_actual_historical_delivery_select(
+    tmp_path, source, board, posting, url, form,
+):
+    repo = SQLiteRepository(tmp_path / "jobs.sqlite")
+    import_records(repo, record(url + form))
+    candidate = job(posting, source=source, board=board, url=url)
+    repo.upsert_job(candidate)
+    assert repo.select_deliveries([candidate], "taiwo", "csv") == []
+    assert repo.select_deliveries([candidate], "another-client", "csv") == [candidate]
+    # Same provider token on a different exact employer must not inherit
+    # another tenant's history.
+    foreign_url = url.replace("acme", "other")
+    _, foreign_board, _ = source_identity(foreign_url)
+    assert foreign_board is not None and foreign_board != board
+    foreign = job(posting, source=source, board=foreign_board, url=foreign_url)
+    assert not repo.is_historically_surfaced(foreign, "taiwo", "csv")
+
+
+def test_optional_provider_only_documented_route_variations_are_equivalent():
+    assert source_identity("https://acme.teamtailor.com/jobs/12345-renamed") == ("teamtailor", "acme", "12345")
+    assert source_identity("https://acme.breezy.hr/p/a12b34c56d") == ("breezy", "acme", "a12b34c56d")
+    assert source_identity("https://apply.workable.com/acme/j/WORKABLE001/apply/") == (
+        "workable", "acme", "WORKABLE001",
+    )
+    assert source_identity("https://acme.jobs.personio.com/job/12345") == (
+        "personio", "acme.jobs.personio.com", "12345",
+    )
+    for unknown in (
+        "https://apply.workable.com/j/WORKABLE001",
+        "https://acme.jobs.personio.de/job/12345/apply",
+        "https://acme.recruitee.com/o/software-engineer",
+        "https://acme.recruitee.com/o/software-engineer/c/new",
+        "https://apply.workable.com:443/acme/j/WORKABLE001",
+        "https://acme.pinpointhq.com.evil.example/en/postings/0c7db8b0-e70a-42f8-9c96-bd680f404401",
+        "https://acme.jobs.personio.de:443/job/12345",
+        "https://[malformed",
+    ):
+        assert source_identity(unknown) == (None, None, None)
