@@ -546,10 +546,19 @@ def persist_admitted_verified_leads(
         known_teamtailor_withdrawal,
         observe_exact_teamtailor_review,
     )
-    from job_scout.workable_private_review import _region_scope
+    from job_scout.workable_private_review import (
+        _region_scope,
+        approved_scoped_workable_coordinates,
+        known_workable_withdrawal,
+        observe_exact_workable_review,
+    )
 
     private_providers = {
         "gem": (approved_gem_coordinates, known_gem_withdrawal, observe_exact_gem_review, {"us"}),
+        "workable": (
+            approved_scoped_workable_coordinates, known_workable_withdrawal, observe_exact_workable_review,
+            {"us", "eu"},
+        ),
         "pinpoint": (
             approved_pinpoint_coordinates, known_pinpoint_withdrawal, observe_exact_pinpoint_review,
             {"us", "eu"},
@@ -607,7 +616,10 @@ def persist_admitted_verified_leads(
         provider = lead.source_platform
         if (
             deferred_review_store is not None and provider in private_providers
-            and lead.rejection_reason == "unsupported_source" and lead.ats_candidate is None
+            and (
+                provider != "workable" and lead.rejection_reason == "unsupported_source" and lead.ats_candidate is None
+                or provider == "workable" and lead.rejection_reason is None and lead.ats_candidate is not None
+            )
             and scope is not None and scope[0] == lead.region
             and lead.region in private_providers[provider][3]
             and lead.private_review_url and lead.job_id and lead.job_id not in contradictions
@@ -623,7 +635,13 @@ def persist_admitted_verified_leads(
                 coordinates is None or coordinates[1] != lead.provider_posting_id
                 or index.get("source_platform") != provider or index.get("posting_status") != "listed"
                 or index.get("source_posting_id") not in (None, coordinates[1])
-                or (provider in {"pinpoint", "teamtailor", "breezy"} and index.get("source_posting_id") != coordinates[1])
+                or (provider in {"pinpoint", "teamtailor", "breezy", "workable"}
+                    and index.get("source_posting_id") != coordinates[1])
+                or (provider == "workable" and (
+                    lead.ats_candidate.get("source") != "workable"
+                    or lead.ats_candidate.get("target_identity") != f"workable:{coordinates[0]}"
+                    or lead.ats_candidate.get("coordinates") != {"board": coordinates[0]}
+                ))
                 or index.get("observed_work_arrangement") != "remote"
                 or not isinstance(countries, (tuple, list))
                 or not all(isinstance(code, str) for code in countries) or not (scope[1] & set(countries))

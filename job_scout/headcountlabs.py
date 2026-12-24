@@ -31,6 +31,7 @@ from job_scout.pinpoint_identity import exact_pinpoint_coordinates, pinpoint_url
 from job_scout.search_brief import SearchBrief, load_search_brief
 from job_scout.storage.source_discovery import SourceDiscoveryStore
 from job_scout.teamtailor_identity import exact_teamtailor_coordinates, teamtailor_canonical_url
+from job_scout.workable_identity import exact_workable_coordinates, workable_canonical_url
 
 HEADCOUNTLABS_API_BASE = "https://api.headcountlabs.com"
 HEADCOUNTLABS_DISCOVERY_SOURCE = "headcountlabs"
@@ -434,7 +435,7 @@ def _posting_evidence(
             and arrangement in {"remote", "hybrid", "onsite", "on_site"} else None
         ),
     }
-    if posting is not None and posting.get("source") in {"gem", "pinpoint", "teamtailor", "breezy"}:
+    if posting is not None and posting.get("source") in {"gem", "pinpoint", "teamtailor", "breezy", "workable"}:
         evidence["observed_currentness"] = record.get("currentness")
         evidence["observed_stale"] = record.get("stale")
     if posting is not None and posting.get("source") == "ashby":
@@ -554,6 +555,23 @@ def _breezy_private_url(posting):
     return canonical[0]
 
 
+def _workable_private_url(posting):
+    """Index source ID and all supplied URLs must bind to one exact shortcode."""
+    if posting.get("source") != "workable":
+        return None
+    urls = [
+        value for field in ("application_url", "posting_url")
+        if (value := unwrap_field(posting.get(field))) is not None
+    ]
+    canonical = [workable_canonical_url(url) for url in urls]
+    if not canonical or canonical[0] is None or any(url != canonical[0] for url in canonical):
+        return None
+    identity = exact_workable_coordinates(canonical[0])
+    if identity is None or posting.get("source_posting_id") != identity[1]:
+        return None
+    return canonical[0]
+
+
 def extract_headcountlabs_lead(
     record: dict[str, Any],
     *,
@@ -583,13 +601,14 @@ def extract_headcountlabs_lead(
                 if isinstance(value, str) and 1 <= len(value) <= 2048:
                     private_url = value.strip()
                     break
-        if first_posting and first_source in {"gem", "pinpoint", "teamtailor", "breezy"} and sum(
+        if first_posting and first_source in {"gem", "pinpoint", "teamtailor", "breezy", "workable"} and sum(
             isinstance(p, dict) and p.get("source") == first_source for p in postings
         ) == 1:
             resolver = {
                 "gem": _gem_private_url, "pinpoint": _pinpoint_private_url,
                 "teamtailor": _teamtailor_private_url,
                 "breezy": _breezy_private_url,
+                "workable": _workable_private_url,
             }[first_source]
             private_url = resolver(first_posting)
         return HeadcountLabsLead(
@@ -672,6 +691,12 @@ def extract_headcountlabs_lead(
                     provider_posting_id=provider_posting_id,
                     external_path=external_path,
                     source_url_field=url_field,
+                    private_review_url=(
+                        _workable_private_url(posting)
+                        if source_platform == "workable" and candidate.get("source") == "workable"
+                        and sum(isinstance(p, dict) and p.get("source") == "workable" for p in postings) == 1
+                        else None
+                    ),
                     source_posting_evidence=_posting_evidence(
                         record,
                         posting,
@@ -1130,6 +1155,8 @@ class HeadcountLabsDiscovery:
             identity = candidate["target_identity"]
             source_counts[source] += 1
 
+            # Endpoint capability only: Workable exact details cannot prove
+            # original publication or application acceptance.
             if (
                 source in {"greenhouse", "smartrecruiters", "workable", "lever"} and lead.provider_posting_id
             ) or (source == "workday" and lead.external_path):

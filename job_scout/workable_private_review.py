@@ -1,4 +1,4 @@
-"""Explicit manual exact Workable observation for the private Review store only."""
+"""Explicit exact Workable observations for the private Review store only."""
 
 from __future__ import annotations
 
@@ -29,10 +29,10 @@ from job_scout.review_evidence import (
     _stable_brief_fingerprint,
 )
 from job_scout.storage.factory import create_repository
+from job_scout.workable_identity import exact_workable_coordinates
 
-_ROUTE = re.compile(
-    r"https://apply\.workable\.com/([a-z0-9][a-z0-9-]{0,62})/j/([A-Z0-9]{8,24})(?:/apply)?/?"
-)
+# The reviewed manual/canary allowlist is not automatic private-Review consent.
+WORKABLE_SCOPED_REVIEW_ALLOWED_BOARDS: frozenset[str] = frozenset()
 
 
 def _aware_utc(value: object) -> datetime | None:
@@ -121,6 +121,76 @@ def _typed_observation(job: Job, detail: dict[str, Any], brief, now: datetime) -
     )
 
 
+def approved_scoped_workable_coordinates(url: object) -> tuple[str, str] | None:
+    coordinates = exact_workable_coordinates(url)
+    if (
+        coordinates is None or coordinates[0] not in WORKABLE_ALLOWED_BOARDS
+        or coordinates[0] not in WORKABLE_SCOPED_REVIEW_ALLOWED_BOARDS
+    ):
+        return None
+    return coordinates
+
+
+def known_workable_withdrawal(lead, brief) -> tuple[str, str] | None:
+    scope = _region_scope(brief)
+    coordinates = approved_scoped_workable_coordinates(lead.private_review_url)
+    index = lead.source_posting_evidence
+    if (
+        scope is None or scope[0] != lead.region or lead.source_platform != "workable"
+        or coordinates is None or index.get("source_platform") != "workable"
+        or index.get("source_posting_id") != coordinates[1]
+        or lead.provider_posting_id not in (None, coordinates[1])
+    ):
+        return None
+    check = index.get("latest_application_check")
+    outcome = check.get("result") if isinstance(check, dict) else None
+    countries = index.get("observed_country_codes")
+    reason = lead.rejection_reason
+    negative = (
+        reason == "closed_application" and outcome in ("closed", "broken")
+        or reason == "posting_not_listed" and index.get("posting_status") in (
+            "unlisted", "delisted", "not_listed", "closed", "removed", "expired",
+        )
+        or reason == "not_current" and index.get("observed_currentness") == "not_current"
+        or reason == "stale_index_record" and index.get("observed_stale") is True
+        or reason == "wrong_region" and isinstance(countries, (list, tuple))
+        and bool(countries) and all(isinstance(code, str) for code in countries)
+        and not (scope[1] & set(countries))
+        or reason == "wrong_work_mode" and index.get("observed_work_arrangement") in (
+            "hybrid", "onsite", "on_site",
+        )
+        or reason == "role_miss" and bool(lead.title.strip())
+    )
+    return (f"workable:{coordinates[0]}", coordinates[1]) if negative else None
+
+
+def observe_exact_workable_review(*, posting_url, brief, now, client):
+    """One exact observation; caller authenticates scope and request authority."""
+    coordinates = exact_workable_coordinates(posting_url)
+    if (
+        coordinates is None or coordinates[0] not in WORKABLE_ALLOWED_BOARDS
+        or now.utcoffset() is None or _region_scope(brief) is None
+    ):
+        return "unavailable", None, 0
+    board, shortcode = coordinates
+    target = SourceTarget(source="workable", board_id=board, company=f"Workable account: {board}", enabled=True)
+    exact: dict[str, Any] = {}
+    job, status, requests, error = verify_exact_workable_detail(
+        target, shortcode, posting_url, client, now, capture_private_detail=exact.update,
+    )
+    if status == "closed_at_employer":
+        return "held", None, requests
+    if status in {"network_error", "rate_limited"} or (
+        status == "provider_error" and ((error or "").startswith("HTTP 5") or error == "HTTP 403")
+    ):
+        return "retry", None, requests
+    if job is None:
+        # Transient, ambiguous and malformed observations do not retract a card.
+        return "unavailable", None, requests
+    evidence = _typed_observation(job, exact, brief, now)
+    return ("review" if evidence is not None else "held"), evidence, requests
+
+
 def run_manual_workable_review(
     *, database: Path, client_id: str, profile_id: str, posting_url: str,
     now: datetime | None = None, http_client: httpx.Client | None = None,
@@ -128,34 +198,30 @@ def run_manual_workable_review(
     """Consent boundary: one exact request, existing storage, no inventory or Sheets."""
     result = {"mode": "manual_workable_private_review", "status": "unavailable", "employer_requests": 0}
     key = transport_key(os.getenv("JOBSIFT_PROVISIONING_KEY", "").strip())
-    route = _ROUTE.fullmatch(posting_url) if len(posting_url) <= 220 else None
-    if (key is None or route is None or route[1] not in WORKABLE_ALLOWED_BOARDS
+    route = exact_workable_coordinates(posting_url)
+    if (key is None or route is None or route[0] not in WORKABLE_ALLOWED_BOARDS
         or now is not None and now.utcoffset() is None):
         return result
-    board, shortcode = route.groups()
+    board, shortcode = route
     try:
         repo = create_repository(database, initialized_only=True)
         private = DeferredReviewStore(repo, profile_id=profile_id, key=key)
         brief = private.load_registered_brief(client_id)
         if _region_scope(brief) is None:
             return result
-        target = SourceTarget(source="workable", board_id=board, company=f"Workable account: {board}", enabled=True)
         observed_at = (now or datetime.now(UTC)).astimezone(UTC)
-        exact: dict[str, Any] = {}
         own_client = http_client is None
         client = http_client or httpx.Client(timeout=httpx.Timeout(12.0))
         try:
-            job, status, requests, _error = verify_exact_workable_detail(
-                target, shortcode, posting_url, client, observed_at, capture_private_detail=exact.update,
+            status, evidence, requests = observe_exact_workable_review(
+                posting_url=posting_url, brief=brief, now=observed_at, client=client,
             )
         finally:
             if own_client:
                 client.close()
         result["employer_requests"] = requests
-        if job is None and status != "closed_at_employer":
-            # A transient failure is not an employer withdrawal.
+        if status not in {"review", "held"}:
             return result
-        evidence = _typed_observation(job, exact, brief, observed_at) if job is not None else None
         added = private.stash(
             brief=brief, items=(evidence,) if evidence else (),
             withdrawn=() if evidence else ((f"workable:{board}", shortcode),),
