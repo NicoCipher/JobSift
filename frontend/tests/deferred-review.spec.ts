@@ -12,6 +12,7 @@ const workableLink = "https://apply.workable.com/flosum/j/WORKABLE001";
 const gemLink = "https://jobs.gem.com/gem-fixture/post_001";
 const pinpointLink = "https://fixture.pinpointhq.com/en/postings/01234567-89ab-4cde-8fab-0123456789ab";
 const teamtailorLink = "https://fixture.teamtailor.com/jobs/123456-software-engineer";
+const personioLink = "https://fixture.jobs.personio.de/job/1234567?language=en";
 const breezyLink = "https://fixture.breezy.hr/p/0a68003e12a0-software-engineer";
 const domain = "http://127.0.0.1:3000";
 const githubToken = "no-network-fixture";
@@ -27,6 +28,7 @@ function fakeGitHub() {
   let exactPinpointLink: string | null = null;
   let exactTeamtailorLink: string | null = null;
   let exactBreezyLink: string | null = null;
+  let exactPersonioLink: string | null = null;
   return {
     get reads() { return reads; },
     get requestId() { return requestId; },
@@ -37,6 +39,7 @@ function fakeGitHub() {
     set pinpointUrl(value: string | null) { exactPinpointLink = value; },
     set teamtailorUrl(value: string | null) { exactTeamtailorLink = value; },
     set breezyUrl(value: string | null) { exactBreezyLink = value; },
+    set personioUrl(value: string | null) { exactPersonioLink = value; },
     fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
       reads++;
       const url = String(input);
@@ -76,6 +79,9 @@ function fakeGitHub() {
           }]), ...(exactBreezyLink === null ? [] : [{
             title: "Breezy Software Engineer", company: "Breezy account: fixture",
             application_link: exactBreezyLink, expires_at: new Date(Date.now() + 600_000).toISOString(),
+          }]), ...(exactPersonioLink === null ? [] : [{
+            title: "Personio Software Engineer", company: "Fixture Employer",
+            application_link: exactPersonioLink, expires_at: new Date(Date.now() + 600_000).toISOString(),
           }])],
         };
         const nonce = Buffer.alloc(12, 8);
@@ -207,6 +213,23 @@ test("signed owner request reads only its explicitly matched deferred profile; w
       expect((await lookup()).status).toBe(502);
     }
     fake.breezyUrl = null;
+    for (const valid of [personioLink, personioLink.replace("language=en", "language=de"), personioLink.split("?")[0]]) {
+      fake.personioUrl = valid;
+      const withPersonio = await lookup();
+      expect(withPersonio.status).toBe(200);
+      expect((await withPersonio.json()).data.deferred.items.map((item: { application_link: string }) => item.application_link))
+        .toEqual([applicantLink, workableLink, valid]);
+    }
+    for (const invalid of [
+      personioLink.replace(".de/", ".de.external.invalid/"), personioLink + "&ref=fixture",
+      personioLink.replace("language=en", "language=fr"),
+      personioLink.replace("?language", "/apply?language"), " " + personioLink,
+      personioLink.replace("1234567", "01234567"), personioLink.replace("https://", "https://a@"),
+    ]) {
+      fake.personioUrl = invalid;
+      expect((await lookup()).status).toBe(502);
+    }
+    fake.personioUrl = null;
     expect(body.data.deferred.items[0].release_ready).toBeUndefined();
     expect(body.data.deferred.items[0].posted_at).toBeUndefined();
     fake.profile = other;

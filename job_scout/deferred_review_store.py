@@ -19,10 +19,12 @@ from job_scout.delivery_profiles import delivery_profile_control_id
 from job_scout.gem_identity import _GEM_BOARD, _GEM_POST
 from job_scout.operator_clients import OperatorClientStore, provisioning_payload_sha256
 from job_scout.operator_transport import seal_evidence
+from job_scout.personio_identity import valid_personio_identity
 from job_scout.pinpoint_identity import exact_pinpoint_coordinates, pinpoint_url
 from job_scout.review_evidence import (
     BreezyReviewEvidence,
     GemReviewEvidence,
+    PersonioReviewEvidence,
     PinpointReviewEvidence,
     ReviewEvidence,
     TeamtailorReviewEvidence,
@@ -40,7 +42,7 @@ _PROFILE = re.compile(r"[0-9a-f]{16}")
 _EVIDENCE_TYPES = {
     "ashby": ReviewEvidence, "workable": WorkableReviewEvidence, "gem": GemReviewEvidence,
     "pinpoint": PinpointReviewEvidence, "teamtailor": TeamtailorReviewEvidence,
-    "breezy": BreezyReviewEvidence,
+    "breezy": BreezyReviewEvidence, "personio": PersonioReviewEvidence,
 }
 
 
@@ -191,6 +193,10 @@ class DeferredReviewStore:
             if not valid_teamtailor_identity(board.removeprefix("teamtailor:"), token):
                 raise ValueError("invalid Teamtailor review identity")
             return token
+        if board.startswith("personio:"):
+            if not valid_personio_identity(board.removeprefix("personio:"), token):
+                raise ValueError("invalid Personio review identity")
+            return token
         if board.startswith("breezy:"):
             if not valid_breezy_identity(board.removeprefix("breezy:"), token):
                 raise ValueError("invalid Breezy review identity")
@@ -218,6 +224,8 @@ class DeferredReviewStore:
                 parameters.extend(("pinpoint", board.removeprefix("pinpoint:"), token))
             elif board.startswith("teamtailor:"):
                 parameters.extend(("teamtailor", board.removeprefix("teamtailor:"), token))
+            elif board.startswith("personio:"):
+                parameters.extend(("personio", board.removeprefix("personio:"), token))
             elif board.startswith("breezy:"):
                 parameters.extend(("breezy", board.removeprefix("breezy:"), token))
             else:
@@ -231,6 +239,72 @@ class DeferredReviewStore:
                 parameters,
             ).fetchall()
         }
+
+    @staticmethod
+    def _personio_history_held(c, items, client_id):
+        """Exact aliases only: three bounded queries, no descriptions or broad history."""
+        coordinates = sorted({
+            (item.board, item.provider_posting_id) for item in items if item.provider == "personio"
+        })
+        if not coordinates:
+            return set()
+        if len(coordinates) > _MAX_ITEMS + 60:
+            raise ValueError("Personio Review history exceeds observation cap")
+        clauses = " OR ".join("(source_board_id=? AND source_job_id=?)" for _ in coordinates)
+        identity_args = [value for pair in coordinates for value in pair]
+        held = {
+            (f"personio:{row['source_board_id']}", row["source_job_id"])
+            for row in c.execute(
+                "SELECT DISTINCT source_board_id, source_job_id FROM job_identity_ledger "
+                "WHERE source='personio' AND was_delivered=1 AND ("+clauses+")", identity_args,
+            )
+        }
+        aliases = {
+            f"https://{board}/job/{token}"+route+query: (f"personio:{board}", token)
+            for board, token in coordinates
+            for route in ("", "/apply") for query in ("", "?language=en", "?language=de")
+            if not route or query
+        }
+        placeholders = ",".join("?" for _ in aliases)
+        wanted = {(f"personio:{board}", token) for board, token in coordinates}
+        for table in ("historical_job_links", "destination_observed_links"):
+            # Distinct exact IDs and exact known aliases only: matching old
+            # tracking variants cannot expand the result beyond these inputs.
+            for row in c.execute(
+                f"SELECT DISTINCT source_board_id,source_job_id,NULL AS normalized_url FROM {table} "
+                "WHERE client_id=? AND source='personio' AND ("+clauses+") "
+                f"UNION SELECT NULL,NULL,normalized_url FROM {table} "
+                "WHERE client_id=? AND normalized_url IN ("+placeholders+")",
+                (client_id, *identity_args, client_id, *aliases),
+            ):
+                identity = (f"personio:{row['source_board_id']}", row["source_job_id"])
+                if identity in wanted:
+                    held.add(identity)
+                if row["normalized_url"] in aliases:
+                    held.add(aliases[row["normalized_url"]])
+        return held
+
+    @staticmethod
+    def _personio_conflicts(previous, items):
+        """Do not replace a known changed advert or surface known exact-content copies."""
+        held = set()
+        observations = [item for item in (*previous, *items) if item.provider == "personio"]
+        for index, a in enumerate(observations):
+            for b in observations[index+1:]:
+                if a.board != b.board:
+                    continue
+                same_id = a.provider_posting_id == b.provider_posting_id
+                # EN/DE are equivalent link identities, but different-language
+                # descriptions and titles are not proof of an ordinary edit.
+                same_locale = a.canonical_url.partition("?")[2] == b.canonical_url.partition("?")[2]
+                if same_id and (
+                    (a.employer_company_id, a.created_at, a.advertised_at) !=
+                    (b.employer_company_id, b.created_at, b.advertised_at)
+                    or same_locale and (a.content_identity, a.title) != (b.content_identity, b.title)
+                ) or (not same_id and a.employer_company_id == b.employer_company_id
+                      and a.content_identity == b.content_identity):
+                    held.update({(f"personio:{x.board}", x.provider_posting_id) for x in (a, b)})
+        return held
 
     def _upsert(self, c, sealed: str, *, watermark: datetime) -> None:
         c.execute(
@@ -275,7 +349,11 @@ class DeferredReviewStore:
                 if item.expires_at <= now < item.advertised_at + timedelta(hours=72):
                     holds.setdefault(self._id(item), item.advertised_at + timedelta(hours=72))
             by_id = {self._id(item): item for item in previous if item.expires_at > now}
-            withdrawal_ids = set(withdrawn) | self._closed(c, set(by_id) | {self._id(item) for item in items})
+            withdrawal_ids = (
+                set(withdrawn) | self._closed(c, set(by_id) | {self._id(item) for item in items})
+                | self._personio_history_held(c, (*by_id.values(), *items), client_id)
+                | self._personio_conflicts(previous, items)
+            )
             if len(withdrawal_ids | set(holds)) > _MAX_TOMBSTONES:
                 self._hold_scope(c, client_id, fingerprint, now=now)
                 return 0
@@ -380,5 +458,9 @@ class DeferredReviewStore:
             item for item in records if item.client_id == client_id and item.brief_sha256 == fingerprint
             and item.observed_at <= as_of < item.expires_at and self._id(item) not in holds
         ]
-        closed = self._closed(c, {self._id(item) for item in permitted})
+        closed = (
+            self._closed(c, {self._id(item) for item in permitted})
+            | self._personio_history_held(c, permitted, client_id)
+            | self._personio_conflicts((), permitted)
+        )
         return [item for item in permitted if self._id(item) not in closed]

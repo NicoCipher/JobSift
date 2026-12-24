@@ -29,6 +29,7 @@ from job_scout.headcountlabs import (
 from job_scout.history import source_identity
 from job_scout.matching.matcher import _management_title_kind
 from job_scout.operator_transport import seal_evidence, transport_key
+from job_scout.personio_identity import exact_personio_coordinates
 from job_scout.pinpoint_identity import exact_pinpoint_coordinates
 from job_scout.teamtailor_identity import exact_teamtailor_coordinates
 
@@ -181,6 +182,28 @@ class BreezyReviewEvidence(ReviewEvidence):
 
     def _exact_canonical_link(self) -> bool:
         return exact_breezy_coordinates(self.canonical_url) == (self.board, self.provider_posting_id)
+
+
+class PersonioReviewEvidence(ReviewEvidence):
+    """Exact employer publication signal; candidate form acceptance remains unproved."""
+
+    provider: Literal["personio"] = "personio"
+    provider_posting_id: str = Field(min_length=1, max_length=20)
+    employer_company_id: str = Field(pattern=r"^[1-9][0-9]{0,19}$")
+    content_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
+    created_at: AwareDatetime
+    attribution: Literal["Observed on the employer’s Personio posting"] = (
+        "Observed on the employer’s Personio posting"
+    )
+    advertised_source: Literal["personio_public_ssr_employer_published_at"] = (
+        "personio_public_ssr_employer_published_at"
+    )
+
+    def _exact_canonical_link(self) -> bool:
+        return (
+            exact_personio_coordinates(self.canonical_url) == (self.board, self.provider_posting_id)
+            and self.created_at <= self.advertised_at
+        )
 
 
 def _compact(value: str, limit: int) -> str:
