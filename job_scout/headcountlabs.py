@@ -38,7 +38,11 @@ from job_scout.recruitee_identity import (
 from job_scout.search_brief import SearchBrief, load_search_brief
 from job_scout.storage.source_discovery import SourceDiscoveryStore
 from job_scout.teamtailor_identity import exact_teamtailor_coordinates, teamtailor_canonical_url
-from job_scout.workable_identity import exact_workable_coordinates, workable_canonical_url
+from job_scout.workable_identity import (
+    exact_workable_coordinates,
+    exact_workable_shortlink_code,
+    workable_canonical_url,
+)
 
 HEADCOUNTLABS_API_BASE = "https://api.headcountlabs.com"
 HEADCOUNTLABS_DISCOVERY_SOURCE = "headcountlabs"
@@ -613,13 +617,20 @@ def _workable_private_url(posting):
         value for field in ("application_url", "posting_url")
         if (value := unwrap_field(posting.get(field))) is not None
     ]
-    canonical = [workable_canonical_url(url) for url in urls]
-    if not canonical or canonical[0] is None or any(url != canonical[0] for url in canonical):
+    # Workable documents boardless public shortlinks alongside its account
+    # URLs. They can corroborate an exact board-qualified sibling URL when
+    # the shortcode matches; they cannot establish a board by themselves.
+    qualified = {canonical for url in urls if (canonical := workable_canonical_url(url)) is not None}
+    if len(qualified) != 1:
         return None
-    identity = exact_workable_coordinates(canonical[0])
+    canonical = qualified.pop()
+    identity = exact_workable_coordinates(canonical)
     if identity is None or posting.get("source_posting_id") != identity[1]:
         return None
-    return canonical[0]
+    if any(workable_canonical_url(url) != canonical and exact_workable_shortlink_code(url) != identity[1]
+           for url in urls):
+        return None
+    return canonical
 
 
 def extract_headcountlabs_lead(

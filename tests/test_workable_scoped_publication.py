@@ -19,19 +19,21 @@ OTHER=URL.replace("WORKABLE001","WORKABLE002")
 OTHER_DETAIL=DETAIL.replace("WORKABLE001","WORKABLE002")
 
 
-@pytest.mark.parametrize("scenario",["index_only","board_only","same_post","both","blocked","stale","unknown","boardless","throttle"])
+@pytest.mark.parametrize("scenario",["index_only","board_only","same_post","both","blocked","stale","unknown","boardless","mixed_shortlink","wrong_shortlink","throttle"])
 def test_shared_workable_scope_reuses_widget_and_receipt(repo,monkeypatch,tmp_path,scenario):  # noqa: F811
     brief,sheet,dest,grant=mixed_setup(repo,monkeypatch,tmp_path,cap=8)
     monkeypatch.setattr(workable_private_review,"WORKABLE_SCOPED_REVIEW_ALLOWED_BOARDS",frozenset({"flosum"}))
     for key,value in {"JOBSIFT_WORKABLE_CANARY_ENABLED":"true","JOBSIFT_WORKABLE_PUBLISH_ENABLED":"false" if scenario=="blocked" else "true",
         "JOBSIFT_WORKABLE_PUBLISH_CLIENT_ID":brief.client_id,"JOBSIFT_WORKABLE_PUBLISH_DESTINATION_ID":dest.destination_id}.items():
         monkeypatch.setenv(key,value)
-    index=scenario in {"index_only","same_post","both","boardless","blocked"}
-    direct=scenario not in {"index_only","boardless","blocked"}
+    index=scenario in {"index_only","same_post","both","boardless","mixed_shortlink","wrong_shortlink","blocked"}
+    direct=scenario not in {"index_only","boardless","mixed_shortlink","wrong_shortlink","blocked"}
     grant=replace(grant,provider_boards=(("workable",frozenset({"flosum"})),),board_discovery_enabled=direct)
     index_url="https://apply.workable.com/j/WORKABLE001/apply" if scenario=="boardless" else URL
     record=_hcl_record("indexed-workable",index_url,"workable",country="US",source_posting_id="WORKABLE001")
     record["postings"][0]["application_url"]["value"]=index_url if scenario=="boardless" else URL+"/apply"
+    if scenario in {"mixed_shortlink","wrong_shortlink"}:
+        record["postings"][0]["application_url"]["value"] = "https://apply.workable.com/j/" + ("WORKABLE001" if scenario == "mixed_shortlink" else "WORKABLE002") + "/apply/"
     fixture=Fixture()
     calls=[]
     def respond(req):
@@ -65,7 +67,7 @@ def test_shared_workable_scope_reuses_widget_and_receipt(repo,monkeypatch,tmp_pa
         return
     result=invoke()
     provider_calls=[x for x in calls if "workable.com" in x]
-    expected=2 if scenario=="both" else 1 if scenario in {"index_only","board_only","same_post"} else 0
+    expected=2 if scenario=="both" else 1 if scenario in {"index_only","board_only","same_post","mixed_shortlink"} else 0
     assert result["headcountlabs"]["workable_publication_prepared"]==expected, provider_calls
     assert sheet.append_calls==0
     if expected:
