@@ -35,7 +35,9 @@ def test_normal_entrypoint_visits_every_stable_listing_within_grant_checks(repo,
     monkeypatch.setattr(pinpoint_private_review,"PINPOINT_PRIVATE_REVIEW_ALLOWED_BOARDS",frozenset({BOARD}))
     grants=(("pinpoint",frozenset({BOARD})),("teamtailor",tt_boards))
     slot=int(NOW.timestamp())//(8*3600)
-    slot-=slot%4  # Pinpoint is the stable first board in this four-board roster.
+    group_count=4 if cap==5 else 2
+    revisit_hours=group_count*8
+    slot-=slot%group_count  # Pinpoint is the stable first board/group.
     at={"value":datetime.fromtimestamp(slot*8*3600,tz=UTC)+timedelta(minutes=44)}
     class Clock(datetime):
         @classmethod
@@ -60,6 +62,9 @@ def test_normal_entrypoint_visits_every_stable_listing_within_grant_checks(repo,
             detail={**DETAIL,"identifier":{"value":post},"datePosted":(now-timedelta(hours=1)).isoformat(),
                     "validThrough":(now+timedelta(days=1)).isoformat(),"hiringOrganization":{"name":"Fixture"}}
             return page(detail,link=url+"/applications/new")
+        if req.url.host=="tt-a.teamtailor.com":
+            assert req.url.path=="/jobs.rss"
+            return httpx.Response(200,text="<rss><channel></channel></rss>")
         assert req.url.host=="api.headcountlabs.com"
         if req.url.path=="/v1/usage/analytics":return httpx.Response(200,json={"data":[]})
         if req.url.path=="/v1/jobs/count":return httpx.Response(200,json={"count":0})
@@ -69,7 +74,7 @@ def test_normal_entrypoint_visits_every_stable_listing_within_grant_checks(repo,
     def runner(*args,**kwargs):return headcountlabs.HeadcountLabsDiscovery(*args,**kwargs,us_brief=brief,delay_seconds=0,clock=lambda:at["value"])
     first=at["value"]
     for visit in range(8):
-        at["value"]=first+timedelta(hours=32*visit)
+        at["value"]=first+timedelta(hours=revisit_hours*visit)
         grant=replace(base,provider_boards=grants,board_discovery_enabled=True,expires_at=at["value"]+timedelta(hours=1),
                       reservation_id=str(uuid4()),reservation_sha256="a"*64)
         before=len(calls)
@@ -77,13 +82,14 @@ def test_normal_entrypoint_visits_every_stable_listing_within_grant_checks(repo,
             output=tmp_path/"report.json",max_health_checks=60,enable_headcountlabs=True,now=at["value"],
             headcountlabs_factory=runner,discovery_factory=lambda *_a,**_k:type("NoCC",(),{"discover":lambda self,**_: {}})(),
             deferred_review_binding=(grant.client_id,grant.profile_id,KEY),publication_preparation_grant=grant)
-        employer=[x for x in calls[before:] if "pinpointhq.com" in x]
+        employer=[x for x in calls[before:] if "pinpointhq.com" in x or "teamtailor.com" in x]
         assert len(employer)<=max(3,cap//2) and employer.count(FEED)==1
+        assert employer.count("https://tt-a.teamtailor.com/jobs.rss")==int(cap==15)
         batch=DailyBatchStore(repo).recover_unresolved(brief.client_id,dest.logical_uri)
         if batch:
             assert finalize_daily_batch(repository=repo,batch_id=batch.batch_id,sheets_gateway=sheet).status=="delivered"
         assert result["headcountlabs"]["board_publication_requests"]==len(employer)
-        assert result["headcountlabs"]["ideal_board_revisit_hours"]==32
+        assert result["headcountlabs"]["ideal_board_revisit_hours"]==revisit_hours
         assert not result["headcountlabs"]["ideal_board_revisit_exceeds_freshness"]
     assert set(attempted)==set(IDS)
     assert sheet.append_calls==1

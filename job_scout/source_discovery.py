@@ -1005,8 +1005,7 @@ def run_once(
                                 excluded=indexed_coordinates, resume_keys=resume_keys,
                                 held_providers=private_review_throttled_sources,
                             )
-                            if teamtailor_preparation.board_throttled_provider:
-                                private_review_throttled_sources.add(teamtailor_preparation.board_throttled_provider)
+                            private_review_throttled_sources.update(teamtailor_preparation.board_throttled_providers)
                             result["employer_requests_sent"] += board_checks
                             board_publication_counts["board_publication_requests"] += board_checks
                             board_publication_counts["board_publication_verified"] += board_verified
@@ -1065,8 +1064,9 @@ def run_once(
                     if getattr(teamtailor_preparation,"board_budget",0):
                         scope_count=teamtailor_preparation.board_scope_count
                         headcountlabs_report["board_scope_count"]=scope_count
-                        headcountlabs_report["ideal_board_revisit_hours"]=scope_count*8
-                        headcountlabs_report["ideal_board_revisit_exceeds_freshness"]=scope_count*8>72
+                        revisit=teamtailor_preparation.ideal_board_revisit_hours
+                        headcountlabs_report["ideal_board_revisit_hours"]=revisit
+                        headcountlabs_report["ideal_board_revisit_exceeds_freshness"]=revisit>72
                     for provider in teamtailor_preparation.providers:
                         headcountlabs_report[f"{provider}_publication_prepared"] = teamtailor_preparation.prepared_counts[provider]
             except (httpx.HTTPError, RuntimeError, TypeError, ValueError) as exc:
