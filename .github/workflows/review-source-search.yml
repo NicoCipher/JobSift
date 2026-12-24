@@ -37,6 +37,11 @@ on:
         required: false
         type: string
         default: ""
+      optional_publication_kreative_four:
+        description: Explicit Kreative US Breezy four-candidate sample (only that scope, max nine GETs, no delivery)
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -59,7 +64,7 @@ jobs:
       - name: Install JobSift without delivery extras
         run: python -m pip install -e .
       - name: Check Headcount Labs job-level auth and routing (no Neon/Sheets)
-        if: ${{ inputs.headcountlabs_check == true && inputs.optional_publication_scopes == '' && inputs.headcountlabs_optional_index_check != true }}
+        if: ${{ inputs.headcountlabs_check == true && inputs.optional_publication_scopes == '' && inputs.headcountlabs_optional_index_check != true && inputs.optional_publication_kreative_four != true }}
         env:
           HEADCOUNTLABS_API_KEY: ${{ secrets.HEADCOUNTLABS_API_KEY }}
           EUROPE_REHEARSAL: ${{ inputs.headcountlabs_europe_rehearsal }}
@@ -137,9 +142,11 @@ jobs:
               raise SystemExit("Isolated Headcount API check did not complete successfully.")
           PY
       - name: Check exact optional employer publication and application form (no Neon/Sheets)
-        if: ${{ inputs.optional_publication_scopes != '' && inputs.headcountlabs_optional_index_check != true }}
+        if: ${{ (inputs.optional_publication_scopes != '' && inputs.headcountlabs_optional_index_check != true) || inputs.optional_publication_kreative_four == true }}
         env:
           SCOPES: ${{ inputs.optional_publication_scopes }}
+          KREATIVE_FOUR: ${{ inputs.optional_publication_kreative_four }}
+          INDEX_CHECK: ${{ inputs.headcountlabs_optional_index_check }}
           HEADCOUNT_CHECK: ${{ inputs.headcountlabs_check }}
           FORM_CHECK: ${{ inputs.headcountlabs_form_check }}
           EUROPE_REHEARSAL: ${{ inputs.headcountlabs_europe_rehearsal }}
@@ -147,8 +154,12 @@ jobs:
           BOARD_URLS: ${{ inputs.board_urls }}
         run: |
           set -euo pipefail
-          if [[ "$HEADCOUNT_CHECK" != "false" || "$FORM_CHECK" != "false" || -n "$EUROPE_REHEARSAL" || "$KNOWN_BOARD_REVIEW" != "false" || -n "$BOARD_URLS" ]]; then
+          if [[ "$HEADCOUNT_CHECK" != "false" || "$FORM_CHECK" != "false" || -n "$EUROPE_REHEARSAL" || "$KNOWN_BOARD_REVIEW" != "false" || -n "$BOARD_URLS" || "${INDEX_CHECK:-false}" != "false" ]]; then
             echo "Choose only one isolated validation mode." >&2
+            exit 2
+          fi
+          if [[ "${KREATIVE_FOUR:-false}" == "true" && "$SCOPES" != 'breezy|kreative-technologies-llc|US' ]]; then
+            echo "Four-candidate evidence requires only the exact Kreative US Breezy scope." >&2
             exit 2
           fi
           report="$(mktemp)"
@@ -159,6 +170,7 @@ jobs:
             if [[ -n "$row" ]]; then args+=(--scope "$row"); fi
           # GitHub uses a single-line workflow input; semicolons preserve scope boundaries.
           done <<< "${SCOPES//;/$'\n'}"
+          if [[ "${KREATIVE_FOUR:-false}" == "true" ]]; then args+=(--kreative-four); fi
           python -m validation.optional_publication_evidence "${args[@]}" > "$report"
           python - "$report" <<'PY' >> "$GITHUB_STEP_SUMMARY"
           import html
@@ -177,20 +189,25 @@ jobs:
               print(f"- {name}: {status}; {row['matching_hints']} matching hints; {row['requests']} GETs")
               if "attempted_candidates" in row:
                   print(f"  - Attempted: {row['attempted_candidates']}; not attempted: {row['unattempted_hints']}; definitely ineligible: {row['definitely_ineligible']}; held for evidence: {row['evidence_held']}")
-              if row.get("first_failure"):
+              if "first_failure_counts" in row:
+                  print(f"  - Minimum newly attempted vs run #13 (exact IDs from prior run were not retained): {row['minimum_new_attempts_vs_run_13']}")
+                  for reason, count in sorted(row["first_failure_counts"].items()):
+                      print(f"  - First gate: {html.escape(reason)} ({int(count)})")
+              elif row.get("first_failure"):
                   print(f"  - First gate: {html.escape(row['first_failure'])}")
               if row.get("http_statuses") or row.get("request_holds"):
                   codes = ", ".join(str(int(code)) for code in row.get("http_statuses", [])) or "none"
                   holds = ", ".join(html.escape(reason) for reason in row.get("request_holds", [])) or "none"
                   print(f"  - HTTP statuses: {codes}; local holds: {holds}")
-              if row["verified"]:
-                  title = html.escape(" ".join(row["title"].split()))
-                  link = html.escape(row["link"])
+              verified = row.get("verified_links", [row] if row["verified"] else [])
+              for candidate in verified:
+                  title = html.escape(" ".join(candidate["title"].split()))
+                  link = html.escape(candidate["link"])
                   print(f"  - <code>{title}</code>: <{link}>")
           print("No production admission, real history checks, database/Sheets writes, application submissions, or delivery. Valid candidates are not confirmed new Sheet links.")
           PY
       - name: Search public sources and show only aggregate evidence
-        if: ${{ inputs.headcountlabs_check != true && inputs.optional_publication_scopes == '' && inputs.headcountlabs_optional_index_check != true }}
+        if: ${{ inputs.headcountlabs_check != true && inputs.optional_publication_scopes == '' && inputs.headcountlabs_optional_index_check != true && inputs.optional_publication_kreative_four != true }}
         env:
           BOARD_URLS: ${{ inputs.board_urls }}
           KNOWN_BOARD_REVIEW: ${{ inputs.known_board_review }}
@@ -268,7 +285,7 @@ jobs:
           print("No production admission, client delivery, delivery-history check, or uploads.")
           PY
       - name: Check indexed optional employer evidence (no Neon/Sheets)
-        if: ${{ inputs.headcountlabs_optional_index_check == true }}
+        if: ${{ inputs.headcountlabs_optional_index_check == true && inputs.optional_publication_kreative_four != true }}
         env:
           HEADCOUNTLABS_API_KEY: ${{ secrets.HEADCOUNTLABS_API_KEY }}
           HEADCOUNT_CHECK: ${{ inputs.headcountlabs_check }}
@@ -297,6 +314,9 @@ jobs:
           print(html.escape(report["attribution"]))
           for query in report.get("targeted_queries", []):
               print(f"- Targeted {html.escape(query['region'] + ' / ' + query['provider'])}: {int(query['returned'])} returned, {int(query['mapped'])} mapped; further results: {bool(query['continuation'])}")
+              if query.get("coordinate_rejections"):
+                  reasons = ", ".join(f"{html.escape(reason)}={int(count)}" for reason, count in sorted(query["coordinate_rejections"].items()))
+                  print(f"  - Coordinate rejections: {reasons}")
           for region, counts in report["indexed_counts"].items():
               print(f"- {region.upper()} indexed source counts: " + ", ".join(f"{html.escape(provider)}={int(count)}" for provider, count in counts.items()))
           for row in report["providers"]:

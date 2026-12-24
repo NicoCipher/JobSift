@@ -44,6 +44,8 @@ from job_scout.workable_scoped_publication import collect_workable_board, verify
 
 MAX_SCOPES = 7
 MAX_EMPLOYER_REQUESTS = 22  # Six list/page/form triples, one Workable list/detail/page/form.
+KREATIVE_SCOPE = "breezy|kreative-technologies-llc|US"
+KREATIVE_SAMPLE_CAP = 9  # One exact list plus at most four detail/form pairs.
 _REMOTE_ENV = ("TURSO_DATABASE_URL", "TURSO_AUTH_TOKEN", "NEON_DATABASE_URL", "DATABASE_URL")
 
 # The same verified runtime adapters; no production allowlists are mutated.
@@ -142,8 +144,12 @@ def _order(lead):
             lead.provider_posting_id,lead.private_review_url)
 
 
-def run_evidence(raw_scopes,*,now=None,client_factory=None):
+def run_evidence(raw_scopes,*,now=None,client_factory=None,kreative_four=False):
+    if type(kreative_four) is not bool or kreative_four and list(raw_scopes)!=[KREATIVE_SCOPE]:
+        raise ValueError("four-candidate evidence requires only the exact Kreative US Breezy scope")
     scopes=parse_scopes(raw_scopes)
+    request_cap=KREATIVE_SAMPLE_CAP if kreative_four else sum(scope.cap for scope in scopes)
+    sample_limit=4 if kreative_four else 1
     if any(os.getenv(name) for name in _REMOTE_ENV) or os.getenv("JOBSIFT_PERSISTENCE_BACKEND", "sqlite") not in ("", "sqlite"):
         raise ValueError("disposable evidence refuses any remote database configuration")
     current=now or datetime.now(UTC)
@@ -162,17 +168,24 @@ def run_evidence(raw_scopes,*,now=None,client_factory=None):
             _,parser,collect,verify,template=_ADAPTERS[scope.provider]
             board_url=template.format(board=scope.board)
             allowed={board_url}
-            state={"used":0,"blocked":False,"request_holds":[],"http_statuses":[]}
-            def fence(request, *, state=state, scope=scope, allowed=allowed):
+            scope_cap=KREATIVE_SAMPLE_CAP if kreative_four else scope.cap
+            state={"used":0,"blocked":False,"request_holds":[],"http_statuses":[],"attempt_limit":None}
+            sent=set()
+            def fence(request, *, state=state, allowed=allowed, scope_cap=scope_cap, sent=sent):
                 nonlocal total
+                url=str(request.url)
                 reason = ("provider_throttle" if state["blocked"] else
-                          "request_cap" if state["used"]>=scope.cap or total>=MAX_EMPLOYER_REQUESTS else
+                          "request_cap" if state["used"]>=scope_cap or total>=request_cap or (
+                              state["attempt_limit"] is not None and state["used"]>=state["attempt_limit"]
+                          ) else
                           "method" if request.method!="GET" else
-                          "unapproved_endpoint" if str(request.url) not in allowed else
-                          "credential_header" if "authorization" in request.headers or "cookie" in request.headers else None)
+                          "unapproved_endpoint" if url not in allowed else
+                          "credential_header" if "authorization" in request.headers or "cookie" in request.headers else
+                          "duplicate_request" if kreative_four and url in sent else None)
                 if reason is not None:
                     if reason not in state["request_holds"]: state["request_holds"].append(reason)
                     raise httpx.RequestError("disposable evidence request held",request=request)
+                sent.add(url)
                 state["used"]+=1
                 total+=1
             def throttle(response, *, state=state):
@@ -183,59 +196,108 @@ def run_evidence(raw_scopes,*,now=None,client_factory=None):
                     "status":"held","matching_hints":0,"verified":False,
                     "attempted_candidates":0,"unattempted_hints":0,
                     "definitely_ineligible":0,"evidence_held":0,"first_failure":None}
+            verified_links=[]
+            reason_counts={}
             with (client_factory or httpx.Client)(timeout=20.0,follow_redirects=False,trust_env=False,
                     cookies=public_cookie_jar(),
                     event_hooks={"request":[fence],"response":[throttle]}) as client:
                 cache={}
-                before_attempt=None
                 try:
                     status,leads=collect(scope.board,brief=brief,now=current,client=client,
                                          **({"cache":cache} if scope.provider=="workable" else {}))
                     result.update(board_status=status,matching_hints=len(leads),status=status)
-                    if status=="observed" and not state["blocked"]:
-                        result["status"]="no_matching_board_hint"
-                        # Preserve the exact existing one-candidate sample and
-                        # request plan. Other hints were not checked.
-                        for lead in sorted(leads,key=_order)[:1]:
-                            coord=parser(lead.private_review_url)
-                            if coord is None or coord[0]!=scope.board or lead.source_platform!=scope.provider:
-                                result["status"]="identity_unproven"
-                                result["first_failure"]="posting_identity_unproven"
-                                continue
-                            allowed.clear()
-                            allowed.update(scoped_job_get_urls(scope.provider,coord,lead.private_review_url))
-                            observed=lambda: current if now is not None else datetime.now(UTC)
-                            extra={"observation_clock":observed} if scope.provider=="recruitee" else (
-                                {"cache":cache,"observation_clock":observed} if scope.provider=="workable" else {})
-                            diagnostics=[]
-                            if scope.provider in {"personio","breezy"}:
-                                extra["capture_diagnostic"]=diagnostics.append
-                            before_attempt=state["used"]
-                            result["first_failure"]=None
-                            first_http_status=len(state["http_statuses"])
-                            status,_,job,proof=verify(lead,brief,now=observed(),client=client,repository=repo,
-                                authorized_boards=frozenset({scope.board}),remaining_requests=scope.cap-state["used"],**extra)
-                            result["status"]=status
-                            result["attempted_candidates"]=int(state["used"]>before_attempt)
-                            if (job is not None and proof is not None and proof.matches(job)
-                                    and match_job(job,brief).decision is MatchDecision.STRONG_MATCH
-                                    and delivery_posting_freshness_disposition(job=job,proof=proof,require_original_proof=True,
-                                        max_age_hours=72,unknown_policy=UnknownEligibilityPolicy.REJECT,evaluated_at=observed()) is None):
-                                result.update(verified=True,title=job.title,employer=job.company,link=str(job.apply_url),
-                                              proof_type=type(proof).__name__,published_at=job.posted_at.isoformat() if job.posted_at else None)
-                            else:
-                                result["first_failure"]=_first_failure(status,diagnostics,state["http_statuses"][first_http_status:])
-                            break
                 except (httpx.HTTPError,ValueError,TypeError):
+                    status,leads="evidence_held",()
                     result["status"]="evidence_held"
-                    result["attempted_candidates"]=int(before_attempt is not None and state["used"]>before_attempt)
                     result["first_failure"]="evidence_held"
+                stopped=state["blocked"]
+                if status=="observed" and not state["blocked"]:
+                    result["status"]="no_matching_board_hint"
+                    # The default still samples only the original first hint.
+                    # The explicit Kreative mode samples up to four distinct
+                    # exact coordinates, never allocating a partial pair.
+                    ordered=sorted(leads,key=_order)
+                    seen=set()
+                    samples=0
+                    for lead in ordered if kreative_four else ordered[:1]:
+                        if samples>=sample_limit or state["blocked"] or (
+                            kreative_four and scope_cap-state["used"]<2
+                        ):
+                            break
+                        coord=parser(lead.private_review_url)
+                        if coord is None or coord[0]!=scope.board or lead.source_platform!=scope.provider:
+                            result["status"]="identity_unproven"
+                            result["first_failure"]="posting_identity_unproven"
+                            continue
+                        if coord in seen:
+                            continue
+                        seen.add(coord)
+                        samples+=1
+                        allowed.clear()
+                        allowed.update(scoped_job_get_urls(scope.provider,coord,lead.private_review_url))
+                        observed=lambda: current if now is not None else datetime.now(UTC)
+                        extra={"observation_clock":observed} if scope.provider=="recruitee" else (
+                            {"cache":cache,"observation_clock":observed} if scope.provider=="workable" else {})
+                        diagnostics=[]
+                        if scope.provider in {"personio","breezy"}:
+                            extra["capture_diagnostic"]=diagnostics.append
+                        before_attempt=state["used"]
+                        if kreative_four:
+                            state["attempt_limit"]=before_attempt+2
+                        first_http_status=len(state["http_statuses"])
+                        threw=False
+                        try:
+                            status,_,job,proof=verify(lead,brief,now=observed(),client=client,repository=repo,
+                                authorized_boards=frozenset({scope.board}),remaining_requests=(
+                                    min(2,scope_cap-state["used"]) if kreative_four else scope_cap-state["used"]
+                                ),**extra)
+                            confirmed=(job is not None and proof is not None and proof.matches(job)
+                                and match_job(job,brief).decision is MatchDecision.STRONG_MATCH
+                                and delivery_posting_freshness_disposition(job=job,proof=proof,require_original_proof=True,
+                                    max_age_hours=72,unknown_policy=UnknownEligibilityPolicy.REJECT,evaluated_at=observed()) is None)
+                        except (httpx.HTTPError,ValueError,TypeError):
+                            status,confirmed,threw="evidence_held",False,True
+                        if kreative_four and state["blocked"]:
+                            # Retry-After on an otherwise parseable response is
+                            # still a provider hold, not a new accepted proof.
+                            confirmed=False
+                            status="retry"
+                            if not diagnostics:
+                                diagnostics.append("provider_retry")
+                        attempted=state["used"]>before_attempt
+                        result["attempted_candidates"]+=int(attempted)
+                        result["status"]=status
+                        if confirmed and attempted:
+                            item={"title":job.title,"employer":job.company,"link":str(job.apply_url),
+                                  "proof_type":type(proof).__name__,"published_at":job.posted_at.isoformat() if job.posted_at else None}
+                            verified_links.append(item)
+                            result["verified"]=True
+                            if not kreative_four:
+                                result.update(item)
+                        else:
+                            reason=_first_failure(status,diagnostics,state["http_statuses"][first_http_status:])
+                            if result["first_failure"] is None:
+                                result["first_failure"]=reason
+                            if attempted:
+                                reason_counts[reason]=reason_counts.get(reason,0)+1
+                                if reason in _DEFINITE_INELIGIBLE:
+                                    result["definitely_ineligible"]+=1
+                                else:
+                                    result["evidence_held"]+=1
+                        stopped=state["blocked"] or threw or status in {"retry","form_rate_limited","form_request_held"}
+                        if stopped or not kreative_four:
+                            break
             result["unattempted_hints"]=result["matching_hints"]-result["attempted_candidates"]
-            if result["attempted_candidates"] and not result["verified"]:
-                if result["first_failure"] in _DEFINITE_INELIGIBLE:
-                    result["definitely_ineligible"]=1
-                else:
-                    result["evidence_held"]=1
+            if kreative_four:
+                if result["board_status"]=="observed":
+                    result["status"]="bounded_sample_stopped" if stopped else "bounded_sample_complete"
+                result.update(
+                    verified_links=verified_links,first_failure_counts=reason_counts,sample_limit=sample_limit,
+                    verified_candidates=len(verified_links),
+                    # This is a lower bound on attempts new to run #13: no
+                    # prior exact posting ID was retained, and it attempted one.
+                    minimum_new_attempts_vs_run_13=max(0,result["attempted_candidates"]-1),
+                )
             result.update(requests=state["used"], request_holds=state["request_holds"], http_statuses=state["http_statuses"])
             results.append(result)
         # A disposable diagnostic cannot be an alternate inventory or publisher.
@@ -244,8 +306,8 @@ def run_evidence(raw_scopes,*,now=None,client_factory=None):
                 if connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]!=0:
                     raise RuntimeError("disposable evidence unexpectedly staged records")
     return {"mode":"optional_board_publication_evidence","production_writes":False,
-            "confirmed_deliveries":0,"external_requests":total,"request_cap":sum(scope.cap for scope in scopes),
-            "verified_candidates":sum(row["verified"] for row in results),
+            "confirmed_deliveries":0,"external_requests":total,"request_cap":request_cap,
+            "verified_candidates":sum(row.get("verified_candidates",int(row["verified"])) for row in results),
             **{key:sum(row[key] for row in results) for key in (
                 "matching_hints","attempted_candidates","unattempted_hints","definitely_ineligible","evidence_held")},
             "boards":results}
@@ -254,9 +316,10 @@ def run_evidence(raw_scopes,*,now=None,client_factory=None):
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scope",action="append",required=True,help="Explicit provider|board|country; one per provider")
+    parser.add_argument("--kreative-four",action="store_true",help="Explicit exact Kreative US Breezy sample, max four distinct candidates and nine GETs")
     args=parser.parse_args()
     try:
-        print(json.dumps(run_evidence(args.scope),sort_keys=True))
+        print(json.dumps(run_evidence(args.scope,kreative_four=args.kreative_four),sort_keys=True))
     except (ValueError,RuntimeError):
         parser.error("disposable evidence scope rejected or failed")
 

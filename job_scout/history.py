@@ -183,7 +183,10 @@ def explicit_blacklist_evidence(path: str | Path) -> list[HistoricalBlacklistEvi
     with zipfile.ZipFile(workbook) as archive:
         shared = _xlsx_shared_strings(archive)
         for sheet, worksheet_path in _xlsx_sheets(archive):
-            if "blacklist" not in sheet.casefold():
+            # The archived V1 workbook explicitly used Blacklisted!!!!. The
+            # short conventional labels are exact alternatives, not substrings:
+            # drafts, exclusion lists and "Not Blacklisted" are not evidence.
+            if sheet.strip().casefold() not in {"blacklist", "blacklisted", "blacklisted!!!!"}:
                 continue
             for row, values in _xlsx_rows(archive, worksheet_path, shared):
                 for value in values.values():

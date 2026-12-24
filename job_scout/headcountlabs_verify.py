@@ -1805,15 +1805,24 @@ def run_live_job_level_check(
                     if type(cnt) is not int or cnt < 0:
                         raise HeadcountLabsStopError("malformed_response", "Headcount count was invalid")
                     provider_counts["all_sources"] = cnt
+                    # Count responses may advance the provider usage floor.
+                    # Recompute the authorized record allowance before HTTP,
+                    # rather than relying on the earlier preflight snapshot.
+                    remaining_records = min(remaining_records, max(MONTHLY_RECORD_CAP - month_used, 0))
+                    if remaining_records == 0:
+                        raise HeadcountLabsStopError("quota_exhausted", "Headcount monthly record cap reached after count")
                     if cnt > 0:
+                        list_limit = min(remaining_records, cnt)
+                        charged_before = discovery._records_consumed
                         list_body, month_used = discovery._request_json(
                             "/v1/jobs",
-                            params={**params, "sort": "updated", "limit": min(remaining_records, cnt)},
+                            params={**params, "sort": "updated", "limit": list_limit},
                             now=current, expect_records=True, known_used=month_used,
                         )
                         items = list_body.get("data")
-                        if not isinstance(items, list) or len(items) > remaining_records:
-                            raise HeadcountLabsStopError("malformed_response", "Headcount returned an invalid list")
+                        if (not isinstance(items, list) or len(items) > list_limit
+                                or discovery._records_consumed - charged_before > list_limit):
+                            raise HeadcountLabsStopError("malformed_response", "Headcount returned a list beyond the reviewed record allowance")
                         for rec in items:
                             if isinstance(rec, dict):
                                 collected_leads.append(extract_headcountlabs_lead(

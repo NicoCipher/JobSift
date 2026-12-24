@@ -31,6 +31,12 @@ from job_scout.scoped_provider_requests import public_cookie_jar, scoped_job_get
 from job_scout.storage.daily_batches import DailyBatchStore
 from job_scout.storage.source_discovery import SourceDiscoveryStore
 from job_scout.storage.sqlite import SQLiteRepository
+from job_scout.teamtailor_identity import exact_teamtailor_coordinates, teamtailor_canonical_url
+from job_scout.workable_identity import (
+    exact_workable_coordinates,
+    exact_workable_shortlink_code,
+    workable_canonical_url,
+)
 from validation.optional_publication_evidence import _ADAPTERS, _REMOTE_ENV
 
 EU_COUNTRIES = ("DE", "PL", "GB")
@@ -73,6 +79,91 @@ def _choose(leads, provider, region, now):
     eligible = [(coord, lead) for coord,lead in candidates.items() if coord not in negative|duplicates and lead.job_id not in negative_ids]
     eligible.sort(key=lambda item:(-_hint_timestamp(item[1],now),item[0]))
     return len(relevant),len(eligible),eligible[0] if eligible else None
+
+
+def _coordinate_rejection(provider, lead, record):
+    """Explain an already rejected coordinate; never supply or change a hint.
+
+    Use only a uniquely matched projected record and the exact same URL
+    canonicalizers as the shared parser. A reason is one fixed enum, never
+    input text. This is not a classification of employer availability.
+    """
+    if record is None:
+        return "unclassified"
+    if lead.source_posting_evidence.get("known_index_contradiction") is True:
+        return "index_contradiction"
+    if lead.rejection_reason not in (None, "unsupported_source", "missing_url"):
+        return "index_prefilter_held"
+    postings = [posting for posting in record["postings"] if posting.get("source") == provider]
+    if len(postings) != 1:
+        return "ambiguous_postings" if postings else "missing_provider_posting"
+    posting = postings[0]
+    urls = [value for field in ("application_url", "posting_url")
+            if (value := unwrap_field(posting.get(field))) is not None]
+    if not urls:
+        return "missing_url"
+    declared_id = posting.get("source_posting_id")
+    if provider == "workable":
+        qualified = [workable_canonical_url(url) for url in urls]
+        codes = [exact_workable_shortlink_code(url) for url in urls]
+        if any(canonical is None and code is None for canonical, code in zip(qualified, codes)):
+            return "unsupported_host_or_path"
+        exact_urls = {url for url in qualified if url is not None}
+        exact_codes = {exact_workable_coordinates(url)[1] for url in exact_urls}
+        exact_codes.update(code for code in codes if code is not None)
+        if len(exact_urls) > 1 or len(exact_codes) > 1:
+            return "conflicting_coordinates"
+        identity = next(iter(exact_codes))
+        if declared_id is None or declared_id == "":
+            return "missing_source_posting_id"
+        if declared_id != identity:
+            return "source_posting_id_mismatch"
+        if not exact_urls:
+            return "boardless_only"
+    elif provider == "teamtailor":
+        canonical = [teamtailor_canonical_url(url) for url in urls]
+        if any(url is None for url in canonical):
+            return "unsupported_host_or_path"
+        if len(set(canonical)) != 1:
+            return "conflicting_coordinates"
+        if declared_id is None or declared_id == "":
+            return "missing_source_posting_id"
+        if declared_id != exact_teamtailor_coordinates(canonical[0])[1]:
+            return "source_posting_id_mismatch"
+    # A valid-looking shape without a parser coordinate is not evidence of a
+    # particular cause. Do not invent one or try a request to resolve it.
+    return "unclassified"
+
+
+def _coordinate_rejection_counts(provider, selected, page):
+    """Partition only selected records without an admissible coordinate.
+
+    Deduplication of otherwise admissible coordinates is intentionally not a
+    coordinate rejection; the existing chooser owns that decision.
+    """
+    allowed, parser, *_ = _ADAPTERS[provider]
+    unique = {}
+    for record in page:
+        job_id = record["job_id"].strip()
+        unique[job_id] = None if job_id in unique else record
+    counts = Counter()
+    for lead in selected:
+        coord = parser(lead.private_review_url)
+        if coord is not None:
+            if (lead.source_posting_evidence.get("known_index_contradiction") is not True
+                    and lead.rejection_reason in (None, "unsupported_source") and allowed(coord[0])):
+                continue
+            if unique.get(lead.job_id) is None:
+                counts["unclassified"] += 1
+            elif lead.source_posting_evidence.get("known_index_contradiction") is True:
+                counts["index_contradiction"] += 1
+            elif lead.rejection_reason not in (None, "unsupported_source"):
+                counts["index_prefilter_held"] += 1
+            elif not allowed(coord[0]):
+                counts["board_not_in_scope"] += 1
+            continue
+        counts[_coordinate_rejection(provider, lead, unique.get(lead.job_id))] += 1
+    return dict(sorted(counts.items()))
 
 
 def _targeted_index(discovery, *, us, eu, now, leads):
@@ -123,8 +214,11 @@ def _targeted_index(discovery, *, us, eu, now, leads):
                 snapshot_id="disposable-targeted", queue_board_fallback=False)
             selected = [lead for lead in ingested["_leads"] if lead.source_platform == provider]
             leads[region].extend(selected)
-            diagnostics.append({"region": region, "provider": provider, "returned": len(page), "mapped": len(selected),
-                                "continuation": bool(body.get("next_cursor"))})
+            query_diagnostics = {"region": region, "provider": provider, "returned": len(page), "mapped": len(selected),
+                                 "continuation": bool(body.get("next_cursor"))}
+            if provider in {"workable", "teamtailor"}:
+                query_diagnostics["coordinate_rejections"] = _coordinate_rejection_counts(provider, selected, page)
+            diagnostics.append(query_diagnostics)
         status = "bounded_complete"
     except HeadcountLabsStopError as exc:
         status = exc.reason
