@@ -263,3 +263,19 @@ def test_manual_default_and_schedule_produce_identical_plan(tmp_path):
     assert '          - "1"\n' in workflow_text
     assert '          - "25"\n' in workflow_text
     assert '          - "50"\n' not in workflow_text.split("      workday_detail_concurrency:", 1)[0]
+
+
+def test_control_request_labels_preserve_existing_trigger_and_snapshot_guards():
+    inventory = (ROOT / ".github/workflows/refresh-live-inventory.yml").read_text()
+    delivery = (ROOT / ".github/workflows/client-delivery-control.yml").read_text()
+    title = next(line for line in inventory.splitlines() if line.startswith("run-name:"))
+    assert title.index("inputs.timer_backup") < title.index("inputs.control_request_id")
+    assert "github.event_name == 'workflow_dispatch' && !inputs.timer_backup && inputs.control_request_id" in title
+    assert "JobSift inventory control · {0}" in title
+    assert title.endswith("|| 'Refresh Live Job Inventory' }}")
+    assert '- cron: "19,49 * * * *"' in inventory
+    assert "always() && needs.plan.result == 'success' && needs.plan.outputs.should_run == 'true'" in inventory
+    assert "JOBSIFT_CONTROL_REQUEST_ID: ${{ needs.plan.outputs.mode == 'manual' && inputs.control_request_id || '' }}" in inventory
+    assert "run-name: ${{ inputs.control_request_id && format('JobSift client control · {0}', inputs.control_request_id) || 'Client Delivery Control' }}" in delivery
+    assert "JOBSIFT_CONTROL_REQUEST_ID: ${{ inputs.control_request_id }}" in delivery
+    assert ("name: Emit authoritative operator state" + chr(10) + "        if: ${{ always() }}") in delivery

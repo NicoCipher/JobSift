@@ -1,4 +1,5 @@
 name: Client Delivery Control
+run-name: ${{ inputs.control_request_id && format('JobSift client control · {0}', inputs.control_request_id) || 'Client Delivery Control' }}
 
 on:
   workflow_dispatch:

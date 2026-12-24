@@ -4,9 +4,9 @@ import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ManagedProfile } from "@/components/operations-control";
 import { UiIcon } from "@/components/ui-icon";
-import { ControlDispatchUnconfirmed, readOperatorJson, sendWorkflowCommand } from "@/lib/operator-response";
+import { ControlDispatchUnconfirmed, noEffectControlResult, readOperatorJson, sendWorkflowCommand } from "@/lib/operator-response";
 import { clearUnconfirmedDispatch, readUnconfirmedDispatch, UNCONFIRMED_DISPATCH_PREFIX } from "@/lib/unconfirmed-control";
-import { OperatorFeedback, OperatorNotice } from "@/components/operator-notice";
+import { OperatorFeedback, OperatorNotice, OperatorTraceNotice } from "@/components/operator-notice";
 import { DeferredReview } from "@/components/deferred-review";
 import { ExternalLink } from "@/components/external-link";
 import { useOperatorConfirmation } from "@/components/operator-confirmation";
@@ -60,6 +60,7 @@ type OperatorSnapshot = {
     url: string;
   } | null;
   state_error: string | null;
+  control_trace?: unknown;
   run: {
     run_number: number;
     status: string;
@@ -254,7 +255,21 @@ export function ClientWorkspace({
       const body = (await readJson(response)) as { data: ControlStatus };
       setStatus(body.data);
       setStatusError("");
-      if (
+      const noEffect = requestId === pendingControlRequestId.current
+        ? noEffectControlResult(body.data.operator_snapshot.control_trace, requestId) : null;
+      if (noEffect && requestId) {
+        clearUnconfirmedDispatch(requestId);
+        pendingControlRequestId.current = readUnconfirmedDispatch();
+        uncertainRequestId.current = pendingControlRequestId.current;
+        setAwaitingFreshState(uncorrelatedHold.current || Boolean(pendingControlRequestId.current));
+        mutationContext.current = null;
+        setMessageTone(noEffect.tone);
+        setMessage(noEffect.message);
+        if (pendingControlRequestId.current || uncorrelatedHold.current) {
+          setMessageTone("warning");
+          setMessage(new ControlDispatchUnconfirmed(pendingControlRequestId.current).message);
+        }
+      } else if (
         requestId && pendingControlRequestId.current === requestId &&
         (uncertainRequestId.current !== requestId ||
           (body.data.operator_snapshot.confirmed_run?.status === "completed" &&
@@ -677,6 +692,7 @@ export function ClientWorkspace({
           </div>
         ) : null}
         <OperatorFeedback error={statusError} message={message} messageTone={messageTone} onRetry={() => void loadStatus()} />
+        <OperatorTraceNotice trace={latestSnapshot?.control_trace} existingMessage={message} />
         {!stateVerified && status ? (
           <div className="notice">
             Current client state is not fully verified. Actions stay locked until the
@@ -847,6 +863,7 @@ export function ClientWorkspace({
       </section>
 
       <OperatorFeedback error={statusError} message={message} messageTone={messageTone} onRetry={() => void loadStatus()} />
+        <OperatorTraceNotice trace={latestSnapshot?.control_trace} existingMessage={message} />
       {!stateVerified && status ? (
         <div className="notice">
           Review actions are locked until JobSift verifies the latest client state.
