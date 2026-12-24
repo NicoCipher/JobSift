@@ -367,3 +367,39 @@ def test_before_after_workload_replay_proves_quantified_savings() -> None:
     assert after_neon_bytes_written < before_neon_bytes_written * 0.05
     # Compact checkpoint for 200 postings stays tiny (< 40 KB, zero descriptions).
     assert len(after_store.export_bytes()) < 40_000
+
+
+def test_publication_correction_keeps_observed_date_without_false_repost(tmp_path):
+    recent = (T0 - timedelta(hours=3)).isoformat()
+    older = (T0 - timedelta(days=4)).isoformat()
+    later = (T2 - timedelta(minutes=1)).isoformat()
+    path = tmp_path / "corrected-publication.json"
+    store = IncrementalCheckpointStore()
+    funnel = IncrementalFunnel(store)
+
+    def observe(funnel, posted, at):
+        return funnel.apply_board_observation(
+            "ashby", "sample", snapshots=[_snap("p", posted, "Same vacancy")],
+            complete=True, observed_at=at, full_payload=True,
+        )
+
+    assert observe(funnel, recent, T0).new_ids == ("p",)
+    corrected = observe(funnel, older, T1)
+    assert corrected.edited_not_repost_ids == ("p",)
+    assert not corrected.republished_ids
+    record = store.get("ashby", "sample").postings["p"]
+    assert (record.pub, record.highest_pub) == (older, recent)
+    store.save_atomic(path)
+    store = IncrementalCheckpointStore.load(path)
+    funnel = IncrementalFunnel(store)
+    missing = observe(funnel, None, T1 + timedelta(minutes=1))
+    assert not missing.republished_ids
+    record = store.get("ashby", "sample").postings["p"]
+    assert record.pub is None and record.highest_pub == recent
+    restored = observe(funnel, recent, T1 + timedelta(minutes=2))
+    assert restored.edited_not_repost_ids == ("p",)
+    assert not restored.republished_ids
+    confirmed = observe(funnel, later, T2)
+    assert confirmed.republished_ids == ("p",)
+    record = store.get("ashby", "sample").postings["p"]
+    assert record.pub == later and record.highest_pub is None

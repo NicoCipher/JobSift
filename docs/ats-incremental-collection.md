@@ -75,3 +75,15 @@ or new rows still require exact observation. Date-only, offsetless and
 non-ISO wire values do not establish publication time; a previously known
 positive timestamp is not substituted for an explicitly malformed value.
 No new eligibility, closure or delivery rule is introduced.
+
+A complete provider response can correct an earlier publication timestamp
+backwards or omit a usable date. The checkpoint now keeps the exact
+currently observed date for retention and conditional board membership;
+an optional older record's highest proven timestamp is retained only for
+repost detection. Restoring that same previously known date is not a
+newer release. The existing freshness gate and stale-payload retention
+continue to apply. In the offline ETag replay, a corrected-stale Ashby or
+Lever board returned zero warm inventory memberships and zero response
+body bytes, both before and after its stale payload was pruned. This
+does not establish live ETag availability. Legacy checkpoints acquire
+the exact observed token on their next ordinary full board response.

@@ -1423,7 +1423,7 @@ def test_runtime_conditional_board_requires_committed_strong_validator(tmp_path,
         ) for shard in manifest.shards]
         return persist_shard_artifacts(
             repository=repo, registry=subset, manifest=manifest, artifacts=artifacts,
-            checkpoint_path=checkpoint_path,
+            checkpoint_path=checkpoint_path, payload_retention_hours=72,
         )
 
     cold = run()
@@ -1434,6 +1434,46 @@ def test_runtime_conditional_board_requires_committed_strong_validator(tmp_path,
     assert warm.metrics.normalized_job_records == 0
     assert requests[-1] == (tag, 304, 0)
     print(f"{provider} HTTP fixture cold={requests[-2][2]} warm={requests[-1][2]} bytes")
+
+    # Same vacancy, provider corrects an inaccurately recent date to a
+    # provably stale original publication. Cold and warm membership must
+    # agree, even after the stale payload is pruned.
+    entry = payload[0] if provider == "lever" else payload["jobs"][0]
+    date_field = "createdAt" if provider == "lever" else "publishedAt"
+    original = entry[date_field]
+    corrected = stamp - timedelta(days=4)
+    entry[date_field] = (
+        int(corrected.timestamp() * 1000) if provider == "lever" else corrected.isoformat()
+    )
+    tag = '"opaque-board-corrected"'
+    stale_cold = run()
+    assert stale_cold.metrics.inventory_memberships == 0
+    correction_bytes = requests[-1][2]
+    assert correction_bytes > 0
+    stale_warm = run()
+    assert stale_warm.status == "success"
+    assert stale_warm.metrics.inventory_memberships == 0
+    assert requests[-1] == (tag, 304, 0)
+    assert not InventoryRunStore(repo).job_ids(stale_cold.run_id)
+    assert not InventoryRunStore(repo).job_ids(stale_warm.run_id)
+    board_id = registry.targets[0].source_target().board_id
+    checkpoint_record = next(iter(
+        IncrementalCheckpointStore.load(checkpoint_path).get(provider, board_id).postings.values()
+    ))
+    assert checkpoint_record.status == "active"  # stale is not closure
+    assert datetime.fromisoformat(checkpoint_record.pub) < datetime.now(UTC) - timedelta(hours=72)
+    pruned = repo.prune_stale_inventory(retention_hours=72)
+    assert pruned["deleted_jobs"] == 1 and pruned["compacted_jobs"] == 0
+    pruned_warm = run()
+    assert pruned_warm.status == "success"
+    assert pruned_warm.metrics.inventory_memberships == 0
+    assert requests[-1] == (tag, 304, 0)
+    print(f"{provider} corrected stale board {correction_bytes} bytes -> 0, exact membership 0")
+    # A reversion to the previously seen timestamp remains an ordinary
+    # observation, not a genuine newer release.
+    entry[date_field] = original
+    tag = '"opaque-board-restored"'
+    assert run().metrics.inventory_memberships == 1
     # A compact positive board observation cannot reopen a local closure.
     with repo.connect() as c:
         c.execute("UPDATE jobs SET lifecycle='closed'")

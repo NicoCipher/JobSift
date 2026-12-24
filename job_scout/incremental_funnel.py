@@ -387,7 +387,12 @@ class PostingSnapshot:
 
 @dataclass(frozen=True)
 class PostingCheckpointRecord:
-    """Compact durable state stored per posting (zero descriptions or HTML)."""
+    """Compact durable state stored per posting (zero descriptions or HTML).
+
+    pub is the latest observed publication evidence, including absence or
+    correction. highest_pub remembers a prior newer proven timestamp only
+    when needed to avoid classifying its reappearance as a genuine repost.
+    """
 
     pub: str | None
     sig: str
@@ -395,6 +400,7 @@ class PostingCheckpointRecord:
     first_seen: str
     last_seen: str
     rev: str | None = None
+    highest_pub: str | None = None
 
 
 @dataclass(frozen=True)
@@ -434,7 +440,10 @@ class BoardCheckpoint:
                 if self.last_lightweight_detail_shape_miss_at is not None else {}
             ),
             "postings": {
-                pid: {key: value for key, value in asdict(rec).items() if key != "rev" or value is not None}
+                pid: {
+                    key: value for key, value in asdict(rec).items()
+                    if key not in {"rev", "highest_pub"} or value is not None
+                }
                 for pid, rec in sorted(self.postings.items())
             },
         }
@@ -449,6 +458,7 @@ class BoardCheckpoint:
                 first_seen=str(rec.get("first_seen") or ""),
                 last_seen=str(rec.get("last_seen") or ""),
                 rev=rec.get("rev"),
+                highest_pub=rec.get("highest_pub"),
             )
             for pid, rec in (data.get("postings") or {}).items()
             if isinstance(rec, dict)
@@ -691,7 +701,8 @@ class IncrementalFunnel:
                 )
                 continue
 
-            old_pub = _parse_iso(old.pub)
+            historical_pub = old.highest_pub or old.pub
+            old_pub = _parse_iso(historical_pub)
             new_pub = _parse_iso(snap.publication_token)
             if old_pub is not None and new_pub is not None and new_pub > old_pub:
                 # Genuine repost: employer publication timestamp strictly advanced.
@@ -705,16 +716,21 @@ class IncrementalFunnel:
                     rev=snap.provider_revision,
                 )
             elif snap.content_sha256 != old.sig or snap.publication_token != old.pub:
-                # Generic edit or metadata change WITHOUT a newer publication date:
-                # MUST NOT reset posting age or trigger a repost.
+                # Corrections and absent publication evidence are not reposts.
+                # Keep the latest observed date for membership/freshness and
+                # the previous maximum separately for future repost detection.
+                # Reappearance of that same maximum is not a newer release.
                 edited_not_repost_ids.append(pid)
                 next_postings[pid] = PostingCheckpointRecord(
-                    pub=old.pub if old_pub is not None else snap.publication_token,
+                    pub=snap.publication_token,
                     sig=snap.content_sha256,
                     status="active",
                     first_seen=old.first_seen,
                     last_seen=now_iso,
                     rev=snap.provider_revision,
+                    highest_pub=historical_pub if old_pub is not None and (
+                        new_pub is None or new_pub < old_pub
+                    ) else None,
                 )
             else:
                 unchanged_ids.append(pid)
@@ -725,6 +741,7 @@ class IncrementalFunnel:
                     first_seen=old.first_seen,
                     last_seen=now_iso,
                     rev=snap.provider_revision,
+                    highest_pub=old.highest_pub,
                 )
 
         closed_ids: list[str] = []
@@ -738,6 +755,7 @@ class IncrementalFunnel:
                         status="closed",
                         first_seen=old.first_seen,
                         last_seen=now_iso,
+                        highest_pub=old.highest_pub,
                     )
                 elif pid not in seen_now:
                     next_postings[pid] = old
