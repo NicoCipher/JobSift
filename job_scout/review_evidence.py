@@ -14,6 +14,7 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
+from job_scout.breezy_identity import exact_breezy_coordinates
 from job_scout.collectors.workable import _BOARD as _WORKABLE_BOARD
 from job_scout.collectors.workable import _CODE as _WORKABLE_CODE
 from job_scout.domain.models import RuleIntent
@@ -164,6 +165,22 @@ class TeamtailorReviewEvidence(ReviewEvidence):
 
     def _exact_canonical_link(self) -> bool:
         return exact_teamtailor_coordinates(self.canonical_url) == (self.board, self.provider_posting_id)
+
+
+class BreezyReviewEvidence(ReviewEvidence):
+    """One employer-declared posting date, not verified parent publication or acceptance."""
+
+    provider: Literal["breezy"] = "breezy"
+    provider_posting_id: str = Field(min_length=10, max_length=32)
+    attribution: Literal["Observed on the employer’s Breezy posting"] = (
+        "Observed on the employer’s Breezy posting"
+    )
+    advertised_source: Literal["breezy_public_page_date_posted_unverified_parent"] = (
+        "breezy_public_page_date_posted_unverified_parent"
+    )
+
+    def _exact_canonical_link(self) -> bool:
+        return exact_breezy_coordinates(self.canonical_url) == (self.board, self.provider_posting_id)
 
 
 def _compact(value: str, limit: int) -> str:

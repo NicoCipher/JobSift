@@ -12,6 +12,7 @@ from uuid import UUID
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from job_scout.breezy_identity import valid_breezy_identity
 from job_scout.collectors.workable import _CODE as _WORKABLE_CODE
 from job_scout.delivery_destinations import ClientSheetDestinationStore
 from job_scout.delivery_profiles import delivery_profile_control_id
@@ -20,6 +21,7 @@ from job_scout.operator_clients import OperatorClientStore, provisioning_payload
 from job_scout.operator_transport import seal_evidence
 from job_scout.pinpoint_identity import exact_pinpoint_coordinates, pinpoint_url
 from job_scout.review_evidence import (
+    BreezyReviewEvidence,
     GemReviewEvidence,
     PinpointReviewEvidence,
     ReviewEvidence,
@@ -38,6 +40,7 @@ _PROFILE = re.compile(r"[0-9a-f]{16}")
 _EVIDENCE_TYPES = {
     "ashby": ReviewEvidence, "workable": WorkableReviewEvidence, "gem": GemReviewEvidence,
     "pinpoint": PinpointReviewEvidence, "teamtailor": TeamtailorReviewEvidence,
+    "breezy": BreezyReviewEvidence,
 }
 
 
@@ -187,6 +190,10 @@ class DeferredReviewStore:
             if not valid_teamtailor_identity(board.removeprefix("teamtailor:"), token):
                 raise ValueError("invalid Teamtailor review identity")
             return token
+        if board.startswith("breezy:"):
+            if not valid_breezy_identity(board.removeprefix("breezy:"), token):
+                raise ValueError("invalid Breezy review identity")
+            return token
         return str(UUID(token))
 
     @staticmethod
@@ -210,6 +217,8 @@ class DeferredReviewStore:
                 parameters.extend(("pinpoint", board.removeprefix("pinpoint:"), token))
             elif board.startswith("teamtailor:"):
                 parameters.extend(("teamtailor", board.removeprefix("teamtailor:"), token))
+            elif board.startswith("breezy:"):
+                parameters.extend(("breezy", board.removeprefix("breezy:"), token))
             else:
                 parameters.extend(("ashby", board, token))
         return {

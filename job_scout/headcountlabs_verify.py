@@ -526,6 +526,11 @@ def persist_admitted_verified_leads(
     )
     # Explicitly scoped private providers share registration, exact request
     # dedupe, throttle and withdrawal handling; neither enters the board queue.
+    from job_scout.breezy_private_review import (
+        approved_breezy_coordinates,
+        known_breezy_withdrawal,
+        observe_exact_breezy_review,
+    )
     from job_scout.gem_private_review import (
         approved_gem_coordinates,
         known_gem_withdrawal,
@@ -551,6 +556,10 @@ def persist_admitted_verified_leads(
         ),
         "teamtailor": (
             approved_teamtailor_coordinates, known_teamtailor_withdrawal, observe_exact_teamtailor_review,
+            {"us", "eu"},
+        ),
+        "breezy": (
+            approved_breezy_coordinates, known_breezy_withdrawal, observe_exact_breezy_review,
             {"us", "eu"},
         ),
     }
@@ -614,7 +623,7 @@ def persist_admitted_verified_leads(
                 coordinates is None or coordinates[1] != lead.provider_posting_id
                 or index.get("source_platform") != provider or index.get("posting_status") != "listed"
                 or index.get("source_posting_id") not in (None, coordinates[1])
-                or (provider in {"pinpoint", "teamtailor"} and index.get("source_posting_id") != coordinates[1])
+                or (provider in {"pinpoint", "teamtailor", "breezy"} and index.get("source_posting_id") != coordinates[1])
                 or index.get("observed_work_arrangement") != "remote"
                 or not isinstance(countries, (tuple, list))
                 or not all(isinstance(code, str) for code in countries) or not (scope[1] & set(countries))
@@ -1215,7 +1224,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     live.add_argument("--max-records", type=int, default=25)
     live.add_argument("--max-employer-requests", type=int, default=15)
     live.add_argument("--output", type=Path, default=None)
-    for provider in ("workable", "gem", "pinpoint", "teamtailor"):
+    for provider in ("workable", "gem", "pinpoint", "teamtailor", "breezy"):
         private = sub.add_parser(
             f"review-{provider}-exact", help=f"Inspect one approved exact {provider} posting for private Review",
         )
@@ -1255,6 +1264,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         from job_scout.teamtailor_private_review import run_manual_teamtailor_review
 
         report = run_manual_teamtailor_review(
+            database=args.database, client_id=args.client_id, profile_id=args.profile_id,
+            posting_url=args.posting_url,
+        )
+        print(json.dumps(report, sort_keys=True))
+        return 0 if report["status"] != "unavailable" else 2
+    if args.command == "review-breezy-exact":
+        from job_scout.breezy_private_review import run_manual_breezy_review
+
+        report = run_manual_breezy_review(
             database=args.database, client_id=args.client_id, profile_id=args.profile_id,
             posting_url=args.posting_url,
         )
