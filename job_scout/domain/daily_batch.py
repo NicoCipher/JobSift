@@ -16,7 +16,7 @@ from pydantic import (
 )
 
 from job_scout.domain.models import UnknownEligibilityPolicy
-from job_scout.posting_freshness import OriginalPublicationProof
+from job_scout.posting_freshness import AshbyPublicationProof, OriginalPublicationProof
 
 
 class BatchConflict(ValueError):
@@ -57,15 +57,20 @@ class DailyBatchRequest(BatchModel):
     source_failures: tuple[str, ...] = ()
     # None is legacy/off. An explicit empty tuple holds all unproved candidates.
     original_publication_proofs: tuple[OriginalPublicationProof, ...] | None = None
+    # Separate authority, scope and wire field: latest employer publication is
+    # not original publication and must not impose a new rule on other ATSs.
+    ashby_publication_proofs: tuple[AshbyPublicationProof, ...] | None = None
 
     @model_serializer(mode="wrap")
     def preserve_legacy_serialization(self, handler):
         serialized = handler(self)
         if self.original_publication_proofs is None:
             serialized.pop("original_publication_proofs", None)
+        if self.ashby_publication_proofs is None:
+            serialized.pop("ashby_publication_proofs", None)
         return serialized
 
-    @field_validator("original_publication_proofs")
+    @field_validator("original_publication_proofs", "ashby_publication_proofs")
     @classmethod
     def canonical_proofs(cls, values):
         if values is None:
@@ -78,6 +83,22 @@ class DailyBatchRequest(BatchModel):
         proofs = self.original_publication_proofs or ()
         index = bisect_left(proofs, job_id, key=lambda proof: proof.job_id)
         return proofs[index] if index < len(proofs) and proofs[index].job_id == job_id else None
+
+    @property
+    def uses_bound_publication_proof(self) -> bool:
+        return self.original_publication_proofs is not None or self.ashby_publication_proofs is not None
+
+    def requires_publication_proof(self, source: str) -> bool:
+        return self.original_publication_proofs is not None or (
+            source == "ashby" and self.ashby_publication_proofs is not None
+        )
+
+    def publication_proof_for(self, job_id: str, source: str) -> OriginalPublicationProof | AshbyPublicationProof | None:
+        if source == "ashby" and self.ashby_publication_proofs is not None:
+            proofs = self.ashby_publication_proofs
+            index = bisect_left(proofs, job_id, key=lambda proof: proof.job_id)
+            return proofs[index] if index < len(proofs) and proofs[index].job_id == job_id else None
+        return self.original_publication_proof_for(job_id)
 
     @field_validator(
         "client_id", "destination", "idempotency_key", "evidence_scope_id", "evaluation_id"
@@ -120,6 +141,12 @@ class DailyBatchRequest(BatchModel):
             <= set(self.candidate_job_ids)
         ):
             raise ValueError("original publication proof requires evaluated candidate scope")
+        if self.ashby_publication_proofs is not None and (
+            self.freshness_evaluated_at is None
+            or self.freshness_evaluated_at.utcoffset() is None
+            or not {proof.job_id for proof in self.ashby_publication_proofs} <= set(self.candidate_job_ids)
+        ):
+            raise ValueError("Ashby publication proof requires strict evaluated candidate scope")
         if self.observation_expires_at is not None and (
             self.observation_expires_at.utcoffset() is None
             or self.completeness != "partial"

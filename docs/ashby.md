@@ -121,3 +121,60 @@ provide only three historical job records, not the full archived boards.
 Each is held by the actual strict matcher in the offline replay; no real
 new eligible link is claimed. Positive bounded-path and budget tests use
 synthetic employer responses.
+
+## Explicit employer publication-event proof (inactive)
+
+An explicitly selected owner policy accepts an actual Ashby publication or
+republication event within 72 hours, not an index update, ordinary content
+edit, or first-seen time. The official
+[Job Postings API](https://developers.ashbyhq.com/docs/public-job-posting-api)
+defines `publishedAt` as the latest publication, and
+[Reporting on Job Postings](https://docs.ashbyhq.com/reporting-on-job-postings)
+distinguishes creation from publication. It does not prove the first-ever
+vacancy date. No paired employer observation here proves that every
+ordinary edit, deadline extension, or third-party refresh leaves that
+field unchanged; known same-publication edits and conflicting retained
+observations fail closed.
+
+Optional disposable verification takes
+`--accept-ashby-publication --ashby-review-board BOARD` and reuses the
+bounded board observation. It requires a supplied exact
+`jobs.ashbyhq.com/<board>/<uuid>/application` URL. Only a bounded HTTPS
+GET with visible candidate controls on that exact route (or a same-job
+redirect) can supply a scoped `AshbyPublicationProof`. JS-only, absent,
+ambiguous and unavailable controls remain uncertain Review; explicit
+closure stays held. The form URL and SHA-256 are bound to exact current
+posting identity, content fingerprint, official published time and
+observation time. This is evidence of form controls, never of successful
+submission, and expires after six hours or the 72-hour publication limit,
+whichever arrives first. No application is submitted.
+
+The existing `DailyBatchRequest.ashby_publication_proofs` field is opt-in
+and distinct from original-publication proof. Explicit empty scope holds
+all unproved Ashby jobs without changing other provider policies. It uses
+the existing selection, evidence digest, owner Review, history,
+cross-region duplicate protection and strict final append/reconciliation
+checks. The real normal `live_runner.run_once` may accept explicit typed
+proofs from a trusted in-process verifier during shared-inventory
+preparation only, never by accepting arbitrary index or job metadata.
+This is not wired to normal scheduled source discovery or profile release.
+There is no durable trusted cross-process proof handoff: ordinary board
+refresh can overwrite metadata, and legacy batches do not guarantee this
+proof gate. Do not persist or activate the new verified source path until
+that authorization and provenance bridge are established.
+
+Ashby's [Integration Partners policy](https://developers.ashbyhq.com/docs/integration-partners)
+does not support aggregation via the public posting API. User policy approval
+is not provider permission; dedicated partner feeds require a provisioned
+integration and employer opt-in. Nothing here expands access or authorizes
+live requests.
+
+A previously closed or possibly closed posting can reopen only when the
+new official publication strictly follows both its old publication and
+its recorded closure/observation, and the exact application form passes
+the observation check. A known delivered exact or equivalent identity
+cannot reopen through this path. The staged job and match are committed
+together under the existing shared writer lock, with the same prior-state
+predicate checked again after the form GET. An intervening newer closure
+therefore blocks staging rather than being overwritten. No additional
+provider request occurs inside the writer transaction.

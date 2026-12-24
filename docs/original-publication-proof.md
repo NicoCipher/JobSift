@@ -30,3 +30,13 @@ second append; an unchanged read does not prove a write never happened.
 If cleanup's commit is uncertain, keep the outcome unresolved rather than
 writing a new failure state or attempting another append.
 This does not retroactively change pre-existing legacy batches.
+
+The separately typed, explicitly scoped `ashby_publication_proofs`
+request field supports a different approved authority: the employer's
+actual latest publication event plus exact open-form control evidence.
+It never populates or relaxes `original_publication_proofs`. Without the
+explicit Ashby scope, the existing original-date gate still holds an
+Ashby job with only `publishedAt`; all other providers' original proof
+semantics are unchanged. A batch with both explicit fields applies the
+Ashby-specific authority only to Ashby, preserving the original gate for
+the other candidates. The same strict append-time checks apply.

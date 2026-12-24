@@ -14,10 +14,22 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
+from job_scout.application_proof import ApplicationProof, probe_application
 from job_scout.collectors.ashby import AshbyCollector, _AshbyJob, _hosted_posting_route
-from job_scout.domain.models import MatchDecision, RemoteStatus, SourceTarget
+from job_scout.domain.models import (
+    Job,
+    JobMatch,
+    MatchDecision,
+    RemoteStatus,
+    SourceTarget,
+    UnknownEligibilityPolicy,
+)
 from job_scout.matching.matcher import match_job
 from job_scout.normalization.country_codes import country_name
+from job_scout.posting_freshness import (
+    AshbyPublicationProof,
+    delivery_posting_freshness_disposition,
+)
 from job_scout.review_evidence import (
     ReviewEvidence,
     _compact,
@@ -51,6 +63,8 @@ class _BoardCapture:
 class AshbyBoardReviewState:
     captures: dict[str, _BoardCapture] = field(default_factory=dict)
     reviewed_scopes: set[tuple[str, str, str]] = field(default_factory=set)
+    form_observations: dict[tuple[str, str, str], tuple[ApplicationProof, datetime]] = field(default_factory=dict)
+    staged_observations: set[tuple[str, str]] = field(default_factory=set)
     throttled: bool = False
 
     def capture(self, board: str, client: httpx.Client, now: datetime, remaining_requests: int) -> tuple[_BoardCapture, int]:
@@ -129,11 +143,11 @@ def _mentions_posting(row: dict, posting: str) -> bool:
     return False
 
 
-def observe_ashby_board_review(
+def _observe_ashby_posting(
     lead, brief, *, employer: str, now: datetime, client: httpx.Client,
-    state: AshbyBoardReviewState, remaining_requests: int,
-) -> tuple[str, ReviewEvidence | None, int]:
-    """Return only exact, strictly matched uncertain evidence, never a Job."""
+    state: AshbyBoardReviewState, remaining_requests: int, allow_boundary: bool = False,
+) -> tuple[str, ReviewEvidence | None, int, Job | None]:
+    """Inspect only the requested official posting; no inventory mutation."""
     from job_scout.workable_private_review import _region_scope
 
     identity = _exact_ashby_identity(lead)
@@ -148,51 +162,55 @@ def observe_ashby_board_review(
         or index.get("known_index_contradiction") is True or not employer.strip()
         or index.get("observed_work_arrangement") != "remote"
     ):
-        return "identity_unproven", None, 0
+        return "identity_unproven", None, 0, None
     board, token = identity
     posting = str(token)
     capture, requests = state.capture(board, client, now, remaining_requests)
     if capture.status != "observed":
-        return capture.status, None, requests
+        return capture.status, None, requests, None
     rows = [row for row in capture.jobs if _mentions_posting(row, posting)]
     if len(rows) != 1:
-        return ("ambiguous_identity" if rows else "posting_not_observed"), None, requests
+        return ("ambiguous_identity" if rows else "posting_not_observed"), None, requests, None
     raw = rows[0]
     if raw.get("id") not in (None, posting):
-        return "ambiguous_identity", None, requests
+        return "ambiguous_identity", None, requests, None
     try:
         item = _AshbyJob.model_validate(raw)
         if _hosted_posting_route(item.jobUrl, application=False) != (board, posting):
-            return "ambiguous_identity", None, requests
+            return "ambiguous_identity", None, requests, None
         if item.applyUrl is not None and _hosted_posting_route(item.applyUrl, application=True) != (board, posting):
-            return "ambiguous_identity", None, requests
+            return "ambiguous_identity", None, requests, None
         if item.isListed is False:
-            return "rejected_unlisted", None, requests
+            return "rejected_unlisted", None, requests, None
         if item.isListed is not True:
-            return "listing_unproven", None, requests
+            return "listing_unproven", None, requests, None
         job = AshbyCollector(client)._normalize(
             item, SourceTarget(board_id=board, company=employer), capture.api_version,
         )
         if job.source_job_id != posting:
-            return "ambiguous_identity", None, requests
+            return "ambiguous_identity", None, requests, None
     except ValueError:
-        return "malformed_response", None, requests
+        return "malformed_response", None, requests, None
     advertised = job.posted_at
     max_age = timedelta(hours=min(brief.posting_freshness.max_age_hours or 72, 72))
-    if advertised is None or not timedelta(0) <= now - advertised < max_age:
-        return "rejected_freshness", None, requests
+    if advertised is None or not timedelta(0) <= now - advertised <= max_age or (
+        not allow_boundary and now - advertised == max_age
+    ):
+        return "rejected_freshness", None, requests, None
     # Require positive explicit employer work-mode evidence, not text inference.
     if (item.workplaceType != "Remote" and not (item.workplaceType is None and item.isRemote is True)
             or item.isRemote is False
             or job.remote_status is not RemoteStatus.REMOTE
             or match_job(job, brief).decision is not MatchDecision.STRONG_MATCH):
-        return "rejected_brief", None, requests
+        return "rejected_brief", None, requests, None
     matched = tuple(sorted(code for code in scope[1] if country_name(code) in job.eligible_countries))
     if not matched:
-        return "rejected_brief", None, requests
+        return "rejected_brief", None, requests, None
     expiry = min(capture.observed_at + timedelta(hours=6), advertised + max_age)
     if expiry <= now:
-        return "rejected_freshness", None, requests
+        if allow_boundary and now - advertised == max_age and capture.observed_at + timedelta(hours=6) > now:
+            return "employer_review", None, requests, job
+        return "rejected_freshness", None, requests, None
     evidence = ReviewEvidence(
         board=board, provider_posting_id=token,
         canonical_url=f"https://jobs.ashbyhq.com/{board}/{posting}",
@@ -202,4 +220,167 @@ def observe_ashby_board_review(
         advertised_at=advertised, expires_at=expiry,
         advertised_source="ashby_public_board_latest_publication",
     )
-    return "employer_review", evidence, requests
+    return "employer_review", evidence, requests, job
+
+
+def observe_ashby_board_review(
+    lead, brief, *, employer: str, now: datetime, client: httpx.Client,
+    state: AshbyBoardReviewState, remaining_requests: int,
+) -> tuple[str, ReviewEvidence | None, int]:
+    """Existing uncertain Review path. Never expose or persist a Job."""
+    status, evidence, requests, _ = _observe_ashby_posting(
+        lead, brief, employer=employer, now=now, client=client, state=state,
+        remaining_requests=remaining_requests,
+    )
+    return status, evidence, requests
+
+
+def _known_edit_or_contradiction_locked(connection, job: Job, now: datetime, *, staged: bool = False) -> bool:
+    # Read only exact identity, fingerprint and retained timestamp. The same
+    # predicate runs before the form GET and under the shared writer lock.
+    publication_scalar = ("j.payload_json::jsonb->>'posted_at'" if getattr(connection, "is_postgres", False)
+                          else "json_extract(j.payload_json,'$.posted_at')")
+    previous = connection.execute(
+        "SELECT j.id, j.content_fingerprint, j.lifecycle, j.last_seen_at, j.last_verified_at, "
+        f"COALESCE(e.posted_at, {publication_scalar}) AS posted_at "
+        "FROM jobs j LEFT JOIN job_retention_evidence e ON e.job_id=j.id "
+        "WHERE j.source=? AND j.source_board_id=? AND j.source_job_id=?",
+        (job.source, job.source_board_id, job.source_job_id),
+    ).fetchone()
+    if previous is None:
+        # A staged observation must still exist; never recreate a concurrently
+        # removed row. A surviving delivered ledger is also a permanent hold.
+        return staged or connection.execute(
+            "SELECT 1 FROM job_identity_ledger WHERE source=? AND source_board_id=? "
+            "AND source_job_id=? AND was_delivered=1",
+            (job.source, job.source_board_id, job.source_job_id),
+        ).fetchone() is not None
+    try:
+        prior_at = datetime.fromisoformat(previous["posted_at"])
+        observed_at = max(datetime.fromisoformat(previous["last_seen_at"]),
+                          datetime.fromisoformat(previous["last_verified_at"]))
+        if (
+            previous["id"] != job.id or prior_at.utcoffset() is None or observed_at.utcoffset() is None
+            or job.posted_at is None or prior_at > job.posted_at
+        ):
+            return True
+        unchanged = prior_at == job.posted_at and previous["content_fingerprint"] == job.content_fingerprint
+        if staged and not unchanged:
+            return True
+        if observed_at > now and not (staged and unchanged):
+            return True
+        if previous["lifecycle"] in {"closed", "possibly_closed"}:
+            # Only a positive later employer publication event can outrank
+            # an earlier closure. A later scrape of an old dated vacancy
+            # cannot reopen it, even if the page still shows form controls.
+            if staged or not prior_at < job.posted_at or not observed_at < job.posted_at <= now:
+                return True
+            # Do not reactivate known delivered exact/equivalent identities.
+            previously_delivered = connection.execute(
+                "SELECT 1 FROM group_deliveries gd WHERE gd.job_id=? OR gd.group_id IN "
+                "(SELECT group_id FROM posting_delivery_groups WHERE job_id=?) LIMIT 1",
+                (job.id, job.id),
+            ).fetchone()
+            prior_export = connection.execute(
+                "SELECT 1 FROM exports WHERE job_id=? LIMIT 1", (job.id,),
+            ).fetchone()
+            prior_ledger = connection.execute(
+                "SELECT 1 FROM job_identity_ledger WHERE source=? AND source_board_id=? "
+                "AND source_job_id=? AND was_delivered=1",
+                (job.source, job.source_board_id, job.source_job_id),
+            ).fetchone()
+            return any(value is not None for value in (previously_delivered, prior_export, prior_ledger))
+        return prior_at == job.posted_at and not unchanged
+    except (TypeError, ValueError):
+        return True
+
+
+def _known_edit_or_contradiction(repository, job: Job, now: datetime, *, staged: bool = False) -> bool:
+    with repository.connect() as connection:
+        return _known_edit_or_contradiction_locked(connection, job, now, staged=staged)
+
+
+def stage_verified_ashby_publication(
+    repository, job: Job, match: JobMatch, proof: AshbyPublicationProof,
+    state: AshbyBoardReviewState, now: datetime,
+) -> bool:
+    """Atomically recheck exact catalog state before staging a verified observation.
+
+    No HTTP request occurs under the writer lock. The later shared batch
+    admission and append gates still check history, lifecycle and evidence.
+    """
+    if (
+        match.job_id != job.id or match.decision is not MatchDecision.STRONG_MATCH
+        or delivery_posting_freshness_disposition(
+            job=job, proof=proof, require_original_proof=True,
+            max_age_hours=72, unknown_policy=UnknownEligibilityPolicy.REJECT, evaluated_at=now,
+        ) is not None
+    ):
+        return False
+    key = (job.id, job.content_fingerprint)
+    staged = key in state.staged_observations
+    with repository.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        if _known_edit_or_contradiction_locked(connection, job, job.last_seen_at, staged=staged):
+            return False
+        if not staged:
+            repository._upsert_jobs_in_connection(connection, (job,), proof.verified_at.isoformat())
+        connection.execute(
+            "INSERT OR REPLACE INTO job_matches VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            repository._match_row(match),
+        )
+    state.staged_observations.add(key)
+    return True
+
+
+def verify_ashby_publication(
+    lead, brief, *, employer: str, now: datetime, client: httpx.Client, repository,
+    state: AshbyBoardReviewState, remaining_requests: int,
+) -> tuple[str, ReviewEvidence | None, int, Job | None, AshbyPublicationProof | None]:
+    """Only for explicitly authorized, opt-in callers. Uses existing proof and Review gates."""
+    status, evidence, requests, job = _observe_ashby_posting(
+        lead, brief, employer=employer, now=now, client=client, state=state,
+        remaining_requests=remaining_requests, allow_boundary=True,
+    )
+    if status != "employer_review" or job is None:
+        return status, evidence, requests, None, None
+    observed_at = state.captures[job.source_board_id].observed_at
+    if _known_edit_or_contradiction(
+        repository, job, observed_at, staged=(job.id, job.content_fingerprint) in state.staged_observations,
+    ):
+        return "known_edit_or_contradiction", None, requests, None, None
+    if job.apply_url is None:
+        return "exact_form_route_unproven", evidence, requests, None, None
+    key = (job.source_board_id, job.source_job_id, job.content_fingerprint)
+    cached = state.form_observations.get(key)
+    form_at = now
+    if cached is None:
+        if state.throttled:
+            return "rate_limited", evidence, requests, None, None
+        form = probe_application(job, client, remaining_requests=remaining_requests - requests)
+        requests += form.requests
+        if form.requests:
+            state.form_observations[key] = (form, form_at)
+        if form.status == "form_rate_limited":
+            state.throttled = True
+    else:
+        form, form_at = cached
+    if now >= form_at + timedelta(hours=6):
+        return "form_controls_unproven", evidence, requests, None, None
+    if form.status != "visible_application_controls" or not form.form_url or not form.body_sha256:
+        status = {
+            "form_rate_limited": "rate_limited",
+            "form_request_held": "network_error",
+        }.get(form.status, form.status)
+        # An explicit closed form is not promising uncertain evidence.
+        return status, None if status == "form_closed_signal" else evidence, requests, None, None
+    job = job.model_copy(update={"discovered_at": observed_at, "last_seen_at": observed_at})
+    proof = AshbyPublicationProof(
+        job_id=job.id, board=job.source_board_id, provider_posting_id=job.source_job_id,
+        canonical_url=str(job.canonical_url), content_fingerprint=job.content_fingerprint,
+        published_at=job.posted_at, verified_at=form_at, application_url=str(job.apply_url),
+        observed_form_url=form.form_url, form_sha256=form.body_sha256,
+    )
+    if not proof.matches(job):
+        return "exact_form_route_unproven", evidence, requests, None, None
+    return "employer_publication_verified", None, requests, job, proof
