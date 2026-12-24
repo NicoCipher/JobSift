@@ -65,7 +65,7 @@ class ReviewEvidence(BaseModel):
     observed_at: AwareDatetime
     advertised_at: AwareDatetime
     expires_at: AwareDatetime
-    advertised_source: Literal["headcountlabs_source_posted_at_unverified"] = (
+    advertised_source: Literal["headcountlabs_source_posted_at_unverified", "ashby_public_board_latest_publication"] = (
         "headcountlabs_source_posted_at_unverified"
     )
     missing_proof: tuple[AshbyMissingProof, AshbyMissingProof] = (

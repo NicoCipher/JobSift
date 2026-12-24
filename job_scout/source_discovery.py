@@ -734,6 +734,7 @@ def run_once(
     headcountlabs_factory: Callable[..., Any] | None = None,
     deferred_review_stores: Mapping[str, DeferredReviewStore] | None = None,
     deferred_review_binding: tuple[str, str, bytes] | None = None,
+    enable_ashby_board_review: bool = False,
 ) -> dict[str, Any]:
     if include_reviewed_greenhouse_v1 is True and (
         not 1 <= max_health_checks <= 300 or not 1 <= admission_max_age_hours <= 48
@@ -771,6 +772,10 @@ def run_once(
         except (*PRIVATE_REVIEW_ERRORS, RuntimeError):
             raise PrivateReviewUnavailable() from None
         deferred_review_stores = {scoped_client: private_review}
+    if enable_ashby_board_review and (
+        not enable_headcountlabs or skip_discovery or not deferred_review_stores or max_health_checks < 4
+    ):
+        raise ValueError("Ashby board Review requires explicit Headcount and authorized private Review")
     base = load_production_registry(base_registry_path)
     base_target_identities = {target.target_identity for target in base.targets}
 
@@ -819,6 +824,11 @@ def run_once(
                 )
 
                 direct_verification_state = DirectVerificationRunState()
+                from job_scout.ashby_board_review import AshbyBoardReviewState
+
+                ashby_review_state = AshbyBoardReviewState() if enable_ashby_board_review else None
+                direct_requests = 0
+                ashby_review_counts: Counter[str] = Counter()
 
                 # Count direct verification against the existing health-check budget.
                 direct_limit = min(60, max_health_checks // 4)
@@ -829,6 +839,7 @@ def run_once(
                 }
 
                 def handle_leads(leads, brief, observed_at):
+                    nonlocal direct_requests
                     if brief is not None:
                         pending_direct.extend(
                             (lead, brief) for lead in leads
@@ -836,7 +847,7 @@ def run_once(
                             and lead.ats_candidate["target_identity"] not in approved
                             and lead.ats_candidate["source"] in {"greenhouse", "smartrecruiters", "workday", "lever"}
                         )
-                    return persist_admitted_verified_leads(
+                    result = persist_admitted_verified_leads(
                         leads, repository=repository, brief=brief,
                         now=observed_at if now is not None else utc_now(),
                         client=client, approved_companies=approved,
@@ -846,7 +857,14 @@ def run_once(
                         direct_verification_state=direct_verification_state,
                         private_review_throttled_sources=private_review_throttled_sources,
                         deferred_review_store=(deferred_review_stores or {}).get(brief.client_id) if brief else None,
+                        ashby_review_state=ashby_review_state,
+                        ashby_remaining_requests=direct_limit - direct_requests,
                     )
+                    direct_requests += result["employer_requests_sent"]
+                    ashby_review_counts.update({
+                        key: value for key, value in result.items() if key.startswith("ashby_review_")
+                    })
+                    return result
 
                 hcl_runner = (headcountlabs_factory or HeadcountLabsDiscovery)(
                     client,
@@ -863,6 +881,8 @@ def run_once(
                     base_target_identities=set(approved),
                     observed_at=current,
                 )
+                if enable_ashby_board_review:
+                    headcountlabs_report["ashby_board_review_counts"] = dict(ashby_review_counts)
             except (httpx.HTTPError, RuntimeError, TypeError, ValueError) as exc:
                 # Headcount Labs is discovery-only; its failure never blocks
                 # Common Crawl results or health-gated admission.
@@ -1129,6 +1149,8 @@ def main() -> None:
         help="Opt in to Headcount Labs role-first discovery (requires HEADCOUNTLABS_API_KEY; default off)",
     )
 
+    run.add_argument("--enable-ashby-board-review", action="store_true",
+                     help="Optional bounded exact Ashby board observations for authorized private Review")
     run.add_argument("--private-deferred-review-client")
     run.add_argument("--private-deferred-review-profile")
 
@@ -1166,6 +1188,7 @@ def main() -> None:
                 include_reviewed_greenhouse_v1=args.include_reviewed_greenhouse_v1,
                 enable_headcountlabs=True if args.enable_headcountlabs else None,
                 deferred_review_binding=review_binding,
+                enable_ashby_board_review=args.enable_ashby_board_review,
             )
         except PrivateReviewUnavailable as exc:
             parser.error(str(exc))
