@@ -6,9 +6,11 @@ mailbox, storage system, or a conversion of encrypted uncertain Review cards.
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from urllib.parse import quote
 
 import httpx
 
@@ -16,7 +18,7 @@ from job_scout.delivery_destinations import ClientSheetDestinationStore
 from job_scout.delivery_profiles import ClientDeliveryProfileStore
 from job_scout.live_runner import LiveRunnerConfig, run_once
 from job_scout.operator_clients import OperatorClientStore
-from job_scout.review_evidence import _stable_brief_fingerprint
+from job_scout.review_evidence import _exact_ashby_identity, _stable_brief_fingerprint
 from job_scout.sourcing_plan import RecentInventorySnapshot
 from job_scout.storage.daily_batches import DailyBatchStore
 from job_scout.teamtailor_identity import exact_teamtailor_coordinates
@@ -80,6 +82,10 @@ class TeamtailorDiscoveryPreparation:
             or type(grant.max_requests) is not int or not 2 <= grant.max_requests <= 15
         ):
             raise ValueError("invalid Teamtailor preparation grant")
+        from job_scout.ashby_board_review import (
+            stage_verified_ashby_publication,
+            verify_ashby_publication,
+        )
         from job_scout.gem_identity import exact_gem_coordinates
         from job_scout.gem_private_review import (
             GEM_PRIVATE_REVIEW_ALLOWED_BOARDS,
@@ -115,6 +121,9 @@ class TeamtailorDiscoveryPreparation:
             # exact managed preparation grant is the board authorization.
             "recruitee": (None, exact_recruitee_coordinates, exact_recruitee_coordinates,
                          verify_recruitee_publication, stage_recruitee_publication),
+            # Ashby still requires the preapproved board registry and explicit
+            # board Review opt-in at source ingress; the grant narrows that scope.
+            "ashby": (None, None, None, verify_ashby_publication, stage_verified_ashby_publication),
         }
         if type(grant) is PublicationPreparationGrant:
             scopes = grant.provider_boards
@@ -130,9 +139,13 @@ class TeamtailorDiscoveryPreparation:
             if (
                 not isinstance(provider, str) or provider in self.providers or provider not in adapters
                 or type(boards) is not frozenset or not 1 <= len(boards) <= 3
-                or (provider != "recruitee" and not boards <= adapters[provider][0])
+                or (provider not in {"recruitee", "ashby"} and not boards <= adapters[provider][0])
                 or (provider == "recruitee" and not all(
                     isinstance(board, str) and _BOARD.fullmatch(board) for board in boards
+                ))
+                or (provider == "ashby" and not all(
+                    isinstance(board, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", board)
+                    for board in boards
                 ))
             ):
                 raise ValueError("provider boards lack existing scoped Review authorization")
@@ -200,19 +213,37 @@ class TeamtailorDiscoveryPreparation:
     def includes(self, provider, board):
         return board in self.providers.get(provider, frozenset())
 
-    def verify(self, lead, brief, *, now, client, remaining_requests, lead_key):
+    def verify(self, lead, brief, *, now, client, remaining_requests, lead_key,
+               ashby_state=None, ashby_employer=None):
         provider = lead.source_platform
         if provider not in self.adapters or (provider == "gem" and lead.region != "us"):
             return "identity_unproven", None, 0, False
         coordinate_parser, approved_coordinates, verifier, stager = self.adapters[provider]
-        coordinates = approved_coordinates(lead.private_review_url)
+        if provider == "ashby":
+            from job_scout.ashby_board_review import AshbyBoardReviewState
+
+            identity = _exact_ashby_identity(lead)
+            coordinates = (identity[0], str(identity[1])) if identity else None
+            if type(ashby_state) is not AshbyBoardReviewState or not isinstance(ashby_employer, str) or not ashby_employer.strip():
+                return "identity_unproven", None, 0, False
+        else:
+            coordinates = approved_coordinates(lead.private_review_url)
         if coordinates is None or not self.includes(provider, coordinates[0]):
             return "identity_unproven", None, 0, False
         cap = min(remaining_requests, self.grant.max_requests - self.spent)
-        if cap < 2 or not self.active(brief):
+        # An already captured Ashby board requires at most one new exact
+        # form request. Cold captures still need both slots within the cap.
+        required = 1 if provider == "ashby" and coordinates[0] in ashby_state.captures else 2
+        if cap < required or not self.active(brief):
             return "deferred_request_budget", None, 0, True
         expected = lead.private_review_url
-        if provider == "gem":
+        if provider == "ashby":
+            board, post = coordinates
+            allowed_urls = (
+                f"https://api.ashbyhq.com/posting-api/job-board/{quote(board, safe='')}?includeCompensation=false",
+                f"https://jobs.ashbyhq.com/{board}/{post}/application",
+            )
+        elif provider == "gem":
             board, post = coordinates
             allowed_urls = (f"https://api.gem.com/job_board/v0/{board}/job_posts/{post}", expected)
         elif provider == "recruitee":
@@ -231,7 +262,7 @@ class TeamtailorDiscoveryPreparation:
                 or request.method != "GET"
                 or "authorization" in request.headers or "cookie" in request.headers
                 or str(request.url) not in allowed_urls
-                or (provider != "gem" and coordinate_parser(str(request.url), allow_application=True) != coordinates)
+                or (provider not in {"gem", "ashby"} and coordinate_parser(str(request.url), allow_application=True) != coordinates)
             ):
                 raise httpx.RequestError("scoped employer request held", request=request)
             actual += 1
@@ -248,12 +279,20 @@ class TeamtailorDiscoveryPreparation:
         client.event_hooks["request"].append(fence)
         client.event_hooks["response"].append(throttle)
         try:
-            status, _count, job, proof = verifier(
-                lead, brief, now=now, client=client, repository=self.repository,
-                authorized_boards=self.providers[provider], remaining_requests=cap,
-                **({"observation_clock": self.observation_clock} if provider == "recruitee"
-                   else {"capture_review": evidence.append}),
-            )
+            if provider == "ashby":
+                status, uncertain, _count, job, proof = verifier(
+                    lead, brief, employer=ashby_employer, now=now, client=client,
+                    repository=self.repository, state=ashby_state, remaining_requests=cap,
+                )
+                if uncertain is not None:
+                    evidence.append(uncertain)
+            else:
+                status, _count, job, proof = verifier(
+                    lead, brief, now=now, client=client, repository=self.repository,
+                    authorized_boards=self.providers[provider], remaining_requests=cap,
+                    **({"observation_clock": self.observation_clock} if provider == "recruitee"
+                       else {"capture_review": evidence.append}),
+                )
         except (*PRIVATE_REVIEW_ERRORS, BatchConflict, RuntimeError):
             status, job, proof = "form_request_held", None, None
         finally:
@@ -268,7 +307,12 @@ class TeamtailorDiscoveryPreparation:
             if not self.active(brief):
                 return "deferred_publication_scope", None, actual, True
             try:
-                staged = stager(self.repository, job, brief, proof, now=self.clock())
+                if provider == "ashby":
+                    from job_scout.matching.matcher import match_job
+
+                    staged = stager(self.repository, job, match_job(job, brief), proof, ashby_state, self.clock())
+                else:
+                    staged = stager(self.repository, job, brief, proof, now=self.clock())
             except (*PRIVATE_REVIEW_ERRORS, BatchConflict, RuntimeError):
                 return "deferred_publication_scope", None, actual, True
             if staged:
@@ -277,7 +321,12 @@ class TeamtailorDiscoveryPreparation:
             return "known_edit_or_contradiction", None, actual, False
         if status in {"form_closed_signal", "held", "known_edit_or_contradiction"}:
             return status, None, actual, False
-        retry = blocked or status in {"retry", "form_rate_limited", "form_request_held", "budget_held", "publication_clock_unproven"}
+        retry = blocked or status in {"retry", "form_rate_limited", "form_request_held", "budget_held", "publication_clock_unproven"} or (
+            provider == "ashby" and (status in {
+                "rate_limited", "network_error", "provider_error",
+                "deferred_request_budget", "deferred_provider_throttled",
+            } or status.startswith("form_http_5"))
+        )
         # Do not fetch a second page just to recover an uncertain Review card.
         return status, evidence[0] if len(evidence) == 1 else None, actual, retry
 
@@ -290,7 +339,12 @@ class TeamtailorDiscoveryPreparation:
         if not self.active(brief):
             return set(), 0
         jobs = tuple(value[0] for value in page.values())
-        proofs = tuple(value[1] for value in page.values())
+        # Preserve the legacy Ashby proof wire and the discriminated provider
+        # tuple in the same existing prepared receipt (not a second publisher).
+        from job_scout.posting_freshness import AshbyPublicationProof
+
+        ashby_proofs = tuple(value[1] for value in page.values() if isinstance(value[1], AshbyPublicationProof))
+        proofs = tuple(value[1] for value in page.values() if not isinstance(value[1], AshbyPublicationProof))
         config = replace(self.grant.config, include_delivered_selected_jobs=False)
         result = run_once(
             config, repository=self.repository, brief_override=brief,
@@ -300,13 +354,17 @@ class TeamtailorDiscoveryPreparation:
             recent_inventory_snapshot=RecentInventorySnapshot(
                 evaluated_at=self.clock(), retention_hours=config.inventory_retention_hours, jobs=jobs,
             ),
-            employer_publication_proofs=proofs,
+            ashby_publication_proofs=ashby_proofs or None,
+            employer_publication_proofs=proofs or None,
         )
         if result.get("action") != "prepared":
             return set(), 0
         store = DailyBatchStore(self.repository)
         batch = store.get(result["batch_id"])
-        if batch.request.employer_publication_proofs != tuple(sorted(proofs, key=lambda proof: proof.job_id)):
+        if (
+            batch.request.employer_publication_proofs != (tuple(sorted(proofs, key=lambda proof: proof.job_id)) or None)
+            or batch.request.ashby_publication_proofs != (tuple(sorted(ashby_proofs, key=lambda proof: proof.job_id)) or None)
+        ):
             return set(), 0
         # The existing runner discards empty Review batches itself.
         if batch.selected_count == 0 or batch.status != "prepared":

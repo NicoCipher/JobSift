@@ -151,3 +151,24 @@ set. The existing ordinary encrypted Review route, scheduler and live
 registrations are unchanged, and the cross-process production handoff remains
 unconfigured. All positive examples are synthetic; the earlier actual archived
 Teamtailor ad had a stale original publication despite a recent modification.
+
+### Sticky Ashby staged-identity boundary
+
+Successful explicitly authorized Ashby employer-publication and application
+verification marks only the staged exact identity with the existing
+`employer_publication_required` metadata bit. Native Ashby observations not
+previously staged with this stronger proof retain their existing policy.
+The marker requires `AshbyPublicationProof` (not an original-publication
+assertion or an omitted proof) at selection, Review, and final append. The
+legacy unjournaled delivery path checks the stored marker, even for an older
+caller object without it.
+
+Native single and bulk refresh preserve the marker. Invalidation and stale
+retention preserve it on the existing compact closed identity row and remove
+descriptions. An unselected staged identity must also retain this compact row;
+otherwise pruning would make it possible for a later native observation to
+bypass the stricter authority. No new database/table or schedule is introduced.
+The disposable fixture compacted the marked payload from 1,866 to 1,063
+UTF-8 bytes; the bounded identity read requests only the marker scalar, not
+stored descriptions. Existing native unmarked Ashby delivery, actual employer
+republication rules, closure and duplicate/history guards remain in force.

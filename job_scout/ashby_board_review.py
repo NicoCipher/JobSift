@@ -323,6 +323,10 @@ def stage_verified_ashby_publication(
         connection.execute("BEGIN IMMEDIATE")
         if _known_edit_or_contradiction_locked(connection, job, job.last_seen_at, staged=staged):
             return False
+        # This identity entered the stricter employer-form lane. Persist the
+        # requirement before it can be selected by an ordinary caller without
+        # the typed proof. Native unmarked Ashby jobs retain their old policy.
+        job.raw_metadata = {**job.raw_metadata, "employer_publication_required": True}
         if not staged:
             repository._upsert_jobs_in_connection(connection, (job,), proof.verified_at.isoformat())
         connection.execute(

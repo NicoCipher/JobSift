@@ -287,6 +287,14 @@ def requires_workable_employer_proof(job: Job) -> bool:
     return job.source == "workable" and job.raw_metadata.get("employer_publication_required") is True
 
 
+def requires_ashby_employer_proof(job: Job) -> bool:
+    return job.source == "ashby" and job.raw_metadata.get("employer_publication_required") is True
+
+
+def requires_staged_employer_proof(job: Job) -> bool:
+    return requires_workable_employer_proof(job) or requires_ashby_employer_proof(job)
+
+
 class TeamtailorPublicationProof(BaseModel):
     """Corroborated exact employer advertised publication and observed form."""
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -505,10 +513,14 @@ def delivery_posting_freshness_disposition(
     evaluated_at: datetime | None,
 ) -> str | None:
     """Preserve the legacy path; the opted-in path trusts only bound original proof."""
-    # A proof-staged Workable row must not be released by any legacy caller
+    # A proof-staged employer row must not be released by any legacy caller
     # that omits the field or supplies an unrelated original-publication proof.
     if requires_workable_employer_proof(job):
         if not isinstance(proof, WorkablePublicationProof):
+            return "posting_age_unknown"
+        require_original_proof = True
+    if requires_ashby_employer_proof(job):
+        if not isinstance(proof, AshbyPublicationProof):
             return "posting_age_unknown"
         require_original_proof = True
     if not require_original_proof:

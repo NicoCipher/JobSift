@@ -818,6 +818,19 @@ def run_once(
 
     base = load_production_registry(base_registry_path)
     base_target_identities = {target.target_identity for target in base.targets}
+    preadmitted = None
+    if teamtailor_preparation is not None and "ashby" in teamtailor_preparation.providers:
+        if not enable_ashby_board_review:
+            raise PrivateReviewUnavailable()
+        # A scoped grant never admits a new board from index evidence. Reject
+        # invalid scope before any employer or index request.
+        preadmitted = store.admitted_targets(now=current, max_health_age_hours=admission_max_age_hours)
+        authorized_ashby = {
+            target.target_identity for target in [*preadmitted, *base.targets]
+        }
+        if not all(f"ashby:{board}" in authorized_ashby
+                   for board in teamtailor_preparation.providers["ashby"]):
+            raise PrivateReviewUnavailable()
 
     from job_scout.headcountlabs import HeadcountLabsDiscovery
     from job_scout.headcountlabs import is_enabled as hcl_is_enabled
@@ -872,7 +885,9 @@ def run_once(
 
                 # Count direct verification against the existing health-check budget.
                 direct_limit = min(60, max_health_checks // 4)
-                admitted = store.admitted_targets(now=current, max_health_age_hours=admission_max_age_hours)
+                admitted = preadmitted if preadmitted is not None else store.admitted_targets(
+                    now=current, max_health_age_hours=admission_max_age_hours,
+                )
                 approved = {
                     target.target_identity: target.company_hint
                     for target in [*admitted, *base.targets]
