@@ -40,3 +40,38 @@ Ashby job with only `publishedAt`; all other providers' original proof
 semantics are unchanged. A batch with both explicit fields applies the
 Ashby-specific authority only to Ashby, preserving the original gate for
 the other candidates. The same strict append-time checks apply.
+
+### Explicit Gem employer-publication proof (unconfigured)
+
+The additional `employer_publication_proofs` field contains discriminated
+provider-specific proof types. Existing original-publication and Ashby receipt
+JSON is unchanged when this new field is absent. Gem alone is mandatory under
+the new field: even an ordinary caller omitting it cannot select a Gem job.
+An explicitly trusted, in-process preparation-only caller may supply an
+exact Gem proof; the scoped isolated Headcount runner accepts an explicitly
+provided set of reviewed board coordinates, default empty. No existing scheduled
+runner, registered board, deployed setting or CLI automatically opts in.
+
+Gem's documented public detail API supplies precise `first_published_at` for
+one post (not immutable first-ever parent vacancy age), separate from creation
+and editing times. Its hosted `absolute_url` is the only exact application
+route accepted. An invisible, malformed, JS-only, cross-vacancy, closed or
+unproven form is not accepted. The common GET-only visible-form probe does
+not submit applications. A candidate also needs strong role/remote/regional
+fit and exact post, internal job and requisition identity; known changed
+timestamps, content edits, parent aliases, closed records or prior delivery
+are held. Existing receipt JSON retains parent identity when available, and
+the same writer-lock gate checks known history at prepare and before append.
+The current Gem verifier remains conservatively US-only, requires consistent
+creation/publication/update ordering (old draft creation alone is not stale), and does not admit company
+boards or infer new vacancy identity from a missing record.
+
+All positive receipt and form examples introduced here are disposable
+synthetic fixtures. The earlier archived Gem posting was stale; no currently
+open employer form has been established. A pruned prior observation never
+recorded in a proof receipt may have lost parent metadata; complete historical
+lineage and a durable authorized cross-process proof handoff are NOT proved
+by this implementation. Real account authorization, representable current
+employer form, parent-history coverage and production activation remain
+separate gates. Do not enable scheduled live sourcing or ordinary auto-release
+from this capability.

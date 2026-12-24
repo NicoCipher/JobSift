@@ -7,7 +7,18 @@ from job_scout.history import source_identity
 
 
 def source_publish_allowed(source: str, request) -> bool:
-    if source.strip().casefold() != "workable":
+    from job_scout.posting_freshness import MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS
+
+    normalized = source.strip().casefold()
+    # Newly promoted providers are still default-deny. The caller must carry a
+    # typed proof for this provider, and selection/finalization subsequently
+    # binds the exact candidate; a legacy blanket allow cannot release one.
+    if normalized in MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS:
+        return any(
+            proof.source == normalized
+            for proof in getattr(request, "employer_publication_proofs", None) or ()
+        )
+    if normalized != "workable":
         return True
     # Only an explicitly selected registered profile can publish this canary.
     # Disabling collection also stops publication of older retained results.

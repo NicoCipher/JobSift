@@ -67,7 +67,7 @@ def _freshness_disposition(request, candidate) -> str | None:
     if candidate.lifecycle_blocks_publication:
         return "posting_closed"
     if (
-        request.ashby_publication_proofs is not None and job.source == "ashby"
+        request.requires_strong_posting_proof(job.source)
         and candidate.match.decision is not MatchDecision.STRONG_MATCH
     ):
         return "provider_publication_paused"

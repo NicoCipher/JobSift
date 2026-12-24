@@ -128,6 +128,14 @@ def source_identity(url: str) -> tuple[str | None, str | None, str | None]:
         posting_id = parts[1].split("-", 1)[0]
         if posting_id.isascii() and posting_id.isdigit():
             return "smartrecruiters", parts[0].casefold(), posting_id
+    # New review providers use their strict exact canonical route only; never
+    # infer account ownership or normalize unknown application variants.
+    if host == "jobs.gem.com":
+        from job_scout.gem_identity import exact_gem_coordinates
+
+        identity = exact_gem_coordinates(url)
+        if identity is not None:
+            return "gem", *identity
     workday = _WORKDAY_HOST.fullmatch(host)
     if workday:
         offset = 1 if parts and _LOCALE.fullmatch(parts[0].casefold()) else 0

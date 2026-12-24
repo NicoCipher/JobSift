@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_serializer, model_validator
@@ -159,10 +159,78 @@ class AshbyPublicationProof(BaseModel):
         )
 
 
+class GemPublicationProof(BaseModel):
+    """Exact employer post publication plus observed same-post application controls.
+
+    Per-post first publication is not first-ever parent requisition age.
+    Parent aliases and prior publication conflicts are checked separately under lock.
+    """
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    job_id: str = Field(min_length=1)
+    source: Literal["gem"] = "gem"
+    board: str = Field(min_length=1)
+    provider_posting_id: str = Field(min_length=1)
+    internal_job_id: str = Field(min_length=1, max_length=200)
+    requisition_id: str = Field(min_length=1, max_length=200)
+    canonical_url: str = Field(min_length=1)
+    content_fingerprint: str = Field(min_length=1)
+    authority: Literal["gem_employer_first_post_published_at"] = "gem_employer_first_post_published_at"
+    published_at: AwareDatetime
+    verified_at: AwareDatetime
+    application_url: str = Field(min_length=1)
+    observed_form_url: str = Field(min_length=1)
+    application_evidence: Literal["visible_application_controls"] = "visible_application_controls"
+    form_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def publication_order(self):
+        if self.published_at > self.verified_at:
+            raise ValueError("verification cannot predate employer publication")
+        return self
+
+    @property
+    def publication_at(self) -> datetime:
+        return self.published_at
+
+    def matches(self, job: Job) -> bool:
+        from job_scout.application_proof import _exact
+        from job_scout.gem_identity import _identity, _us_remote_label
+
+        raw = job.raw_metadata
+        try:
+            advertised = datetime.fromisoformat(raw["first_published_at"])
+            created = datetime.fromisoformat(raw["created_at"])
+            updated = datetime.fromisoformat(raw["updated_at"])
+        except (KeyError, TypeError, ValueError):
+            return False
+        return (
+            (self.job_id, self.source, self.board, self.provider_posting_id,
+             self.canonical_url, self.content_fingerprint, self.application_url)
+            == (job.id, job.source, job.source_board_id, job.source_job_id,
+                str(job.canonical_url), job.content_fingerprint, str(job.apply_url))
+            and job.apply_url is not None
+            and _identity(raw, self.board) == (
+                self.provider_posting_id, self.internal_job_id, self.requisition_id,
+            )
+            and _us_remote_label(raw) is not None and job.remote_status.value == "remote"
+            and all(stamp.utcoffset() is not None for stamp in (created, advertised, updated))
+            and advertised == job.posted_at == self.published_at
+            and created <= advertised <= updated <= self.verified_at
+            and _exact(job, self.application_url) and _exact(job, self.observed_form_url)
+        )
+
+
+# New provider authorities can be added as discriminated variants without
+# changing the legacy OriginalPublicationProof/AshbyPublicationProof wire.
+EmployerPublicationProof = Annotated[GemPublicationProof, Field(discriminator="source")]
+EMPLOYER_PUBLICATION_PROOF_TYPES = (GemPublicationProof,)
+MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS = frozenset({"gem"})
+
+
 def delivery_posting_freshness_disposition(
     *,
     job: Job,
-    proof: OriginalPublicationProof | AshbyPublicationProof | None,
+    proof: OriginalPublicationProof | AshbyPublicationProof | EmployerPublicationProof | None,
     require_original_proof: bool,
     max_age_hours: int | None,
     unknown_policy: UnknownEligibilityPolicy,
@@ -184,7 +252,7 @@ def delivery_posting_freshness_disposition(
         return "posting_time_invalid"
     # A captured form is a bounded observation, not perpetual acceptance.
     # Never release with that evidence after the existing uncertain Review TTL.
-    if isinstance(proof, AshbyPublicationProof) and evaluated_at >= proof.verified_at + timedelta(hours=6):
+    if isinstance(proof, (AshbyPublicationProof, GemPublicationProof)) and evaluated_at >= proof.verified_at + timedelta(hours=6):
         return "posting_age_unknown"
     return posting_freshness_disposition(
         posted_at=proof.publication_at,
