@@ -1040,7 +1040,7 @@ def persist_admitted_verified_leads(
         **dict(counts),
         "verified_jobs": counts["verified_jobs"],
         "employer_requests_sent": counts["employer_requests_sent"],
-        "persisted_jobs": persisted + sum(counts[f"{provider}_publication_verified"] for provider in ("teamtailor", "pinpoint", "gem", "recruitee", "ashby")),
+        "persisted_jobs": persisted + sum(counts[f"{provider}_publication_verified"] for provider in ("teamtailor", "pinpoint", "gem", "recruitee", "ashby", "personio", "breezy", "workable")),
         **({"_retry_lead_keys": sorted(retry_lead_keys)} if track_retry_leads else {}),
     }
 

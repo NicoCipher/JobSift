@@ -193,7 +193,7 @@ def _remote_country(detail, description):
     return code, country
 
 
-def _typed_observation(page, *, board, post, url, brief, now):
+def _typed_observation(page, *, board, post, url, brief, now, capture_publication=None, page_sha256=None):
     scope = _region_scope(brief)
     if scope is None or page.chunk is not None or len(page.jobs) != 1 or page.has_base:
         return "unavailable", None
@@ -228,7 +228,7 @@ def _typed_observation(page, *, board, post, url, brief, now):
     ):
         return "unavailable", None
     max_age = timedelta(hours=min(brief.posting_freshness.max_age_hours or 72, 72))
-    if now - published >= max_age:
+    if now - published > max_age or (now - published == max_age and capture_publication is None):
         return "held", None
     deadline = None
     if detail.get("validThrough") is not None:
@@ -237,6 +237,7 @@ def _typed_observation(page, *, board, post, url, brief, now):
             return "unavailable", None
         if deadline <= now:
             return "held", None
+    changed = None
     if raw.get("updated_at") is not None:
         changed = _publication_timestamp(raw["updated_at"])
         if changed is None or not created <= changed <= now:
@@ -270,6 +271,23 @@ def _typed_observation(page, *, board, post, url, brief, now):
     )
     if match_job(job, brief).decision is not MatchDecision.STRONG_MATCH:
         return "held", None
+    if (capture_publication is not None and page_sha256 and len(set(links)) == 1
+            and detail.get("jobLocationType") in (None,"TELECOMMUTE")
+            and (not page.published or len(page.published)==1 and _publication_timestamp(page.published[0])==published)
+            and (not page.modified or len(page.modified)==1 and changed is not None and _publication_timestamp(page.modified[0])==changed)):
+        fingerprint = hashlib.sha256(json.dumps([company_id, title, content_identity, country], separators=(",", ":")).encode()).hexdigest()
+        capture_publication(Job.model_validate(job.model_dump() | {
+            "apply_url": next(iter(set(links))), "description_html": description,
+            "content_fingerprint": fingerprint,
+            "raw_metadata": {"review_only": True, "board": board, "provider_posting_id": post,
+                "company_id": company_id, "organization": employer, "remote_authority": "personio_ssr_corroborated_remote_country",
+                "applicant_countries": [country], "content_identity": content_identity,
+                "published_at": published.isoformat(), "created_at": created.isoformat(),
+                "structured_day": detail["datePosted"], "modified_at": changed.isoformat() if changed else None,
+                "valid_through": deadline.isoformat() if deadline else None, "page_sha256": page_sha256},
+        }))
+    if now - published == max_age:
+        return "review", None
     return "review", PersonioReviewEvidence(
         board=board, provider_posting_id=post, employer_company_id=company_id,
         canonical_url=canonical, title=_compact(title, 160), employer=_compact(employer, 160),
@@ -281,10 +299,11 @@ def _typed_observation(page, *, board, post, url, brief, now):
     )
 
 
-def observe_exact_personio_review(*, posting_url, brief, now, client):
+def observe_exact_personio_review(*, posting_url, brief, now, client, capture_publication=None, publication_boards=None):
     """One bounded read-only exact page, never follow redirects or apply."""
-    coordinates = approved_personio_coordinates(posting_url)
-    if coordinates is None or now.utcoffset() is None or _region_scope(brief) is None:
+    coordinates = approved_personio_coordinates(posting_url) if publication_boards is None else exact_personio_coordinates(posting_url)
+    if (coordinates is None or now.utcoffset() is None or _region_scope(brief) is None
+            or publication_boards is not None and coordinates[0] not in publication_boards):
         return "unavailable", None, 0
     try:
         request = httpx.Request("GET", posting_url, headers={"Accept": "text/html", "Accept-Encoding": "identity"})
@@ -321,6 +340,7 @@ def observe_exact_personio_review(*, posting_url, brief, now, client):
             page.close()
             status, evidence = _typed_observation(
                 page, board=coordinates[0], post=coordinates[1], url=posting_url, brief=brief, now=now,
+                capture_publication=capture_publication, page_sha256=hashlib.sha256(body).hexdigest(),
             )
             return status, evidence, 1
         finally:

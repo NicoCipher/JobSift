@@ -20,7 +20,7 @@ class TeamtailorBoardLead:
     source_platform: str = "teamtailor"
 
 
-def fetch_board_body(client, url, *, max_bytes, accept):
+def fetch_board_body(client, url, *, max_bytes, accept, required_content_type=None):
     """Bound a single employer GET, with no redirect or decoding expansion."""
     try:
         with client.stream("GET", url, follow_redirects=False, headers={
@@ -29,7 +29,8 @@ def fetch_board_body(client, url, *, max_bytes, accept):
             if response.status_code in (403, 429) or "retry-after" in response.headers:
                 return "rate_limited", b""
             if (response.status_code != 200 or str(response.url) != url
-                    or response.headers.get("Content-Encoding", "identity").strip().lower() != "identity"):
+                    or response.headers.get("Content-Encoding", "identity").strip().lower() != "identity"
+                    or required_content_type is not None and response.headers.get("Content-Type", "").split(";")[0].strip().lower() != required_content_type):
                 return "upstream_held", b""
             length = response.headers.get("content-length")
             if length is not None and (not length.isascii() or not length.isdigit() or int(length) > max_bytes):

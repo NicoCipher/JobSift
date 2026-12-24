@@ -230,7 +230,10 @@ def test_breezy_uses_shared_inventory_and_suppresses_an_old_reactivated_role(tmp
         target=TARGET,
         provider="breezy",
     )
-    assert prepared.counts.unknown_age_suppressed_groups == 2
+    # The newly mandatory typed form/publication boundary holds the entire
+    # unproved preview before age selection; neither old nor current hint is delivered.
+    assert prepared.selected_count == 0
+    assert prepared.counts.provider_paused_suppressed_groups == 2
 
 
 @pytest.mark.parametrize("status", [201, 206, 302])

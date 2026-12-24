@@ -939,6 +939,16 @@ def run_once(
                             and lead.ats_candidate["target_identity"] not in approved
                             and lead.ats_candidate["source"] in {"greenhouse", "smartrecruiters", "workday", "lever"}
                         )
+                    # The board slice is part of the shared direct employer
+                    # allowance, not just the scoped adapter allowance. Core
+                    # indexed ATS checks must not consume it before the board
+                    # gets its one authorized turn.
+                    remaining_direct = max(0, direct_limit - direct_requests)
+                    board_reserve = (
+                        min(remaining_direct, teamtailor_preparation.board_budget)
+                        if teamtailor_preparation is not None and not teamtailor_preparation.board_attempted
+                        and remaining_direct >= 3 else 0
+                    )
                     result = persist_admitted_verified_leads(
                         leads, repository=repository, brief=brief,
                         now=observed_at if now is not None else utc_now(),
@@ -950,33 +960,49 @@ def run_once(
                         private_review_throttled_sources=private_review_throttled_sources,
                         deferred_review_store=(deferred_review_stores or {}).get(brief.client_id) if brief else None,
                         ashby_review_state=ashby_review_state,
-                        ashby_remaining_requests=direct_limit - direct_requests,
+                        ashby_remaining_requests=remaining_direct - board_reserve,
                         resume_pending=resume_pending, track_retry_leads=True,
                         teamtailor_preparation=teamtailor_preparation,
                     )
                     if teamtailor_preparation is not None and brief is not None:
+                        from job_scout.breezy_identity import exact_breezy_coordinates
                         from job_scout.gem_identity import exact_gem_coordinates
+                        from job_scout.personio_identity import exact_personio_coordinates
                         from job_scout.pinpoint_identity import exact_pinpoint_coordinates
                         from job_scout.recruitee_identity import exact_recruitee_coordinates
                         from job_scout.storage.daily_batches import BatchConflict
                         from job_scout.teamtailor_identity import exact_teamtailor_coordinates
+                        from job_scout.workable_identity import exact_workable_coordinates
 
                         coordinate_parsers = {"teamtailor": exact_teamtailor_coordinates,
                                               "pinpoint": exact_pinpoint_coordinates,
                                               "gem": exact_gem_coordinates,
-                                              "recruitee": exact_recruitee_coordinates}
-                        # Never repeat an indexed coordinate just because it
-                        # also appears in an employer list.
-                        indexed_coordinates = {
-                            (lead.source_platform, *coordinates) for lead in leads
-                            if lead.source_platform in coordinate_parsers
-                            and (coordinates := coordinate_parsers[lead.source_platform](lead.private_review_url))
+                                              "recruitee": exact_recruitee_coordinates,
+                                              "personio": exact_personio_coordinates,
+                                              "breezy": exact_breezy_coordinates,
+                                              "workable": exact_workable_coordinates}
+                        # Do not recheck an indexed candidate after an employer
+                        # attempt or a definitive decision. A candidate held
+                        # before any request, however, may use the separately
+                        # reserved board budget. Bind the recovery to the same
+                        # pending lead key so a prepared receipt clears its cursor.
+                        indexed_keys = {}
+                        for lead in leads:
+                            parser = coordinate_parsers.get(lead.source_platform)
+                            if parser is not None and (coordinates := parser(lead.private_review_url)):
+                                indexed_keys.setdefault((lead.source_platform, *coordinates), set()).add(_lead_resume_key(lead))
+                        retry_keys = set(result.get("_retry_lead_keys", ()))
+                        resume_keys = {
+                            coordinate: next(iter(keys)) for coordinate, keys in indexed_keys.items()
+                            if len(keys) == 1 and keys <= retry_keys
+                            and coordinate not in teamtailor_preparation.attempted_coordinates
                         }
+                        indexed_coordinates = set(indexed_keys) - set(resume_keys)
                         if getattr(teamtailor_preparation, "board_budget", 0):
                             board_checks, board_verified = teamtailor_preparation.collect_board(
                                 brief, client=client,
                                 remaining_requests=direct_limit - direct_requests - result["employer_requests_sent"],
-                                excluded=indexed_coordinates,
+                                excluded=indexed_coordinates, resume_keys=resume_keys,
                                 held_providers=private_review_throttled_sources,
                             )
                             if teamtailor_preparation.board_throttled_provider:
@@ -1036,6 +1062,11 @@ def run_once(
                     headcountlabs_report["ashby_board_review_counts"] = dict(ashby_review_counts)
                 if teamtailor_preparation is not None:
                     headcountlabs_report.update(board_publication_counts)
+                    if getattr(teamtailor_preparation,"board_budget",0):
+                        scope_count=teamtailor_preparation.board_scope_count
+                        headcountlabs_report["board_scope_count"]=scope_count
+                        headcountlabs_report["ideal_board_revisit_hours"]=scope_count*8
+                        headcountlabs_report["ideal_board_revisit_exceeds_freshness"]=scope_count*8>72
                     for provider in teamtailor_preparation.providers:
                         headcountlabs_report[f"{provider}_publication_prepared"] = teamtailor_preparation.prepared_counts[provider]
             except (httpx.HTTPError, RuntimeError, TypeError, ValueError) as exc:

@@ -498,9 +498,111 @@ class RecruiteePublicationProof(BaseModel):
 
 # New provider authorities can be added as discriminated variants without
 # changing the legacy OriginalPublicationProof/AshbyPublicationProof wire.
-EmployerPublicationProof = Annotated[GemPublicationProof | WorkablePublicationProof | TeamtailorPublicationProof | PinpointPublicationProof | RecruiteePublicationProof, Field(discriminator="source")]
-EMPLOYER_PUBLICATION_PROOF_TYPES = (GemPublicationProof, WorkablePublicationProof, TeamtailorPublicationProof, PinpointPublicationProof, RecruiteePublicationProof)
-MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS = frozenset({"gem", "teamtailor", "pinpoint", "recruitee"})
+class _ExactEmployerPageProof(BaseModel):
+    """Precise employer page publication and independently observed same-post form."""
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    job_id: str = Field(min_length=1)
+    board: str = Field(min_length=1)
+    provider_posting_id: str = Field(min_length=1)
+    canonical_url: str = Field(min_length=1)
+    content_fingerprint: str = Field(min_length=1)
+    content_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
+    published_at: AwareDatetime
+    modified_at: AwareDatetime | None = None
+    valid_through: AwareDatetime | None = None
+    verified_at: AwareDatetime
+    application_url: str = Field(min_length=1)
+    observed_form_url: str = Field(min_length=1)
+    application_evidence: Literal["visible_application_controls"] = "visible_application_controls"
+    page_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    form_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def publication_order(self):
+        if self.published_at > self.verified_at or self.modified_at is not None and self.modified_at > self.verified_at:
+            raise ValueError("invalid employer publication/edit order")
+        if self.valid_through is not None and self.valid_through <= self.verified_at:
+            raise ValueError("employer posting expired")
+        return self
+
+    @property
+    def publication_at(self):
+        return self.published_at
+
+    def _matches(self, job, *, coordinates, source):
+        from job_scout.application_proof import _exact
+
+        raw = job.raw_metadata
+        try:
+            published = datetime.fromisoformat(raw["published_at"])
+            changed = datetime.fromisoformat(raw["modified_at"]) if raw["modified_at"] is not None else None
+            deadline = datetime.fromisoformat(raw["valid_through"]) if raw["valid_through"] is not None else None
+        except (KeyError, TypeError, ValueError):
+            return False
+        return (
+            (self.job_id, source, self.board, self.provider_posting_id, self.canonical_url,
+             self.content_fingerprint, self.application_url) == (
+                job.id, job.source, job.source_board_id, job.source_job_id, str(job.canonical_url),
+                job.content_fingerprint,str(job.apply_url))
+            and job.apply_url is not None and coordinates(self.canonical_url) == (self.board,self.provider_posting_id)
+            and _exact(job,self.application_url) and _exact(job,self.observed_form_url)
+            and raw.get("board") == self.board and raw.get("provider_posting_id") == self.provider_posting_id
+            and raw.get("organization") == job.company
+            and (raw.get("remote_authority") == "personio_ssr_corroborated_remote_country" if source == "personio"
+                 else raw.get("jobLocationType") == "TELECOMMUTE")
+            and job.remote_status.value == "remote" and raw.get("applicant_countries") == sorted(job.eligible_countries)
+            and raw.get("content_identity") == self.content_identity
+            and raw.get("page_sha256") == self.page_sha256 and raw.get("form_sha256") == self.form_sha256
+            and published.utcoffset() is not None and published == self.published_at == job.posted_at
+            and (changed is None or changed.utcoffset() is not None) and changed == self.modified_at
+            and (deadline is None or deadline.utcoffset() is not None) and deadline == self.valid_through
+        )
+
+
+class PersonioPublicationProof(_ExactEmployerPageProof):
+    source: Literal["personio"] = "personio"
+    authority: Literal["personio_ssr_employer_published_at"] = "personio_ssr_employer_published_at"
+    company_id: str = Field(pattern=r"^[1-9][0-9]{0,19}$")
+    created_at: AwareDatetime
+
+    @model_validator(mode="after")
+    def chronology(self):
+        if self.created_at > self.published_at or self.modified_at is not None and self.modified_at < self.created_at:
+            raise ValueError("invalid Personio creation/publication chronology")
+        return self
+
+    def matches(self, job: Job):
+        from job_scout.personio_identity import exact_personio_coordinates
+
+        try:
+            created = datetime.fromisoformat(job.raw_metadata["created_at"])
+        except (KeyError,ValueError,TypeError):
+            return False
+        return (self._matches(job,coordinates=exact_personio_coordinates,source=self.source)
+                and job.raw_metadata.get("company_id") == self.company_id
+                and created.utcoffset() is not None and created == self.created_at
+                and job.raw_metadata.get("structured_day") == self.published_at.date().isoformat())
+
+
+class BreezyPublicationProof(_ExactEmployerPageProof):
+    source: Literal["breezy"] = "breezy"
+    authority: Literal["breezy_employer_declared_date_posted"] = "breezy_employer_declared_date_posted"
+
+    @model_validator(mode="after")
+    def chronology(self):
+        if self.modified_at is not None and self.modified_at < self.published_at:
+            raise ValueError("invalid Breezy publication/edit chronology")
+        return self
+
+    def matches(self, job: Job):
+        from job_scout.breezy_identity import exact_breezy_coordinates
+
+        return self._matches(job,coordinates=exact_breezy_coordinates,source=self.source)
+
+
+EmployerPublicationProof = Annotated[GemPublicationProof | WorkablePublicationProof | TeamtailorPublicationProof | PinpointPublicationProof | RecruiteePublicationProof | PersonioPublicationProof | BreezyPublicationProof, Field(discriminator="source")]
+EMPLOYER_PUBLICATION_PROOF_TYPES = (GemPublicationProof, WorkablePublicationProof, TeamtailorPublicationProof, PinpointPublicationProof, RecruiteePublicationProof, PersonioPublicationProof, BreezyPublicationProof)
+MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS = frozenset({"gem", "teamtailor", "pinpoint", "recruitee", "personio", "breezy"})
 
 
 def delivery_posting_freshness_disposition(
@@ -545,7 +647,7 @@ def delivery_posting_freshness_disposition(
         return None
     if proof.verified_at > evaluated_at or proof.publication_at > evaluated_at:
         return "posting_time_invalid"
-    if isinstance(proof, PinpointPublicationProof) and proof.valid_through is not None and evaluated_at >= proof.valid_through:
+    if isinstance(proof, (PinpointPublicationProof, PersonioPublicationProof, BreezyPublicationProof)) and proof.valid_through is not None and evaluated_at >= proof.valid_through:
         return "posting_age_unknown"
     # A captured form is a bounded observation, not perpetual acceptance.
     # Never release with that evidence after the existing uncertain Review TTL.

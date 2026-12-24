@@ -37,6 +37,18 @@ def _exact(job: Job, url: str) -> bool:
     except ValueError:
         return False
     segments = p.path.removeprefix("/").removesuffix("/").split("/")
+    if job.source == "personio":
+        from job_scout.personio_identity import exact_personio_coordinates
+
+        return (job.apply_url is not None and url == str(job.apply_url)
+                and p.path.endswith("/apply")
+                and exact_personio_coordinates(url, allow_application=True) == (job.source_board_id, job.source_job_id)
+                and exact_personio_coordinates(str(job.canonical_url)) == (job.source_board_id, job.source_job_id))
+    if job.source == "breezy":
+        from job_scout.breezy_identity import exact_breezy_coordinates
+
+        return (url == str(job.canonical_url) + "/apply"
+                and exact_breezy_coordinates(url, allow_application=True) == (job.source_board_id, job.source_job_id))
     if job.source == "pinpoint":
         from job_scout.pinpoint_identity import exact_pinpoint_coordinates
 
@@ -314,7 +326,7 @@ def probe_application(job: Job, client: httpx.Client, *, remaining_requests: int
                 parser.feed(raw.decode("utf-8"))
                 parser.close()
                 status = parser.status()
-                if job.source in {"ashby", "gem", "workable", "teamtailor", "pinpoint"} and status == "visible_application_controls":
+                if job.source in {"ashby", "gem", "workable", "teamtailor", "pinpoint", "personio", "breezy"} and status == "visible_application_controls":
                     return ApplicationProof(status, calls, url, hashlib.sha256(raw).hexdigest())
                 return ApplicationProof(status, calls)
             finally:

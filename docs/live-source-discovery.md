@@ -242,3 +242,57 @@ cannot opt in. Its existing local-only claimant boundary is preserved; no
 production Workable claim issuer or cross-process configuration has been
 activated. The disposable reserved widget/detail/form replay feeds the same
 managed automatic receipt and independently confirms one fake Sheet append.
+
+Personio and Breezy have an explicit protected preparation path for exact
+publication proofs as well as their existing uncertain Review observers.
+Personio requires the exact SSR company/post identity and precise `published_at`
+corroborated by the structured day, remote office and explicit remote-country
+language; Breezy requires a precise employer page posting date and visible
+same-vacancy application route, not its list activation date. Both additionally
+require a separately retrieved recognizable accepting form and exact hashes,
+current registered scope, strong match, and shared freshness/history checks.
+Personio known same-company aliases across DE/COM origins are held. Date-only,
+unknown, stale, edited-conflicting, hidden, malformed or closed evidence stays
+out of verified inventory. Direct board hints use one bounded XML/JSON list,
+then the exact same verifier as indexed discovery; list absence is not closure.
+Fixtures prove both discovery modes in US and Europe and the shared publisher;
+actual employer form shapes/currentness and real board authorization remain
+separate release gates. In particular, an undated real Breezy vacancy cannot
+be rescued with a guessed date. No live settings or data are changed.
+
+The scoped Workable route permits only board-qualified exact links on both the
+existing approved canary and explicit scoped Review allowlists, and preserves
+its independent collection/publication/registered-destination controls. It
+reuses one bounded employer widget observation for indexed and direct-board
+leads, hydrates only precise selected shortcodes, and checks the exact employer
+vacancy and form. Conflicting or stale widget/detail evidence is held before
+an unnecessary vacancy GET. A boardless index link remains held; the system
+cannot guess a company from its shortcode. Synthetic both-route distinct jobs
+used seven employer GETs (one widget, two detail/page/form sequences) instead
+of downloading the same list twice. The same vacancy uses four GETs once.
+The grant budget and protected profile are unchanged; no real board, live
+setting or publication credential is configured by this code.
+
+Targeted optional board traversal now sorts exact candidate coordinates and
+rotates by the selected board's visit number, not the global eight-hour slot.
+A four-board/eight-stable-candidate moving-clock regression reaches all eight
+coordinates at both grant caps 5 and 15 without exceeding request limits. The
+old same-factor rotation skipped candidates indefinitely. This is fairness,
+not a 72-hour coverage guarantee. The count-only report states ideal board
+revisit hours (eight hours per scoped board before delays/detail caps) and
+flags when that ideal already exceeds the freshness window. Wider direct
+coverage needs a measured budget and existing-runtime allocation, not silent
+repeated full scans or weaker proof.
+
+A candidate seen in the index but held before any employer request can now
+use the separately reserved board budget when its exact coordinate is found
+there. The durable prepared receipt acknowledges the same pending index key;
+previously attempted, definitively decided or ambiguous candidates remain
+excluded. A five-request mixed replay prepares two distinct matching jobs
+instead of one without repeating a page or form request. Index-provider
+outage still permits the authorized board route within the existing grant.
+The reserved board slice is also subtracted from the shared indexed employer
+allowance before core ATS verification. A mixed Greenhouse/Teamtailor replay
+with five indexed leads and five total employer requests now gives the board
+its three authorized requests; the other three indexed leads retain retry
+keys rather than silently losing their place. No allocation or cadence grows.
