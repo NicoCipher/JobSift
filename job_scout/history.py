@@ -10,18 +10,27 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+from job_scout.breezy_identity import exact_breezy_coordinates
 from job_scout.normalization.core import canonicalize_url
+from job_scout.pinpoint_identity import exact_pinpoint_coordinates
 from job_scout.target_universe import (
     _xlsx_rows,
     _xlsx_shared_strings,
     _xlsx_sheets,
     read_historical_links,
 )
+from job_scout.teamtailor_identity import exact_teamtailor_coordinates
+from job_scout.workable_identity import exact_workable_coordinates
 
 _BOARD = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
 _WORKDAY_HOST = re.compile(r"^(?P<tenant>[a-z0-9][a-z0-9-]*)\.wd\d+\.myworkdayjobs\.com$")
 _LOCALE = re.compile(r"^[a-z]{2}(?:-[a-z]{2})?$")
 _WORKDAY_JOB_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,99}$")
+_PERSONIO_JOB = re.compile(
+    r"https://([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.jobs\.personio\.(?:de|com))"
+    r"/job/([1-9][0-9]{0,19})",
+    re.ASCII,
+)
 
 
 @dataclass(frozen=True)
@@ -52,8 +61,28 @@ def _parts(url: str) -> list[str]:
 
 def source_identity(url: str) -> tuple[str | None, str | None, str | None]:
     """Return a provider identity only when URL structure makes all parts explicit."""
-    parsed = urlsplit(url)
-    host, parts = (parsed.hostname or "").casefold(), _parts(url)
+    # Reuse the exact public routes from the scoped provider observers.
+    # Match the raw URL, not decoded path parts or a normalized hostname:
+    # these identities do not authorize alternate tenants, query strings,
+    # redirects, credentials, or unrelated application destinations.
+    for source, coordinates in (
+        ("workable", exact_workable_coordinates(url)),
+        ("pinpoint", exact_pinpoint_coordinates(url, allow_application=True)),
+        ("teamtailor", exact_teamtailor_coordinates(url, allow_application=True)),
+        ("breezy", exact_breezy_coordinates(url, allow_application=True)),
+    ):
+        if coordinates is not None:
+            return source, *coordinates
+    # The existing Personio shadow collector scopes its board to the entire
+    # exact origin (including DE/COM); no captured separate form route or
+    # cross-origin alias has been established.
+    if personio := _PERSONIO_JOB.fullmatch(url):
+        return "personio", *personio.groups()
+    try:
+        parsed = urlsplit(url)
+        host, parts = (parsed.hostname or "").casefold(), _parts(url)
+    except ValueError:
+        return None, None, None
     if (
         host in {"job-boards.greenhouse.io", "job-boards.eu.greenhouse.io"}
         and len(parts) >= 3
