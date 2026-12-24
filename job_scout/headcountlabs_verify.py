@@ -16,7 +16,7 @@ import sys
 import tempfile
 from collections import Counter
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -64,6 +64,7 @@ from job_scout.orchestration.daily_batch import prepare_daily_batch
 from job_scout.review_evidence import (
     PrivateReviewHandoff,
     ReviewEvidence,
+    _stable_brief_fingerprint,
     deferred_ashby_evidence,
     known_ashby_withdrawal,
 )
@@ -480,6 +481,34 @@ def verify_single_posting(
     )
 
 
+# Include the provider's actual request coordinate, not just a requisition
+# number: two Workday external paths can carry the same index-supplied ID.
+_DirectRequestKey = tuple[str, str, str, str]
+
+
+@dataclass(frozen=True)
+class _DirectObservation:
+    result: LeadVerificationResult
+    observed_at: datetime
+
+
+@dataclass
+class DirectVerificationRunState:
+    """Ephemeral state for one bounded discovery run, shared by all briefs.
+
+    Only a successful normalized employer observation or authoritative
+    terminal closure can be reused. Transient attempts still require retry
+    by every affected page, without another request in the current run.
+    """
+
+    observations: dict[_DirectRequestKey, _DirectObservation] = field(default_factory=dict)
+    attempted: set[_DirectRequestKey] = field(default_factory=set)
+    retry_required: set[_DirectRequestKey] = field(default_factory=set)
+    checked_briefs: set[tuple[_DirectRequestKey, str]] = field(default_factory=set)
+    throttled_sources: set[str] = field(default_factory=set)
+    accepted_identities: set[tuple[str, str, str]] = field(default_factory=set)
+
+
 def persist_admitted_verified_leads(
     leads: Sequence[HeadcountLabsLead],
     *,
@@ -489,6 +518,7 @@ def persist_admitted_verified_leads(
     client: httpx.Client,
     approved_companies: dict[str, str],
     seen_postings: set[tuple[str, str, str]] | None = None,
+    direct_verification_state: DirectVerificationRunState | None = None,
     private_review_throttled_sources: set[str] | None = None,
     private_review_handoff: PrivateReviewHandoff | None = None,
     deferred_review_store: DeferredReviewStore | None = None,
@@ -497,14 +527,20 @@ def persist_admitted_verified_leads(
 
     Unadmitted employers still use the existing health-gated board fallback.
     Never create a separate review batch, destination or writer here.
+    Share direct_verification_state across pages/briefs in one run; scope
+    seen_postings separately per private Review registration.
     """
     counts: Counter[str] = Counter()
     jobs: dict[tuple[str, str, str], Job] = {}
     seen: set[tuple[str, str, str]] = seen_postings if seen_postings is not None else set()
-    throttled_sources: set[str] = set()
+    direct = direct_verification_state or DirectVerificationRunState()
+    # Older callers without a run state retain the existing shared seen-set
+    # behavior. Normal discovery uses the explicit scoped/cached state.
+    legacy_direct_seen = seen_postings if direct_verification_state is None else None
     private_throttled = private_review_throttled_sources if private_review_throttled_sources is not None else set()
     if brief is None:
         return {"verified_jobs": 0, "employer_requests_sent": 0}
+    brief_fingerprint = _stable_brief_fingerprint(brief)
     pending_review: dict[tuple[str, str], ReviewEvidence] = {}
     review_requested = private_review_handoff is not None or deferred_review_store is not None
     withdrawals = ({identity for lead in leads if (identity := known_ashby_withdrawal(lead, brief))}
@@ -593,11 +629,9 @@ def persist_admitted_verified_leads(
     def authorize_exact_review_store():
         nonlocal review_authorized
         if review_authorized is None:
-            from job_scout.review_evidence import _stable_brief_fingerprint
-
             try:
                 authorized = deferred_review_store.load_registered_brief(brief.client_id)
-                review_authorized = _stable_brief_fingerprint(authorized) == _stable_brief_fingerprint(brief)
+                review_authorized = _stable_brief_fingerprint(authorized) == brief_fingerprint
             except (*PRIVATE_REVIEW_ERRORS, RuntimeError):
                 review_authorized = False
             if not review_authorized:
@@ -696,23 +730,49 @@ def persist_admitted_verified_leads(
         if identity not in approved_companies:
             counts["deferred_unadmitted"] += 1
             continue
-        if source in throttled_sources:
-            counts["retry_required"] += 1
-            continue
         posting = lead.provider_posting_id or lead.external_path
         if not posting:
             counts["deferred_missing_posting_id"] += 1
             continue
         key = (source, identity, posting)
-        if key in seen:
+        # Workday detail requests are keyed by external path, not the
+        # advertised requisition number, which may repeat or be omitted.
+        request_posting = lead.external_path if source == "workday" else lead.provider_posting_id
+        if not request_posting:
+            counts["deferred_missing_posting_id"] += 1
+            continue
+        request_key = (
+            source, identity, request_posting,
+            json.dumps(candidate["coordinates"], sort_keys=True, separators=(",", ":")),
+        )
+        scoped_key = (request_key, brief_fingerprint)
+        observation = direct.observations.get(request_key)
+        if observation is None:
+            if source in direct.throttled_sources or request_key in direct.retry_required:
+                counts["retry_required"] += 1
+                continue
+            if request_key in direct.attempted or (
+                legacy_direct_seen is not None and key in legacy_direct_seen
+            ):
+                counts["duplicate_leads"] += 1
+                continue
+            direct.attempted.add(request_key)
+            if legacy_direct_seen is not None:
+                legacy_direct_seen.add(key)
+            result = verify_single_posting(
+                replace(lead, employer_name=approved_companies[identity] or lead.employer_name),
+                client=client, now=now,
+            )
+            counts["employer_requests_sent"] += result.employer_requests
+            if result.job is not None or result.verification_status == "closed_at_employer":
+                observation = _DirectObservation(result=result, observed_at=now)
+                direct.observations[request_key] = observation
+        else:
+            result = observation.result
+        if scoped_key in direct.checked_briefs:
             counts["duplicate_leads"] += 1
             continue
-        seen.add(key)
-        result = verify_single_posting(
-            replace(lead, employer_name=approved_companies[identity] or lead.employer_name),
-            client=client, now=now,
-        )
-        counts["employer_requests_sent"] += result.employer_requests
+        direct.checked_briefs.add(scoped_key)
         if result.job is None:
             counts["deferred_or_closed"] += 1
             if result.verification_status in {"network_error", "rate_limited", "deferred_local_hold"} or (
@@ -720,21 +780,34 @@ def persist_admitted_verified_leads(
                 (result.error or "").startswith("HTTP 5")
             ):
                 counts["retry_required"] += 1
+                direct.retry_required.add(request_key)
             if result.verification_status == "rate_limited":
-                throttled_sources.add(source)
+                direct.throttled_sources.add(source)
             continue
-        if result.freshness_status != "fresh_72h":
+        # Cached employer facts may cross a freshness boundary between
+        # regions/pages; neither a second lookup nor index timestamps can
+        # manufacture a new observation time.
+        if _freshness_status(result.job, now=now) != "fresh_72h":
             counts["rejected_freshness"] += 1
             continue
         job = result.job
         if match_job(job, brief).decision != "strong_match":
             counts["rejected_brief"] += 1
             continue
-        # The normalized job remains subject to normal delivery matching, history,
-        # open-state confirmation, quotas and the existing writer.
+        job_identity = (job.source, job.source_board_id, job.source_job_id)
+        if job_identity in direct.accepted_identities:
+            counts["duplicate_leads"] += 1
+            continue
+        # The shared inventory receives the official observation only once,
+        # even if multiple client briefs accept it.
+        assert observation is not None
+        direct.accepted_identities.add(job_identity)
         counts["verified_jobs"] += 1
-        job = job.model_copy(update={"discovered_at": now, "last_seen_at": now})
-        jobs[(job.source, job.source_board_id, job.source_job_id)] = job
+        job = job.model_copy(update={
+            "discovered_at": observation.observed_at,
+            "last_seen_at": observation.observed_at,
+        })
+        jobs[job_identity] = job
 
     handoff_items = {key: value for key, value in pending_review.items() if value.provider == "ashby"}
     if private_review_handoff is not None and handoff_items:
@@ -789,7 +862,7 @@ def persist_admitted_verified_leads(
                         datetime.fromisoformat(row["last_seen_at"]),
                         datetime.fromisoformat(row["last_verified_at"]),
                     )
-                    if later >= now:
+                    if later >= jobs[identity].last_seen_at:
                         jobs.pop(identity, None)
                         counts["held_newer_observation"] += 1
                 except (ValueError, TypeError):

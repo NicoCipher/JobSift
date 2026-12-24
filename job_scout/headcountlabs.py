@@ -50,6 +50,7 @@ MAX_TITLE_ADVANCED_LENGTH = 200  # stricter published Boolean query-language con
 
 BUDGET_CURSOR_ID = "__budget__"
 COOLDOWN_CURSOR_ID = "__cooldown__"
+REGION_TURN_CURSOR_ID = "__region_turn__"
 DEFAULT_US_BRIEF_PATH = Path("config/search_briefs/taiwo_software_remote_us_v3.json")
 
 # Headcount Labs country filter expects exact two-letter ISO codes (max 10 per call).
@@ -799,6 +800,7 @@ class HeadcountLabsDiscovery:
         self._requests_sent = 0
         self._records_consumed = 0
         self._last_request_monotonic: float | None = None
+        self._daily_requests_exhausted = False
 
     def _headers(self) -> dict[str, str]:
         assert self._api_key is not None
@@ -924,6 +926,10 @@ class HeadcountLabsDiscovery:
         known_used: int,
     ) -> tuple[dict[str, Any], int]:
         """Send one authenticated GET request and enforce quota/rate limits."""
+        if self._daily_requests_exhausted:
+            raise HeadcountLabsStopError(
+                "daily_request_cap", "Headcount Labs reports no daily requests remaining",
+            )
         if self._requests_sent >= self.max_requests_per_run:
             raise HeadcountLabsStopError(
                 "run_request_cap",
@@ -953,6 +959,7 @@ class HeadcountLabsDiscovery:
 
         daily_remaining = _safe_int_header(response.headers, "X-Data-Requests-Remaining")
         if daily_remaining == 0 and status != 429:
+            self._daily_requests_exhausted = True
             self._set_cooldown(
                 now=now,
                 retry_after_seconds=3600,
@@ -1070,7 +1077,7 @@ class HeadcountLabsDiscovery:
                 f"Persisted Headcount Labs monthly usage ({persisted_used}) reached cap ({self.monthly_record_cap})",
             )
         from_ts, to_ts = _utc_usage_window(now)
-        body, _ = self._request_json(
+        body, header_used = self._request_json(
             "/v1/usage/analytics",
             params={"from": from_ts, "to": to_ts},
             now=now,
@@ -1097,7 +1104,7 @@ class HeadcountLabsDiscovery:
                     "Headcount Labs usage analytics returned_records missing or invalid",
                 )
             server_used += returned
-        effective_used = max(server_used, persisted_used)
+        effective_used = max(server_used, persisted_used, header_used)
         self._persist_month_usage(now, effective_used)
         if effective_used >= self.monthly_record_cap:
             raise HeadcountLabsStopError(
@@ -1218,6 +1225,8 @@ class HeadcountLabsDiscovery:
         now: datetime,
         month_used: int,
         remaining_run_records: int,
+        fair_share: int | None = None,
+        new_page_limit: int = MAX_JOBS_PAGE_LIMIT,
     ) -> tuple[dict[str, Any], int, int]:
         """Page a role-filtered search instead of consuming the global changes feed.
 
@@ -1258,6 +1267,17 @@ class HeadcountLabsDiscovery:
             previous is not None and (previous > started or now - previous > timedelta(hours=72))
         ):
             started, previous, chunk_index, cursor, page_limit = now, None, 0, None, None
+
+        # First region gets a bounded share. A previously pinned cursor page
+        # must fit unchanged, including a legacy page larger than that share.
+        # Rotate the first region each run so a full-sized legacy cursor (or
+        # a one-record run cap) cannot permanently starve its peer.
+        reserved_for_peer = 0
+        if fair_share is not None:
+            required = page_limit if cursor and page_limit else 0
+            allocation = min(remaining_run_records, max(fair_share, required))
+            reserved_for_peer = remaining_run_records - allocation
+            remaining_run_records = allocation
 
         totals: Counter[str] = Counter()
         failures: Counter[str] = Counter()
@@ -1310,10 +1330,17 @@ class HeadcountLabsDiscovery:
                         page_limit = None
                         save_position(complete=chunk_index == len(chunks))
                         continue
-                    page_limit = min(budget, count_value)
+                    # The count response can carry a newer quota header. Do
+                    # not spend records based on the pre-count allowance.
+                    budget = min(budget, self.monthly_record_cap - month_used)
+                    if budget < 1:
+                        stopped = "quota_or_run_record_cap"
+                        break
+                    page_limit = min(budget, count_value, new_page_limit)
                 params = {**filters, "sort": "updated", "limit": page_limit}
                 if cursor:
                     params["cursor"] = cursor
+                charged_before = self._records_consumed
                 body, month_used = self._request_json(
                     "/v1/jobs", params=params, now=now, expect_records=True, known_used=month_used
                 )
@@ -1331,7 +1358,13 @@ class HeadcountLabsDiscovery:
             if not isinstance(page, list) or (page_limit is not None and len(page) > page_limit):
                 raise HeadcountLabsStopError("malformed_response", "Headcount Labs list page invalid")
             consumed += len(page)
-            remaining_run_records = max(remaining_run_records - len(page), 0)
+            spent = max(len(page), self._records_consumed - charged_before)
+            # Charged records and raw leads both use the same run capacity.
+            # If the provider reports a debit larger than this region's share,
+            # it also consumes the peer's reserved allocation.
+            if spent > remaining_run_records:
+                reserved_for_peer = max(reserved_for_peer - (spent - remaining_run_records), 0)
+            remaining_run_records = max(remaining_run_records - spent, 0)
             if isinstance(body.get("snapshot_watermark"), str):
                 snapshot_id = body["snapshot_watermark"]
             ingested = self.ingest_records(
@@ -1381,7 +1414,7 @@ class HeadcountLabsDiscovery:
         }
         if stopped:
             report["stopped_reason"] = stopped
-        return report, month_used, remaining_run_records
+        return report, month_used, remaining_run_records + reserved_for_peer
 
     def discover(
         self,
@@ -1466,7 +1499,26 @@ class HeadcountLabsDiscovery:
             ("us", _countries_from_brief(self.us_brief, US_REGION_COUNTRIES), self.us_brief),
             ("eu", self.eu_countries, self.eu_brief),
         )
-        for region, countries, brief in region_specs:
+        both_configured = bool(self.us_brief and self.eu_brief and self.eu_countries)
+        share = (remaining_run_records + 1) // 2 if both_configured and remaining_run_records else None
+        # New cursors use a page no larger than either region's ordinary
+        # share, even when the peer has unused capacity this run.
+        page_cap = (
+            min(MAX_JOBS_PAGE_LIMIT, max(remaining_run_records // 2, 1))
+            if share is not None else MAX_JOBS_PAGE_LIMIT
+        )
+        if share is not None:
+            turn = self._get_json_cursor(REGION_TURN_CURSOR_ID) or {}
+            if turn.get("next_region") == "eu":
+                region_specs = tuple(reversed(region_specs))
+            # Persist only the next first-region choice in the existing cursor
+            # table. This does not advance either provider page or watermark.
+            self._set_json_cursor(
+                REGION_TURN_CURSOR_ID,
+                {"next_region": region_specs[1][0]},
+                updated_at=now,
+            )
+        for index, (region, countries, brief) in enumerate(region_specs):
             if region == "eu" and not countries:
                 base_report["regions"][region] = {
                     "region": region,
@@ -1494,6 +1546,8 @@ class HeadcountLabsDiscovery:
                     now=now,
                     month_used=month_used,
                     remaining_run_records=remaining_run_records,
+                    fair_share=share if index == 0 else None,
+                    new_page_limit=page_cap,
                 )
             except HeadcountLabsStopError as exc:
                 stop_error = exc
@@ -1525,6 +1579,13 @@ class HeadcountLabsDiscovery:
             base_report["already_in_frozen_registry"] += region_report["already_in_frozen_registry"]
             totals_failures.update(region_report["failures_by_reason"])
             totals_sources.update(region_report["supported_urls_by_source"])
+            if region_report.get("stopped_reason") not in (
+                None, "quota_or_run_record_cap", "employer_verification_pending",
+            ):
+                # A provider-side stop after one successful page is still a
+                # global stop; do not use the peer's share to retry the API.
+                base_report["reason"] = region_report["stopped_reason"]
+                break
 
         base_report["records_consumed"] = self._records_consumed
         base_report["requests_sent"] = self._requests_sent
@@ -1541,7 +1602,11 @@ class HeadcountLabsDiscovery:
                 base_report["retry_after_seconds"] = stop_error.retry_after_seconds
         else:
             base_report["status"] = (
-                "partial" if any(r.get("status") == "partial" for r in base_report["regions"].values())
-                else "success"
+                "partial" if any(
+                    r.get("status") == "partial" or (
+                        both_configured and r.get("reason") in ("run_record_cap", "quota_exhausted")
+                    )
+                    for r in base_report["regions"].values()
+                ) else "success"
             )
         return base_report

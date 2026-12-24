@@ -9,9 +9,10 @@ from test_job34_paired_delivery import Sheet, destination
 
 from job_scout.delivery_destinations import ClientSheetDestinationStore
 from job_scout.delivery_profiles import ClientDeliveryProfileStore
-from job_scout.domain.models import SearchBrief
-from job_scout.headcount_europe import EUROPE_CLIENT_ID
-from job_scout.headcountlabs import HeadcountLabsDiscovery
+from job_scout.domain.models import Job, MatchDecision, SearchBrief
+from job_scout.headcount_europe import EUROPE_CLIENT_ID, load_active_europe_brief
+from job_scout.headcountlabs import HeadcountLabsDiscovery, load_us_brief
+from job_scout.matching.matcher import match_job
 from job_scout.operator_clients import OperatorClientStore
 from job_scout.source_discovery import run_once
 from job_scout.storage.sqlite import SQLiteRepository
@@ -140,3 +141,84 @@ def test_normal_headcount_europe_requires_exact_active_profile(tmp_path, monkeyp
         assert not checked_details
         assert discovery["regions"]["eu"]["reason"] == "no_authorized_active_europe_profile"
         assert saved == []
+
+
+@pytest.mark.parametrize("scenario", ["eu_only", "both", "throttled", "throttled_peer", "network_error"])
+def test_same_headcount_vacancy_does_not_lose_second_region(tmp_path, monkeypatch, scenario):
+    db = tmp_path / "shared-regions.db"
+    repository = SQLiteRepository(db)
+    plan_dir = configured_scope(repository, tmp_path, "managed")
+    link = "https://job-boards.greenhouse.io/10alabs/jobs/777"
+    us = _hcl_record("same-posting", link, "greenhouse", country="US")
+    eu = _hcl_record(
+        "peer-posting" if scenario == "throttled_peer" else "same-posting",
+        link.replace("777", "778") if scenario == "throttled_peer" else link,
+        "greenhouse", country="DE",
+    )
+    calls = []
+
+    def handler(request):
+        if request.url.host == HEADCOUNT:
+            if request.url.path == "/v1/usage/analytics":
+                return httpx.Response(200, json={"data": []})
+            if request.url.path == "/v1/jobs/count":
+                return httpx.Response(200, json={"count": 1})
+            assert request.url.path == "/v1/jobs"
+            record = us if request.url.params["country"] == "US" else eu
+            return httpx.Response(200, json={"data": [record], "next_cursor": None})
+        calls.append(str(request.url))
+        assert request.url.path == "/v1/boards/10alabs/jobs/777"
+        if scenario in {"throttled", "throttled_peer"}:
+            return httpx.Response(429)
+        if scenario == "network_error":
+            raise httpx.ReadTimeout("fixture timeout", request=request)
+        # The same listing is indexed for both searches. Only the official
+        # employer location is authoritative: US must reject, EU must accept.
+        return httpx.Response(200, json={
+            "id": 777, "title": "Software Engineer", "absolute_url": link,
+            "location": {"name": "Remote, Germany"}, "content": "<p>Build backend software.</p>",
+            "offices": [{"location": "Remote, United States"}] if scenario == "both" else [],
+            "first_published": (NOW - timedelta(hours=6)).isoformat(),
+        })
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        "job_scout.source_discovery.httpx.Client",
+        lambda **args: real_client(transport=httpx.MockTransport(handler), **args),
+    )
+    monkeypatch.setenv("HEADCOUNTLABS_API_KEY", "fixture-key")
+    monkeypatch.setenv("JOBSIFT_PLAN_DIR", str(plan_dir))
+    discovery = run_once(
+        database=db, base_registry_path=Path("config/source_registries/production_active_v1.json"),
+        output=tmp_path / "report.json", now=NOW, max_health_checks=40,
+        enable_headcountlabs=True,
+        discovery_factory=lambda *_a, **_k: type(
+            "NoCC", (), {"discover": lambda self, **_: {"queries_failed": 0}},
+        )(),
+        headcountlabs_factory=lambda *a, **kw: HeadcountLabsDiscovery(*a, delay_seconds=0, **kw),
+    )["headcountlabs"]
+    with repository.connect() as connection:
+        saved = [Job.model_validate_json(row["payload_json"])
+                 for row in connection.execute("SELECT payload_json FROM jobs")]
+    assert len(calls) == 1
+    assert discovery["employer_requests_sent"] == 1
+    if scenario in {"throttled", "throttled_peer", "network_error"}:
+        assert saved == []
+        for region in ("us", "eu"):
+            assert discovery["regions"][region]["stopped_reason"] == "employer_verification_pending"
+    else:
+        eu_brief = load_active_europe_brief(repository, plan_dir=plan_dir)
+        assert eu_brief is not None
+        us_brief = load_us_brief()
+        assert us_brief is not None
+        assert discovery["verified_jobs"] == discovery["persisted_jobs"] == 1
+        assert [job.source_job_id for job in saved] == ["777"]
+        assert match_job(saved[0], eu_brief).decision is MatchDecision.STRONG_MATCH
+        if scenario == "both":
+            assert match_job(saved[0], us_brief).decision is MatchDecision.STRONG_MATCH
+            assert discovery["regions"]["us"]["persisted_jobs"] == 1
+            assert discovery["regions"]["eu"]["persisted_jobs"] == 0
+            assert discovery["regions"]["eu"]["duplicate_leads"] == 1
+        else:
+            assert discovery["regions"]["us"]["rejected_brief"] == 1
+            assert discovery["regions"]["eu"]["persisted_jobs"] == 1

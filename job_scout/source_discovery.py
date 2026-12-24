@@ -781,7 +781,8 @@ def run_once(
     headcountlabs_report: dict[str, Any] | None = None
     direct_limit = 0
     pending_direct = []
-    seen_postings: set[tuple[str, str, str]] = set()
+    private_seen_postings: dict[str, set[tuple[str, str, str]]] = {}
+    direct_verification_state = None
     private_review_throttled_sources: set[str] = set()
 
     discovery: dict[str, Any]
@@ -812,7 +813,12 @@ def run_once(
         if headcountlabs_active:
             try:
                 from job_scout.headcount_europe import load_active_europe_brief
-                from job_scout.headcountlabs_verify import persist_admitted_verified_leads
+                from job_scout.headcountlabs_verify import (
+                    DirectVerificationRunState,
+                    persist_admitted_verified_leads,
+                )
+
+                direct_verification_state = DirectVerificationRunState()
 
                 # Count direct verification against the existing health-check budget.
                 direct_limit = min(60, max_health_checks // 4)
@@ -834,7 +840,10 @@ def run_once(
                         leads, repository=repository, brief=brief,
                         now=observed_at if now is not None else utc_now(),
                         client=client, approved_companies=approved,
-                        seen_postings=seen_postings,
+                        seen_postings=(
+                            private_seen_postings.setdefault(brief.client_id, set()) if brief else None
+                        ),
+                        direct_verification_state=direct_verification_state,
                         private_review_throttled_sources=private_review_throttled_sources,
                         deferred_review_store=(deferred_review_stores or {}).get(brief.client_id) if brief else None,
                     )
@@ -1033,7 +1042,8 @@ def run_once(
                 report = persist_admitted_verified_leads(
                     [lead for lead, _ in candidates], repository=repository,
                     brief=candidates[0][1], now=current if now is not None else utc_now(),
-                    client=client, approved_companies=now_approved, seen_postings=seen_postings,
+                    client=client, approved_companies=now_approved,
+                    direct_verification_state=direct_verification_state,
                 )
                 post_admission = headcountlabs_report.setdefault("post_admission_verification", {})
                 for key, value in report.items():

@@ -589,3 +589,308 @@ def test_invalid_request_details_redact_bearer_key(tmp_path):
             runner._request_json("/v1/jobs/count", params={}, now=NOW, expect_records=False, known_used=0)
     assert "bad title query" in str(error.value)
     assert key not in str(error.value)
+
+
+@pytest.mark.parametrize("cap", [1, 3, 4])
+def test_configured_regions_share_bounded_record_capacity(tmp_path, cap):
+    store = _store(tmp_path)
+    eu_brief = _configured_europe_fixture()
+    offsets = {"US": 0, "DE": 0}
+    pinned = {}
+    requested = []
+    routed = []
+
+    def handler(request):
+        params = dict(request.url.params)
+        if request.url.path == "/v1/usage/analytics":
+            return httpx.Response(200, json=_usage_payload(sum(offsets.values())))
+        country = params["country"]
+        if request.url.path == "/v1/jobs/count":
+            return httpx.Response(200, json={"count": 100})
+        assert request.url.path == "/v1/jobs"
+        args = {k: v for k, v in params.items() if k != "cursor"}
+        offset = offsets[country]
+        if offset:
+            assert params["cursor"] == f"{country}-{offset}"
+            assert args == pinned[country]  # immutable cursor scope and page limit
+        else:
+            pinned[country] = args
+        limit = int(params["limit"])
+        requested.append((country, limit, offset))
+        offsets[country] += limit
+        return httpx.Response(200, json={
+            "data": [_hcl_job(f"{country}-{i}", country=country) for i in range(offset, offset + limit)],
+            "next_cursor": f"{country}-{offsets[country]}",
+            "has_more": True,
+        })
+
+    def route(leads, brief, now):
+        routed.extend((lead.region, lead.job_id) for lead in leads)
+        return {"employer_requests_sent": len(leads)}
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        for i in range(4):
+            old_offsets = offsets.copy()
+            report = HeadcountLabsDiscovery(
+                client, store, api_key="jc_live_test", enabled=True,
+                delay_seconds=0, max_records_per_run=cap,
+                eu_brief=eu_brief, allow_unconfigured_europe=False,
+                lead_handler=route,
+            ).discover(base_target_identities={"greenhouse:acme"}, observed_at=NOW + timedelta(minutes=10*i))
+            assert report["records_consumed"] == report["employer_requests_sent"] == cap
+            assert report["requests_sent"] <= 40
+            if cap == 4:
+                assert offsets["US"] - old_offsets["US"] == offsets["DE"] - old_offsets["DE"] == 2
+    assert offsets["US"] == offsets["DE"] == 2 * cap
+    assert len(routed) == len(set(routed)) == 4 * cap
+    if cap == 1:
+        assert [country for country, _, _ in requested] == ["US", "DE", "US", "DE"]
+
+
+def _configured_europe_fixture():
+    return US_BRIEF.model_copy(update={
+        "client_id": "europe_software_remote_v1",
+        "target_market": US_BRIEF.target_market.model_copy(update={"countries": {"Germany"}}),
+    })
+
+
+def test_fair_rotation_preserves_large_legacy_cursor_and_gives_peer_turn(tmp_path):
+    store = _store(tmp_path)
+    offsets = {"US": 0, "DE": 0}
+    pinned = {}
+
+    def handler(request):
+        args = dict(request.url.params)
+        if request.url.path == "/v1/usage/analytics":
+            return httpx.Response(200, json=_usage_payload(sum(offsets.values())))
+        country = args["country"]
+        if request.url.path == "/v1/jobs/count":
+            return httpx.Response(200, json={"count": 100})
+        assert request.url.path == "/v1/jobs"
+        offset = offsets[country]
+        cursor = args.pop("cursor", None)
+        if offset:
+            assert cursor == f"{country}-{offset}" and args == pinned[country]
+        else:
+            pinned[country] = args
+        limit = int(args["limit"])
+        offsets[country] += limit
+        return httpx.Response(200, json={
+            "data": [_hcl_job(f"{country}-{i}", country=country) for i in range(offset, offset+limit)],
+            "next_cursor": f"{country}-{offsets[country]}", "has_more": True,
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        def run(phase):
+            return HeadcountLabsDiscovery(
+                client, store, api_key="jc_live_test", enabled=True, delay_seconds=0,
+                max_records_per_run=4,
+                eu_brief=_configured_europe_fixture() if phase else None,
+                allow_unconfigured_europe=False,
+            ).discover(base_target_identities={"greenhouse:acme"}, observed_at=NOW + timedelta(minutes=10*phase))
+
+        assert run(0)["records_consumed"] == 4  # pre-existing US-only cap-sized cursor
+        assert pinned["US"]["limit"] == "4"
+        assert run(1)["records_consumed"] == 4
+        assert offsets == {"US": 8, "DE": 0}
+        report = run(2)  # now the peer starts; US's immutable cursor cannot fit the remainder
+        assert report["records_consumed"] == 2
+        assert offsets == {"US": 8, "DE": 2}
+        assert report["regions"]["us"]["stopped_reason"] == "quota_or_run_record_cap"
+        assert run(3)["records_consumed"] == 4
+        assert offsets == {"US": 12, "DE": 2}
+        assert run(4)["records_consumed"] == 2
+        assert offsets == {"US": 12, "DE": 4}
+
+
+def test_fair_turn_keeps_pending_retry_cursor_and_peer_progress(tmp_path):
+    store = _store(tmp_path)
+    phase = 0
+    requests = []
+    pinned = {}
+
+    def handler(request):
+        args = dict(request.url.params)
+        if request.url.path == "/v1/usage/analytics":
+            return httpx.Response(200, json=_usage_payload(0))
+        country = args["country"]
+        if request.url.path == "/v1/jobs/count":
+            return httpx.Response(200, json={"count": 100})
+        assert request.url.path == "/v1/jobs"
+        cursor = args.pop("cursor", None)
+        if cursor:
+            assert args == pinned[country]
+        else:
+            pinned[country] = args
+        offset = int(cursor.split("-")[1]) if cursor else 0
+        limit = int(args["limit"])
+        requests.append((phase, country, cursor, limit))
+        return httpx.Response(200, json={
+            "data": [_hcl_job(f"{country}-{i}", country=country) for i in range(offset, offset+limit)],
+            "next_cursor": f"{country}-{offset+limit}", "has_more": True,
+        })
+
+    def route(leads, brief, now):
+        if phase == 1 and leads[0].region == "eu":
+            return {"retry_required": 1, "employer_requests_sent": 1}
+        return {"employer_requests_sent": len(leads)}
+
+    def cursor_state(region):
+        return store.get_cursor(
+            discovery_source=HEADCOUNTLABS_DISCOVERY_SOURCE, query_id=f"region:{region}"
+        )["crawl_id"]
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        def run():
+            return HeadcountLabsDiscovery(
+                client, store, api_key="jc_live_test", enabled=True, delay_seconds=0,
+                max_records_per_run=4, eu_brief=_configured_europe_fixture(),
+                allow_unconfigured_europe=False, lead_handler=route,
+            ).discover(base_target_identities={"greenhouse:acme"}, observed_at=NOW + timedelta(minutes=10*phase))
+
+        assert run()["records_consumed"] == 4
+        eu_before = cursor_state("eu")
+        phase = 1
+        retry = run()
+        assert retry["regions"]["eu"]["stopped_reason"] == "employer_verification_pending"
+        assert cursor_state("eu") == eu_before  # no cursor advance on failed verification
+        assert json.loads(cursor_state("us"))["cursor"] == "US-4"
+        phase = 2
+        assert run()["records_consumed"] == 4
+        assert json.loads(cursor_state("eu"))["cursor"] == "DE-4"
+    assert [row for row in requests if row[1] == "DE"] == [
+        (0, "DE", None, 2), (1, "DE", "DE-2", 2), (2, "DE", "DE-2", 2),
+    ]
+
+
+@pytest.mark.parametrize("scenario", ["spare_share", "charged_records", "monthly_reserve", "preflight_reserve", "daily_cap"])
+def test_fair_region_allocation_respects_provider_budget_evidence(tmp_path, scenario):
+    store = _store(tmp_path)
+    requests = []
+
+    def handler(request):
+        args = dict(request.url.params)
+        if request.url.path == "/v1/usage/analytics":
+            return httpx.Response(200, json=_usage_payload(
+                MONTHLY_RECORD_CAP - 4 if scenario == "monthly_reserve" else 0
+            ), headers={"X-Data-Records-Limit": "100000", "X-Data-Records-Remaining": "10000"}
+                if scenario == "preflight_reserve" else {})
+        country = args["country"]
+        requests.append((request.url.path, country, args.get("limit")))
+        if request.url.path == "/v1/jobs/count":
+            headers = {}
+            if scenario == "monthly_reserve":
+                headers = {"X-Data-Records-Limit": "100000", "X-Data-Records-Remaining": "10000"}
+            elif scenario == "daily_cap":
+                headers = {"X-Data-Requests-Remaining": "0"}
+            return httpx.Response(
+                200, json={"count": 0 if scenario == "spare_share" and country == "US" else 100},
+                headers=headers,
+            )
+        assert request.url.path == "/v1/jobs"
+        assert scenario not in {"monthly_reserve", "preflight_reserve", "daily_cap"}
+        limit = int(args["limit"])
+        offset = int(args.get("cursor", "0"))
+        if scenario == "charged_records" and country == "US":
+            # Conservative accounting: provider's debit exceeds the returned
+            # row count/share; it must consume part of the reserved peer budget.
+            return httpx.Response(200, json={"data": [_hcl_job("us-0")], "next_cursor": None},
+                                  headers={"X-Data-Records-Charged": "3"})
+        return httpx.Response(200, json={
+            "data": [_hcl_job(f"{country}-{i}", country=country) for i in range(offset, offset+limit)],
+            "next_cursor": str(offset+limit), "has_more": True,
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        report = HeadcountLabsDiscovery(
+            client, store, api_key="jc_live_test", enabled=True, delay_seconds=0,
+            max_records_per_run=4, eu_brief=_configured_europe_fixture(),
+            allow_unconfigured_europe=False,
+        ).discover(base_target_identities={"greenhouse:acme"}, observed_at=NOW)
+
+    lists = [r for r in requests if r[0] == "/v1/jobs"]
+    if scenario == "spare_share":
+        assert report["records_consumed"] == 4
+        assert lists == [("/v1/jobs", "DE", "2"), ("/v1/jobs", "DE", "2")]
+    elif scenario == "charged_records":
+        assert report["records_consumed"] == 4
+        assert lists == [("/v1/jobs", "US", "2"), ("/v1/jobs", "DE", "1")]
+    elif scenario == "preflight_reserve":
+        assert report["status"] == "stopped" and report["reason"] == "quota_exhausted"
+        assert not requests
+    else:
+        assert report["records_consumed"] == 0
+        assert requests == [("/v1/jobs/count", "US", None)]
+        if scenario == "monthly_reserve":
+            assert report["monthly_records_remaining_in_cap"] == 0
+        else:
+            assert report["reason"] == "daily_request_cap"
+
+
+def test_mid_region_hcl_429_does_not_spend_peer_budget(tmp_path):
+    store = _store(tmp_path)
+    calls = []
+
+    def handler(request):
+        args = dict(request.url.params)
+        calls.append((request.url.path, args.get("country")))
+        if request.url.path == "/v1/usage/analytics":
+            return httpx.Response(200, json=_usage_payload(0))
+        assert args["country"] == "US"  # no EU request after a provider-wide throttle
+        if request.url.path == "/v1/jobs/count":
+            return httpx.Response(200, json={"count": 1})
+        assert request.url.path == "/v1/jobs"
+        if not args.get("cursor"):
+            return httpx.Response(200, json={"data": [_hcl_job("j1")], "next_cursor": "US-1"})
+        return httpx.Response(429, json={"error": {"code": "rate_limited"}},
+                              headers={"Retry-After": "120"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        def run(at):
+            return HeadcountLabsDiscovery(
+                client, store, api_key="jc_live_test", enabled=True, delay_seconds=0,
+                max_records_per_run=8, eu_brief=_configured_europe_fixture(),
+                allow_unconfigured_europe=False,
+            ).discover(base_target_identities={"greenhouse:acme"}, observed_at=at)
+
+        first = run(NOW)
+        assert first["status"] == "partial"
+        assert first["records_consumed"] == 1
+        assert first["regions"]["us"]["stopped_reason"] == first["reason"] == "rate_limited"
+        assert len(calls) == 4
+        assert run(NOW + timedelta(seconds=30))["status"] == "cooldown"
+        assert len(calls) == 4
+
+
+def test_first_region_rotates_under_existing_request_cap(tmp_path):
+    store = _store(tmp_path)
+    calls = []
+
+    def handler(request):
+        args = dict(request.url.params)
+        calls.append((request.url.path, args.get("country")))
+        if request.url.path == "/v1/usage/analytics":
+            return httpx.Response(200, json=_usage_payload(0))
+        if request.url.path == "/v1/jobs/count":
+            return httpx.Response(200, json={"count": 100})
+        country = args["country"]
+        offset = int(args.get("cursor", "0"))
+        limit = int(args["limit"])
+        return httpx.Response(200, json={
+            "data": [_hcl_job(f"{country}-{i}", country=country) for i in range(offset, offset+limit)],
+            "next_cursor": str(offset+limit), "has_more": True,
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        def run(at):
+            return HeadcountLabsDiscovery(
+                client, store, api_key="jc_live_test", enabled=True, delay_seconds=0,
+                max_records_per_run=4, max_requests_per_run=3,
+                eu_brief=_configured_europe_fixture(), allow_unconfigured_europe=False,
+            ).discover(base_target_identities={"greenhouse:acme"}, observed_at=at)
+
+        first = run(NOW)
+        second = run(NOW + timedelta(minutes=10))
+        assert first["requests_sent"] == second["requests_sent"] == 3
+        assert first["records_consumed"] == second["records_consumed"] == 2
+        assert [country for path, country in calls if path == "/v1/jobs"] == ["US", "DE"]
