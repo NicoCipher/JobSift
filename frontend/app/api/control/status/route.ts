@@ -18,6 +18,8 @@ const workflows = {
 type GithubRun = {
   id: number;
   run_attempt?: number;
+  display_title?: unknown;
+  head_branch?: unknown;
   event: string;
   status: string;
   conclusion: string | null;
@@ -40,11 +42,13 @@ type GithubJob = {
   name: string;
   status: string;
   conclusion: string | null;
+  steps?: Array<{ name: string; status: string; conclusion: string | null }>;
 };
 
 type WorkflowRun = {
   id: number;
   run_attempt: number | null;
+  title_control_request_id: string | null;
   run_number: number;
   event: string;
   status: string;
@@ -137,6 +141,17 @@ async function githubText(path: string, token: string): Promise<string> {
   return response.text();
 }
 
+function titleControlRequestId(workflow: string, run: GithubRun): string | null {
+  if (run.event !== "workflow_dispatch" || run.head_branch !== "main" || typeof run.display_title !== "string") return null;
+  const prefix = workflow === workflows.inventory ? "JobSift inventory control · "
+    : workflow === workflows.delivery ? "JobSift client control · " : null;
+  if (prefix === null || !run.display_title.startsWith(prefix)) return null;
+  const value = run.display_title.slice(prefix.length);
+  // A raw run title may contain arbitrary manual input. Never return or log it.
+  const id = controlRequestId(value);
+  return id !== null && value.toLowerCase() === id ? id : null;
+}
+
 async function workflowStatus(workflow: string, token: string) {
   const [definition, runs] = await Promise.all([
     github<GithubWorkflow>(
@@ -155,6 +170,7 @@ async function workflowStatus(workflow: string, token: string) {
     runs: runs.workflow_runs.map((run) => ({
       id: run.id,
       run_attempt: validRunAttempt(run.run_attempt),
+      title_control_request_id: titleControlRequestId(workflow, run),
       run_number: run.run_number,
       event: run.event,
       status: run.status,
@@ -409,10 +425,67 @@ type SnapshotCandidate = {
   jobName: "operator-snapshot" | "control" | "configure" | "provision";
 };
 
-type SnapshotEvidence =
+type TerminalEvidence = {
+  code: "INVENTORY_PLAN_FAILED" | "INVENTORY_NO_WORK" | "DELIVERY_CONTROL_SETUP_FAILED"
+    | "DELIVERY_CONTROL_FAILED" | "CONTROL_RESULT_UNCONFIRMED" | "CONTROL_RESULT_VERIFIED";
+  stage: "inventory_plan" | "worker_setup" | "worker_execution" | "operator_snapshot";
+  no_effect: boolean;
+};
+
+type SnapshotEvidence = (
   | { state: "legacy" }
   | { state: "incomplete"; reason: string }
-  | { state: "complete"; snapshot: AuthoritativeState };
+  | { state: "complete"; snapshot: AuthoritativeState }
+) & { terminal?: TerminalEvidence };
+
+function terminalEvidence(candidate: SnapshotCandidate, jobs: GithubJob[]): TerminalEvidence | undefined {
+  const run = candidate.run;
+  // Only results from an exact, completed attempt can establish that no
+  // collection/delivery was launched. A missing attempt remains uncertain.
+  if (run.status !== "completed" || validRunAttempt(run.run_attempt) === null) return undefined;
+  const failed = ["failure", "timed_out", "cancelled"].includes(run.conclusion ?? "");
+  const unique = (name: string) => {
+    const matches = jobs.filter((item) => item.name === name);
+    return matches.length === 1 ? matches[0] : null;
+  };
+  const skipped = (job: GithubJob | null) =>
+    job !== null && job.status === "completed" && job.conclusion === "skipped";
+  if (candidate.kind === "inventory") {
+    const plan = unique("plan");
+    const persist = unique("persist-and-deliver");
+    const snapshot = unique("operator-snapshot");
+    const collects = jobs.filter((item) => /^collect(?:$| \()/.test(item.name));
+    const noneCollected = collects.every(skipped);
+    if (failed && plan?.status === "completed"
+        && ["failure", "timed_out", "cancelled"].includes(plan.conclusion ?? "")) {
+      return { code: "INVENTORY_PLAN_FAILED", stage: "inventory_plan",
+        no_effect: noneCollected && skipped(persist) && skipped(snapshot) };
+    }
+    if (run.conclusion === "success" && plan?.status === "completed" && plan.conclusion === "success"
+        && noneCollected && skipped(persist) && skipped(snapshot)) {
+      return { code: "INVENTORY_NO_WORK", stage: "inventory_plan", no_effect: true };
+    }
+  } else if (candidate.kind === "delivery" && failed) {
+    const control = unique("control");
+    const steps = control?.steps;
+    if (control?.status === "completed" && Array.isArray(steps)) {
+      const applies = steps.filter((item) => item.name === "Apply control");
+      if (applies.length === 1 && applies[0].status === "completed") {
+        const apply = applies[0];
+        const setupFailed = steps.some((item) =>
+          ["Set up job", "Install JobSift", "Validate persistent runtime", "Configure Google credentials"].includes(item.name)
+          && item.status === "completed" && ["failure", "timed_out", "cancelled"].includes(item.conclusion ?? ""));
+        if (apply.conclusion === "skipped" && setupFailed) {
+          return { code: "DELIVERY_CONTROL_SETUP_FAILED", stage: "worker_setup", no_effect: true };
+        }
+        if (["failure", "timed_out", "cancelled"].includes(apply.conclusion ?? "")) {
+          return { code: "DELIVERY_CONTROL_FAILED", stage: "worker_execution", no_effect: false };
+        }
+      }
+    }
+  }
+  return undefined;
+}
 
 const snapshotEvidenceCache = new Map<string, SnapshotEvidence>();
 const funnelCache = new Map<string, Map<string, FunnelSnapshot>>();
@@ -469,9 +542,10 @@ async function snapshotEvidenceForRun(
       runJobsPath(candidate.run),
       token,
     );
+    const terminal = terminalEvidence(candidate, jobs.jobs);
     const job = jobs.jobs.find((value) => value.name === candidate.jobName);
-    if (!job) {
-      const result: SnapshotEvidence = { state: "legacy" };
+    if (!job || (job.status === "completed" && job.conclusion === "skipped")) {
+      const result: SnapshotEvidence = { state: "legacy", terminal };
       return candidate.run.status === "completed"
         ? rememberRunCache(snapshotEvidenceCache, key, result)
         : result;
@@ -480,6 +554,7 @@ async function snapshotEvidenceForRun(
       return {
         state: "incomplete",
         reason: "Latest operator state update is still running.",
+        terminal,
       };
     }
     try {
@@ -492,9 +567,10 @@ async function snapshotEvidenceForRun(
         return {
           state: "incomplete",
           reason: "Latest operator state snapshot is malformed or missing its observation time.",
+          terminal,
         };
       }
-      const result: SnapshotEvidence = { state: "complete", snapshot };
+      const result: SnapshotEvidence = { state: "complete", snapshot, terminal };
       return candidate.run.status === "completed"
         ? rememberRunCache(snapshotEvidenceCache, key, result)
         : result;
@@ -502,6 +578,7 @@ async function snapshotEvidenceForRun(
       return {
         state: "incomplete",
         reason: "Latest operator state could not be read safely.",
+        terminal,
       };
     }
   } catch {
@@ -628,8 +705,17 @@ async function latestOperatorSnapshot(
     truncated: boolean;
   }> = [];
 
+  const requestEvidence = new Map<number, Promise<SnapshotEvidence>>();
+  function readEvidence(candidate: SnapshotCandidate) {
+    let evidence = requestEvidence.get(candidate.run.id);
+    if (!evidence) {
+      evidence = snapshotEvidenceForRun(candidate, token);
+      requestEvidence.set(candidate.run.id, evidence);
+    }
+    return evidence;
+  }
   async function parsedSnapshot(candidate: SnapshotCandidate) {
-    const evidence = await snapshotEvidenceForRun(candidate, token);
+    const evidence = await readEvidence(candidate);
     if (evidence.state !== "complete") return null;
     return {
       candidate,
@@ -729,10 +815,38 @@ async function latestOperatorSnapshot(
     }
   }
 
+  const titleMatches = requestedControlRequestId ? groups.flatMap((group) =>
+    group.runs.filter((run) => run.title_control_request_id === requestedControlRequestId)
+      .map((run): SnapshotCandidate => ({ kind: group.kind, run, jobName: group.jobName }))
+  ) : [];
+  // Duplicate dispatches of the same ID are ambiguous; do not infer a
+  // no-effect result or release any request hold from one of those runs.
+  const matched = titleMatches.length === 1 ? titleMatches[0] : null;
+  let controlTrace = null;
+  if (matched && requestedControlRequestId) {
+    const run = matched.run;
+    const evidence = run.status === "completed" ? await readEvidence(matched) : null;
+    const terminal: TerminalEvidence | null = run.status === "completed"
+      ? evidence?.terminal ?? {
+          code: evidence?.state === "complete" && evidence.snapshot.control_request_id === requestedControlRequestId
+            ? "CONTROL_RESULT_VERIFIED" : "CONTROL_RESULT_UNCONFIRMED",
+          stage: "operator_snapshot", no_effect: false,
+        }
+      : null;
+    controlTrace = {
+      control_request_id: requestedControlRequestId,
+      run_id: run.id, run_attempt: run.run_attempt, run_number: run.run_number,
+      url: attemptRunUrl(run), status: run.status, conclusion: run.conclusion,
+      ...terminal,
+    };
+  }
+
   const confirmedControlRequestId =
+    titleMatches.length <= 1 &&
     complete &&
     requestedControlRequestId &&
     requestedSnapshot &&
+    (!matched || matched.run.id === requestedSnapshot.candidate.run.id) &&
     Date.parse(requestedSnapshot.observedAt) <= chosenObservedTime
       ? requestedControlRequestId
       : null;
@@ -782,6 +896,7 @@ async function latestOperatorSnapshot(
     control_request_id: chosenSnapshot?.controlRequestId ?? null,
     confirmed_control_request_id: confirmedControlRequestId,
     confirmed_run: confirmedRun,
+    control_trace: controlTrace,
     state_error: stateError,
   };
 }
@@ -828,6 +943,7 @@ export async function GET(request: NextRequest) {
             control_request_id: null,
             confirmed_control_request_id: null,
             confirmed_run: null,
+            control_trace: null,
             state_error: "Production operator state is unavailable.",
           },
         },

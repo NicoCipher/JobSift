@@ -4,9 +4,9 @@ import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { UiIcon } from "@/components/ui-icon";
-import { ControlDispatchUnconfirmed, readOperatorJson, sendWorkflowCommand } from "@/lib/operator-response";
+import { ControlDispatchUnconfirmed, noEffectControlResult, readOperatorJson, sendWorkflowCommand } from "@/lib/operator-response";
 import { clearUnconfirmedDispatch, readUnconfirmedDispatch, UNCONFIRMED_DISPATCH_PREFIX } from "@/lib/unconfirmed-control";
-import { OperatorFeedback, OperatorNotice } from "@/components/operator-notice";
+import { OperatorFeedback, OperatorNotice, OperatorTraceNotice } from "@/components/operator-notice";
 import { ExternalLink } from "@/components/external-link";
 import { useOperatorConfirmation } from "@/components/operator-confirmation";
 import { readRememberedFailure, rememberFailedOperation, clearRememberedFailure, type RememberedFailedOperation } from "@/lib/remembered-operator-failure";
@@ -86,6 +86,7 @@ type OperatorSnapshot = {
     url: string;
   } | null;
   state_error: string | null;
+  control_trace?: unknown;
   run: {
     id: number;
     run_number: number;
@@ -408,7 +409,25 @@ export function OperationsControl({
       setStatus(body.data);
       setStatusError("");
       const confirmedRequestId = pendingControlRequestId.current;
-      if (
+      const noEffect = requestId === confirmedRequestId
+        ? noEffectControlResult(body.data.operator_snapshot.control_trace, confirmedRequestId) : null;
+      if (noEffect && confirmedRequestId) {
+        clearUnconfirmedDispatch(confirmedRequestId);
+        pendingControlRequestId.current = readUnconfirmedDispatch();
+        uncertainRequestId.current = pendingControlRequestId.current;
+        setAwaitingFreshState(uncorrelatedHold.current || Boolean(pendingControlRequestId.current));
+        setMessageTone(noEffect.tone);
+        setMessage(noEffect.message);
+        if (noEffect.tone === "error") {
+          const failure = { requestId: confirmedRequestId, runNumber: noEffect.trace.run_number, url: noEffect.trace.url };
+          setFailedCommand(failure);
+          rememberFailedOperation(failure);
+        }
+        if (pendingControlRequestId.current || uncorrelatedHold.current) {
+          setMessageTone("warning");
+          setMessage(new ControlDispatchUnconfirmed(pendingControlRequestId.current).message);
+        }
+      } else if (
         confirmedRequestId && requestId === confirmedRequestId &&
         (uncertainRequestId.current !== confirmedRequestId ||
           (body.data.operator_snapshot.confirmed_run?.status === "completed" &&
@@ -816,6 +835,7 @@ export function OperationsControl({
           {" "}A dash means JobSift cannot confirm that figure.
         </p>
         <OperatorFeedback error={statusError} message={message} messageTone={messageTone} onRetry={() => void loadStatus()} />
+        <OperatorTraceNotice trace={latestSnapshot?.control_trace} existingMessage={message} />
       </section>
 
       <section className="section-block operator-command-center" id="review-queue" aria-labelledby="operator-now-title">

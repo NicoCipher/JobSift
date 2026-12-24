@@ -1,5 +1,5 @@
 name: Refresh Live Job Inventory
-run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.timer_backup && format('JobSift backup timer {0}', inputs.timer_slot) || 'Refresh Live Job Inventory' }}
+run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.timer_backup && format('JobSift backup timer {0}', inputs.timer_slot) || (github.event_name == 'workflow_dispatch' && !inputs.timer_backup && inputs.control_request_id && format('JobSift inventory control · {0}', inputs.control_request_id)) || 'Refresh Live Job Inventory' }}
 
 on:
   workflow_dispatch:

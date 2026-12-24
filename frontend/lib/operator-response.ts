@@ -128,3 +128,65 @@ export async function sendWorkflowCommand(payload: Record<string, string>) {
   rejectUnconfirmedDispatch(requestId);
   return readOperatorJson(response, "JobSift control request failed.");
 }
+
+
+const TRACE_REQUEST_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+const TRACE_MESSAGES = {
+  INVENTORY_PLAN_FAILED: "Inventory planning failed. Collection and delivery did not start.",
+  INVENTORY_NO_WORK: "No inventory work was required. Collection and delivery did not start.",
+  DELIVERY_CONTROL_SETUP_FAILED: "Delivery setup failed before the control action started.",
+  DELIVERY_CONTROL_FAILED: "The delivery control action failed. Its effects may be uncertain.",
+  CONTROL_RESULT_UNCONFIRMED: "The workflow ended, but JobSift could not verify the terminal worker result.",
+  CONTROL_RESULT_VERIFIED: "The workflow reported its correlated state result.",
+} as const;
+
+export type ControlTrace = {
+  control_request_id: string;
+  run_id: number;
+  run_attempt: number;
+  run_number: number;
+  url: string;
+  status: string;
+  conclusion: string | null;
+  code?: keyof typeof TRACE_MESSAGES;
+  stage?: string;
+  no_effect?: boolean;
+};
+
+export function readControlTrace(value: unknown): ControlTrace | null {
+  if (!value || typeof value !== "object") return null;
+  const trace = value as Partial<ControlTrace>;
+  if (typeof trace.control_request_id !== "string" || !TRACE_REQUEST_ID.test(trace.control_request_id)
+      || typeof trace.run_id !== "number" || !Number.isSafeInteger(trace.run_id) || trace.run_id < 1
+      || typeof trace.run_attempt !== "number" || !Number.isSafeInteger(trace.run_attempt) || trace.run_attempt < 1
+      || typeof trace.run_number !== "number" || !Number.isSafeInteger(trace.run_number) || trace.run_number < 1
+      || trace.url !== `https://github.com/NicoCipher/JobSift/actions/runs/${trace.run_id}/attempts/${trace.run_attempt}`
+      || typeof trace.status !== "string" || !["queued", "waiting", "pending", "in_progress", "requested", "completed"].includes(trace.status)
+      || !(trace.conclusion === null || typeof trace.conclusion === "string")
+      || (trace.code !== undefined && !Object.hasOwn(TRACE_MESSAGES, trace.code))) return null;
+  return trace as ControlTrace;
+}
+
+/** A terminal workflow is not a verified mutation result. Release only an
+ * exactly correlated, attempt-specific, proven pre-action/no-work result. */
+export function noEffectControlResult(value: unknown, requestId: string | null) {
+  const trace = readControlTrace(value);
+  if (!trace || !requestId || trace.control_request_id !== requestId || trace.status !== "completed"
+      || trace.no_effect !== true) return null;
+  const failed = ["failure", "timed_out", "cancelled"].includes(trace.conclusion ?? "");
+  const noWork = trace.code === "INVENTORY_NO_WORK" && trace.stage === "inventory_plan" && trace.conclusion === "success";
+  const beforeAction = failed && (
+    (trace.code === "INVENTORY_PLAN_FAILED" && trace.stage === "inventory_plan")
+    || (trace.code === "DELIVERY_CONTROL_SETUP_FAILED" && trace.stage === "worker_setup")
+  );
+  if (!noWork && !beforeAction) return null;
+  return { trace, message: TRACE_MESSAGES[trace.code!], tone: noWork ? "success" as const : "error" as const };
+}
+
+export function controlTraceMessage(trace: ControlTrace): string {
+  if (trace.code === "INVENTORY_PLAN_FAILED" && trace.no_effect !== true) {
+    return "Inventory planning failed. Whether later work started remains unverified.";
+  }
+  return trace.code ? TRACE_MESSAGES[trace.code] : "The exact workflow is still running.";
+}
