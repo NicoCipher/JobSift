@@ -305,10 +305,10 @@ def test_optional_provider_alias_suppression_uses_actual_historical_delivery_sel
     assert repo.is_historically_surfaced(candidate, "taiwo", "csv")
     assert not repo.is_historically_surfaced(candidate, "another-client", "csv")
     assert repo.select_deliveries([candidate], "taiwo", "csv") == []
-    # The typed Teamtailor, Pinpoint, and Recruitee proofs are mandatory, so the legacy CSV path
+    # Typed Teamtailor, Pinpoint, Recruitee, Personio and Breezy proofs are mandatory, so the legacy CSV path
     # must also hold the otherwise history-clean other-client candidate.
     assert repo.select_deliveries([candidate], "another-client", "csv") == (
-        [] if source in {"teamtailor", "pinpoint", "recruitee"} else [candidate]
+        [] if source in {"teamtailor", "pinpoint", "recruitee", "personio", "breezy"} else [candidate]
     )
     # Same provider token on a different exact employer must not inherit
     # another tenant's history.

@@ -956,6 +956,10 @@ class DailyBatchStore:
             from job_scout.recruitee_publication import recruitee_history_hold
 
             return recruitee_history_hold(c, job, batch_id=batch_id)
+        if job.source in {"personio", "breezy"}:
+            from job_scout.exact_optional_publication import optional_page_history_hold
+
+            return optional_page_history_hold(c,job,batch_id=batch_id)
         if job.source in {"teamtailor", "pinpoint"}:
             from job_scout.teamtailor_publication import exact_ad_history_hold
 
@@ -1041,7 +1045,7 @@ class DailyBatchStore:
             or not (
                 request.managed_proof_delivery_mode is not None
                 or request.ashby_publication_proofs
-                or any(p.source in {"teamtailor", "pinpoint", "gem", "recruitee", "workable"}
+                or any(p.source in {"teamtailor", "pinpoint", "gem", "recruitee", "workable", "personio", "breezy"}
                        for p in request.employer_publication_proofs or ())
             )
         ):

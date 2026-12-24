@@ -61,7 +61,7 @@ def load_publication_grant(
         raise ValueError("invalid publication reservation or expiry")
     scopes = policy["provider_boards"]
     if (
-        not isinstance(scopes, list) or not 1 <= len(scopes) <= 5
+        not isinstance(scopes, list) or not 1 <= len(scopes) <= 8
         or any(not isinstance(pair, list) or len(pair) != 2
                or not isinstance(pair[0], str) or not isinstance(pair[1], list)
                or not 1 <= len(pair[1]) <= 3

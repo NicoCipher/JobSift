@@ -21,7 +21,7 @@ def exact_ad_history_hold(c, job, *, batch_id=None):
     unobserved parent is new, or infer title-based aliases. Existing selected
     proof receipts preserve known copies after compacted observations.
     """
-    if job.source not in {"teamtailor", "pinpoint"}:
+    if job.source not in {"teamtailor", "pinpoint", "personio", "breezy"}:
         return True
     identity = job.raw_metadata.get("content_identity")
     if not isinstance(identity, str):

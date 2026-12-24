@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -88,7 +89,7 @@ def known_breezy_withdrawal(lead, brief) -> tuple[str, str] | None:
     return (f"breezy:{coordinates[0]}", coordinates[1]) if negative else None
 
 
-def _typed_observation(page, *, board, post, url, brief, now):
+def _typed_observation(page, *, board, post, url, brief, now, capture_publication=None, page_sha256=None):
     scope = _region_scope(brief)
     if scope is None:
         return "unavailable", None
@@ -129,8 +130,9 @@ def _typed_observation(page, *, board, post, url, brief, now):
     # Only a timezone-aware structured page date is accepted. Neither a
     # feed activation date nor a date-only hint proves freshness. The parent
     # vacancy and genuine repost identity remain unbound.
-    if now - advertised >= max_age:
+    if now - advertised > max_age or (now - advertised == max_age and capture_publication is None):
         return "held", None
+    deadline = None
     if detail.get("validThrough") is not None:
         deadline = _aware_utc(detail["validThrough"])
         if deadline is None:
@@ -163,6 +165,32 @@ def _typed_observation(page, *, board, post, url, brief, now):
     # Transient matcher object only. Never persist or use as verified freshness.
     if match_job(job, brief).decision is not MatchDecision.STRONG_MATCH:
         return "held", None
+    if capture_publication is not None:
+        from job_scout.teamtailor_private_review import _publication_timestamp
+
+        organization = detail.get("hiringOrganization")
+        company = organization.get("name") if isinstance(organization, dict) else None
+        published = _publication_timestamp(detail.get("datePosted"))
+        modified = _publication_timestamp(detail.get("dateModified")) if detail.get("dateModified") is not None else None
+        visible = {urljoin(url, href) for href in getattr(page,"visible_links", ()) if "/apply" in href}
+        if (isinstance(company,str) and company.strip() and published == advertised and page_sha256
+                and visible == {url+"/apply"} and not getattr(page,"has_base",False)
+                and (not page.published or len(page.published)==1 and _publication_timestamp(page.published[0])==published)
+                and (not page.modified or len(page.modified)==1 and modified is not None and _publication_timestamp(page.modified[0])==modified)
+                and (detail.get("dateModified") is None or modified is not None and published <= modified <= now)
+                and (detail.get("validThrough") is None or _publication_timestamp(detail.get("validThrough")) == deadline)):
+            identity = hashlib.sha256(description_text.encode()).hexdigest()
+            fingerprint = hashlib.sha256(json.dumps([company,title,identity,sorted(observed)],separators=(",", ":")).encode()).hexdigest()
+            captured = Job.model_validate(job.model_dump() | {"apply_url":url+"/apply", "company":company,"description_html":description,
+                "content_fingerprint":fingerprint, "raw_metadata":{"review_only":True,"board":board,
+                "provider_posting_id":post,"organization":company,"jobLocationType":"TELECOMMUTE",
+                "applicant_countries":sorted(observed),"content_identity":identity,"published_at":published.isoformat(),
+                "modified_at":modified.isoformat() if modified else None,"valid_through":deadline.isoformat() if deadline else None,
+                "page_sha256":page_sha256}})
+            if match_job(captured,brief).decision is MatchDecision.STRONG_MATCH:
+                capture_publication(captured)
+    if now - advertised == max_age:
+        return "review", None
     return "review", BreezyReviewEvidence(
         board=board, provider_posting_id=post, canonical_url=url,
         title=_compact(title, 160), employer=f"Breezy account: {board}",
@@ -172,10 +200,11 @@ def _typed_observation(page, *, board, post, url, brief, now):
     )
 
 
-def observe_exact_breezy_review(*, posting_url, brief, now, client):
+def observe_exact_breezy_review(*, posting_url, brief, now, client, capture_publication=None, publication_boards=None):
     """One no-redirect GET to the exact vacancy. No board or form traversal."""
-    coordinates = approved_breezy_coordinates(posting_url)
-    if coordinates is None or now.utcoffset() is None or _region_scope(brief) is None:
+    coordinates = approved_breezy_coordinates(posting_url) if publication_boards is None else exact_breezy_coordinates(posting_url)
+    if (coordinates is None or now.utcoffset() is None or _region_scope(brief) is None
+            or publication_boards is not None and coordinates[0] not in publication_boards):
         return "unavailable", None, 0
     board, post = coordinates
     try:
@@ -190,15 +219,31 @@ def observe_exact_breezy_review(*, posting_url, brief, now, client):
                 "content-type", ""
             ).split(";")[0].strip().lower() != "text/html":
                 return "unavailable", None, 1
+            lengths = response.headers.get_list("content-length")
+            if capture_publication is not None and (
+                response.headers.get("content-encoding", "identity").strip().lower() != "identity"
+                or "content-range" in response.headers or lengths and (
+                    len(lengths)!=1 or not lengths[0].isascii() or not lengths[0].isdecimal()
+                    or len(lengths[0])>8 or not 0<int(lengths[0])<=_MAX_BYTES or "transfer-encoding" in response.headers)
+            ):
+                return "unavailable",None,1
             body = bytearray()
             for chunk in response.iter_bytes():
                 body.extend(chunk)
                 if len(body) > _MAX_BYTES:
                     return "unavailable", None, 1
-            page = _BreezyPage()
+            if capture_publication is not None:
+                if not body or lengths and len(body)!=int(lengths[0]):
+                    return "unavailable",None,1
+                from job_scout.teamtailor_private_review import _TeamtailorPage
+
+                page = _TeamtailorPage(capture_visibility=True)
+            else:
+                page = _BreezyPage()
             page.feed(body.decode("utf-8"))
             page.close()
-            status, evidence = _typed_observation(page, board=board, post=post, url=posting_url, brief=brief, now=now)
+            status, evidence = _typed_observation(page, board=board, post=post, url=posting_url, brief=brief, now=now,
+                                                  capture_publication=capture_publication,page_sha256=hashlib.sha256(body).hexdigest())
             return status, evidence, 1
     except httpx.HTTPError:
         return "retry", None, 1

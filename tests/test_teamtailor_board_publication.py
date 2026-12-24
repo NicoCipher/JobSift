@@ -30,17 +30,24 @@ def feed_item(url, *, remote="fully", hours=1):
             f"<remoteStatus>{remote}</remoteStatus></item>")
 
 
-@pytest.mark.parametrize("scenario", ["board_only", "both", "same_post", "stale", "stale_detail", "closed", "throttle", "index_throttle"])
+@pytest.mark.parametrize("scenario", ["board_only", "both", "same_post", "stale", "stale_detail", "closed", "throttle", "index_throttle", "deferred_index", "index_outage", "core_budget"])
 def test_existing_discovery_combines_both_methods_safely(repo, monkeypatch, tmp_path, scenario):  # noqa: F811
-    brief, sheet, dest, grant = mixed_setup(repo, monkeypatch, tmp_path, cap=7)
+    brief, sheet, dest, grant = mixed_setup(repo, monkeypatch, tmp_path, cap=5 if scenario in {"deferred_index", "core_budget"} else 7)
     grant = replace(grant, provider_boards=(("teamtailor", frozenset({BOARD})),), board_discovery_enabled=True)
-    has_index = scenario in {"both", "same_post", "index_throttle"}
+    has_index = scenario in {"both", "same_post", "index_throttle", "deferred_index"}
     record = _hcl_record("indexed", URL, "teamtailor", country="US", source_posting_id=POST)
     record["postings"][0]["application_url"]["value"] = APPLY
+    second = _hcl_record("second", OTHER_URL, "teamtailor", country="US", source_posting_id="123457")
+    second["postings"][0]["application_url"]["value"] = OTHER_APPLY
+    records = [record, second] if scenario == "deferred_index" else [record] if has_index else []
+    if scenario == "core_budget":
+        records = [_hcl_record(f"core-{n}", f"https://job-boards.greenhouse.io/10alabs/jobs/{90000+n}", "greenhouse", source_posting_id=str(90000+n)) for n in range(5)]
     calls = []
     def respond(req):
         calls.append(str(req.url))
         assert req.method == "GET"
+        if req.url.host == "boards-api.greenhouse.io":
+            return httpx.Response(404)
         if str(req.url) == FEED:
             if scenario == "throttle":
                 return httpx.Response(429, headers={"Retry-After": "120"})
@@ -61,21 +68,23 @@ def test_existing_discovery_combines_both_methods_safely(repo, monkeypatch, tmp_
             return httpx.Response(410) if scenario == "closed" else httpx.Response(200,text=FORM,headers={"content-type":"text/html"})
         assert req.url.host == "api.headcountlabs.com"
         if req.url.path == "/v1/usage/analytics":
+            if scenario == "index_outage":
+                return httpx.Response(503)
             return httpx.Response(200,json={"data":[]})
         if req.url.path == "/v1/jobs/count":
-            return httpx.Response(200,json={"count":1 if has_index else 0})
-        return httpx.Response(200,json={"data":[record] if has_index else [],"next_cursor":None})
+            return httpx.Response(200,json={"count":len(records)})
+        return httpx.Response(200,json={"data":records,"next_cursor":None})
     monkeypatch.setattr(source_discovery.httpx,"Client",lambda **kw:REAL_CLIENT(transport=httpx.MockTransport(respond),**kw))
     monkeypatch.setattr(source_discovery,"create_repository",lambda _:repo)
     def runner(*args,**kwargs):
         return headcountlabs.HeadcountLabsDiscovery(*args,**kwargs,us_brief=brief,delay_seconds=0,clock=lambda:NOW)
     report = source_discovery.run_once(
         database=Path(repo.path),base_registry_path=Path("config/source_registries/production_active_v1.json"),
-        output=tmp_path/"report.json",max_health_checks=28,enable_headcountlabs=True,now=NOW,
+        output=tmp_path/"report.json",max_health_checks=20 if scenario == "core_budget" else 28,enable_headcountlabs=True,now=NOW,
         headcountlabs_factory=runner,discovery_factory=lambda *_a,**_k:type("NoCC",(),{"discover":lambda self,**_: {}})(),
         deferred_review_binding=(grant.client_id,grant.profile_id,KEY),publication_preparation_grant=grant,
     )
-    expected = {"board_only":1,"both":2,"same_post":1,"stale":0,"stale_detail":0,"closed":0,"throttle":0,"index_throttle":0}[scenario]
+    expected = {"board_only":1,"both":2,"same_post":1,"stale":0,"stale_detail":0,"closed":0,"throttle":0,"index_throttle":0,"deferred_index":2,"index_outage":1,"core_budget":1}[scenario]
     assert calls.count(FEED)==(0 if scenario == "index_throttle" else 1)
     assert len([url for url in calls if "teamtailor.com" in url]) <= grant.max_requests
     assert report["headcountlabs"]["teamtailor_publication_prepared"] == expected
@@ -86,6 +95,18 @@ def test_existing_discovery_combines_both_methods_safely(repo, monkeypatch, tmp_
         assert batch.selected_count == expected
         assert finalize_daily_batch(repository=independent,batch_id=batch.batch_id,sheets_gateway=sheet).status=="delivered"
         assert sheet.append_calls==1
+    if scenario == "core_budget":
+        assert len([url for url in calls if "boards-api.greenhouse.io" in url]) == 2
+        assert report["headcountlabs"]["employer_requests_sent"] == 5
+        assert report["headcountlabs"]["board_publication_requests"] == 3
+        assert report["headcountlabs"]["retry_required"] == 3
+    if scenario == "index_outage":
+        assert report["headcountlabs"]["status"] == "stopped"
+        assert calls.count(OTHER_URL) == calls.count(OTHER_APPLY) == 1
+    if scenario == "deferred_index":
+        assert calls.count(URL) == calls.count(APPLY) == calls.count(OTHER_URL) == calls.count(OTHER_APPLY) == 1
+        assert report["headcountlabs"]["board_publication_requests"] == 3
+        assert report["headcountlabs"]["retry_required"] == 0
     if scenario == "same_post":
         assert calls.count(URL)==calls.count(APPLY)==1
     if scenario in {"stale","throttle"}:

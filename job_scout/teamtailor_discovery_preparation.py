@@ -89,12 +89,27 @@ class TeamtailorDiscoveryPreparation:
             stage_verified_ashby_publication,
             verify_ashby_publication,
         )
+        from job_scout.breezy_identity import exact_breezy_coordinates
+        from job_scout.breezy_private_review import (
+            BREEZY_PRIVATE_REVIEW_ALLOWED_BOARDS,
+            approved_breezy_coordinates,
+        )
+        from job_scout.exact_optional_publication import (
+            stage_optional_page_publication,
+            verify_breezy_publication,
+            verify_personio_publication,
+        )
         from job_scout.gem_identity import exact_gem_coordinates
         from job_scout.gem_private_review import (
             GEM_PRIVATE_REVIEW_ALLOWED_BOARDS,
             approved_gem_coordinates,
         )
         from job_scout.gem_publication import stage_gem_publication, verify_gem_publication
+        from job_scout.personio_identity import exact_personio_coordinates
+        from job_scout.personio_private_review import (
+            PERSONIO_PRIVATE_REVIEW_ALLOWED_BOARDS,
+            approved_personio_coordinates,
+        )
         from job_scout.pinpoint_identity import exact_pinpoint_coordinates
         from job_scout.pinpoint_private_review import (
             PINPOINT_PRIVATE_REVIEW_ALLOWED_BOARDS,
@@ -104,14 +119,28 @@ class TeamtailorDiscoveryPreparation:
             stage_pinpoint_publication,
             verify_pinpoint_publication,
         )
+        from job_scout.production_registry import WORKABLE_ALLOWED_BOARDS
         from job_scout.recruitee_identity import _BOARD, exact_recruitee_coordinates
         from job_scout.recruitee_publication import (
             stage_recruitee_publication,
             verify_recruitee_publication,
         )
         from job_scout.teamtailor_private_review import TEAMTAILOR_PRIVATE_REVIEW_ALLOWED_BOARDS
+        from job_scout.workable_identity import exact_workable_coordinates
+        from job_scout.workable_private_review import (
+            WORKABLE_SCOPED_REVIEW_ALLOWED_BOARDS,
+            approved_scoped_workable_coordinates,
+        )
+        from job_scout.workable_publication import stage_workable_publication
+        from job_scout.workable_scoped_publication import verify_workable_scoped
 
         adapters = {
+            "workable": (WORKABLE_ALLOWED_BOARDS & WORKABLE_SCOPED_REVIEW_ALLOWED_BOARDS,exact_workable_coordinates,
+                         approved_scoped_workable_coordinates,verify_workable_scoped,stage_workable_publication),
+            "personio": (PERSONIO_PRIVATE_REVIEW_ALLOWED_BOARDS,exact_personio_coordinates,
+                         approved_personio_coordinates,verify_personio_publication,stage_optional_page_publication),
+            "breezy": (BREEZY_PRIVATE_REVIEW_ALLOWED_BOARDS,exact_breezy_coordinates,
+                       approved_breezy_coordinates,verify_breezy_publication,stage_optional_page_publication),
             "teamtailor": (TEAMTAILOR_PRIVATE_REVIEW_ALLOWED_BOARDS, exact_teamtailor_coordinates,
                            approved_teamtailor_coordinates, verify_teamtailor_publication,
                            stage_teamtailor_publication),
@@ -160,8 +189,11 @@ class TeamtailorDiscoveryPreparation:
         self.started_at = now
         self.spent = 0
         self.board_attempted = False
+        self.board_scope_count = 0
         self.board_throttled_provider = None
+        self.workable_widgets = {}
         self.page = {}
+        self.attempted_coordinates: set[tuple[str, str, str]] = set()
         self.prepared = False
         self.registration = self._registration()
         if self.registration is None:
@@ -169,9 +201,12 @@ class TeamtailorDiscoveryPreparation:
         from job_scout.workable_private_review import _region_scope
 
         region = _region_scope(self.registration.brief)
-        board_providers = {"teamtailor", "pinpoint", "recruitee"} | ({"gem"} if region and region[0] == "us" else set())
+        board_providers = {"teamtailor", "pinpoint", "recruitee", "personio", "breezy"} | ({"gem"} if region and region[0] == "us" else set())
+        if grant.max_requests>=8:
+            board_providers.add("workable")
+        self.board_providers=board_providers
         self.board_budget = (
-            max(3, grant.max_requests // 2) if type(grant) is PublicationPreparationGrant
+            max(4 if "workable" in self.providers and "workable" in board_providers else 3, grant.max_requests // 2) if type(grant) is PublicationPreparationGrant
             and grant.board_discovery_enabled is True and set(self.providers) & board_providers
             and grant.max_requests >= 5 else 0
         )
@@ -194,6 +229,15 @@ class TeamtailorDiscoveryPreparation:
             or profile_store.remaining_today(profile, now=self.clock()) <= 0
         ):
             return None
+        if "workable" in self.providers:
+            from types import SimpleNamespace
+
+            from job_scout.provider_delivery_policy import source_publish_allowed
+
+            if not source_publish_allowed("workable",SimpleNamespace(client_id=granted.client_id,
+                    destination_id=granted.config.destination_id,destination=destination.logical_uri,
+                    destination_config_sha256=destination.config_sha256)):
+                return None
         return managed
 
     def active(self, brief):
@@ -250,6 +294,8 @@ class TeamtailorDiscoveryPreparation:
         # An already captured Ashby board requires at most one new exact
         # form request. Cold captures still need both slots within the cap.
         required = 1 if provider == "ashby" and coordinates[0] in ashby_state.captures else 2
+        if provider=="workable":
+            required=3 if coordinates[0] in self.workable_widgets else 4
         if cap < required or not self.active(brief):
             return "deferred_request_budget", None, 0, True
         expected = lead.private_review_url
@@ -264,6 +310,16 @@ class TeamtailorDiscoveryPreparation:
             allowed_urls = (f"https://api.gem.com/job_board/v0/{board}/job_posts/{post}", expected)
         elif provider == "recruitee":
             allowed_urls = (expected, expected + "/c/new")
+        elif provider == "breezy":
+            allowed_urls = (expected, expected+"/apply")
+        elif provider == "personio":
+            board, post = coordinates
+            allowed_urls = (expected, f"https://{board}/job/{post}/apply?language=en", f"https://{board}/job/{post}/apply?language=de")
+        elif provider == "workable":
+            board,post=coordinates
+            canonical=f"https://apply.workable.com/{board}/j/{post}"
+            allowed_urls=(f"https://apply.workable.com/api/v1/widget/accounts/{board}",
+                          f"https://apply.workable.com/api/v2/accounts/{board}/jobs/{post}",canonical,canonical+"/apply",canonical+"/apply/")
         else:
             allowed_urls = (expected, expected + "/applications/new")
         actual = 0
@@ -278,7 +334,7 @@ class TeamtailorDiscoveryPreparation:
                 or request.method != "GET"
                 or "authorization" in request.headers or "cookie" in request.headers
                 or str(request.url) not in allowed_urls
-                or (provider not in {"gem", "ashby"} and coordinate_parser(str(request.url), allow_application=True) != coordinates)
+                or (provider not in {"gem", "ashby", "workable"} and coordinate_parser(str(request.url), allow_application=True) != coordinates)
             ):
                 raise httpx.RequestError("scoped employer request held", request=request)
             actual += 1
@@ -307,6 +363,7 @@ class TeamtailorDiscoveryPreparation:
                     lead, brief, now=now, client=client, repository=self.repository,
                     authorized_boards=self.providers[provider], remaining_requests=cap,
                     **({"observation_clock": self.observation_clock} if provider == "recruitee"
+                       else {"cache":self.workable_widgets,"observation_clock":self.clock} if provider=="workable"
                        else {"capture_review": evidence.append}),
                 )
         except (*PRIVATE_REVIEW_ERRORS, BatchConflict, RuntimeError):
@@ -315,6 +372,10 @@ class TeamtailorDiscoveryPreparation:
             client.event_hooks["request"].remove(fence)
             client.event_hooks["response"].remove(throttle)
             self.spent += actual
+            if actual:
+                self.attempted_coordinates.add((provider, *coordinates))
+        if provider=="workable" and blocked and job is None and status not in {"form_rate_limited","form_request_held"}:
+            status="retry"
         if job is not None and proof is not None:
             if self.repository.is_historically_surfaced(
                 job, brief.client_id, f"client-sheet://{self.grant.config.destination_id}",
@@ -346,16 +407,21 @@ class TeamtailorDiscoveryPreparation:
         # Do not fetch a second page just to recover an uncertain Review card.
         return status, evidence[0] if len(evidence) == 1 else None, actual, retry
 
-    def collect_board(self, brief, *, client, remaining_requests, excluded, held_providers=()):
+    def collect_board(self, brief, *, client, remaining_requests, excluded, held_providers=(), resume_keys=None):
         """Spend one reserved slice on a targeted board, before shared prepare.
 
         A list entry only selects a candidate. Its exact employer page and
         form pass the very same proof and history gates as an indexed lead.
         """
         from job_scout.optional_board_publication import collect_gem_board, collect_pinpoint_board
+        from job_scout.personio_breezy_board_publication import (
+            collect_breezy_board,
+            collect_personio_board,
+        )
         from job_scout.recruitee_board_publication import collect_recruitee_board
         from job_scout.teamtailor_board_publication import collect_teamtailor_board
         from job_scout.workable_private_review import _region_scope
+        from job_scout.workable_scoped_publication import collect_workable_board
 
         if not self.board_budget or self.board_attempted or not self.active(brief):
             return 0, 0
@@ -368,15 +434,20 @@ class TeamtailorDiscoveryPreparation:
             "pinpoint": (collect_pinpoint_board, "https://{board}.pinpointhq.com/postings.json"),
             "gem": (collect_gem_board, "https://api.gem.com/job_board/v0/{board}/job_posts/"),
             "recruitee": (collect_recruitee_board, "https://{board}.recruitee.com/api/feeds/offers.xml"),
+            "personio": (collect_personio_board,"https://{board}/xml?language=en"),
+            "breezy": (collect_breezy_board,"https://{board}.breezy.hr/json"),
+            "workable": (collect_workable_board,"https://apply.workable.com/api/v1/widget/accounts/{board}"),
         }
         scope = _region_scope(brief)
         boards = sorted((provider, board) for provider, names in self.providers.items()
-                        if provider in collectors and (provider != "gem" or scope[0] == "us")
+                        if provider in collectors and provider in self.board_providers and (provider != "gem" or scope[0] == "us")
                         for board in names) if scope else []
+        self.board_scope_count = len(boards)
         if not boards:
             return 0, 0
         # Rotate predictably across approved boards using UTC time, not yield.
-        provider, board = boards[int(self.clock().timestamp()) // (8 * 3600) % len(boards)]
+        slot = int(self.clock().timestamp()) // (8 * 3600)
+        provider, board = boards[slot % len(boards)]
         if provider in held_providers:
             self.board_throttled_provider = provider
             return 0, 0
@@ -393,7 +464,8 @@ class TeamtailorDiscoveryPreparation:
 
         client.event_hooks["request"].append(fence)
         try:
-            status, leads = collect(board, brief=brief, now=self.clock(), client=client)
+            status, leads = collect(board, brief=brief, now=self.clock(), client=client,
+                                    **({"cache":self.workable_widgets} if provider=="workable" else {}))
         finally:
             client.event_hooks["request"].remove(fence)
             self.spent += used
@@ -401,23 +473,26 @@ class TeamtailorDiscoveryPreparation:
             self.board_throttled_provider = provider if status == "rate_limited" else None
             return used, 0
         verified = 0
-        if provider in {"pinpoint", "recruitee"} and leads:
-            # The list supplies no publication times; rotate the detail slice
-            # instead of repeatedly spending on the same first jobs.
-            offset = int(self.clock().timestamp()) // (8 * 3600) % len(leads)
+        if leads:
+            # Use stable exact coordinates even when a provider reorders rows.
+            leads = tuple(sorted(leads,key=lambda lead:(lead.provider_posting_id,lead.private_review_url)))
+            # Rotate by this board's visit number, not the global slot. A
+            # shared factor of board_count and lead_count must never strand
+            # an otherwise eligible stable list member indefinitely.
+            offset = (slot // len(boards)) % len(leads)
             leads = leads[offset:] + leads[:offset]
         for lead in leads:
-            if budget - used < 2 or not self.active(brief):
+            if budget - used < (3 if provider=="workable" else 2) or not self.active(brief):
                 break
             posting = (lead.private_review_url.rsplit("/", 1)[-1] if provider == "recruitee"
                        else lead.provider_posting_id)
             coordinate = (provider, board, posting)
-            if coordinate in excluded or any(
+            if coordinate in excluded or coordinate in self.attempted_coordinates or any(
                 job.source == provider and job.source_board_id == board
                 and job.source_job_id == posting for job, _ in self.page.values()
             ):
                 continue
-            key = f"direct-board:{provider}:{board}:{lead.provider_posting_id}"
+            key = (resume_keys or {}).get(coordinate, f"direct-board:{provider}:{board}:{lead.provider_posting_id}")
             result, _, requests, _ = self.verify(
                 lead, brief, now=self.clock(), client=client, remaining_requests=budget - used, lead_key=key,
             )
