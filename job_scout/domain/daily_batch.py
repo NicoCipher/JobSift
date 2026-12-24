@@ -99,19 +99,24 @@ class DailyBatchRequest(BatchModel):
         ))
 
     def requires_publication_proof(self, source: str) -> bool:
-        return source in MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS or self.original_publication_proofs is not None or (
+        return source in MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS or any(
+            proof.source == source for proof in self.employer_publication_proofs or ()
+        ) or self.original_publication_proofs is not None or (
             source == "ashby" and self.ashby_publication_proofs is not None
         )
 
     def requires_strong_posting_proof(self, source: str) -> bool:
-        return source in MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS or (
+        return source in MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS or any(
+            proof.source == source for proof in self.employer_publication_proofs or ()
+        ) or (
             source == "ashby" and self.ashby_publication_proofs is not None
         )
 
     def publication_proof_for(self, job_id: str, source: str) -> OriginalPublicationProof | AshbyPublicationProof | EmployerPublicationProof | None:
-        if source in MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS:
-            return next((proof for proof in self.employer_publication_proofs or ()
-                         if proof.source == source and proof.job_id == job_id), None)
+        employer_proof = next((proof for proof in self.employer_publication_proofs or ()
+                               if proof.source == source and proof.job_id == job_id), None)
+        if source in MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS or employer_proof is not None:
+            return employer_proof
         if source == "ashby" and self.ashby_publication_proofs is not None:
             proofs = self.ashby_publication_proofs
             index = bisect_left(proofs, job_id, key=lambda proof: proof.job_id)

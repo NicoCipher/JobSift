@@ -75,3 +75,46 @@ by this implementation. Real account authorization, representable current
 employer form, parent-history coverage and production activation remain
 separate gates. Do not enable scheduled live sourcing or ordinary auto-release
 from this capability.
+
+### Explicit Workable employer-publication handoff (unconfigured)
+
+The existing Workable collector has a default-off, in-process observation
+callback for a uniquely identified widget row and the **same already requested**
+official detail response. Normal collection and its bounded detail budget are
+unchanged. No new board request is made by publication verification. The caller
+must have obtained a current exact board-qualified widget observation in the
+same authorized process; a boardless index link, guessed board, duplicated
+widget, stale/missing response, changed publication day, or unrelated detail
+does not qualify.
+
+This evidence can enter the same shared proof pipeline only after verifying the
+precise employer detail `published` instant agrees with the corroborated
+widget day, the employer explicitly lists the vacancy as public, the strict
+role/region/remote matcher passes, and the exact vacancy page provides a real
+visible same-board application anchor. One bounded vacancy GET and the
+existing GET-only exact form probe use the caller's remaining explicit
+request budget. A missing or client-rendered-only form, redirect to another
+posting, closed position, stale time or known posting edit/duplicate remains
+held. The currently documented changed-day widget history cannot prove a
+genuine repost, so it is not approved merely by a newer detail date.
+
+The `workable` discriminated employer proof binds that precise employer time,
+content, exact route and form plus the observed widget/detail/vacancy hashes.
+A native row reporting the same conservative day and unchanged exact content
+can be refined to this precise observation without assuming a new job. A
+proof-staged identity retains a required-proof marker across native collector
+updates and retained compacted rows; losing the detailed current evidence
+invalidates the previous proof and a legacy caller cannot publish it without
+a new typed proof. Ordinary existing Workable canary rows are unchanged. The
+existing registered-profile canary and independent publication opt-ins still
+gate preparation and release.
+
+The trusted proof is an in-process input to the existing publication-only
+preparation bridge; it is not recovered from index payloads, environment flags,
+or arbitrary submitted IDs. Separate scheduled workflows do not currently
+materialize that trusted widget/detail observation and proof handoff, so no
+automatic Workable capture/proof route is activated here. The shown positive
+observations and form responses are synthetic. The two actual earlier
+Headcount boardless examples remain held. Real employer account scope and
+permission, current exact form evidence, cross-process evidence transport,
+and release still require separate verification; no live setting changed.

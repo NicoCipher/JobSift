@@ -17,7 +17,10 @@ from job_scout.domain.daily_batch import BatchConflict
 from job_scout.domain.models import MatchDecision
 from job_scout.operator_clients import OperatorClientStore
 from job_scout.operator_transport import seal_evidence, transport_key
-from job_scout.posting_freshness import delivery_posting_freshness_disposition
+from job_scout.posting_freshness import (
+    delivery_posting_freshness_disposition,
+    requires_workable_employer_proof,
+)
 from job_scout.storage.daily_batches import DailyBatchStore
 from job_scout.storage.factory import create_repository
 
@@ -128,7 +131,7 @@ def review_snapshot(repository, *, profile_id: str, batch_id: str) -> dict[str, 
         evidence_verified = candidate.evidence_sha256 == item["evidence_sha256"]
         job = candidate.job
         proof = result.request.publication_proof_for(job.id, job.source)
-        requires_proof = result.request.requires_publication_proof(job.source)
+        requires_proof = result.request.requires_publication_proof(job.source) or requires_workable_employer_proof(job)
         freshness = delivery_posting_freshness_disposition(
             job=job,
             proof=proof,

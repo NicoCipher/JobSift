@@ -375,7 +375,9 @@ class PostgresRepository(SQLiteRepository):
             rows = connection.execute(
                 "SELECT id,source,source_board_id,source_job_id,content_fingerprint,"
                 "encode(sha256(convert_to(payload_json,'UTF8')),'hex') AS payload_sha256 "
-                "FROM jobs WHERE (source,source_board_id,source_job_id) IN "
+                + (",CASE WHEN source='workable' THEN payload_json::jsonb->'raw_metadata'->>'employer_publication_required' "
+                   "ELSE NULL END AS proof_required " if any(identity[0] == "workable" for identity in chunk) else "")
+                + "FROM jobs WHERE (source,source_board_id,source_job_id) IN "
                 f"({placeholders})",
                 [value for identity in chunk for value in identity],
             ).fetchall()
@@ -668,11 +670,16 @@ class PostgresRepository(SQLiteRepository):
         for job in values:
             identity = (job.source, job.source_board_id, job.source_job_id)
             previous = known.get(identity)
+            if job.source == "workable" and previous is not None and (
+                "proof_required" in set(previous.keys()) and previous["proof_required"] in ("true", True, 1)
+            ):
+                job.raw_metadata = {**job.raw_metadata, "employer_publication_required": True}
             if previous is None:
                 state = JobLifecycle.NEW
                 known[identity] = {
                     "id": job.id,
                     "content_fingerprint": job.content_fingerprint,
+                    "proof_required": job.source == "workable" and job.raw_metadata.get("employer_publication_required") is True,
                 }
             else:
                 job.id = previous["id"]
@@ -684,6 +691,7 @@ class PostgresRepository(SQLiteRepository):
                 known[identity] = {
                     "id": job.id,
                     "content_fingerprint": job.content_fingerprint,
+                    "proof_required": job.source == "workable" and job.raw_metadata.get("employer_publication_required") is True,
                 }
             states[job.id] = state
             payload = json.dumps(
@@ -917,7 +925,9 @@ class PostgresRepository(SQLiteRepository):
                     payload_json::jsonb || jsonb_build_object(
                         'description_text',NULL,
                         'description_html',NULL,
-                        'raw_metadata','{}'::jsonb,
+                        'raw_metadata',CASE WHEN source='workable' AND
+                            payload_json::jsonb->'raw_metadata'->>'employer_publication_required'='true'
+                            THEN '{"employer_publication_required":true}'::jsonb ELSE '{}'::jsonb END,
                         'offices','[]'::jsonb
                     )
                 )::text,

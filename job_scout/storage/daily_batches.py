@@ -32,7 +32,11 @@ from job_scout.domain.review_preview import (
     receipt_generation,
 )
 from job_scout.normalization.company import employer_key
-from job_scout.posting_freshness import delivery_posting_freshness_disposition
+from job_scout.posting_freshness import (
+    EMPLOYER_PUBLICATION_PROOF_TYPES,
+    delivery_posting_freshness_disposition,
+    requires_workable_employer_proof,
+)
 from job_scout.provider_delivery_policy import (
     known_duplicate_or_stale_export_link,
     source_publish_allowed,
@@ -928,10 +932,8 @@ class DailyBatchStore:
 
     @staticmethod
     def _has_bound_employer_proof(request, job):
-        if job.source != "gem":
-            return False
         proof = request.publication_proof_for(job.id, job.source)
-        return proof is not None and proof.matches(job)
+        return isinstance(proof, EMPLOYER_PUBLICATION_PROOF_TYPES) and proof.matches(job)
 
     @staticmethod
     def _employer_history_held(c, job, *, batch_id=None):
@@ -939,11 +941,15 @@ class DailyBatchStore:
             from job_scout.gem_publication import gem_history_hold
 
             return gem_history_hold(c, job, batch_id=batch_id)
+        if requires_workable_employer_proof(job):
+            from job_scout.workable_publication import workable_history_hold
+
+            return workable_history_hold(c, job, batch_id=batch_id)
         return False
 
     @staticmethod
     def _verify_posting_freshness(request, job, evaluated_at):
-        strict = request.requires_publication_proof(job.source)
+        strict = request.requires_publication_proof(job.source) or requires_workable_employer_proof(job)
         value = delivery_posting_freshness_disposition(
             job=job, proof=request.publication_proof_for(job.id, job.source),
             require_original_proof=strict, max_age_hours=request.max_posting_age_hours,
