@@ -60,6 +60,8 @@ class PublicationPreparationGrant:
     provider_boards: tuple[tuple[str, frozenset[str]], ...]
     expires_at: datetime
     max_requests: int
+    reservation_id: str | None = None
+    reservation_sha256: str | None = None
 
 
 class TeamtailorDiscoveryPreparation:

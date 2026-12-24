@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from uuid import UUID
 
 from job_scout.production_registry import ProductionTarget
 from job_scout.reviewed_greenhouse_seeds import (
@@ -18,6 +20,8 @@ from job_scout.storage.discovery_renewal_budget import (
     verified_first_probe_lane,
 )
 from job_scout.storage.sqlite import SQLiteRepository
+
+PUBLICATION_GRANT_SOURCE = "publication-grant-v1"
 
 SOURCE_DISCOVERY_SCHEMA = """
 CREATE TABLE IF NOT EXISTS source_discovery_targets (
@@ -246,6 +250,37 @@ class SourceDiscoveryStore:
             "updated_at": row["updated_at"],
         }
 
+    def claim_publication_grant(
+        self, *, grant_id: str, policy_sha256: str, expires_at: datetime,
+        max_requests: int, now: datetime,
+    ) -> bool:
+        """Charge the whole explicit grant once, never refund on an uncertain exit."""
+        identity = UUID(grant_id)
+        if (
+            str(identity) != grant_id or identity.version != 4
+            or not re.fullmatch(r"[0-9a-f]{64}", policy_sha256)
+            or now.utcoffset() is None or expires_at.utcoffset() is None
+            or not now < expires_at <= now + timedelta(hours=6)
+            or type(max_requests) is not int or not 2 <= max_requests <= 15
+        ):
+            raise ValueError("invalid publication reservation")
+        with self.repository.connect() as connection:
+            if self.repository.remote_url and not getattr(connection, "is_postgres", False):
+                # A replicated local file cannot prove one claim across hosts.
+                raise ValueError("publication reservation requires authoritative storage")
+            _begin_write(connection)
+            result = connection.execute(
+                "INSERT INTO source_discovery_cursors "
+                "(discovery_source,query_id,crawl_id,page,pages,updated_at) "
+                "VALUES (?,?,?,?,?,?) ON CONFLICT(discovery_source,query_id) DO NOTHING",
+                (PUBLICATION_GRANT_SOURCE, grant_id, _canonical({
+                    "policy_sha256": policy_sha256, "expires_at": _aware(expires_at).isoformat(),
+                    "reserved_requests": max_requests,
+                }), 0, 1, _aware(now).isoformat()),
+            )
+            won = result.rowcount == 1
+        return won
+
     def set_cursor(
         self,
         *,
@@ -256,6 +291,8 @@ class SourceDiscoveryStore:
         pages: int,
         updated_at: datetime,
     ) -> None:
+        if discovery_source == PUBLICATION_GRANT_SOURCE:
+            raise ValueError("publication grant reservations are immutable")
         if page < 0 or pages < 1 or page >= pages:
             raise ValueError("invalid source-discovery cursor")
         with self.repository.connect() as connection:

@@ -832,6 +832,26 @@ def run_once(
                    for board in teamtailor_preparation.providers["ashby"]):
             raise PrivateReviewUnavailable()
 
+    if publication_preparation_grant is not None and (
+        publication_preparation_grant.reservation_id is not None
+        or publication_preparation_grant.reservation_sha256 is not None
+    ):
+        try:
+            grant = publication_preparation_grant
+            if not (
+                grant.reservation_id and grant.reservation_sha256
+                and teamtailor_preparation is not None
+                and teamtailor_preparation.active(private_review.load_registered_brief(grant.client_id))
+                and store.claim_publication_grant(
+                    grant_id=grant.reservation_id, policy_sha256=grant.reservation_sha256,
+                    expires_at=grant.expires_at, max_requests=grant.max_requests,
+                    now=(current if now is not None else utc_now()),
+                )
+            ):
+                raise ValueError("publication grant unavailable")
+        except (*PRIVATE_REVIEW_ERRORS, RuntimeError):
+            raise PrivateReviewUnavailable() from None
+
     from job_scout.headcountlabs import HeadcountLabsDiscovery
     from job_scout.headcountlabs import is_enabled as hcl_is_enabled
 
@@ -1250,6 +1270,8 @@ def main() -> None:
                      help="Optional bounded exact Ashby board observations for authorized private Review")
     run.add_argument("--private-deferred-review-client")
     run.add_argument("--private-deferred-review-profile")
+    run.add_argument("--publication-preparation-policy", type=Path)
+    run.add_argument("--publication-preparation-sha256")
 
     status = commands.add_parser("status")
     status.add_argument("--database", type=Path, required=True)
@@ -1272,6 +1294,25 @@ def main() -> None:
             ):
                 parser.error("private deferred Review requires explicit Headcount, registered client/profile, and protected key")
             review_binding = (args.private_deferred_review_client, args.private_deferred_review_profile, key)
+        grant = None
+        if args.publication_preparation_policy is not None or args.publication_preparation_sha256 is not None:
+            from job_scout.publication_grant_policy import load_publication_grant
+            from job_scout.strict_release_guard import active_binding
+
+            try:
+                if (
+                    not args.publication_preparation_policy or not args.publication_preparation_sha256
+                    or review_binding is None or args.include_reviewed_greenhouse_v1
+                    or active_binding() is not None
+                ):
+                    raise ValueError("publication policy requires its own explicit review scope")
+                grant = load_publication_grant(
+                    args.publication_preparation_policy, args.publication_preparation_sha256,
+                    database=args.database, output=args.output, client_id=review_binding[0],
+                    profile_id=review_binding[1], now=utc_now(),
+                )
+            except (OSError, ValueError, TypeError, RuntimeError):
+                parser.error("publication preparation policy rejected; inspect private inputs")
         try:
             payload = run_once(
                 database=args.database,
@@ -1286,6 +1327,7 @@ def main() -> None:
                 enable_headcountlabs=True if args.enable_headcountlabs else None,
                 deferred_review_binding=review_binding,
                 enable_ashby_board_review=args.enable_ashby_board_review,
+                publication_preparation_grant=grant,
             )
         except PrivateReviewUnavailable as exc:
             parser.error(str(exc))
