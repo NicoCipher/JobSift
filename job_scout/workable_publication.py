@@ -58,6 +58,15 @@ def _vacancy_response(client, url):
 
 def workable_history_hold(c, job, *, batch_id=None):
     """Conservative exact already-known posting history; no guessed parent aliases."""
+    # A cutoff-day native observation may have been pruned before its precise
+    # publication is refined. A durable prior delivery remains terminal even
+    # without a full payload or exports row available for this exact identity.
+    if c.execute(
+        "SELECT 1 FROM job_identity_ledger WHERE source='workable' AND source_board_id=? "
+        "AND source_job_id=? AND was_delivered=1 LIMIT 1",
+        (job.source_board_id, job.source_job_id),
+    ).fetchone():
+        return True
     row = c.execute(
         "SELECT id,lifecycle,payload_json FROM jobs WHERE source='workable' AND source_board_id=? AND source_job_id=?",
         (job.source_board_id, job.source_job_id),
