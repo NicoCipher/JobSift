@@ -22,6 +22,8 @@ from job_scout.storage.discovery_renewal_budget import (
 from job_scout.storage.sqlite import SQLiteRepository
 
 PUBLICATION_GRANT_SOURCE = "publication-grant-v1"
+MAX_HEALTH_CHECKS = 300
+MAX_ADMISSION_HEALTH_AGE_HOURS = 48
 
 SOURCE_DISCOVERY_SCHEMA = """
 CREATE TABLE IF NOT EXISTS source_discovery_targets (
@@ -503,10 +505,11 @@ class SourceDiscoveryStore:
         routine rechecks and retries consume the other half, then either side
         may use spare capacity.
         """
-        if limit < 1:
-            raise ValueError("health candidate limit must be positive")
-        if admission_max_age_hours < 1:
-            raise ValueError("admission health age must be positive")
+        if type(limit) is not int or not 1 <= limit <= MAX_HEALTH_CHECKS:
+            raise ValueError(f"health candidate limit must be between 1 and {MAX_HEALTH_CHECKS}")
+        if (type(admission_max_age_hours) is not int
+                or not 1 <= admission_max_age_hours <= MAX_ADMISSION_HEALTH_AGE_HOURS):
+            raise ValueError(f"admission health age must be between 1 and {MAX_ADMISSION_HEALTH_AGE_HOURS} hours")
         if expiry_guard_hours < 0:
             raise ValueError("health expiry guard cannot be negative")
 
@@ -757,8 +760,9 @@ class SourceDiscoveryStore:
         now: datetime,
         max_health_age_hours: int = 48,
     ) -> tuple[list[ProductionTarget], list[dict[str, Any]]]:
-        if max_health_age_hours < 1:
-            raise ValueError("admission health age must be positive")
+        if (type(max_health_age_hours) is not int
+                or not 1 <= max_health_age_hours <= MAX_ADMISSION_HEALTH_AGE_HOURS):
+            raise ValueError(f"admission health age must be between 1 and {MAX_ADMISSION_HEALTH_AGE_HOURS} hours")
         cutoff = (_aware(now) - timedelta(hours=max_health_age_hours)).isoformat()
         with self.repository.connect() as connection:
             rows = connection.execute(

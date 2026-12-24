@@ -22,6 +22,7 @@ from job_scout.normalization.country_codes import country_name
 from job_scout.operator_transport import transport_key
 from job_scout.review_evidence import BreezyReviewEvidence, _compact, _stable_brief_fingerprint
 from job_scout.storage.factory import create_repository
+from job_scout.teamtailor_private_review import _TeamtailorPage
 from job_scout.workable_private_review import _aware_utc, _region_scope
 
 # No employers are approved by shipping this private Review adapter.
@@ -44,6 +45,23 @@ class _BreezyPage(_ExactPage):
                 raise ValueError("ambiguous Breezy link attributes")
             rel = attr.get("rel")
             if isinstance(rel, str) and "canonical" in rel.casefold().split():
+                self.canonical.append(attr.get("href"))
+
+
+class _BreezyVisibilityPage(_TeamtailorPage):
+    """Preserve strict visibility/metadata checks and Breezy canonical token matching."""
+
+    def __init__(self):
+        super().__init__(capture_visibility=True)
+
+    def handle_starttag(self, tag, attrs):
+        super().handle_starttag(tag, attrs)
+        if tag == "link":
+            attr = dict(attrs)
+            rel = attr.get("rel")
+            # The inherited parser already records the literal canonical token.
+            # Catch every other case-insensitive token without recording it twice.
+            if isinstance(rel, str) and rel != "canonical" and "canonical" in rel.casefold().split():
                 self.canonical.append(attr.get("href"))
 
 
@@ -206,13 +224,16 @@ def _typed_observation(page, *, board, post, url, brief, now, capture_publicatio
     )
 
 
-def observe_exact_breezy_review(*, posting_url, brief, now, client, capture_publication=None, publication_boards=None, diagnostic=None):
+def observe_exact_breezy_review(*, posting_url, brief, now, client, capture_publication=None, publication_boards=None, diagnostic=None, capture_structure=None):
     """One no-redirect GET to the exact vacancy. No board or form traversal."""
     def fail(status, reason, requests):
         if diagnostic is not None:
             diagnostic(reason)
         return status, None, requests
 
+    strict_page = capture_publication is not None or capture_structure is not None
+    if capture_structure is not None and (capture_publication is not None or publication_boards is None):
+        return fail("unavailable", "scope_unproven", 0)
     coordinates = approved_breezy_coordinates(posting_url) if publication_boards is None else exact_breezy_coordinates(posting_url)
     if (coordinates is None or now.utcoffset() is None or _region_scope(brief) is None
             or publication_boards is not None and coordinates[0] not in publication_boards):
@@ -223,7 +244,7 @@ def observe_exact_breezy_review(*, posting_url, brief, now, client, capture_publ
         # Ask for the format we actually accept, as the other ATSs do.
         with client.stream("GET", posting_url, follow_redirects=False,
                            **({"headers": {"Accept-Encoding": "identity"}, "auth": None}
-                              if capture_publication is not None else {})) as response:
+                              if strict_page else {})) as response:
             if response.history or str(response.url) != posting_url:
                 return fail("unavailable", "response_identity_unproven", 1)
             if response.status_code == 410:
@@ -235,7 +256,7 @@ def observe_exact_breezy_review(*, posting_url, brief, now, client, capture_publ
             ).split(";")[0].strip().lower() != "text/html":
                 return fail("unavailable", "response_contract_unproven", 1)
             lengths = response.headers.get_list("content-length")
-            if capture_publication is not None and (
+            if strict_page and (
                 response.headers.get("content-encoding", "identity").strip().lower() != "identity"
                 or "content-range" in response.headers or lengths and (
                     len(lengths)!=1 or not lengths[0].isascii() or not lengths[0].isdecimal()
@@ -247,16 +268,17 @@ def observe_exact_breezy_review(*, posting_url, brief, now, client, capture_publ
                 body.extend(chunk)
                 if len(body) > _MAX_BYTES:
                     return fail("unavailable", "response_body_unproven", 1)
-            if capture_publication is not None:
+            if strict_page:
                 if not body or lengths and len(body)!=int(lengths[0]):
                     return fail("unavailable", "response_body_unproven", 1)
-                from job_scout.teamtailor_private_review import _TeamtailorPage
-
-                page = _TeamtailorPage(capture_visibility=True)
+                page = _BreezyVisibilityPage()
             else:
                 page = _BreezyPage()
             page.feed(body.decode("utf-8"))
             page.close()
+            if capture_structure is not None:
+                capture_structure(page)
+                return "structure_observed", None, 1
             status, evidence = _typed_observation(page, board=board, post=post, url=posting_url, brief=brief, now=now,
                                                   capture_publication=capture_publication,page_sha256=hashlib.sha256(body).hexdigest(),diagnostic=diagnostic)
             return status, evidence, 1

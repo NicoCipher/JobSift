@@ -2,13 +2,18 @@ from __future__ import annotations
 
 import base64
 import json
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from job_scout.delivery_destinations import ClientSheetDestinationStore
 from job_scout.delivery_profiles import (
+    _DELIVERED_ROWS_SQL,
+    _POSTGRES_DELIVERED_ROWS_SQL,
     ClientDeliveryProfileStore,
     delivery_profile_control_id,
 )
@@ -17,8 +22,6 @@ from job_scout.domain.models import Job, JobMatch, SearchBrief
 from job_scout.normalization.core import canonicalize_url, content_fingerprint
 from job_scout.operator_clients import OperatorClientStore
 from job_scout.operator_snapshot import (
-    _DELIVERED_ROWS_SQL,
-    _POSTGRES_DELIVERED_ROWS_SQL,
     _day_window,
     main,
     snapshot,
@@ -407,7 +410,8 @@ def exercise_delivered_today_projection(repo):
                       (profile.client_id, destination.logical_uri, url, observed_at.isoformat()))
         baseline = [r[0] for r in c.execute(_DELIVERED_ROWS_SQL, params).fetchall()]
         assert len(baseline) == 180
-        if getattr(c, "is_postgres", False):
+        is_postgres = getattr(c, "is_postgres", False)
+        if is_postgres:
             projected = [r[0] for r in c.execute(_POSTGRES_DELIVERED_ROWS_SQL, params).fetchall()]
             assert len(projected) == len(baseline)
             assert sorted(str(json.loads(r).get("Job Link", "")) for r in projected) == sorted(
@@ -426,6 +430,41 @@ def exercise_delivered_today_projection(repo):
             projected_bytes = sum(len(r.encode("utf-8")) for r in projected)
             print(f"Operator snapshot fixture logical payload shape: {raw_bytes:,} to {projected_bytes:,} B")
             assert projected_bytes < raw_bytes / 10
+
+    # Exercise the actual registered profile quota reader five times, like
+    # repeated checks of a warm preparation/release scope. Trace exactly the
+    # shared read and actual returned bytes; no caching or quota decision change.
+    connect = repo.connect
+    query = _POSTGRES_DELIVERED_ROWS_SQL if is_postgres else _DELIVERED_ROWS_SQL
+    seen_bytes = []
+
+    class TracedConnection:
+        def __init__(self, wrapped):
+            self.wrapped = wrapped
+
+        def __getattr__(self, name):
+            return getattr(self.wrapped, name)
+
+        def execute(self, sql, *args):
+            cursor = self.wrapped.execute(sql, *args)
+            if sql != query:
+                return cursor
+            rows = cursor.fetchall()
+            seen_bytes.append(sum(len(r[0].encode("utf-8")) for r in rows))
+            return SimpleNamespace(fetchall=lambda: rows)
+
+    @contextmanager
+    def traced_connect():
+        with connect() as c:
+            yield TracedConnection(c)
+
+    with patch.object(repo, "connect", traced_connect):
+        assert [profiles.remaining_today(profile, now=now) for _ in range(5)] == [320] * 5
+    assert seen_bytes == [projected_bytes if is_postgres else raw_bytes] * 5
+    print(f"Five warm quota reads logical payloads: {raw_bytes * 5:,} -> {projected_bytes * 5:,} B "
+          f"({'native PostgreSQL' if is_postgres else 'projected shape only'})")
+    assert profiles.delivered_today(peer_profile, now=now) == 1
+    assert profiles.delivered_today(other_profile, now=now) == 1
 
     state = snapshot(repo)
     counts = {r["profile_id"]: r["delivered_today"] for r in state["profiles"]}
@@ -446,6 +485,8 @@ def exercise_delivered_today_projection(repo):
             assert malformed in [r[0] for r in c.execute(_POSTGRES_DELIVERED_ROWS_SQL, params).fetchall()]
     with pytest.raises(json.JSONDecodeError):
         snapshot(repo)
+    with pytest.raises(json.JSONDecodeError):
+        profiles.remaining_today(profile, now=now)
 
 
 def test_delivered_today_snapshot_historical_rows_and_scope(tmp_path):

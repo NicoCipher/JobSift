@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import sys
+from contextlib import contextmanager
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 
@@ -797,3 +799,45 @@ def test_profile_rejects_quota_above_product_ceiling(tmp_path):
             delivery_mode="review",
             timezone="Africa/Lagos",
         )
+
+
+
+def test_normal_quota_pg_reader_uses_existing_guarded_link_projection(monkeypatch):
+    # Route selection only: the actual SQL and full quota result are exercised
+    # by the existing disposable native PostgreSQL projection fixture.
+    from job_scout.delivery_profiles import _POSTGRES_DELIVERED_ROWS_SQL, ClientDeliveryProfile
+
+    now = datetime(2026, 12, 24, 13, tzinfo=UTC)
+    profile = ClientDeliveryProfile(client_id="fixture", destination_id="jobs",
+        sourcing_plan_id="fixture", daily_quota=5, timezone="Africa/Lagos",
+        created_at=now, updated_at=now)
+    monkeypatch.setattr(ClientSheetDestinationStore, "get", lambda *_a, **_k:
+                        SimpleNamespace(logical_uri="client-sheet://jobs"))
+    seen = []
+
+    class Connection:
+        is_postgres = True
+
+        def execute(self, sql, params=()):
+            if "FROM destination_observed_links" in sql:
+                return SimpleNamespace(fetchall=lambda: [{"normalized_url": "https://fixture.invalid/one"}])
+            if "sqlite_master" in sql:
+                return SimpleNamespace(fetchone=lambda: {"present": 1})
+            if "FROM daily_batch_items i" in sql:
+                seen.append((sql, params))
+                return SimpleNamespace(fetchall=lambda: [
+                    {"export_row_json": json.dumps({"Job Link": "https://fixture.invalid/one?utm_source=fixture"})},
+                    {"export_row_json": json.dumps({"Job Link": "https://fixture.invalid/two"})},
+                ])
+            raise AssertionError("unexpected count query")
+
+    @contextmanager
+    def connect():
+        yield Connection()
+
+    repository = SimpleNamespace(initialized_only=True, connect=connect)
+    store = ClientDeliveryProfileStore(repository)
+    assert store.remaining_today(profile, now=now) == 3
+    assert seen == [(_POSTGRES_DELIVERED_ROWS_SQL, (
+        "fixture", "client-sheet://jobs", "2026-12-23T23:00:00+00:00", "2026-12-24T23:00:00+00:00",
+    ))]

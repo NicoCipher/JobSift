@@ -166,6 +166,31 @@ def test_lost_reply_holds_peer_then_reconciles_without_retry(repo):
     assert prepare(repo, eu_dest, "eu-fresh", [job]).selected_count == 0
 
 
+def test_profile_quota_allows_only_confirmed_lost_reply_recovery_at_zero_remaining(repo):
+    sheet = Sheet("us")
+    dest = destination(repo, US, sheet)
+    store = ClientDeliveryProfileStore(repo)
+    profile = store.upsert(client_id=US, destination_id=dest.destination_id,
+                           sourcing_plan_id="fixture", daily_quota=1, status="active",
+                           delivery_mode="review", timezone="Africa/Lagos")
+    job = posting(9901, ["United States"])
+    batch = prepare(repo, dest, "quota-lost-response", [job])
+    assert batch.selected_count == 1
+    assert store.guard_batch_release(profile, batch.batch_id, gateway=sheet)[2] == 1
+    sheet.uncertain = True
+    assert publish(repo, batch, sheet).status == "failed"
+    # The real profile release guard observes the committed row, so remaining
+    # becomes zero. Exact after-image recovery is still allowed, without append.
+    failed, _, remaining = store.guard_batch_release(profile, batch.batch_id, gateway=sheet)
+    assert failed.status == "failed" and remaining == 0
+    assert publish(repo, batch, sheet).status == "delivered"
+    assert store.delivered_today(profile) == 1
+    assert store.remaining_today(profile) == 0
+    assert store.guard_batch_release(profile, batch.batch_id, gateway=sheet)[0].status == "delivered"
+    assert sheet.append_calls == 1 and len(sheet.values) == 2
+    assert prepare(repo, dest, "quota-repeat", [job]).selected_count == 0
+
+
 def test_journal_reconciliation_reads_only_digests_after_loading_batch(repo, monkeypatch):
     sheet = Sheet("us")
     dest = destination(repo, US, sheet)

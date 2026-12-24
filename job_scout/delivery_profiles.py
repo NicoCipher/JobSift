@@ -37,6 +37,50 @@ CREATE INDEX IF NOT EXISTS ix_client_delivery_profiles_status
 """
 
 
+# Only the frozen application URL contributes to the delivered-link count. Keep the
+# original row if its JSON cannot be safely projected, including Python-valid
+# values (e.g. an escaped NUL in an unrelated description) unsupported by JSONB.
+_DELIVERED_ROWS_SQL = """
+SELECT i.export_row_json FROM daily_batch_items i
+JOIN daily_batches b ON b.batch_id=i.batch_id
+WHERE b.client_id=? AND b.destination=? AND b.status='delivered'
+AND b.delivered_at>=? AND b.delivered_at<?
+"""
+_POSTGRES_DELIVERED_ROWS_SQL = """
+SELECT CASE
+    WHEN jsonb_typeof(decoded.payload) = 'object'
+      AND jsonb_typeof(decoded.payload->'Job Link') = 'string'
+    THEN jsonb_build_object('Job Link', decoded.payload->'Job Link')::text
+    ELSE i.export_row_json
+END AS export_row_json
+FROM daily_batch_items i
+JOIN daily_batches b ON b.batch_id=i.batch_id
+CROSS JOIN LATERAL (
+    SELECT CASE WHEN pg_input_is_valid(i.export_row_json, 'jsonb')
+        THEN i.export_row_json::jsonb END AS payload
+    OFFSET 0
+) decoded
+WHERE b.client_id=? AND b.destination=? AND b.status='delivered'
+AND b.delivered_at>=? AND b.delivered_at<?
+"""
+
+
+def frozen_delivered_links(connection, *, client_id: str, destination: str,
+                           start: datetime, end: datetime) -> set[str]:
+    """Read frozen canonical link identities without transferring unused descriptions."""
+    links = set()
+    for row in connection.execute(
+        _POSTGRES_DELIVERED_ROWS_SQL
+        if getattr(connection, "is_postgres", False) else _DELIVERED_ROWS_SQL,
+        (client_id, destination, start.isoformat(), end.isoformat()),
+    ).fetchall():
+        export = json.loads(row["export_row_json"])
+        link = str(export.get("Job Link", "")).strip()
+        if link:
+            links.add(canonicalize_url(link))
+    return links
+
+
 class ClientDeliveryProfile(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -393,23 +437,10 @@ class ClientDeliveryProfileStore:
                 is not None
             )
             if has_batches:
-                for row in connection.execute(
-                    "SELECT i.export_row_json FROM daily_batch_items i "
-                    "JOIN daily_batches b ON b.batch_id=i.batch_id "
-                    "WHERE b.client_id=? AND b.destination=? "
-                    "AND b.status='delivered' "
-                    "AND b.delivered_at>=? AND b.delivered_at<?",
-                    (
-                        profile.client_id,
-                        destination.logical_uri,
-                        start.isoformat(),
-                        end.isoformat(),
-                    ),
-                ).fetchall():
-                    export = json.loads(row["export_row_json"])
-                    link = str(export.get("Job Link", "")).strip()
-                    if link:
-                        links.add(canonicalize_url(link))
+                links.update(frozen_delivered_links(
+                    connection, client_id=profile.client_id, destination=destination.logical_uri,
+                    start=start, end=end,
+                ))
 
         return len(links)
 

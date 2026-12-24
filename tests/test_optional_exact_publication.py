@@ -41,7 +41,7 @@ BREEZY_APPLY=BREEZY_URL+"/apply"
 
 @pytest.mark.parametrize("board_only",[False,True])
 @pytest.mark.parametrize("provider,scenario",[("personio","good"),("personio","cutoff"),("personio","stale"),("personio","date_conflict"),("personio","wrong_form"),("personio","closed"),
-    ("breezy","good"),("breezy","gzip_negotiated"),("breezy","gzip_ignored"),("breezy","cutoff"),("breezy","undated"),("breezy","stale"),("breezy","hidden_form"),("breezy","closed")])
+    ("breezy","good"),("breezy","gzip_negotiated"),("breezy","gzip_ignored"),("breezy","cutoff"),("breezy","undated"),("breezy","stale"),("breezy","hidden_form"),("breezy","closed"),("breezy","canonical_conflict"),("breezy","canonical_match")])
 def test_discovery_scoped_provider_exact_proof(repo,monkeypatch,tmp_path,provider,scenario,board_only,eu=False):  # noqa: F811
     brief,sheet,dest,grant=mixed_setup(repo,monkeypatch,tmp_path,cap=7 if board_only else 4,eu=eu)
     country = "DE" if eu and provider=="personio" else "PL" if eu else "US"
@@ -89,6 +89,9 @@ def test_discovery_scoped_provider_exact_proof(repo,monkeypatch,tmp_path,provide
             if scenario=="cutoff":detail["datePosted"]=(NOW-timedelta(hours=72)).isoformat()
             if scenario=="undated":detail.pop("datePosted")
             response=breezy_page(detail,link=apply)
+            if scenario in {"canonical_conflict","canonical_match"}:
+                canonical = url if scenario=="canonical_match" else url+"-contradiction"
+                response=httpx.Response(200,text=response.text+f'<link rel="CANONICAL alternate" href="{canonical}">',headers={"content-type":"text/html"})
             if scenario=="gzip_ignored" or scenario=="gzip_negotiated" and req.headers.get("Accept-Encoding")!="identity":
                 return httpx.Response(200,content=gzip.compress(response.content),headers={"content-type":"text/html","content-encoding":"gzip"})
             return response
@@ -111,7 +114,7 @@ def test_discovery_scoped_provider_exact_proof(repo,monkeypatch,tmp_path,provide
         output=tmp_path/"report.json",max_health_checks=28 if board_only else 16,enable_headcountlabs=True,now=NOW,
         headcountlabs_factory=runner,discovery_factory=lambda *_a,**_k:type("NoCC",(),{"discover":lambda self,**_: {}})(),
         deferred_review_binding=(grant.client_id,grant.profile_id,KEY),publication_preparation_grant=grant)
-    expected=1 if scenario in {"good","cutoff","gzip_negotiated","german_remote"} else 0
+    expected=1 if scenario in {"good","cutoff","gzip_negotiated","german_remote","canonical_match"} else 0
     assert result["headcountlabs"][f"{provider}_publication_prepared"]==expected, calls
     assert sheet.append_calls==0
     if expected:
@@ -123,7 +126,7 @@ def test_discovery_scoped_provider_exact_proof(repo,monkeypatch,tmp_path,provide
         assert sheet.append_calls==1
     else:
         assert DailyBatchStore(repo).recover_unresolved(brief.client_id,dest.logical_uri) is None
-        if scenario in {"stale","date_conflict","undated","gzip_ignored","german_negative","german_hybrid","german_question"}:assert apply not in calls
+        if scenario in {"stale","date_conflict","undated","gzip_ignored","canonical_conflict","german_negative","german_hybrid","german_question"}:assert apply not in calls
 
 
 @pytest.mark.parametrize("provider",["personio","breezy"])

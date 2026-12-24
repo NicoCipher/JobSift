@@ -74,7 +74,11 @@ Recheck cadence remains classification-aware:
 - invalid / unprocessable: 7 days
 
 Only `active` targets are runtime-admitted. The 48-hour active-health admission
-window is unchanged.
+window is unchanged. Runtime runs and status overlays may specify a narrower
+window, never a wider one. Ordinary and explicitly scoped discovery use the
+same 300 logical-health-check ceiling; invalid bounds are rejected before
+opening the runtime database or making requests. Historical evidence retention
+is not changed by these admission limits.
 
 ## Scheduling
 

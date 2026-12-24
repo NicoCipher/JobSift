@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
+import pytest
 
 from job_scout.production_registry import (
     ProductionSourceRegistry,
@@ -15,6 +17,7 @@ from job_scout.source_discovery import (
     DiscoveryQuery,
     SourceAdmissionProbe,
     candidate_from_url,
+    main,
     overlay_admitted_targets,
     run_once,
 )
@@ -908,3 +911,68 @@ def test_run_once_persists_completed_health_chunks_before_later_failure(
 
     summary = SourceDiscoveryStore(SQLiteRepository(database)).summary(now=NOW)
     assert summary["health_evidence_rows"] == 10
+
+
+
+@pytest.mark.parametrize("budget,age", [(301, 48), (300, 49), (0, 48), (300, 0)])
+def test_ordinary_discovery_invalid_bounds_hold_before_database_or_network(tmp_path, monkeypatch, budget, age):
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("invalid discovery bounds reached database or network")
+
+    monkeypatch.setattr("job_scout.source_discovery.create_repository", forbidden)
+    monkeypatch.setattr("job_scout.source_discovery.httpx.Client", forbidden)
+    with pytest.raises(ValueError, match="health budget or evidence age"):
+        run_once(database=tmp_path / "unopened.sqlite", base_registry_path=tmp_path / "unopened.json",
+                 output=tmp_path / "unwritten.json", max_health_checks=budget,
+                 admission_max_age_hours=age, now=NOW)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("command,extra", [
+    ("run", ["--max-health-checks", "301"]),
+    ("run", ["--admission-max-age-hours", "49"]),
+    ("status", ["--admission-max-age-hours", "49"]),
+    ("status", ["--admission-max-age-hours", "0"]),
+])
+def test_cli_invalid_admission_bounds_fail_before_read_or_run(tmp_path, monkeypatch, capsys, command, extra):
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("invalid CLI bounds reached database or runtime")
+
+    monkeypatch.setattr("job_scout.source_discovery.create_repository", forbidden)
+    monkeypatch.setattr("job_scout.source_discovery.run_once", forbidden)
+    args = ["source-discovery", command, "--database", str(tmp_path / "unopened.sqlite"),
+            "--base-registry", str(tmp_path / "unopened.json"), *extra]
+    if command == "run":
+        args += ["--output", str(tmp_path / "unwritten.json")]
+    monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(SystemExit) as caught:
+        main()
+    assert caught.value.code == 2
+    assert "must be between" in capsys.readouterr().err
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_admission_store_cannot_extend_runtime_health_age_or_candidate_limit(tmp_path):
+    store = SourceDiscoveryStore(SQLiteRepository(tmp_path / "synthetic.sqlite"))
+    url = "https://job-boards.greenhouse.io/synthetic/jobs/1234"
+    candidate = candidate_from_url(url)
+    assert candidate is not None
+    checked = NOW - timedelta(hours=48)
+    store.observe_candidate(**candidate, discovery_source="synthetic-only", crawl_id="fixture",
+                            query_id="fixture", captured_at="20261001000000", discovered_url=url,
+                            observed_at=checked)
+    store.record_health(target_identity=candidate["target_identity"], checked_at=checked,
+                        result={"classification": "active", "request_count": 1, "http_status": 200,
+                                "current_postings": 1, "inventory_exact": True})
+    assert len(store.admitted_snapshot(now=NOW, max_health_age_hours=48)[0]) == 1
+    next_hour = NOW + timedelta(hours=1)
+    assert store.admitted_targets(now=next_hour) == []
+    # The same frozen row would be falsely presented as currently bound with a
+    # caller-chosen 49h runtime window. It is not a history query.
+    with pytest.raises(ValueError, match="health age"):
+        store.admitted_snapshot(now=next_hour, max_health_age_hours=49)
+    with pytest.raises(ValueError, match="health age"):
+        store.health_candidates(now=NOW, limit=300, admission_max_age_hours=49)
+    with pytest.raises(ValueError, match="candidate limit"):
+        store.health_candidates(now=NOW, limit=301)
+    assert store.health_candidates(now=NOW, limit=300, admission_max_age_hours=48)

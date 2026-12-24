@@ -35,7 +35,11 @@ from job_scout.reviewed_greenhouse_seeds import (
 )
 from job_scout.storage.discovery_renewal_budget import RenewalBudgetEvidence, validated_evidence
 from job_scout.storage.factory import create_repository
-from job_scout.storage.source_discovery import SourceDiscoveryStore
+from job_scout.storage.source_discovery import (
+    MAX_ADMISSION_HEALTH_AGE_HOURS,
+    MAX_HEALTH_CHECKS,
+    SourceDiscoveryStore,
+)
 from job_scout.target_universe import HistoricalLink, derive_link
 
 # Backward-compatible module attribute for older callers/tests; runtime uses create_repository.
@@ -739,10 +743,12 @@ def run_once(
     pinpoint_publication_grant=None,
     publication_preparation_grant=None,
 ) -> dict[str, Any]:
-    if include_reviewed_greenhouse_v1 is True and (
-        not 1 <= max_health_checks <= 300 or not 1 <= admission_max_age_hours <= 48
+    if (
+        type(max_health_checks) is not int or not 1 <= max_health_checks <= MAX_HEALTH_CHECKS
+        or type(admission_max_age_hours) is not int
+        or not 1 <= admission_max_age_hours <= MAX_ADMISSION_HEALTH_AGE_HOURS
     ):
-        raise ValueError("reviewed Greenhouse intake cannot increase health budget or evidence age")
+        raise ValueError("source discovery cannot increase health budget or evidence age, or use nonpositive limits")
     current = (now or utc_now()).astimezone(UTC)
     try:
         database.parent.mkdir(parents=True, exist_ok=True)
@@ -1367,9 +1373,11 @@ def main() -> None:
     status.add_argument("--admission-max-age-hours", type=int, default=48)
 
     args = parser.parse_args()
+    if not 1 <= args.admission_max_age_hours <= MAX_ADMISSION_HEALTH_AGE_HOURS:
+        parser.error(f"--admission-max-age-hours must be between 1 and {MAX_ADMISSION_HEALTH_AGE_HOURS}")
     if args.command == "run":
-        if args.max_health_checks < 1:
-            parser.error("--max-health-checks must be positive")
+        if not 1 <= args.max_health_checks <= MAX_HEALTH_CHECKS:
+            parser.error(f"--max-health-checks must be between 1 and {MAX_HEALTH_CHECKS}")
         review_binding = None
         if args.private_deferred_review_client is not None or args.private_deferred_review_profile is not None:
             from job_scout.operator_transport import transport_key
