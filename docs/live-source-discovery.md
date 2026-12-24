@@ -181,3 +181,41 @@ unchanged. This only connects the supported scoped index provider observation
 path to an existing automatic entrypoint. It does not admit new employer boards,
 activate live sourcing, authorize a real profile, or prove all provider routes.
 No secrets, workflow settings, or production data are changed by this patch.
+
+When the pinned policy independently opts into `board_discovery_enabled`,
+Teamtailor can also supply candidates from one approved employer RSS listing.
+The bounded grant reserves a small part of its existing request allowance for
+a rotating approved board (minimum total grant of five), and the indexed path
+cannot consume that reserved portion. The RSS is bounded to 100 rows/1 MB and
+is not a source of publication or form authority; only a current exact employer
+page and independently visible application controls can prepare a candidate.
+Both routes share one preparation batch, profile and finalizer. A duplicate
+index/feed identity is not refetched; stale hints, contradictory/partial feeds,
+wrong regions, closed forms and throttled providers do not qualify. Absence of
+an RSS item provides no closure evidence. This is the first direct optional
+provider slice, not a claim that the remaining providers or all cold/warm byte
+savings are proved. No actual board is admitted and the policy remains off.
+
+The same direct route supports scoped Pinpoint `/postings.json` and Gem public
+`job_posts/` lists. One approved provider/board pair rotates per slot within the
+same reserved request budget, rather than penalizing a board after one low-yield
+run. Pinpoint's list supplies only a role, remote hint and exact posting variant;
+its detail slice rotates because the list does not prove publication time. Gem's
+precise per-post list publication and internal/requisition pair must agree with
+the exact detail response. Conflicting parent aliases, stale list timestamps,
+malformed or oversized feeds, wrong identity, throttling and missing visible
+forms cannot become verified items. Known indexed coordinates are not fetched
+again by the board route. Gem remains US-only until independent regional proof.
+The three optional board routes remain default-off with empty real allowlists.
+
+Recruitee's scoped public XML route accepts only the documented XML shape from
+the exact authorized tenant, including a single company ID and nonconflicting
+reference identities; every candidate still requires independent corroboration
+of that company and offer ID on the exact employer page and repeated form
+response. Feed-added time is never publication evidence. Only explicit remote
+non-hybrid feed hints are considered; the employer's calendar-day proof must
+bound the entire publication interval inside the approved freshness window.
+The positive XML replay is a synthetic documented-shape fixture, not evidence
+that a current real tenant emits that schema. A wrong company/offer, malformed
+feed, alternate tenant, stale day, or closed form cannot be delivered. No token,
+new API access, board admission, or production activation is involved.

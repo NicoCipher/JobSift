@@ -1,6 +1,6 @@
 """Explicit default-off Gem employer post proof; no collector or scheduled activation."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from job_scout.application_proof import probe_application
 from job_scout.domain.models import MatchDecision, UnknownEligibilityPolicy
@@ -97,26 +97,42 @@ def verify_gem_publication(lead, brief, *, now, client, repository, authorized_b
     """Index lead -> exact employer observation + same-post visible form; no save."""
     url = lead.private_review_url
     coordinates = exact_gem_coordinates(url)
-    index = lead.source_posting_evidence
-    check = index.get("latest_application_check")
-    outcome = check.get("result") if isinstance(check, dict) else None
-    if (
-        not coordinates or coordinates[0] not in authorized_boards
-        or remaining_requests < 1 or lead.source_platform != "gem" or lead.region != "us"
-        or lead.rejection_reason != "unsupported_source" or lead.ats_candidate is not None
-        or coordinates[1] != lead.provider_posting_id
-        or index.get("source_platform") != "gem" or index.get("source_posting_id") != coordinates[1]
-        or index.get("posting_status") != "listed" or index.get("known_index_contradiction") is True
-        or outcome not in (None, "available", "unknown", "unchecked")
-        or index.get("observed_work_arrangement") != "remote"
-        or not lead.employer_name.strip()
-    ):
-        return "identity_unproven", 0, None, None
+    from job_scout.optional_board_publication import GemBoardLead
+
+    board_lead = type(lead) is GemBoardLead
+    if board_lead:
+        if (coordinates is None or coordinates != (lead.board, lead.provider_posting_id)
+                or coordinates[0] not in authorized_boards or remaining_requests < 1
+                or lead.region != "us" or lead.source_platform != "gem"
+                or lead.advertised_at.utcoffset() is None
+                or not now - timedelta(hours=72) <= lead.advertised_at <= now):
+            return "identity_unproven", 0, None, None
+    else:
+        index = lead.source_posting_evidence
+        check = index.get("latest_application_check")
+        outcome = check.get("result") if isinstance(check, dict) else None
+        if (
+            not coordinates or coordinates[0] not in authorized_boards
+            or remaining_requests < 1 or lead.source_platform != "gem" or lead.region != "us"
+            or lead.rejection_reason != "unsupported_source" or lead.ats_candidate is not None
+            or coordinates[1] != lead.provider_posting_id
+            or index.get("source_platform") != "gem" or index.get("source_posting_id") != coordinates[1]
+            or index.get("posting_status") != "listed" or index.get("known_index_contradiction") is True
+            or outcome not in (None, "available", "unknown", "unchecked")
+            or index.get("observed_work_arrangement") != "remote"
+            or not lead.employer_name.strip()
+        ):
+            return "identity_unproven", 0, None, None
     status, review, requests, job = _observe_exact_gem_posting(
         posting_url=url, brief=brief, now=now, client=client, authorized_boards=authorized_boards, for_publication=True,
     )
     if status != "review" or job is None:
         return status, requests, None, None
+    if board_lead and (job.posted_at != lead.advertised_at
+                       or job.raw_metadata["internal_job_id"] != lead.internal_job_id
+                       or job.raw_metadata["requisition_id"] != lead.requisition_id
+                       or job.title.strip().casefold() != lead.title.strip().casefold()):
+        return "identity_unproven", requests, None, None
     if capture_review is not None and review is not None:
         capture_review(review)
     with repository.connect() as c:

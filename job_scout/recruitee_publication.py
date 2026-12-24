@@ -262,20 +262,30 @@ def verify_recruitee_publication(
     scope = _region_scope(brief)
     url = lead.private_review_url
     coord = exact_recruitee_coordinates(url)
-    index = lead.source_posting_evidence
-    check = index.get("latest_application_check")
-    outcome = check.get("result") if isinstance(check, dict) else None
-    supplied_id = numeric_id(index.get("source_posting_id"))
-    if (
-        coord is None or coord[0] not in authorized_boards or scope is None or scope[0] != lead.region
-        or lead.source_platform != "recruitee" or lead.rejection_reason != "unsupported_source"
-        or lead.ats_candidate is not None or index.get("source_platform") != "recruitee"
-        or supplied_id is None or supplied_id != lead.provider_posting_id
-        or index.get("posting_status") != "listed" or index.get("known_index_contradiction") is True
-        or outcome not in (None, "available", "unknown", "unchecked")
-        or index.get("observed_work_arrangement") != "remote" or now.utcoffset() is None
-    ):
-        return "identity_unproven", 0, None, None
+    from job_scout.recruitee_board_publication import RecruiteeBoardLead
+
+    board_lead = type(lead) is RecruiteeBoardLead
+    if board_lead:
+        supplied_id = numeric_id(lead.provider_posting_id)
+        if (coord is None or coord[0] != lead.board or coord[0] not in authorized_boards
+                or scope is None or scope[0] != lead.region or lead.source_platform != "recruitee"
+                or supplied_id is None or numeric_id(lead.company_id) is None or now.utcoffset() is None):
+            return "identity_unproven", 0, None, None
+    else:
+        index = lead.source_posting_evidence
+        check = index.get("latest_application_check")
+        outcome = check.get("result") if isinstance(check, dict) else None
+        supplied_id = numeric_id(index.get("source_posting_id"))
+        if (
+            coord is None or coord[0] not in authorized_boards or scope is None or scope[0] != lead.region
+            or lead.source_platform != "recruitee" or lead.rejection_reason != "unsupported_source"
+            or lead.ats_candidate is not None or index.get("source_platform") != "recruitee"
+            or supplied_id is None or supplied_id != lead.provider_posting_id
+            or index.get("posting_status") != "listed" or index.get("known_index_contradiction") is True
+            or outcome not in (None, "available", "unknown", "unchecked")
+            or index.get("observed_work_arrangement") != "remote" or now.utcoffset() is None
+        ):
+            return "identity_unproven", 0, None, None
     if remaining_requests < 2:
         return "budget_held", 0, None, None
     status, body = _get(client, url)
@@ -283,7 +293,9 @@ def verify_recruitee_publication(
         return status, 1, None, None
     board, slug = coord
     capture = _capture(body, board=board, slug=slug)
-    if capture is None or supplied_id not in (capture["internal_id"], capture["external_id"]):
+    if (capture is None or supplied_id not in (capture["internal_id"], capture["external_id"])
+            or board_lead and (capture["company_id"] != lead.company_id
+                               or capture["title"].strip().casefold() != lead.title.strip().casefold())):
         return "identity_unproven", 1, None, None
     interval = civil_publication_interval(capture["date_posted"], now)
     if interval is None:

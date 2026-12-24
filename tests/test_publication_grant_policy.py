@@ -284,7 +284,8 @@ def test_exact_cli_prepares_and_independent_release_never_replays_grant(repo, mo
     assert attempts==[policy["grant_id"]] and calls==before and _eu_sheet.append_calls==0
 
 
-def test_scheduled_entrypoint_prepares_real_disposable_batch_once(repo, monkeypatch, tmp_path):  # noqa: F811
+@pytest.mark.parametrize("board_only", [False, True])
+def test_scheduled_entrypoint_prepares_real_disposable_batch_once(repo, monkeypatch, tmp_path, board_only):  # noqa: F811
     """Existing scheduled wrapper -> real CLI -> mock employer -> durable Review."""
     from job_scout import scoped_publication_workflow
     from job_scout.publication_grant_policy import scheduled_slot_policy
@@ -307,6 +308,8 @@ def test_scheduled_entrypoint_prepares_real_disposable_batch_once(repo, monkeypa
         "provider_boards": [["teamtailor", [BOARD]]], "max_requests": 3,
         "valid_from": NOW.isoformat(), "valid_until": (NOW + timedelta(days=1)).isoformat(),
     }
+    if board_only:
+        policy.update(board_discovery_enabled=True, max_requests=6)
     raw = json.dumps(policy).encode()
     slot_grant = json.loads(scheduled_slot_policy(raw, now=now))
     (tmp_path / "config").symlink_to(Path("config").resolve(), target_is_directory=True)
@@ -328,9 +331,16 @@ def test_scheduled_entrypoint_prepares_real_disposable_batch_once(repo, monkeypa
     detail = {**DETAIL, "applicantLocationRequirements": {"@type": "Country", "name": "United States"}}
     calls = []
 
+    feed = f"https://{BOARD}.teamtailor.com/jobs.rss"
+
     def respond(req):
         calls.append(str(req.url))
         assert req.method == "GET"
+        if str(req.url) == feed:
+            from test_teamtailor_board_publication import feed_item
+
+            assert board_only
+            return httpx.Response(200, text="<rss><channel>" + feed_item(URL) + "</channel></rss>")
         if str(req.url) == URL:
             return page(detail, extra=ANCHOR)
         if str(req.url) == APPLY:
@@ -339,9 +349,9 @@ def test_scheduled_entrypoint_prepares_real_disposable_batch_once(repo, monkeypa
         if req.url.path == "/v1/usage/analytics":
             return httpx.Response(200, json={"data": []})
         if req.url.path == "/v1/jobs/count":
-            return httpx.Response(200, json={"count": 1})
+            return httpx.Response(200, json={"count": 0 if board_only else 1})
         assert req.url.path == "/v1/jobs"
-        return httpx.Response(200, json={"data": [record], "next_cursor": None})
+        return httpx.Response(200, json={"data": [] if board_only else [record], "next_cursor": None})
 
     monkeypatch.setattr(source_discovery.httpx, "Client",
                         lambda **kw: REAL_CLIENT(transport=httpx.MockTransport(respond), **kw))
@@ -363,7 +373,7 @@ def test_scheduled_entrypoint_prepares_real_disposable_batch_once(repo, monkeypa
         return scoped_publication_workflow.main()
 
     invoke()
-    assert [url for url in calls if "teamtailor.com" in url] == [URL, APPLY]
+    assert [url for url in calls if "teamtailor.com" in url] == ([feed] if board_only else []) + [URL, APPLY]
     assert SourceDiscoveryStore(repo).get_cursor(discovery_source="publication-grant-v1", query_id=slot_grant["grant_id"])
     assert sheet.append_calls == 0
     independent = SQLiteRepository(repo.path, initialized_only=True)

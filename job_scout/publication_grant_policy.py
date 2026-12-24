@@ -16,6 +16,9 @@ _FIELDS = {
 }
 
 
+_BOARD_MODE = "board_discovery_enabled"
+
+
 def _unique(pairs):
     result = {}
     for key, value in pairs:
@@ -35,7 +38,9 @@ def load_publication_grant(
         raise ValueError("publication policy does not match its pinned digest")
     policy = json.loads(raw, object_pairs_hook=_unique)
     if (
-        not isinstance(policy, dict) or set(policy) != _FIELDS or policy["version"] != "publication-preparation-v1"
+        not isinstance(policy, dict) or set(policy) - {_BOARD_MODE} != _FIELDS
+        or type(policy.get(_BOARD_MODE, False)) is not bool
+        or policy["version"] != "publication-preparation-v1"
         or any(not isinstance(policy[name], str) or not policy[name]
                for name in _FIELDS - {"provider_boards", "max_requests"})
         or policy["client_id"] != client_id or policy["profile_id"] != profile_id
@@ -76,7 +81,7 @@ def load_publication_grant(
     return PublicationPreparationGrant(
         config, client_id, profile_id, policy["brief_sha256"], policy["destination_sha256"],
         tuple((provider, frozenset(boards)) for provider, boards in scopes),
-        expires, policy["max_requests"], str(identity), digest,
+        expires, policy["max_requests"], str(identity), digest, policy.get(_BOARD_MODE, False),
     )
 
 
@@ -89,7 +94,8 @@ def scheduled_slot_policy(raw: bytes, *, now: datetime) -> bytes:
     policy = json.loads(raw, object_pairs_hook=_unique)
     expected = (_FIELDS - {"grant_id", "expires_at"}) | {"valid_from", "valid_until"}
     if (
-        not isinstance(policy, dict) or set(policy) != expected
+        not isinstance(policy, dict) or set(policy) - {_BOARD_MODE} != expected
+        or type(policy.get(_BOARD_MODE, False)) is not bool
         or policy["version"] != "publication-preparation-recurring-v1"
         or now.utcoffset() is None
         or not all(isinstance(policy[name], str) for name in ("valid_from", "valid_until"))
