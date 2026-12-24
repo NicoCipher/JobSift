@@ -220,10 +220,75 @@ class GemPublicationProof(BaseModel):
         )
 
 
+class WorkablePublicationProof(BaseModel):
+    """Exact employer widget/detail publication day + precise timestamp + form."""
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    job_id: str = Field(min_length=1)
+    source: Literal["workable"] = "workable"
+    board: str = Field(min_length=1)
+    provider_posting_id: str = Field(min_length=1)
+    canonical_url: str = Field(min_length=1)
+    content_fingerprint: str = Field(min_length=1)
+    authority: Literal["workable_corroborated_employer_published_at"] = "workable_corroborated_employer_published_at"
+    published_at: AwareDatetime
+    verified_at: AwareDatetime
+    application_url: str = Field(min_length=1)
+    observed_form_url: str = Field(min_length=1)
+    application_evidence: Literal["visible_application_controls"] = "visible_application_controls"
+    form_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    widget_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    detail_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    vacancy_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def publication_order(self):
+        if self.published_at > self.verified_at:
+            raise ValueError("verification cannot predate employer publication")
+        return self
+
+    @property
+    def publication_at(self):
+        return self.published_at
+
+    def matches(self, job: Job) -> bool:
+        from job_scout.application_proof import _exact
+        from job_scout.production_registry import WORKABLE_ALLOWED_BOARDS
+        from job_scout.workable_identity import workable_canonical_url
+
+        raw = job.raw_metadata
+        try:
+            advertised = datetime.fromisoformat(raw["published"])
+        except (KeyError, TypeError, ValueError):
+            return False
+        return (
+            (self.job_id, self.source, self.board, self.provider_posting_id,
+             self.canonical_url, self.content_fingerprint, self.application_url)
+            == (job.id, job.source, job.source_board_id, job.source_job_id,
+                str(job.canonical_url), job.content_fingerprint, str(job.apply_url))
+            and job.apply_url is not None
+            and self.board in WORKABLE_ALLOWED_BOARDS
+            and workable_canonical_url(self.application_url) == self.canonical_url
+            and _exact(job, self.application_url) and _exact(job, self.observed_form_url)
+            and raw.get("employer_publication_required") is True
+            and raw.get("detail_verified") is True and raw.get("accepting_application_verified") is True
+            and raw.get("date_precision") == "instant" and job.remote_status.value == "remote"
+            and raw.get("board") == self.board and raw.get("code") == self.provider_posting_id
+            and advertised.utcoffset() is not None and advertised == job.posted_at == self.published_at
+            and raw.get("created_at") == raw.get("published_on") == advertised.astimezone(UTC).date().isoformat()
+            and (raw.get("widget_sha256"), raw.get("detail_sha256"), raw.get("vacancy_sha256"))
+            == (self.widget_sha256, self.detail_sha256, self.vacancy_sha256)
+            and raw.get("form_sha256") == self.form_sha256
+        )
+
+
+def requires_workable_employer_proof(job: Job) -> bool:
+    return job.source == "workable" and job.raw_metadata.get("employer_publication_required") is True
+
+
 # New provider authorities can be added as discriminated variants without
 # changing the legacy OriginalPublicationProof/AshbyPublicationProof wire.
-EmployerPublicationProof = Annotated[GemPublicationProof, Field(discriminator="source")]
-EMPLOYER_PUBLICATION_PROOF_TYPES = (GemPublicationProof,)
+EmployerPublicationProof = Annotated[GemPublicationProof | WorkablePublicationProof, Field(discriminator="source")]
+EMPLOYER_PUBLICATION_PROOF_TYPES = (GemPublicationProof, WorkablePublicationProof)
 MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS = frozenset({"gem"})
 
 
@@ -237,6 +302,12 @@ def delivery_posting_freshness_disposition(
     evaluated_at: datetime | None,
 ) -> str | None:
     """Preserve the legacy path; the opted-in path trusts only bound original proof."""
+    # A proof-staged Workable row must not be released by any legacy caller
+    # that omits the field or supplies an unrelated original-publication proof.
+    if requires_workable_employer_proof(job):
+        if not isinstance(proof, WorkablePublicationProof):
+            return "posting_age_unknown"
+        require_original_proof = True
     if not require_original_proof:
         return posting_freshness_disposition(
             posted_at=job.posted_at,
@@ -252,7 +323,7 @@ def delivery_posting_freshness_disposition(
         return "posting_time_invalid"
     # A captured form is a bounded observation, not perpetual acceptance.
     # Never release with that evidence after the existing uncertain Review TTL.
-    if isinstance(proof, (AshbyPublicationProof, GemPublicationProof)) and evaluated_at >= proof.verified_at + timedelta(hours=6):
+    if isinstance(proof, (AshbyPublicationProof, *EMPLOYER_PUBLICATION_PROOF_TYPES)) and evaluated_at >= proof.verified_at + timedelta(hours=6):
         return "posting_age_unknown"
     return posting_freshness_disposition(
         posted_at=proof.publication_at,

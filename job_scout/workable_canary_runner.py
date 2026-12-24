@@ -6,7 +6,7 @@ import argparse
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Protocol
 from uuid import UUID
@@ -26,6 +26,12 @@ from job_scout.production_registry import (
 from job_scout.shard_collection import collect_shard
 from job_scout.shard_fanin import FanInReport
 from job_scout.storage.factory import create_repository
+from job_scout.workable_reserved_publication import (
+    ReservedRequestGuard,
+    WorkablePublicationGrant,
+    prepare_reserved_publication,
+    valid_preparation_config,
+)
 
 _NATIVE_DETAIL_BUDGET = 8
 _COMPANIES = {
@@ -49,6 +55,7 @@ class CommittedWorkableClaim:
     token: UUID
     reserved_at: datetime
     board_policy_blob_sha: str
+    publication_grant: WorkablePublicationGrant | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -62,6 +69,19 @@ class CommittedWorkableClaim:
             or any(c not in "0123456789abcdef" for c in self.board_policy_blob_sha)
         ):
             raise ValueError("Invalid committed Workable claim")
+        grant = self.publication_grant
+        if grant is not None and (
+            type(grant) is not WorkablePublicationGrant
+            or not isinstance(grant.client_id, str) or not grant.client_id.strip()
+            or not isinstance(grant.destination_id, str) or not grant.destination_id.strip()
+            or not isinstance(grant.brief_sha256, str) or len(grant.brief_sha256) != 64
+            or any(ch not in "0123456789abcdef" for ch in grant.brief_sha256)
+            or not isinstance(grant.expires_at, datetime) or grant.expires_at.utcoffset() is None
+            or not self.reserved_at < grant.expires_at <= self.reserved_at + timedelta(seconds=50)
+            or type(grant.total_request_cap) is not int
+            or not 3 <= grant.total_request_cap <= _NATIVE_DETAIL_BUDGET + 1
+        ):
+            raise ValueError("Invalid committed Workable publication grant")
 
     @property
     def plan_id(self) -> str:
@@ -85,13 +105,16 @@ def collect_reserved_workable_canary(
     collector_factory: Callable[[], WorkableCollector],
     open_repository: Callable,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    publication_config=None,
 ) -> dict:
     """Collect only the board in an injected committed claim; never use rotation.
 
     An absent claim holds before creating a client or opening storage. Errors,
     partial collection and uncertain replies never select another board or use
     the standalone path. Confirmation is delegated to the same trusted claimant.
-    The CLI has no route to this entrypoint.
+    The CLI has no route to this entrypoint. A caller may explicitly supply a
+    preparation-only configuration, but only a claimant's matching publication
+    grant enables bounded proof requests after the existing successful fan-in.
     """
     claim = claimant.claim_once()
     if claim is None:
@@ -103,25 +126,65 @@ def collect_reserved_workable_canary(
     if started_at.utcoffset() is None or started_at < claim.reserved_at:
         raise ValueError("Reserved Workable observation cannot start before its claim")
 
+    grant = claim.publication_grant
+    if publication_config is not None and (
+        grant is None or not valid_preparation_config(publication_config, grant)
+        or started_at >= grant.expires_at
+    ):
+        return {"status": "skipped_publication_authority", "completed": False}
     collector = collector_factory()
-    metrics, committed = _collect_exact_workable_board(
-        logical_cohort=claim.logical_cohort,
-        board=claim.board,
-        board_policy_blob_sha=claim.board_policy_blob_sha,
-        collector=collector,
-        open_repository=open_repository,
-        clock=clock,
-        claim=claim,
-        started_at=started_at,
-    )
-    completed = (
-        committed is not None
-        and committed.status == "success"
-        and not committed.replayed
-        and not committed.hpe_deferred
-        and claimant.confirm(claim, committed.run_id) is True
-    )
-    return {**metrics, "cohort": claim.logical_cohort, "completed": completed}
+    capture = publication_config is not None
+    if capture and type(collector) is not WorkableCollector:
+        raise ValueError("publication capture requires the native Workable collector")
+    observed = []
+    repos = []
+
+    def existing_repository():
+        repo = open_repository()
+        repos.append(repo)
+        return repo
+
+    guard = ReservedRequestGuard(
+        board=claim.board, grant=grant, clock=clock, reserved_at=claim.reserved_at,
+    ) if capture else None
+    try:
+        if guard is not None:
+            collector.client.event_hooks["request"].append(guard.before)
+            collector.client.event_hooks["response"].append(guard.after)
+        metrics, committed = _collect_exact_workable_board(
+            logical_cohort=claim.logical_cohort,
+            board=claim.board,
+            board_policy_blob_sha=claim.board_policy_blob_sha,
+            collector=collector,
+            open_repository=existing_repository if capture else open_repository,
+            clock=clock,
+            claim=claim,
+            started_at=started_at,
+            publication_observer=observed.append if capture else None,
+            close_collector=not capture,
+        )
+        completed = (
+            committed is not None
+            and committed.status == "success"
+            and not committed.replayed
+            and not committed.hpe_deferred
+            and claimant.confirm(claim, committed.run_id) is True
+        )
+        if guard is not None:
+            metrics.update(publication_action="publication_scope_hold", publication_verified=0,
+                           publication_selected=0)
+            if completed and len(repos) == 1 and guard.active():
+                metrics.update(prepare_reserved_publication(
+                    repository=repos[0], config=publication_config, grant=grant,
+                    board=claim.board, observations=observed, client=collector.client, guard=guard,
+                ))
+            metrics["authorized_employer_requests"] = guard.sent
+        return {**metrics, "cohort": claim.logical_cohort, "completed": completed}
+    finally:
+        if guard is not None:
+            collector.client.event_hooks["request"].remove(guard.before)
+            collector.client.event_hooks["response"].remove(guard.after)
+            collector.close()
 
 
 def collect_workable_canary(
@@ -165,6 +228,8 @@ def _collect_exact_workable_board(
     clock: Callable[[], datetime],
     claim: CommittedWorkableClaim | None = None,
     started_at: datetime | None = None,
+    publication_observer=None,
+    close_collector: bool = True,
 ) -> tuple[dict, FanInReport | None]:
     source = "workable"
     observed_started = clock() if started_at is None else started_at
@@ -181,9 +246,13 @@ def _collect_exact_workable_board(
             or not 0 <= collector.detail_budget <= _NATIVE_DETAIL_BUDGET
         ):
             raise ValueError("use the unchanged native Workable detail budget")
-        observed = collector.collect(target.source_target())
+        if publication_observer is None:
+            observed = collector.collect(target.source_target())
+        else:
+            observed = collector.collect(target.source_target(), publication_observer=publication_observer)
     finally:
-        collector.close()
+        if close_collector:
+            collector.close()
     observed_completed = clock()
     if claim is not None and (
         observed_completed.utcoffset() is None or observed_completed < observed_started

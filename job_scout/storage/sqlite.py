@@ -249,9 +249,16 @@ class SQLiteRepository:
     def _upsert_job_in_connection(
         self, connection: sqlite3.Connection, job: Job, now: str
     ) -> JobLifecycle:
+        marker_column = ""
+        if job.source == "workable":
+            marker_column = (
+                ", payload_json::jsonb->'raw_metadata'->>'employer_publication_required' AS proof_required"
+                if getattr(connection, "is_postgres", False) else
+                ", json_extract(payload_json,'$.raw_metadata.employer_publication_required') AS proof_required"
+            )
         row = connection.execute(
-            "SELECT id, content_fingerprint FROM jobs "
-            "WHERE source=? AND source_board_id=? AND source_job_id=?",
+            "SELECT id, content_fingerprint" + marker_column
+            + " FROM jobs WHERE source=? AND source_board_id=? AND source_job_id=?",
             (job.source, job.source_board_id, job.source_job_id),
         ).fetchone()
         if row is None:
@@ -283,6 +290,8 @@ class SQLiteRepository:
             else JobLifecycle.SEEN
         )
         job.id = row["id"]
+        if job.source == "workable" and row["proof_required"] in (1, "true"):
+            job.raw_metadata = {**job.raw_metadata, "employer_publication_required": True}
         connection.execute(
             "UPDATE jobs SET canonical_url=?, content_fingerprint=?, last_seen_at=?, "
             "last_verified_at=?, lifecycle=?, payload_json=? WHERE id=?",
@@ -483,7 +492,9 @@ class SQLiteRepository:
                 update={
                     "description_text": None,
                     "description_html": None,
-                    "raw_metadata": {},
+                    "raw_metadata": ({"employer_publication_required": True}
+                                     if job.source == "workable" and
+                                     job.raw_metadata.get("employer_publication_required") is True else {}),
                     "offices": [],
                 }
             )
@@ -651,7 +662,9 @@ class SQLiteRepository:
                         update={
                             "description_text": None,
                             "description_html": None,
-                            "raw_metadata": {},
+                            "raw_metadata": ({"employer_publication_required": True}
+                                     if job.source == "workable" and
+                                     job.raw_metadata.get("employer_publication_required") is True else {}),
                             "offices": [],
                         }
                     )
@@ -734,9 +747,26 @@ class SQLiteRepository:
             return row[0]
 
     def select_deliveries(self, jobs: list[Job], client_id: str, destination: str) -> list[Job]:
+        from job_scout.posting_freshness import (
+            MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS,
+            requires_workable_employer_proof,
+        )
+
         representatives: dict[str, Job] = {}
         with self.connect() as connection:
             for job in sorted(jobs, key=representative_key):
+                # The old unjournaled CSV path carries no typed authority.
+                # Check the stored Workable marker too, not just stale caller data.
+                if job.source in MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS:
+                    continue
+                if job.source == "workable":
+                    pg = getattr(connection, "is_postgres", False)
+                    marker = ("payload_json::jsonb->'raw_metadata'->>'employer_publication_required'='true'"
+                              if pg else "json_extract(payload_json,'$.raw_metadata.employer_publication_required')=1")
+                    if requires_workable_employer_proof(job) or connection.execute(
+                        f"SELECT 1 FROM jobs WHERE id=? AND {marker}", (job.id,),
+                    ).fetchone():
+                        continue
                 group = connection.execute(
                     "SELECT group_id FROM posting_delivery_groups WHERE job_id=?", (job.id,)
                 ).fetchone()[0]

@@ -37,6 +37,13 @@ def _exact(job: Job, url: str) -> bool:
     except ValueError:
         return False
     segments = p.path.removeprefix("/").removesuffix("/").split("/")
+    if job.source == "workable":
+        from job_scout.workable_identity import exact_workable_coordinates
+
+        return (
+            exact_workable_coordinates(url) == (job.source_board_id, job.source_job_id)
+            and url.rstrip("/").endswith("/apply")
+        )
     if job.source == "gem":
         from job_scout.gem_identity import exact_gem_coordinates
 
@@ -231,7 +238,7 @@ def probe_application(job: Job, client: httpx.Client, *, remaining_requests: int
                 parser.feed(raw.decode("utf-8"))
                 parser.close()
                 status = parser.status()
-                if job.source in {"ashby", "gem"} and status == "visible_application_controls":
+                if job.source in {"ashby", "gem", "workable"} and status == "visible_application_controls":
                     return ApplicationProof(status, calls, url, hashlib.sha256(raw).hexdigest())
                 return ApplicationProof(status, calls)
             finally:

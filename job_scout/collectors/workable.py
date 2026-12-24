@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import uuid
 from collections.abc import Callable
+from copy import deepcopy
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 
 import httpx
@@ -58,6 +61,26 @@ def _original_day(row: dict) -> date | None:
     )
 
 
+@dataclass(frozen=True)
+class WorkableCollectedObservation:
+    """In-process, already-requested employer widget/detail data for one posting."""
+    target: SourceTarget
+    widget_response_url: str
+    widget_row: dict
+    detail_response: httpx.Response
+    widget_observed_at: datetime
+    detail_observed_at: datetime
+
+
+def _unique_object(pairs):
+    items = {}
+    for key, value in pairs:
+        if key in items:
+            raise ValueError("ambiguous Workable publication observation")
+        items[key] = value
+    return items
+
+
 class WorkableCollector:
     """Bounded collector for explicitly approved public Workable boards."""
 
@@ -94,13 +117,21 @@ class WorkableCollector:
             raw_postings_received=raw,
         )
 
-    def collect(self, target: SourceTarget) -> CollectionResult:
+    def collect(
+        self, target: SourceTarget, *,
+        publication_observer: Callable[[WorkableCollectedObservation], None] | None = None,
+    ) -> CollectionResult:
         self.detail_budget_exhausted = False
         board = target.board_id.strip().casefold()
         if _BOARD.fullmatch(board) is None or board.endswith("-"):
             return self._result(
                 target, CollectionStatus.INVALID_TARGET, error="invalid Workable board"
             )
+        if publication_observer is not None:
+            from job_scout.production_registry import WORKABLE_ALLOWED_BOARDS
+            if target.board_id != board or board not in WORKABLE_ALLOWED_BOARDS:
+                return self._result(target, CollectionStatus.INVALID_TARGET, error="unapproved proof board")
+        capture_widgets = False
         try:
             response = self.client.get(
                 f"{_ORIGIN}/api/v1/widget/accounts/{board}", follow_redirects=False
@@ -119,6 +150,20 @@ class WorkableCollector:
                     target, status, error=f"Workable board HTTP {response.status_code}"
                 )
             data = response.json()
+            if publication_observer is not None:
+                # Existing native collection may proceed without proof capture,
+                # but only a bounded exact JSON employer response can be retained.
+                try:
+                    capture_widgets = (
+                        not response.history
+                        and str(response.url) == f"{_ORIGIN}/api/v1/widget/accounts/{board}"
+                        and response.headers.get("content-type", "").split(";")[0].strip().lower() == "application/json"
+                        and "content-range" not in response.headers
+                        and len(response.content) <= 2 * 1024 * 1024
+                        and json.loads(response.content, object_pairs_hook=_unique_object) == data
+                    )
+                except (TypeError, ValueError, UnicodeError):
+                    capture_widgets = False
         except httpx.RequestError:
             return self._result(
                 target, CollectionStatus.NETWORK_FAILURE, error="Workable board request failed"
@@ -137,6 +182,7 @@ class WorkableCollector:
         failures = 0
         calls = 0
         now = self.clock()
+        widget_observed_at = now
         throttled = False
         for row in rows:
             if not isinstance(row, dict):
@@ -220,6 +266,15 @@ class WorkableCollector:
                         ):
                             raise ValueError("listing detail not explicitly public")
                         detail = payload
+                        # Only unique actual rows are a publication handoff; the
+                        # ordinary merged multi-location widget stays unchanged.
+                        if publication_observer is not None and capture_widgets and len(group) == 1:
+                            publication_observer(WorkableCollectedObservation(
+                                target=target, widget_response_url=str(response.url),
+                                widget_row=deepcopy(group[0]), detail_response=result,
+                                widget_observed_at=widget_observed_at,
+                                detail_observed_at=self.clock(),
+                            ))
                     except (httpx.HTTPError, ValueError):
                         failures += 1
             jobs.append(self._normalize(target, board, code, title, row, detail, original, now))
@@ -236,7 +291,8 @@ class WorkableCollector:
             raw=len(rows),
         )
 
-    def _normalize(self, target, board, code, title, row, detail, original, now) -> Job:
+    @classmethod
+    def _normalize(cls, target, board, code, title, row, detail, original, now) -> Job:
         detail = detail or {}
         content = "\n".join(
             v
@@ -323,7 +379,7 @@ class WorkableCollector:
         ).hexdigest()
         return Job(
             id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"workable:{board}:{code}")),
-            source=self.source,
+            source=cls.source,
             source_board_id=board,
             source_job_id=code,
             title=title,
