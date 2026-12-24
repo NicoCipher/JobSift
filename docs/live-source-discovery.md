@@ -219,3 +219,26 @@ The positive XML replay is a synthetic documented-shape fixture, not evidence
 that a current real tenant emits that schema. A wrong company/offer, malformed
 feed, alternate tenant, stale day, or closed form cannot be delivered. No token,
 new API access, board admission, or production activation is involved.
+
+### Verified-only automatic profile receipt (default review)
+
+A private pinned publication policy may explicitly select `delivery_mode` as
+`auto` for an already active, exact registered automatic delivery profile.
+No actual policy or profile is changed here. The scoped source runner still
+only prepares a receipt; it does not instantiate the Sheet gateway or release
+an older batch. The receipt's immutable automatic mode binds every candidate
+to the provider proof and the registered brief/destination. The ordinary
+independently authorized managed delivery runner releases it through the same
+writer lock, duplicate/history/quota checks and journal. Mode/status, brief or
+destination changes hold a new append; an already committed receipt can still
+be reconciled using the existing exact after-image. The default Review receipt
+serialization and behavior are unchanged. Unverified candidate or Needs Review
+links are never admitted by this option.
+
+The separate committed Workable canary claim can carry the same explicit
+verified automatic-profile mode. The default claim remains review-only; a
+mode mismatch, expired claim, paused profile or invalid registered destination
+cannot opt in. Its existing local-only claimant boundary is preserved; no
+production Workable claim issuer or cross-process configuration has been
+activated. The disposable reserved widget/detail/form replay feeds the same
+managed automatic receipt and independently confirms one fake Sheet append.
