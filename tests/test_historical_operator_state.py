@@ -299,8 +299,14 @@ def test_optional_provider_alias_suppression_uses_actual_historical_delivery_sel
     import_records(repo, record(url + form))
     candidate = job(posting, source=source, board=board, url=url)
     repo.upsert_job(candidate)
+    assert repo.is_historically_surfaced(candidate, "taiwo", "csv")
+    assert not repo.is_historically_surfaced(candidate, "another-client", "csv")
     assert repo.select_deliveries([candidate], "taiwo", "csv") == []
-    assert repo.select_deliveries([candidate], "another-client", "csv") == [candidate]
+    # The typed Teamtailor proof is mandatory, so the legacy CSV path
+    # must also hold the otherwise history-clean other-client candidate.
+    assert repo.select_deliveries([candidate], "another-client", "csv") == (
+        [] if source == "teamtailor" else [candidate]
+    )
     # Same provider token on a different exact employer must not inherit
     # another tenant's history.
     foreign_url = url.replace("acme", "other")
