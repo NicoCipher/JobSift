@@ -206,8 +206,21 @@ class WorkableCollector:
             if (day := _original_day(group[0])) is not None
             and now - timedelta(hours=72) <= datetime.combine(day, time.min, UTC) <= now
         }
+        # The legacy normalizer deliberately stores a conservative midnight
+        # publication bound. A scoped proof consumer instead has permission
+        # to read and use the exact detail instant within the same cutoff day.
+        # Only one unique, exact widget row is eligible; ordinary fresh reads
+        # retain their existing order and retry budget.
+        cutoff = now - timedelta(hours=72)
+        cutoff_day = {
+            code: day
+            for code, group in grouped.items()
+            if capture_widgets and len(group) == 1 and code not in fresh
+            and (day := _original_day(group[0])) is not None
+            and day == cutoff.astimezone(UTC).date()
+        }
         retried = False
-        for code, group in grouped.items():
+        for code, group in sorted(grouped.items(), key=lambda entry: entry[0] in cutoff_day):
             row = group[0].copy()
             title = row["title"].strip()
             # The widget repeats one shortcode for each advertised location.
@@ -224,6 +237,11 @@ class WorkableCollector:
                 for location in candidate["locations"]
             ]
             original = fresh.pop(code, None)
+            # An optional cutoff-day probe cannot consume a slot intended for
+            # an ordinary eligible detail. If the native limit is already met,
+            # retain only the ordinary thin listing and prepare no proof.
+            if original is None and calls < self.detail_budget and not throttled:
+                original = cutoff_day.get(code)
             detail = None
             if original is not None:
                 if throttled:

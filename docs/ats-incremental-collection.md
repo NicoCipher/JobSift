@@ -87,3 +87,19 @@ Lever board returned zero warm inventory memberships and zero response
 body bytes, both before and after its stale payload was pruned. This
 does not establish live ETag availability. Legacy checkpoints acquire
 the exact observed token on their next ordinary full board response.
+
+Workable's legacy native collection still requires a whole UTC publication
+day to be inside the freshness window. The explicitly authorized exact
+publication observer may additionally hydrate a unique widget row on the
+cutoff day, where a precise same-day employer detail can be inside the
+inclusive 72-hour limit. Ordinary eligible details retain first priority
+and the existing detail/claim cap; older calendar days and default native
+calls do not gain requests. In a disposable reserved-canary replay, an exact
+72-hour posting changed from one widget request with no selected job to
+widget, detail, vacancy and form GETs and one selected shared Review item.
+A one-second-stale or unknown detail stopped before the vacancy/form GETs.
+A retained delivered identity prevents a later exact proof from bypassing
+history even if its full payload is absent. The old-created/recently
+refreshed public date remains held: without authoritative employer
+publication-event evidence, a deliberate date refresh cannot establish a
+genuine reopen or remove a known-copy/previous-delivery hold.

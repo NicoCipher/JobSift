@@ -1031,7 +1031,7 @@ class DailyBatchStore:
             or not (request.brief_revision_id or "").startswith("operator-r")
             or not (
                 request.ashby_publication_proofs
-                or any(p.source in {"teamtailor", "pinpoint", "gem", "recruitee"}
+                or any(p.source in {"teamtailor", "pinpoint", "gem", "recruitee", "workable"}
                        for p in request.employer_publication_proofs or ())
             )
         ):
