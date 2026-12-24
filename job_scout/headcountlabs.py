@@ -29,6 +29,7 @@ from job_scout.gem_identity import exact_gem_coordinates
 from job_scout.pinpoint_identity import exact_pinpoint_coordinates, pinpoint_url
 from job_scout.search_brief import SearchBrief, load_search_brief
 from job_scout.storage.source_discovery import SourceDiscoveryStore
+from job_scout.teamtailor_identity import exact_teamtailor_coordinates, teamtailor_canonical_url
 
 HEADCOUNTLABS_API_BASE = "https://api.headcountlabs.com"
 HEADCOUNTLABS_DISCOVERY_SOURCE = "headcountlabs"
@@ -432,7 +433,7 @@ def _posting_evidence(
             and arrangement in {"remote", "hybrid", "onsite", "on_site"} else None
         ),
     }
-    if posting is not None and posting.get("source") in {"gem", "pinpoint"}:
+    if posting is not None and posting.get("source") in {"gem", "pinpoint", "teamtailor"}:
         evidence["observed_currentness"] = record.get("currentness")
         evidence["observed_stale"] = record.get("stale")
     if posting is not None and posting.get("source") == "ashby":
@@ -518,6 +519,23 @@ def _pinpoint_private_url(posting):
     return pinpoint_url(board, token)
 
 
+def _teamtailor_private_url(posting):
+    """Bind the source-declared numeric ID and canonical hosted URL, not slug alone."""
+    if posting.get("source") != "teamtailor":
+        return None
+    urls = [
+        value for field in ("application_url", "posting_url")
+        if (value := unwrap_field(posting.get(field))) is not None
+    ]
+    canonical = [teamtailor_canonical_url(url) for url in urls]
+    if not canonical or canonical[0] is None or any(url != canonical[0] for url in canonical):
+        return None
+    identity = exact_teamtailor_coordinates(canonical[0])
+    if identity is None or posting.get("source_posting_id") != identity[1]:
+        return None
+    return canonical[0]
+
+
 def extract_headcountlabs_lead(
     record: dict[str, Any],
     *,
@@ -547,10 +565,13 @@ def extract_headcountlabs_lead(
                 if isinstance(value, str) and 1 <= len(value) <= 2048:
                     private_url = value.strip()
                     break
-        if first_posting and first_source in {"gem", "pinpoint"} and sum(
+        if first_posting and first_source in {"gem", "pinpoint", "teamtailor"} and sum(
             isinstance(p, dict) and p.get("source") == first_source for p in postings
         ) == 1:
-            resolver = _gem_private_url if first_source == "gem" else _pinpoint_private_url
+            resolver = {
+                "gem": _gem_private_url, "pinpoint": _pinpoint_private_url,
+                "teamtailor": _teamtailor_private_url,
+            }[first_source]
             private_url = resolver(first_posting)
         return HeadcountLabsLead(
             job_id=job_id,
@@ -611,7 +632,7 @@ def extract_headcountlabs_lead(
                 saw_url = url
             # Explicit private-only provider: never allow a future general
             # extractor to route this source into the board-admission queue.
-            if source_platform == "pinpoint":
+            if source_platform in {"pinpoint", "teamtailor"}:
                 continue
             candidate = extractor(url) or _workable_candidate(url)
             if candidate is not None:
@@ -651,6 +672,7 @@ def extract_headcountlabs_lead(
     for provider, resolver, exact in (
         ("gem", _gem_private_url, exact_gem_coordinates),
         ("pinpoint", _pinpoint_private_url, exact_pinpoint_coordinates),
+        ("teamtailor", _teamtailor_private_url, exact_teamtailor_coordinates),
     ):
         candidates = [p for p in postings if isinstance(p, dict) and p.get("source") == provider]
         if len(candidates) != 1:
