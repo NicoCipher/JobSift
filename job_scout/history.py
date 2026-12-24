@@ -13,6 +13,7 @@ from urllib.parse import unquote, urlsplit
 from job_scout.breezy_identity import exact_breezy_coordinates
 from job_scout.normalization.core import canonicalize_url
 from job_scout.pinpoint_identity import pinpoint_history_coordinates
+from job_scout.recruitee_identity import exact_recruitee_coordinates
 from job_scout.target_universe import (
     _xlsx_rows,
     _xlsx_shared_strings,
@@ -70,6 +71,7 @@ def source_identity(url: str) -> tuple[str | None, str | None, str | None]:
         ("pinpoint", pinpoint_history_coordinates(url)),
         ("teamtailor", exact_teamtailor_coordinates(url, allow_application=True)),
         ("breezy", exact_breezy_coordinates(url, allow_application=True)),
+        ("recruitee", exact_recruitee_coordinates(url, allow_application=True)),
     ):
         if coordinates is not None:
             return source, *coordinates

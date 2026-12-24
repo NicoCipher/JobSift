@@ -44,6 +44,15 @@ def _exact(job: Job, url: str) -> bool:
             url == str(job.canonical_url) + "/applications/new"
             and exact_pinpoint_coordinates(url, allow_application=True) == (job.source_board_id, job.source_job_id)
         )
+    if job.source == "recruitee":
+        from job_scout.recruitee_identity import (
+            exact_recruitee_coordinates,
+            recruitee_canonical_url,
+        )
+        return (
+            exact_recruitee_coordinates(url, allow_application=True) == (job.source_board_id, job.source_job_id)
+            and url.endswith("/c/new") and recruitee_canonical_url(url) == str(job.canonical_url)
+        )
     if job.source == "teamtailor":
         from job_scout.teamtailor_identity import (
             exact_teamtailor_coordinates,
@@ -113,6 +122,8 @@ class _ApplicationForm(HTMLParser):
         self.proven = 0
         self.invalid = False
         self.visible_text: list[str] = []
+        self.recruitee_visible_labels: set[str] = set()
+        self.recruitee_current_label: str | None = None
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
@@ -126,6 +137,23 @@ class _ApplicationForm(HTMLParser):
             or tag in _INERT or (tag in {"details", "dialog"} and "open" not in a)
             or any(value for _, value in self.stack)
         )
+        # Recruitee's captured native CV input is a keyboard-focusable full
+        # upload overlay with opacity:0, paired to an explicit visible label.
+        # Do not mistake an arbitrary hidden file control for a usable form.
+        if self.job.source == "recruitee" and self.controls is not None:
+            if tag == "label" and not disabled and isinstance(a.get("for"), str):
+                self.recruitee_current_label = a["for"]
+            if (
+                tag == "input" and a.get("name") == "candidate.cv" and a.get("type") == "file"
+                and a.get("id") in self.recruitee_visible_labels and a.get("tabindex") == "0"
+                and not any(k in a for k in ("hidden", "inert", "disabled", "readonly"))
+                and (a.get("aria-hidden") or "").lower() != "true"
+                and (a.get("aria-disabled") or "").lower() != "true"
+                and not any(value for _, value in self.stack)
+                and (a.get("style") or "").replace(" ", "").lower() ==
+                    "width:100%;overflow:hidden;position:absolute;top:0px;left:0px;opacity:0;height:100%;cursor:pointer"
+            ):
+                disabled = False
         if tag == "base":  # Otherwise relative action/redirect interpretation differs.
             self.invalid = True
         if tag == "form":
@@ -139,8 +167,11 @@ class _ApplicationForm(HTMLParser):
                     and _exact(self.job, self.url)
                     and (a.get("method") or "").lower() == "post"
                     and resolved == str(self.job.canonical_url) + "/applications"
-                ) or (self.job.source != "pinpoint" and _exact(self.job, resolved)):
+                ) or (self.job.source != "pinpoint" and _exact(self.job, resolved)
+                      and (self.job.source != "recruitee" or a.get("id") == "offer-application-form")):
                     self.controls = set()
+                    self.recruitee_visible_labels.clear()
+                    self.recruitee_current_label = None
         elif self.controls is not None and not disabled and tag in {"input", "button"}:
             kind = (a.get("type") or ("submit" if tag == "button" else "text")).lower()
             name = re.sub(r"[^a-z]", "", (a.get("name") or a.get("id") or "").lower())
@@ -154,6 +185,15 @@ class _ApplicationForm(HTMLParser):
             # cannot establish the current exact candidate application path.
             if "form" in a or "formaction" in a or "readonly" in a or kind == "hidden":
                 pass
+            elif self.job.source == "recruitee" and tag == "input" and kind == "text" and name == "candidatename":
+                self.controls.add("full")
+            elif self.job.source == "recruitee" and tag == "input" and kind == "file" and name == "candidatecv":
+                self.controls.add("resume")
+            elif self.job.source == "recruitee":
+                if tag == "input" and kind == "email" and name == "candidateemail":
+                    self.controls.add("email")
+                elif kind == "submit":
+                    self.controls.add("submit")
             elif tag == "input" and (kind == "email" or (kind == "text" and name in {"email", "emailaddress"})):
                 self.controls.add("email")
             elif tag == "input" and kind == "text" and name in {"firstname", "givenname"}:
@@ -173,12 +213,16 @@ class _ApplicationForm(HTMLParser):
         self.handle_starttag(tag, attrs)
 
     def handle_endtag(self, tag):
+        if tag == "label":
+            self.recruitee_current_label = None
         for i in range(len(self.stack) - 1, -1, -1):
             if self.stack[i][0] == tag:
                 if tag == "form" and self.controls is not None:
                     fields = self.controls
-                    if {"email", "submit"} <= fields and (
-                        "resume" in fields or {"first", "last"} <= fields
+                    if (self.job.source == "recruitee" and {"full", "email", "resume", "submit"} <= fields) or (
+                        self.job.source != "recruitee" and {"email", "submit"} <= fields and (
+                            "resume" in fields or {"first", "last"} <= fields
+                        )
                     ):
                         self.proven += 1
                     self.controls = None
@@ -191,6 +235,8 @@ class _ApplicationForm(HTMLParser):
     def handle_data(self, data):
         if not any(hidden for _, hidden in self.stack):
             self.visible_text.append(data)
+            if self.recruitee_current_label is not None and data.strip():
+                self.recruitee_visible_labels.add(self.recruitee_current_label)
 
     def status(self) -> str:
         if _CLOSED.search(" ".join(self.visible_text)):

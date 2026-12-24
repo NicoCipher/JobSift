@@ -811,6 +811,7 @@ def run_once(
             teamtailor_preparation = TeamtailorDiscoveryPreparation(
                 repository, teamtailor_publication_grant, private_review, database=database,
                 clock=(lambda: current) if now is not None else utc_now,
+                observation_clock=None if now is not None else utc_now,
             )
         except (*PRIVATE_REVIEW_ERRORS, RuntimeError):
             raise PrivateReviewUnavailable() from None

@@ -19,6 +19,11 @@ from test_pinpoint_private_review import POST as PIN_POST
 from test_pinpoint_private_review import URL as PIN_URL
 from test_pinpoint_private_review import page as pin_page
 from test_postgres_integration import POSTGRES_URL, migration_database  # noqa: F401
+from test_recruitee_publication_proof import APPLY as REC_FORM_URL
+from test_recruitee_publication_proof import BOARD as REC_BOARD
+from test_recruitee_publication_proof import FORM as REC_FORM
+from test_recruitee_publication_proof import URL as REC_URL
+from test_recruitee_publication_proof import html as rec_page
 from test_teamtailor_discovery_preparation import setup
 from test_teamtailor_private_review import BOARD as TT_BOARD
 from test_teamtailor_private_review import DETAIL as TT_DETAIL
@@ -91,11 +96,25 @@ def discover(
     records = (
         [gem] if scenario in {"no_form", "stale", "alias_redirect", "gem_only"} else [tt, pin, gem]
     )
+    if scenario == "mixed_recruitee":
+        rec = _hcl_record("rec", REC_URL, "recruitee", country=country, source_posting_id="2886556",
+                          title="Full-Stack Software Engineer")
+        records.insert(0, rec)
     calls = []
 
     def respond(request):
         calls.append(str(request.url))
         assert request.method == "GET"
+        if str(request.url) in {REC_URL, REC_FORM_URL} and scenario == "mixed_recruitee":
+            # Synthetic dates and body, matching exact archived public field shapes.
+            assert "authorization" not in request.headers and "cookie" not in request.headers
+            return httpx.Response(200, text=rec_page(
+                day="2026-12-21", extra=REC_FORM if str(request.url) == REC_FORM_URL else "",
+                detail_changes={
+                    "applicantLocationRequirements": [{"@type": "Country", "name": name}],
+                    "description": f"<p>Build commerce software. Fully remote in {name}.</p>",
+                },
+            ), headers={"content-type": "text/html"})
         if str(request.url) == TT_URL:
             return tt_page(
                 {
@@ -152,6 +171,9 @@ def discover(
         assert request.url.host == "api.headcountlabs.com"
         if request.url.path == "/v1/usage/analytics":
             return httpx.Response(200, json={"data": []})
+        if scenario == "mixed_recruitee" and (request.url.params.get("country") == "US") == eu:
+            return httpx.Response(200, json={"count": 0} if request.url.path == "/v1/jobs/count" else
+                                  {"data": [], "next_cursor": None})
         if request.url.path == "/v1/jobs/count":
             return httpx.Response(200, json={"count": len(records)})
         assert request.url.path == "/v1/jobs"
@@ -368,7 +390,8 @@ def test_mixed_batch_rechecks_changed_profile(repo, monkeypatch, tmp_path):  # n
     POSTGRES_URL != "postgresql://postgres:postgres@127.0.0.1:5432/postgres",
     reason="requires native disposable GitHub-CI PostgreSQL",
 )
-def test_native_mixed_proof_lost_reply_recovery(migration_database, monkeypatch, tmp_path):  # noqa: F811
+@pytest.mark.parametrize("with_recruitee", [False, True])
+def test_native_mixed_proof_lost_reply_recovery(migration_database, monkeypatch, tmp_path, with_recruitee):  # noqa: F811
     from job_scout.storage import daily_batches, sqlite
     from job_scout.storage.postgres import PostgresRepository
 
@@ -382,11 +405,15 @@ def test_native_mixed_proof_lost_reply_recovery(migration_database, monkeypatch,
     native = PostgresRepository(migration_database, initialized_only=True)
     monkeypatch.setattr(source_discovery, "create_repository", lambda _: native)
     brief, sheet, dest, grant = mixed_setup(native, monkeypatch, tmp_path)
-    report, calls = discover(native, monkeypatch, tmp_path, brief, grant)
-    assert len(calls) == 6 and report["gem_publication_prepared"] == 1
+    if with_recruitee:
+        grant = replace(grant, max_requests=8, provider_boards=(*grant.provider_boards, ("recruitee", frozenset({REC_BOARD}))))
+    report, calls = discover(native, monkeypatch, tmp_path, brief, grant,
+                             scenario="mixed_recruitee" if with_recruitee else "mixed",
+                             max_health=32 if with_recruitee else 24)
+    assert len(calls) == (8 if with_recruitee else 6) and report["gem_publication_prepared"] == 1
     independent = PostgresRepository(migration_database, initialized_only=True)
     batch = DailyBatchStore(independent).recover_unresolved(brief.client_id, dest.logical_uri)
-    assert batch.selected_count == 3 and sheet.append_calls == 0
+    assert batch.selected_count == (4 if with_recruitee else 3) and sheet.append_calls == 0
     sheet.uncertain = True
     assert (
         finalize_daily_batch(
@@ -454,4 +481,83 @@ def test_mixed_staged_gem_original_only_proof_never_delivers(repo, monkeypatch, 
         }
     )
     assert prepare_daily_batch(repository=repo, request=request).selected_count == 0
+    assert sheet.append_calls == 0
+
+
+@pytest.mark.parametrize("eu", [False, True])
+def test_shared_four_provider_grant_one_durable_batch(repo, monkeypatch, tmp_path, eu):  # noqa: F811
+    brief, sheet, dest, grant = mixed_setup(repo, monkeypatch, tmp_path, eu=eu, cap=8)
+    grant = replace(grant, provider_boards=(*grant.provider_boards, ("recruitee", frozenset({REC_BOARD}))))
+    report, calls = discover(repo, monkeypatch, tmp_path, brief, grant, eu=eu,
+                             scenario="mixed_recruitee", max_health=32)
+    expected = [REC_URL, REC_FORM_URL, TT_URL, TT_FORM_URL, PIN_URL, PIN_FORM_URL]
+    if not eu:
+        expected += [GEM_API, GEM_URL]
+    assert calls == expected and report["employer_requests_sent"] == len(expected)
+    assert report["recruitee_publication_prepared"] == 1
+    assert report["teamtailor_publication_prepared"] == report["pinpoint_publication_prepared"] == 1
+    assert report["gem_publication_prepared"] == (0 if eu else 1)
+    independent = SQLiteRepository(repo.path, initialized_only=True)
+    batch = DailyBatchStore(independent).recover_unresolved(brief.client_id, dest.logical_uri)
+    assert batch.selected_count == (3 if eu else 4)
+    assert {p.source for p in batch.request.employer_publication_proofs} == (
+        {"recruitee", "teamtailor", "pinpoint"} if eu else {"recruitee", "teamtailor", "pinpoint", "gem"}
+    )
+    rec = next(p for p in batch.request.employer_publication_proofs if p.source == "recruitee")
+    assert rec.publication_at is None and not rec.post_response_observation
+    assert sheet.append_calls == 0
+    sheet.uncertain = True
+    assert finalize_daily_batch(repository=independent, batch_id=batch.batch_id,
+                                sheets_gateway=sheet).status == "failed"
+    sheet.uncertain = False
+    assert finalize_daily_batch(repository=independent, batch_id=batch.batch_id,
+                                sheets_gateway=sheet).status == "delivered"
+    assert sheet.append_calls == 1
+
+
+def test_shared_cap_rec_tt_then_pin_gem_after_receipt(repo, monkeypatch, tmp_path):  # noqa: F811
+    brief, sheet, dest, grant = mixed_setup(repo, monkeypatch, tmp_path, cap=4)
+    grant = replace(grant, provider_boards=(*grant.provider_boards, ("recruitee", frozenset({REC_BOARD}))))
+    report, calls = discover(repo, monkeypatch, tmp_path, brief, grant, scenario="mixed_recruitee", max_health=32)
+    assert calls == [REC_URL, REC_FORM_URL, TT_URL, TT_FORM_URL]
+    assert report["retry_required"] >= 2
+    first = DailyBatchStore(repo).recover_unresolved(brief.client_id, dest.logical_uri)
+    assert first.selected_count == 2
+    held, calls = discover(repo, monkeypatch, tmp_path, brief, grant, scenario="mixed_recruitee", max_health=32, at=NOW+timedelta(minutes=1))
+    assert not calls and held["retry_required"] >= 2
+    assert finalize_daily_batch(repository=repo, batch_id=first.batch_id, sheets_gateway=sheet).status == "delivered"
+    report, calls = discover(repo, monkeypatch, tmp_path, brief, grant, scenario="mixed_recruitee", max_health=32, at=NOW+timedelta(minutes=2))
+    assert calls == [PIN_URL, PIN_FORM_URL, GEM_API, GEM_URL]
+    assert report["gem_publication_prepared"] == report["pinpoint_publication_prepared"] == 1
+    second = DailyBatchStore(repo).recover_unresolved(brief.client_id, dest.logical_uri)
+    assert second.selected_count == 2 and second.batch_id != first.batch_id
+    assert sheet.append_calls == 1
+    from job_scout.storage import daily_batches, sqlite
+
+    class Later(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            current = NOW + timedelta(minutes=2)
+            return current.astimezone(tz) if tz else current.replace(tzinfo=None)
+
+    monkeypatch.setattr(daily_batches, "datetime", Later)
+    monkeypatch.setattr(sqlite, "datetime", Later)
+    assert finalize_daily_batch(repository=repo, batch_id=second.batch_id, sheets_gateway=sheet).status == "delivered"
+    assert sheet.append_calls == 2
+
+
+def test_standalone_managed_gem_profile_pause_blocks_append(repo, monkeypatch, tmp_path):  # noqa: F811
+    from job_scout.delivery_profiles import ClientDeliveryProfileStore
+
+    brief, sheet, dest, grant = mixed_setup(repo, monkeypatch, tmp_path)
+    report, calls = discover(repo, monkeypatch, tmp_path, brief, grant, scenario="gem_only")
+    assert calls == [GEM_API, GEM_URL] and report["gem_publication_prepared"] == 1
+    batch = DailyBatchStore(repo).recover_unresolved(brief.client_id, dest.logical_uri)
+    profile = ClientDeliveryProfileStore(repo).get(brief.client_id, dest.destination_id)
+    ClientDeliveryProfileStore(repo).upsert(
+        client_id=brief.client_id, destination_id=dest.destination_id,
+        sourcing_plan_id=profile.sourcing_plan_id, daily_quota=5, timezone="UTC",
+        status="paused", delivery_mode="review",
+    )
+    assert finalize_daily_batch(repository=repo, batch_id=batch.batch_id, sheets_gateway=sheet).status == "failed"
     assert sheet.append_calls == 0

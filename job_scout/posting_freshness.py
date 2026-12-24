@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal
 from uuid import UUID
@@ -417,11 +419,80 @@ class PinpointPublicationProof(BaseModel):
         )
 
 
+class RecruiteePublicationProof(BaseModel):
+    """Exact employer offer and form, with a real calendar interval, not midnight."""
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    job_id: str = Field(min_length=1)
+    source: Literal["recruitee"] = "recruitee"
+    board: str
+    provider_posting_id: str
+    canonical_url: str
+    content_fingerprint: str
+    content_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
+    company_id: str = Field(pattern=r"^[1-9][0-9]{0,19}$")
+    internal_id: str = Field(pattern=r"^[1-9][0-9]{0,19}$")
+    external_id: str = Field(pattern=r"^[1-9][0-9]{0,19}$")
+    guid: str = Field(pattern=r"^[A-Za-z0-9_-]{1,128}$")
+    page_id: str = Field(pattern=r"^[1-9][0-9]{0,19}$")
+    date_posted: str
+    earliest_possible: AwareDatetime
+    latest_possible: AwareDatetime
+    verified_at: AwareDatetime
+    post_response_observation: bool = False
+    application_url: str
+    page_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    form_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    application_evidence: Literal["visible_application_controls"] = "visible_application_controls"
+    authority: Literal["recruitee_employer_calendar_publication"] = "recruitee_employer_calendar_publication"
+
+    @model_validator(mode="after")
+    def valid_interval(self):
+        from job_scout.recruitee_publication import civil_publication_interval
+        if civil_publication_interval(self.date_posted, self.verified_at, post_response_observation=self.post_response_observation) != (
+            self.earliest_possible, self.latest_possible
+        ):
+            raise ValueError("publication interval does not match employer calendar day")
+        return self
+
+    @property
+    def publication_at(self):
+        # No exact time exists; never display a synthetic instant or age.
+        return None
+
+    def matches(self, job: Job) -> bool:
+        from job_scout.application_proof import _exact
+        from job_scout.recruitee_identity import exact_recruitee_coordinates
+
+        raw = job.raw_metadata
+        content = hashlib.sha256((job.description_text or "").encode()).hexdigest()
+        fingerprint = hashlib.sha256(json.dumps(
+            [self.company_id, job.title, content, sorted(job.eligible_countries)],
+            separators=(",", ":"),
+        ).encode()).hexdigest()
+        return (
+            (self.job_id, self.source, self.board, self.provider_posting_id,
+             self.canonical_url, self.content_fingerprint, self.application_url)
+            == (job.id, job.source, job.source_board_id, job.source_job_id,
+                str(job.canonical_url), job.content_fingerprint, str(job.apply_url))
+            and content == self.content_identity and fingerprint == self.content_fingerprint
+            and raw.get("slug") == self.provider_posting_id and raw.get("organization") == job.company
+            and job.posted_at is None and job.apply_url is not None
+            and job.remote_status.value == "remote" and raw.get("review_only") is False
+            and raw.get("applicant_countries") == sorted(job.eligible_countries)
+            and exact_recruitee_coordinates(self.canonical_url) == (self.board, self.provider_posting_id)
+            and _exact(job, self.application_url)
+            and all(raw.get(k) == getattr(self, k) for k in (
+                "company_id", "internal_id", "external_id", "guid", "page_id", "date_posted",
+                "content_identity", "page_sha256", "form_sha256",
+            ))
+        )
+
+
 # New provider authorities can be added as discriminated variants without
 # changing the legacy OriginalPublicationProof/AshbyPublicationProof wire.
-EmployerPublicationProof = Annotated[GemPublicationProof | WorkablePublicationProof | TeamtailorPublicationProof | PinpointPublicationProof, Field(discriminator="source")]
-EMPLOYER_PUBLICATION_PROOF_TYPES = (GemPublicationProof, WorkablePublicationProof, TeamtailorPublicationProof, PinpointPublicationProof)
-MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS = frozenset({"gem", "teamtailor", "pinpoint"})
+EmployerPublicationProof = Annotated[GemPublicationProof | WorkablePublicationProof | TeamtailorPublicationProof | PinpointPublicationProof | RecruiteePublicationProof, Field(discriminator="source")]
+EMPLOYER_PUBLICATION_PROOF_TYPES = (GemPublicationProof, WorkablePublicationProof, TeamtailorPublicationProof, PinpointPublicationProof, RecruiteePublicationProof)
+MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS = frozenset({"gem", "teamtailor", "pinpoint", "recruitee"})
 
 
 def delivery_posting_freshness_disposition(
@@ -451,6 +522,15 @@ def delivery_posting_freshness_disposition(
         return "posting_time_invalid"
     if proof is None or not proof.matches(job):
         return "posting_age_unknown"
+    if isinstance(proof, RecruiteePublicationProof):
+        if proof.verified_at > evaluated_at or proof.latest_possible > evaluated_at:
+            return "posting_time_invalid"
+        cutoff = evaluated_at - timedelta(hours=min(max_age_hours if max_age_hours is not None else 72, 72))
+        if proof.latest_possible < cutoff:
+            return "stale_posting"
+        if proof.earliest_possible < cutoff or evaluated_at >= proof.verified_at + timedelta(hours=6):
+            return "posting_age_unknown"
+        return None
     if proof.verified_at > evaluated_at or proof.publication_at > evaluated_at:
         return "posting_time_invalid"
     if isinstance(proof, PinpointPublicationProof) and proof.valid_through is not None and evaluated_at >= proof.valid_through:
