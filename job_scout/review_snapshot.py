@@ -21,6 +21,7 @@ from job_scout.posting_freshness import (
     delivery_posting_freshness_disposition,
     requires_staged_employer_proof,
 )
+from job_scout.provider_delivery_policy import greenhouse_export_link_held
 from job_scout.storage.daily_batches import DailyBatchStore
 from job_scout.storage.factory import create_repository
 
@@ -143,6 +144,8 @@ def review_snapshot(repository, *, profile_id: str, batch_id: str) -> dict[str, 
         release_ready = (
             evidence_verified
             and not candidate.lifecycle_blocks_publication
+            and not greenhouse_export_link_held(job)
+            and not candidate.greenhouse_pair_held
             and freshness is None
             and not candidate.historical and job.id not in employer_history_held
             and candidate.group_id not in delivered_groups
@@ -155,8 +158,12 @@ def review_snapshot(repository, *, profile_id: str, batch_id: str) -> dict[str, 
         warnings: list[str] = []
         if not evidence_verified:
             warnings.append("Job or match evidence changed after this review batch was prepared.")
+        if candidate.greenhouse_pair_held:
+            warnings.append("Conflicting exact Greenhouse vacancy identity; delivery is held.")
         if candidate.lifecycle_blocks_publication:
             warnings.append("The employer posting is closed or may no longer be accepting applications.")
+        if greenhouse_export_link_held(job):
+            warnings.append("The employer application link does not identify the posted vacancy.")
         if freshness == "stale_posting":
             warnings.append("This job is now older than the client's freshness limit.")
         elif freshness == "posting_age_unknown":

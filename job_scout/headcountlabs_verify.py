@@ -238,13 +238,23 @@ def _verify_lever(
         if item.id != posting_id:
             return None, "malformed_response", 1, "Lever posting ID mismatch"
         expected_host = "jobs.lever.co" if config.instance == "global" else "jobs.eu.lever.co"
-        for link in (item.hostedUrl, item.applyUrl):
+        def exact(link):
             parts = urlsplit(str(link))
-            segments = [part for part in parts.path.split("/") if part]
-            if (parts.scheme != "https" or parts.hostname != expected_host
-                or segments not in ([config.site, posting_id], [config.site, posting_id, "apply"])):
-                return None, "malformed_response", 1, "Lever posting URL mismatch"
+            path = parts.path.removesuffix("/")
+            expected_path = f"/{config.site}/{posting_id}"
+            return (
+                parts.scheme == "https" and parts.netloc.casefold() == expected_host
+                and not parts.fragment and path in (expected_path, expected_path + "/apply")
+            )
+
+        if not exact(item.hostedUrl):
+            return None, "malformed_response", 1, "Lever posting URL mismatch"
         job = LeverCollector(client)._normalize(item, target, config)
+        # The employer supplied an exact hosted vacancy; match native inventory
+        # when its separately supplied apply URL contradicts that identity.
+        # Never construct another route or retain a wrong/opaque application URL.
+        if not exact(item.applyUrl):
+            job = job.model_copy(update={"apply_url": None})
     except (ValueError, ValidationError) as exc:
         return None, "malformed_response", 1, str(exc)[:160]
     # createdAt is normalized only when the employer payload supplies a valid

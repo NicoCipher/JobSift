@@ -1704,3 +1704,35 @@ def test_postgres_retained_board_observation_updates_scalars_without_reopening(m
     assert datetime.fromisoformat(live["last_seen_at"]) == refreshed
     assert closed["lifecycle"] == "closed"
     assert datetime.fromisoformat(closed["last_verified_at"]) > refreshed
+
+
+@pytest.mark.skipif(
+    POSTGRES_URL != "postgresql://postgres:postgres@127.0.0.1:5432/postgres",
+    reason="requires native disposable GitHub PostgreSQL",
+)
+@pytest.mark.parametrize("already_appended", [False, True])
+def test_native_greenhouse_invalid_old_link_cannot_fresh_append(migration_database, monkeypatch, already_appended):
+    from test_daily_batch import (
+        test_greenhouse_old_prepared_unsafe_link_never_fresh_appends_but_confirmed_recovery_stays_exact,
+    )
+
+    repo = PostgresRepository(migration_database, initialized_only=True)
+    test_greenhouse_old_prepared_unsafe_link_never_fresh_appends_but_confirmed_recovery_stays_exact(
+        repo, monkeypatch, already_appended,
+    )
+
+
+@pytest.mark.skipif(
+    POSTGRES_URL != "postgresql://postgres:postgres@127.0.0.1:5432/postgres",
+    reason="requires native disposable GitHub PostgreSQL",
+)
+@pytest.mark.parametrize("exercise", ["collision", "sticky_and_final", "delivered_group_witness", "confirmed_sheet_recovery", "group_witness_hold", "late_group_witness_hold"])
+def test_postgres_greenhouse_exact_pair_hold_parity(migration_database, tmp_path, exercise):
+    import test_greenhouse_pair_hold as cases
+
+    repo = PostgresRepository(migration_database)
+    function = getattr(cases, "exercise_" + exercise)
+    if exercise in {"confirmed_sheet_recovery", "late_group_witness_hold"}:
+        function(repo)
+    else:
+        function(repo, tmp_path)

@@ -172,3 +172,33 @@ The disposable fixture compacted the marked payload from 1,866 to 1,063
 UTF-8 bytes; the bounded identity read requests only the marker scalar, not
 stored descriptions. Existing native unmarked Ashby delivery, actual employer
 republication rules, closure and duplicate/history guards remain in force.
+
+
+## Prospective exact Greenhouse vacancy-pair hold
+
+A conventional global employer board response may supply both an exact
+positive numeric `internal_job_id` and a nonempty exact `requisition_id` on a
+public posting whose board and numeric ID match the hosted URL. Retain only
+the digest of that pair in existing posting metadata. No extra detail fetch,
+backfill, group union or inferred employer identity is needed. A single
+reused ID, partial proof, custom URL or regional hosting is not authority.
+Thin refreshes preserve the previously observed digest; a contradictory
+same-post observation is a hold rather than a replacement.
+
+When different public posting IDs on the same exact board share the pair,
+hold them and any same-board sibling in their existing delivery group before
+choosing a representative or publishing. This is an ambiguity hold, not a
+claim that the pairless sibling has that exact pair. Recheck in the
+existing finalization lock. A confirmed prior Sheet after-image can still
+reconcile without another append. Uncertain old journal recovery and
+ordinary source freshness/date rules are unchanged. Existing registered
+publisher callbacks supply the immediate append-time recheck. The legacy
+selection path also checks stored collisions, not caller metadata alone.
+
+Unexposed stale postings follow normal pruning. Retain a compact pair
+witness for a delivered/uncertain existing group or a contradictory
+same-post observation, even if an older generic sibling owns its receipt;
+do not keep descriptions for that witness. This is prospective evidence
+only, not a complete source-wide historical alias reconstruction or proof
+that previously unknown aliases are distinct. Existing generic group
+construction and archived first-ever dates are not changed.

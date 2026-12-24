@@ -39,6 +39,7 @@ from job_scout.posting_freshness import (
     requires_workable_employer_proof,
 )
 from job_scout.provider_delivery_policy import (
+    greenhouse_export_link_held,
     known_duplicate_or_stale_export_link,
     source_publish_allowed,
 )
@@ -141,6 +142,7 @@ class BatchCandidate:
     delivered: bool
     lifecycle: str
     employer_recently_delivered: bool = False
+    greenhouse_pair_held: bool = False
 
     @property
     def lifecycle_blocks_publication(self) -> bool:
@@ -286,6 +288,7 @@ class DailyBatchStore:
         job_ids,
         destination=None,
         match_scope_id: str | None = None,
+        *, include_pair_holds: bool = True,
     ):
         """Load candidate evidence in bounded batches instead of N+1 reads."""
         ordered_ids = sorted(job_ids)
@@ -355,7 +358,12 @@ class DailyBatchStore:
                     lifecycle=row["lifecycle"],
                 )
             )
-        return candidates
+        if not include_pair_holds:
+            return candidates
+        from job_scout.greenhouse_pair import pair_holds
+
+        held = pair_holds(c, [v.job for v in candidates])
+        return [replace(v, greenhouse_pair_held=v.job.id in held) for v in candidates]
 
     def evidence_digest(
         self,
@@ -375,6 +383,7 @@ class DailyBatchStore:
                     client_id,
                     job_ids,
                     match_scope_id=match_scope_id,
+                    include_pair_holds=False,
                 )
             )
 
@@ -1095,8 +1104,12 @@ class DailyBatchStore:
                     "prepared posting is no longer fresh at delivery: HPE refresh incomplete"
                 )
         for v in candidates:
+            if v.greenhouse_pair_held:
+                raise _OriginalPublicationHeld("prepared posting is no longer fresh at delivery: conflicting exact Greenhouse vacancy identity")
             if v.lifecycle_blocks_publication:
                 raise _PostingLifecycleHeld("prepared posting is closed or possibly closed")
+            if greenhouse_export_link_held(v.job):
+                raise BatchConflict("prepared posting is no longer fresh at delivery: provider URL unbound")
             self._verify_posting_freshness(result.request, v.job, datetime.now(UTC))
             if (
                 v.evidence_sha256 != expected[v.job.id]
@@ -1403,6 +1416,10 @@ class DailyBatchStore:
                         refusal = RetryableDestinationConflict(str(error))
                         restore_before_send(c, refusal)
                         raise refusal from None
+                pair_guard = (
+                    result.request.destination.startswith(("client-sheet://", "gsheet://"))
+                    and any(job.source == "greenhouse" for job in selected_jobs)
+                )
                 mapped_sheet_already_confirmed = current == after and (
                     result.request.destination.startswith("client-sheet://")
                     or (require_original_proof and result.request.destination.startswith("gsheet://"))
@@ -1416,7 +1433,7 @@ class DailyBatchStore:
                     and not provider_paused
                     and (current != after or getattr(result.request, "observation_expires_at", None) is None)
                 ):
-                    if strict_binding is None and not require_original_proof and paired is None and not preview:
+                    if strict_binding is None and not require_original_proof and paired is None and not preview and not pair_guard:
                         publish(rows, before, after)
                     else:
                         if publish_checked is None:
@@ -1431,6 +1448,14 @@ class DailyBatchStore:
                                     verify_selected(c, result)
                                 except BatchConflict as error:
                                     raise _StrictPreSendHold(str(error)) from None
+                            if pair_guard and paired is None and not preview:
+                                from job_scout.greenhouse_pair import pair_holds
+
+                                if pair_holds(c, selected_jobs):
+                                    raise _OriginalPublicationHeld(
+                                        "prepared posting is no longer fresh at delivery: "
+                                        "conflicting exact Greenhouse vacancy identity"
+                                    )
                             if strict_binding is not None:
                                 try:
                                     check_locked_scope(

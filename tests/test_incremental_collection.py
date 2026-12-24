@@ -63,6 +63,12 @@ def smartrecruiters_posting(
     "https://boards.greenhouse.io/acme/jobs/102",
     "https://boards.eu.greenhouse.io/other/jobs/101",
     "https://job-boards.greenhouse.io/acme/jobs/101?gh_jid=102",
+    "https://boards.greenhouse.io/embed/job_app?for=other&token=101",
+    "https://boards.greenhouse.io/embed/job_app?for=acme&token=102",
+    "https://job-boards.greenhouse.io/acme",
+    "https://careers.example/jobs?gh_jid=102",
+    "https://careers.example/jobs",
+
 ])
 def test_native_greenhouse_bulk_rejects_contradictory_hosted_url_without_losing_valid_sibling(wrong_url):
     jobs = [greenhouse_job(101, first_published=datetime.now(UTC).isoformat()) | {"absolute_url": wrong_url},
@@ -104,10 +110,16 @@ def test_native_greenhouse_rejects_conflicts_before_incremental_bulk_suppression
 
 
 @pytest.mark.parametrize("stale", [True, False])
-def test_native_greenhouse_warm_index_checks_contradiction_before_retaining_revision(stale):
+@pytest.mark.parametrize("wrong_url", [
+    "https://boards.greenhouse.io/acme/jobs/102",
+    "https://boards.greenhouse.io/embed/job_app?for=acme&token=102",
+    "https://job-boards.greenhouse.io/acme",
+    "https://careers.example/jobs?gh_jid=102",
+])
+def test_native_greenhouse_warm_index_checks_contradiction_before_retaining_revision(stale, wrong_url):
     stamp = datetime.now(UTC) - timedelta(days=5 if stale else 0)
     row = greenhouse_job(101, first_published=stamp.isoformat())
-    row["absolute_url"] = "https://boards.greenhouse.io/acme/jobs/102"
+    row["absolute_url"] = wrong_url
     revision = GreenhouseCollector._revision(_GreenhouseJob.model_validate(row))
     assert revision
     state = IncrementalTargetState(

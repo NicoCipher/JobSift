@@ -44,3 +44,12 @@ job-scout collect --source lever --lever-instance global --board acme \
 
 The empirical contract and frozen validation evidence live in
 [`validation/lever_contract_v1/`](../validation/lever_contract_v1/).
+
+The exact Headcount posting verifier uses the same safe fallback as the
+native collector: when the employer's public detail confirms the requested
+ID and its hosted vacancy URL binds the same instance/site/ID, a
+contradictory apply URL is discarded. The exact hosted vacancy is retained,
+not a constructed application path. A mismatched hosted vacancy, missing
+employer publication timestamp, stale or closed result cannot become a
+verified delivery through this fallback. This is URL identity safety,
+not separate proof that a form accepts submissions.

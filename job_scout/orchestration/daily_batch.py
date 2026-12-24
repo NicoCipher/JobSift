@@ -32,12 +32,12 @@ from job_scout.posting_freshness import (
     requires_staged_employer_proof,
 )
 from job_scout.provider_delivery_policy import (
+    greenhouse_export_link_held,
     known_duplicate_or_stale_posting,
     source_publish_allowed,
 )
 from job_scout.storage.daily_batches import (
     DailyBatchStore,
-    paired_delivery_peer,
     require_paired_registered_sheet,
 )
 from job_scout.storage.sqlite import SQLiteRepository
@@ -69,12 +69,14 @@ def _freshness_disposition(request, candidate) -> str | None:
     job = candidate.job
     if candidate.lifecycle_blocks_publication:
         return "posting_closed"
+    if candidate.greenhouse_pair_held:
+        return "provider_publication_paused"
     if (
         (request.requires_strong_posting_proof(job.source) or requires_staged_employer_proof(job))
         and candidate.match.decision is not MatchDecision.STRONG_MATCH
     ):
         return "provider_publication_paused"
-    if not source_publish_allowed(job.source, request) or known_duplicate_or_stale_posting(
+    if greenhouse_export_link_held(job) or not source_publish_allowed(job.source, request) or known_duplicate_or_stale_posting(
         job.source, job.source_board_id, job.source_job_id,
     ):
         return "provider_publication_paused"
@@ -324,7 +326,7 @@ def finalize_daily_batch(
                 publisher.inspect,
                 publisher.publish,
                 expected_generation_id=generation_id,
-                **({"publish_checked": publisher.publish} if require_original_proof else {}),
+                publish_checked=publisher.publish,
             )
         except BatchConflict as error:
             if str(error).startswith("prepared posting is no longer fresh at delivery:"):
@@ -360,12 +362,7 @@ def finalize_daily_batch(
                 publisher.publish,
                 expected_generation_id=generation_id,
                 reconcile_only=reconcile_only,
-                **(
-                    {"publish_checked": publisher.publish}
-                    if binding is not None or require_original_proof
-                    or paired_delivery_peer(result.request.client_id, result.request.destination)
-                    else {}
-                ),
+                publish_checked=publisher.publish,
                 **({"confirmed_existing_only": True} if confirmed_existing_only else {}),
             )
         except RetryableDestinationConflict:

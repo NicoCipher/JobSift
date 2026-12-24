@@ -167,6 +167,20 @@ def test_smartrecruiters_direct_verification_binds_the_exported_link(overrides, 
     ("https://boards.eu.greenhouse.io/other/jobs/101", False),
     ("https://job-boards.eu.greenhouse.io/acme/jobs/101?gh_jid=102", False),
     ("https://boards.greenhouse.io/acme/jobs/101?gh_jid=101&gh_jid=102", False),
+    ("https://boards.greenhouse.io/embed/job_app?for=other&token=101", False),
+    ("https://boards.greenhouse.io/embed/job_app?for=acme&token=102", False),
+    ("https://boards.greenhouse.io/embed/job_app?for=acme&token=101&token=101", False),
+    ("https://boards.greenhouse.io/embed/job_app?for=acme&for=other&token=101", False),
+    ("https://job-boards.greenhouse.io/acme", False),
+    ("https://job-boards.greenhouse.io/acme?gh_jid=101", False),
+    ("https://careers.example/jobs?gh_jid=102", False),
+    ("https://careers.example/jobs?gh_jid=101&gh_jid=101", False),
+    ("https://careers.example/jobs", False),
+    ("https://careers.example/jobs?gh_jid=101", True),
+    ("https://careers.example/jobs/engineering/software-developer", True),
+    ("https://boards.greenhouse.io/101", True),
+    ("https://boards.greenhouse.io/102", False),
+
 ])
 def test_greenhouse_direct_verification_rejects_explicit_hosted_conflicts(returned_url, valid):
     canonical = "https://job-boards.greenhouse.io/acme/jobs/101"
@@ -668,7 +682,9 @@ def test_lever_exact_detail_requires_employer_timestamp_and_instance(host, api):
         body.pop("createdAt")
         assert verify_single_posting(lead, client=client, now=NOW).freshness_status == "unknown_posting_age"
         body["applyUrl"] = f"https://{host}/unrelated/{pid}/apply"
-        assert verify_single_posting(lead, client=client, now=NOW).verification_status == "malformed_response"
+        held = verify_single_posting(lead, client=client, now=NOW)
+        assert held.freshness_status == "unknown_posting_age"
+        assert held.job is not None and held.job.apply_url is None and select_preferred_url(held.job) == link
 
 
 def _workable_headcount_lead(posting="WORKABLE001"):
@@ -1277,3 +1293,67 @@ def test_dual_completion_never_promotes_unexplained_partial_or_quota_stop(patch)
     }
     assert _dual_discovery_status(raw, 25) == "bounded_complete"
     assert _dual_discovery_status(raw | patch, 25) == "partial"
+
+
+@pytest.mark.parametrize("scenario,expected_selected", [
+    ("wrong_apply", 1), ("wrong_post_apply", 1), ("foreign_instance_apply", 1),
+    ("stale", 0), ("unknown", 0), ("closed", 0), ("wrong_hosted", 0), ("foreign_hosted", 0),
+    ("wrong_response_id", 0),
+])
+def test_lever_exact_hosted_fallback_is_shared_native_and_headcount_route(tmp_path, scenario, expected_selected):
+    from job_scout.collectors.lever import LeverCollector
+    from job_scout.headcountlabs_verify import _source_target
+    from job_scout.storage.daily_batches import DailyBatchStore
+
+    pid = "22222222-2222-2222-2222-222222222222"
+    other = "33333333-3333-3333-3333-333333333333"
+    hosted = f"https://jobs.lever.co/acme/{pid}"
+    lead = extract_headcountlabs_lead(
+        _hcl_record("lever-exact-fallback", hosted, "lever"), region="us",
+        allowed_countries={"US"}, brief=US_BRIEF,
+    )
+    body = {
+        "id": pid, "text": "Senior Software Engineer", "hostedUrl": hosted,
+        "applyUrl": f"https://jobs.lever.co/other/{pid}/apply",
+        "workplaceType": "remote", "country": "US", "categories": {"location": "Remote, US"},
+        "descriptionPlain": "Build software services and develop applications. Fully remote in the United States.",
+        "createdAt": int((NOW-timedelta(hours=6)).timestamp()*1000),
+    }
+    if scenario == "wrong_post_apply":
+        body["applyUrl"] = hosted.replace(pid, other) + "/apply"
+    elif scenario == "foreign_instance_apply":
+        body["applyUrl"] = hosted.replace("jobs.lever.co", "jobs.eu.lever.co") + "/apply"
+    elif scenario == "stale":
+        body["createdAt"] = int((NOW-timedelta(hours=73)).timestamp()*1000)
+    elif scenario == "unknown":
+        body.pop("createdAt")
+    elif scenario == "wrong_hosted":
+        body["hostedUrl"] = hosted.replace(pid, other)
+    elif scenario == "foreign_hosted":
+        body["hostedUrl"] = hosted.replace("jobs.lever.co", "jobs.eu.lever.co")
+    elif scenario == "wrong_response_id":
+        body["id"] = other
+    calls = []
+
+    def handler(req):
+        assert req.method == "GET"
+        calls.append(str(req.url))
+        if scenario == "closed":
+            return httpx.Response(410)
+        return httpx.Response(200, json=body)
+
+    repository = create_repository(tmp_path/"lever-fallback.sqlite")
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = verify_and_route_leads(
+            [lead], repository=repository, brief=US_BRIEF, now=NOW,
+            client=client, destination=tmp_path/"only-disposable.csv",
+        )
+    assert len(calls) == result["employer_requests_sent"] == 1
+    assert result["selected_for_review"] == expected_selected
+    if expected_selected:
+        with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=[body]))) as client:
+            native = LeverCollector(client, delay=0).collect(_source_target(lead))
+        assert native.jobs[0].apply_url is None and select_preferred_url(native.jobs[0]) == hosted
+        with repository.connect() as c:
+            batch_id = c.execute("SELECT batch_id FROM daily_batches").fetchone()[0]
+        assert DailyBatchStore(repository).export_rows(batch_id)[0]["Job Link"] == hosted

@@ -1314,16 +1314,20 @@ def test_runtime_warm_greenhouse_reads_only_changed_details(tmp_path, monkeypatc
     # advance the board checkpoint/close another row that disappeared.
     saved_board = IncrementalCheckpointStore.load(checkpoint_path).get("greenhouse", "a")
     saved_first, saved_last = items[1].copy(), items.pop(8)
-    items[1]["absolute_url"] = "https://boards.greenhouse.io/a/jobs/2"
-    requests.clear()
-    conflicted, _ = run(datetime.now(UTC))
-    assert conflicted.status == "partial"
-    assert [(path, content) for path, content, _ in requests if "/boards/a/" in path] == [
-        ("/v1/boards/a/jobs", "false"),
-    ]
-    assert IncrementalCheckpointStore.load(checkpoint_path).get("greenhouse", "a") == saved_board
-    with repo.connect() as c:
-        assert c.execute("SELECT lifecycle FROM jobs WHERE source_job_id='8'").fetchone()["lifecycle"] != "closed"
+    for malformed_url in (
+        "https://boards.greenhouse.io/a/jobs/2", "https://boards.greenhouse.io/embed/job_app?for=a&token=2",
+        "https://job-boards.greenhouse.io/a", "https://careers.example/jobs?gh_jid=2",
+    ):
+        items[1]["absolute_url"] = malformed_url
+        requests.clear()
+        conflicted, _ = run(datetime.now(UTC))
+        assert conflicted.status == "partial"
+        assert [(path, content) for path, content, _ in requests if "/boards/a/" in path] == [
+            ("/v1/boards/a/jobs", "false"),
+        ]
+        assert IncrementalCheckpointStore.load(checkpoint_path).get("greenhouse", "a") == saved_board
+        with repo.connect() as c:
+            assert c.execute("SELECT lifecycle FROM jobs WHERE source_job_id='8'").fetchone()["lifecycle"] != "closed"
     items[1], items[8] = saved_first, saved_last
     requests.clear()
     items[1]["updated_at"] = (initial + timedelta(minutes=1)).isoformat()
