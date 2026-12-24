@@ -47,6 +47,13 @@ DEFAULT_COOLDOWN_SECONDS = 60
 MAX_COOLDOWN_SECONDS = 86_400
 MAX_COUNTRIES_PER_QUERY = 10
 MAX_JOBS_PAGE_LIMIT = 250
+# Role-first discovery consumes employer/location/identity facts, never HCL
+# descriptions. Request complete postings, including sibling contradictions.
+LEAD_LIST_FIELDS = (
+    "job_id", "currentness", "stale", "employer_name", "title",
+    "work_arrangement", "locations", "postings",
+)
+LEAD_LIST_PROJECTION = ",".join(LEAD_LIST_FIELDS)
 MAX_TITLE_ADVANCED_LENGTH = 200  # stricter published Boolean query-language contract
 
 BUDGET_CURSOR_ID = "__budget__"
@@ -1255,6 +1262,7 @@ class HeadcountLabsDiscovery:
         cursor = None
         page_limit = None
         page_progress = None
+        projection = LEAD_LIST_PROJECTION
         expected_scope = {"countries": list(countries), "title": build_title_advanced(brief)}
         if state.get("mode") == "filtered-list-v1" and state.get("scope") == expected_scope:
             try:
@@ -1267,6 +1275,12 @@ class HeadcountLabsDiscovery:
                     chunk_index = int(state["chunk"])
                     cursor = state.get("cursor")
                     page_limit = state.get("page_limit")
+                    # Legacy unfinished searches used the full response. Never
+                    # change representation while an existing cursor/page hash
+                    # is pinned. New searches use the documented minimal fields.
+                    projection = state.get("projection")
+                    if projection not in (None, LEAD_LIST_PROJECTION):
+                        raise ValueError("unknown list projection")
                     saved = state.get("page_progress")
                     if isinstance(saved, dict) and self.resume_context and self.lead_handler:
                         from job_scout.review_evidence import _stable_brief_fingerprint
@@ -1293,12 +1307,14 @@ class HeadcountLabsDiscovery:
                         raise ValueError("invalid page cursor")
             except (ValueError, TypeError, KeyError):
                 started, previous, chunk_index, cursor, page_limit, page_progress = now, None, 0, None, None, None
+                projection = LEAD_LIST_PROJECTION
         # A very old search is no longer useful within the delivery freshness
         # window. Reseed recent listings rather than resurrecting an expired cursor.
         if started > now or now - started > timedelta(hours=72) or (
             previous is not None and (previous > started or now - previous > timedelta(hours=72))
         ):
             started, previous, chunk_index, cursor, page_limit, page_progress = now, None, 0, None, None, None
+            projection = LEAD_LIST_PROJECTION
 
         # A discovery-only invocation cannot consume a pending verification
         # page. Keep its cursor/markers intact until the scoped handler is back.
@@ -1341,6 +1357,7 @@ class HeadcountLabsDiscovery:
                 "cursor": cursor,
                 "page_limit": page_limit,
                 "complete": complete,
+                **({"projection": projection} if projection is not None else {}),
                 **({"page_progress": page_progress} if page_progress is not None and not complete else {}),
             }, updated_at=now)
 
@@ -1388,6 +1405,8 @@ class HeadcountLabsDiscovery:
                         break
                     page_limit = min(budget, count_value, new_page_limit)
                 params = {**filters, "sort": "updated", "limit": page_limit}
+                if projection is not None:
+                    params["fields"] = projection
                 if cursor:
                     params["cursor"] = cursor
                 charged_before = self._records_consumed
@@ -1407,6 +1426,19 @@ class HeadcountLabsDiscovery:
             page = body.get("data")
             if not isinstance(page, list) or (page_limit is not None and len(page) > page_limit):
                 raise HeadcountLabsStopError("malformed_response", "Headcount Labs list page invalid")
+            if projection is not None and any(
+                not isinstance(record, dict) or not set(LEAD_LIST_FIELDS) <= record.keys()
+                or not isinstance(record["currentness"], str)
+                or type(record["stale"]) is not bool
+                or not isinstance(record["job_id"], str) or not record["job_id"]
+                or not isinstance(unwrap_field(record["locations"]), list)
+                or not isinstance(record["postings"], list)
+                or any(not isinstance(posting, dict) for posting in record["postings"])
+                for record in page
+            ):
+                # The record debit was already accounted for. Do not ingest a
+                # partial shape or advance the cursor when fields are missing.
+                raise HeadcountLabsStopError("malformed_response", "Headcount Labs projected list page incomplete")
             consumed += len(page)
             spent = max(len(page), self._records_consumed - charged_before)
             # Charged records and raw leads both use the same run capacity.

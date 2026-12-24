@@ -127,6 +127,21 @@ feed is not used; this avoids spending the record allowance on unrelated jobs.
 An incomplete page or a failed verification persistence does not move the
 watermark past unprocessed leads.
 
+New list searches request only the [documented response fields](https://headcountlabs.com/docs/filters/)
+needed to preserve job identity, employer, role, location, remote status,
+currentness and the complete linked-postings array. The representation is pinned
+with the existing cursor. A legacy unfinished search (including a pending-page
+hash) keeps the original full response until completion or a safe search reset.
+Count requests and charged record accounting are unchanged. A projected response
+missing a required field holds the page rather than advancing the cursor.
+
+In the disposable replay with 60 synthetic indexed records containing archived
+employer descriptions plus one repeated record, list response bodies decreased
+from 412,293 to 47,133 UTF-8 bytes (88.6% less). Both runs persisted the same 24
+distinct matches, rejected the same 36 unsuitable listings, and charged the
+same 61 index records under the mocked contract. This measures response payload,
+not live bandwidth or free-allowance savings.
+
 Greenhouse, SmartRecruiters, Workday and Lever leads on currently authorized boards
 are verified through exact posting endpoints; a newly discovered board still
 requires the ordinary provider health admission before its direct posting may
