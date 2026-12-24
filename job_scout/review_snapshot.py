@@ -122,11 +122,12 @@ def review_snapshot(repository, *, profile_id: str, batch_id: str) -> dict[str, 
         export = json.loads(item["export_row_json"])
         evidence_verified = candidate.evidence_sha256 == item["evidence_sha256"]
         job = candidate.job
-        proof = result.request.original_publication_proof_for(job.id)
+        proof = result.request.publication_proof_for(job.id, job.source)
+        requires_proof = result.request.requires_publication_proof(job.source)
         freshness = delivery_posting_freshness_disposition(
             job=job,
             proof=proof,
-            require_original_proof=require_original_proof,
+            require_original_proof=requires_proof,
             max_age_hours=result.request.max_posting_age_hours,
             unknown_policy=result.request.unknown_posting_age_policy,
             evaluated_at=observed_at,
@@ -138,6 +139,8 @@ def review_snapshot(repository, *, profile_id: str, batch_id: str) -> dict[str, 
             and not candidate.historical
             and candidate.group_id not in delivered_groups
             and candidate.match.decision in selectable
+            and (result.request.ashby_publication_proofs is None or job.source != "ashby"
+                 or candidate.match.decision is MatchDecision.STRONG_MATCH)
         )
         all_release_ready = all_release_ready and release_ready
 
@@ -158,13 +161,16 @@ def review_snapshot(repository, *, profile_id: str, batch_id: str) -> dict[str, 
             warnings.append("An equivalent job has already been delivered to this destination.")
         if candidate.match.decision is MatchDecision.NEEDS_REVIEW:
             warnings.append("The deterministic matcher requires human review for this job.")
-        elif candidate.match.decision not in selectable:
+        elif candidate.match.decision not in selectable or (
+            result.request.ashby_publication_proofs is not None and job.source == "ashby"
+            and candidate.match.decision is not MatchDecision.STRONG_MATCH
+        ):
             warnings.append("This job is no longer eligible under the prepared batch policy.")
 
         displayed_posted_at = job.posted_at
-        if require_original_proof:
+        if requires_proof:
             displayed_posted_at = (
-                proof.original_at
+                proof.publication_at
                 if proof is not None
                 and freshness not in {"posting_age_unknown", "posting_time_invalid"}
                 else None

@@ -921,9 +921,9 @@ class DailyBatchStore:
 
     @staticmethod
     def _verify_posting_freshness(request, job, evaluated_at):
-        strict = request.original_publication_proofs is not None
+        strict = request.requires_publication_proof(job.source)
         value = delivery_posting_freshness_disposition(
-            job=job, proof=request.original_publication_proof_for(job.id),
+            job=job, proof=request.publication_proof_for(job.id, job.source),
             require_original_proof=strict, max_age_hours=request.max_posting_age_hours,
             unknown_policy=request.unknown_posting_age_policy, evaluated_at=evaluated_at,
         )
@@ -1027,6 +1027,8 @@ class DailyBatchStore:
                         else set()
                     )
                 )
+                or (result.request.ashby_publication_proofs is not None and v.job.source == "ashby"
+                    and v.match.decision is not MatchDecision.STRONG_MATCH)
                 or v.group_id in delivered_groups
             ):
                 raise BatchConflict("prepared evidence or delivery state changed")
@@ -1267,7 +1269,7 @@ class DailyBatchStore:
                 current = inspect()
                 rows = self._frozen_rows(c, result)
                 provider_paused = not preview and not self._providers_allowed(result, rows)
-                require_original_proof = not preview and result.request.original_publication_proofs is not None
+                require_original_proof = not preview and result.request.uses_bound_publication_proof
                 selected_jobs = ()
                 if current != after:
                     if provider_paused:

@@ -66,14 +66,19 @@ def _freshness_disposition(request, candidate) -> str | None:
     job = candidate.job
     if candidate.lifecycle_blocks_publication:
         return "posting_closed"
+    if (
+        request.ashby_publication_proofs is not None and job.source == "ashby"
+        and candidate.match.decision is not MatchDecision.STRONG_MATCH
+    ):
+        return "provider_publication_paused"
     if not source_publish_allowed(job.source, request) or known_duplicate_or_stale_posting(
         job.source, job.source_board_id, job.source_job_id,
     ):
         return "provider_publication_paused"
     return delivery_posting_freshness_disposition(
         job=candidate.job,
-        proof=request.original_publication_proof_for(candidate.job.id),
-        require_original_proof=request.original_publication_proofs is not None,
+        proof=request.publication_proof_for(candidate.job.id, candidate.job.source),
+        require_original_proof=request.requires_publication_proof(candidate.job.source),
         max_age_hours=request.max_posting_age_hours,
         unknown_policy=request.unknown_posting_age_policy,
         evaluated_at=request.freshness_evaluated_at,
@@ -304,7 +309,7 @@ def finalize_daily_batch(
     if result.status == "delivered":
         return result
     require_paired_registered_sheet(result.request.client_id, result.request.destination)
-    require_original_proof = result.request.original_publication_proofs is not None
+    require_original_proof = result.request.uses_bound_publication_proof
     if reconcile_only and not result.request.destination.startswith("client-sheet:"):
         raise ValueError("reconcile-only is supported for registered client Sheets")
     if result.request.destination.startswith("gsheet:"):

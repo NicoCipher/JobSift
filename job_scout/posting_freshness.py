@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Literal
 from uuid import UUID
 
@@ -74,6 +74,10 @@ class OriginalPublicationProof(BaseModel):
             raise ValueError("posting UUID requires a non-nil SmartRecruiters posting identity")
         return self
 
+    @property
+    def publication_at(self) -> datetime:
+        return self.original_at
+
     def matches(self, job: Job) -> bool:
         identity_matches = (
             self.job_id,
@@ -101,10 +105,64 @@ class OriginalPublicationProof(BaseModel):
         return current_uuid.casefold() == str(self.provider_posting_uuid)
 
 
+class AshbyPublicationProof(BaseModel):
+    """Explicitly opted-in employer publication event, never first-ever proof.
+
+    The form hash is provenance of exact candidate controls observed via GET,
+    not evidence of a successfully submitted application.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    job_id: str = Field(min_length=1)
+    source: Literal["ashby"] = "ashby"
+    board: str = Field(min_length=1)
+    provider_posting_id: str = Field(min_length=1)
+    canonical_url: str = Field(min_length=1)
+    content_fingerprint: str = Field(min_length=1)
+    authority: Literal["ashby_employer_published_at"] = "ashby_employer_published_at"
+    published_at: AwareDatetime
+    verified_at: AwareDatetime
+    application_url: str = Field(min_length=1)
+    observed_form_url: str = Field(min_length=1)
+    application_evidence: Literal["visible_application_controls"] = "visible_application_controls"
+    form_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def publication_order(self) -> AshbyPublicationProof:
+        if self.published_at > self.verified_at:
+            raise ValueError("verification cannot predate employer publication")
+        return self
+
+    @property
+    def publication_at(self) -> datetime:
+        return self.published_at
+
+    def matches(self, job: Job) -> bool:
+        from job_scout.application_proof import _exact
+
+        try:
+            advertised = datetime.fromisoformat(job.raw_metadata["publishedAt"])
+        except (KeyError, TypeError, ValueError):
+            return False
+        return (
+            (self.job_id, self.source, self.board, self.provider_posting_id,
+             self.canonical_url, self.content_fingerprint, self.application_url)
+            == (job.id, job.source, job.source_board_id, job.source_job_id,
+                str(job.canonical_url), job.content_fingerprint, str(job.apply_url))
+            and job.apply_url is not None
+            and job.raw_metadata.get("isListed") is True
+            and job.remote_status.value == "remote"
+            and advertised.utcoffset() is not None
+            and advertised == job.posted_at == self.published_at
+            and self.canonical_url == f"https://jobs.ashbyhq.com/{self.board}/{self.provider_posting_id}"
+            and _exact(job, self.application_url) and _exact(job, self.observed_form_url)
+        )
+
+
 def delivery_posting_freshness_disposition(
     *,
     job: Job,
-    proof: OriginalPublicationProof | None,
+    proof: OriginalPublicationProof | AshbyPublicationProof | None,
     require_original_proof: bool,
     max_age_hours: int | None,
     unknown_policy: UnknownEligibilityPolicy,
@@ -122,10 +180,14 @@ def delivery_posting_freshness_disposition(
         return "posting_time_invalid"
     if proof is None or not proof.matches(job):
         return "posting_age_unknown"
-    if proof.verified_at > evaluated_at or proof.original_at > evaluated_at:
+    if proof.verified_at > evaluated_at or proof.publication_at > evaluated_at:
         return "posting_time_invalid"
+    # A captured form is a bounded observation, not perpetual acceptance.
+    # Never release with that evidence after the existing uncertain Review TTL.
+    if isinstance(proof, AshbyPublicationProof) and evaluated_at >= proof.verified_at + timedelta(hours=6):
+        return "posting_age_unknown"
     return posting_freshness_disposition(
-        posted_at=proof.original_at,
+        posted_at=proof.publication_at,
         max_age_hours=min(max_age_hours if max_age_hours is not None else 72, 72),
         unknown_policy=UnknownEligibilityPolicy.REJECT,
         evaluated_at=evaluated_at,

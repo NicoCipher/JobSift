@@ -27,7 +27,12 @@ import httpx
 from pydantic import ValidationError
 
 from job_scout.application_proof import probe_application
-from job_scout.ashby_board_review import AshbyBoardReviewState, observe_ashby_board_review
+from job_scout.ashby_board_review import (
+    AshbyBoardReviewState,
+    observe_ashby_board_review,
+    stage_verified_ashby_publication,
+    verify_ashby_publication,
+)
 from job_scout.collectors.greenhouse import GreenhouseCollector, _GreenhouseJob
 from job_scout.collectors.lever import LeverCollector, _LeverJob
 from job_scout.collectors.smartrecruiters import (
@@ -70,6 +75,7 @@ from job_scout.headcountlabs import (
 from job_scout.matching.matcher import match_job
 from job_scout.normalization.country_codes import country_name
 from job_scout.orchestration.daily_batch import prepare_daily_batch
+from job_scout.posting_freshness import AshbyPublicationProof
 from job_scout.review_evidence import (
     PrivateReviewHandoff,
     ReviewEvidence,
@@ -933,8 +939,11 @@ def verify_and_route_leads(
     check_application_forms: bool = False,
     ashby_review_state: AshbyBoardReviewState | None = None,
     ashby_review_boards: frozenset[str] = frozenset(),
+    accept_ashby_publication: bool = False,
 ) -> dict[str, Any]:
     """Verify preserved leads individually and route only verified matches into Review."""
+    if accept_ashby_publication and (ashby_review_state is None or not ashby_review_boards):
+        raise ValueError("Ashby publication proof requires explicit scoped board authorization")
     aware_now = now.astimezone(UTC)
     target_client_id = client_id or brief.client_id
     out_destination = destination or Path("/tmp/headcountlabs-disposable-review.csv")
@@ -960,6 +969,8 @@ def verify_and_route_leads(
 
     workable_deferred = False
     ashby_evidence_ids: set[tuple[str, str]] = set()
+    ashby_verified_ids: set[tuple[str, str]] = set()
+    ashby_publication_proofs: dict[str, AshbyPublicationProof] = {}
     ashby_negatives = (
         {identity for lead in leads if (identity := known_ashby_withdrawal(lead, brief))}
         if ashby_review_state is not None else set()
@@ -974,11 +985,43 @@ def verify_and_route_leads(
             and (lead.ats_candidate["target_identity"].removeprefix("ashby:"), lead.provider_posting_id) not in ashby_negatives
         ):
             board = lead.ats_candidate["target_identity"].removeprefix("ashby:")
-            status, evidence, requests = observe_ashby_board_review(
-                lead, brief, employer=f"Ashby account: {board}", now=aware_now, client=client,
-                state=ashby_review_state, remaining_requests=detail_request_cap - employer_requests,
-            )
+            identity = (board, lead.provider_posting_id)
+            candidate_job, publication_proof = None, None
+            if identity in ashby_verified_ids:
+                status, evidence, requests = "duplicate_publication", None, 0
+            elif accept_ashby_publication:
+                status, evidence, requests, candidate_job, publication_proof = verify_ashby_publication(
+                    lead, brief, employer=f"Ashby account: {board}", now=aware_now, client=client,
+                    state=ashby_review_state, remaining_requests=detail_request_cap - employer_requests,
+                    repository=repository,
+                )
+            else:
+                status, evidence, requests = observe_ashby_board_review(
+                    lead, brief, employer=f"Ashby account: {board}", now=aware_now, client=client,
+                    state=ashby_review_state, remaining_requests=detail_request_cap - employer_requests,
+                )
             employer_requests += requests
+            if candidate_job is not None and publication_proof is not None:
+                # Strict exact control already matched, but use the same normal
+                # matcher/evidence/history pipeline. Only disposable callers opt in.
+                match = match_job(candidate_job, brief)
+                if stage_verified_ashby_publication(
+                    repository, candidate_job, match, publication_proof, ashby_review_state, aware_now,
+                ):
+                    matches_by_job_id[candidate_job.id] = match
+                    verified_jobs.append(candidate_job)
+                    ashby_verified_ids.add(identity)
+                    ashby_publication_proofs[candidate_job.id] = publication_proof
+                    results.append(LeadVerificationResult(
+                        headcountlabs_job_id=lead.job_id, region=lead.region,
+                        employer=candidate_job.company, title=candidate_job.title, source="ashby",
+                        provider_posting_id=candidate_job.source_job_id, official_url=str(candidate_job.canonical_url),
+                        verification_status="employer_publication_verified", employer_requests=requests,
+                        freshness_status="fresh_72h", match_decision=match.decision,
+                        review_disposition="candidate_for_review", job=candidate_job,
+                    ))
+                    continue
+                status = "known_edit_or_contradiction"
             if evidence is not None:
                 identity = (evidence.board, str(evidence.provider_posting_id))
                 if identity in ashby_evidence_ids:
@@ -1084,6 +1127,7 @@ def verify_and_route_leads(
                 evaluation_id=idempotency_key,
                 candidate_job_ids=candidate_ids,
                 evidence_sha256=evidence_digest,
+                ashby_publication_proofs=tuple(ashby_publication_proofs.values()) if accept_ashby_publication else None,
             ),
         )
         batch_selected_ids = {item.representative_job_id for item in batch_result.items}
@@ -1109,6 +1153,10 @@ def verify_and_route_leads(
         for job in verified_jobs:
             if job.id not in batch_selected_ids or job.id in application_proofs:
                 continue
+            if job.id in ashby_publication_proofs:
+                application_proofs[job.id] = "visible_application_controls"
+                application_proof_requests[job.id] = 0  # Already counted by exact publication verifier.
+                continue
             if halted:
                 application_proofs[job.id] = "form_rate_limit_held"
                 application_proof_requests[job.id] = 0
@@ -1124,6 +1172,7 @@ def verify_and_route_leads(
         **({"application_proofs": application_proofs,
             "application_proof_requests": application_proof_requests} if check_application_forms else {}),
         **({"ashby_employer_review_count": len(ashby_evidence_ids)} if ashby_review_state is not None else {}),
+        **({"ashby_publication_verified_count": len(ashby_publication_proofs)} if accept_ashby_publication else {}),
         "total_leads": len(finalized_results),
         "employer_requests_sent": employer_requests,
         "verified_at_employer": len(verified_jobs),
@@ -1238,6 +1287,7 @@ def _run_dual_region_rehearsal(
     hcl_client: httpx.Client, ats_client: httpx.Client, api_key: str, now: datetime,
     max_records: int, max_employer_requests: int, check_application_forms: bool,
     ashby_review_boards: frozenset[str] = frozenset(),
+    accept_ashby_publication: bool = False,
 ) -> dict[str, Any]:
     """Collect through real regional discovery and reuse disposable Review routing."""
     leads: dict[str, list[HeadcountLabsLead]] = {"us": [], "eu": []}
@@ -1278,6 +1328,7 @@ def _run_dual_region_rehearsal(
             check_application_forms=check_application_forms,
             ashby_review_state=ashby_state if not halted else None,
             ashby_review_boards=ashby_review_boards,
+            accept_ashby_publication=accept_ashby_publication and not halted,
         )
         remaining -= routing["employer_requests_sent"]
         if remaining < 0:
@@ -1290,6 +1341,7 @@ def _run_dual_region_rehearsal(
         verification_interrupted = verification_interrupted or bool(
             halted or any(
                 job["verification_status"] in {"network_error", "provider_error", "malformed_response"}
+                or job["verification_status"].startswith("form_http_")
                 for job in routing["jobs"]
             ) or any(
                 disposition == "form_request_held" or disposition.startswith("form_http_")
@@ -1306,7 +1358,7 @@ def _run_dual_region_rehearsal(
                     row = connection.execute(
                         "SELECT source, source_job_id, payload_json FROM jobs WHERE id=?", (job_id,),
                     ).fetchone()
-                    if row and row["source"] in SINGLE_POSTING_PROVIDERS and re.fullmatch(
+                    if row and row["source"] in SINGLE_POSTING_PROVIDERS | {"ashby"} and re.fullmatch(
                         r"[A-Za-z0-9_-]{1,100}", row["source_job_id"]
                     ):
                         proof_postings.append({
@@ -1326,6 +1378,8 @@ def _run_dual_region_rehearsal(
             "eligible_review_count": routing["selected_for_review"],
             **({"ashby_employer_review_count": routing.get("ashby_employer_review_count", 0)}
                if ashby_state is not None else {}),
+            **({"ashby_publication_verified_count": routing.get("ashby_publication_verified_count", 0)}
+               if accept_ashby_publication else {}),
             "deferred_counts": routing["deferred_counts"],
             "dispositions": routing["dispositions"],
             **({
@@ -1403,6 +1457,7 @@ def run_live_job_level_check(
     check_application_forms: bool = False,
     europe_rehearsal_countries: Sequence[str] | None = None,
     ashby_review_boards: Sequence[str] = (),
+    accept_ashby_publication: bool = False,
 ) -> dict[str, Any]:
     """Bounded, free-tier live auth/count/job-level check into disposable SQLite Review.
 
@@ -1416,6 +1471,8 @@ def run_live_job_level_check(
     ):
         raise ValueError("Ashby Review requires at most three explicit board tokens")
     approved_ashby = frozenset(ashby_review_boards)
+    if accept_ashby_publication and not approved_ashby:
+        raise ValueError("Ashby publication proof requires explicit scoped board authorization")
     eu_brief = None
     if europe_rehearsal_countries is not None:
         rehearsal_us = load_us_brief()
@@ -1460,6 +1517,7 @@ def run_live_job_level_check(
                     max_records=safe_max_records, max_employer_requests=safe_max_employer,
                     check_application_forms=check_application_forms,
                     ashby_review_boards=approved_ashby,
+                    accept_ashby_publication=accept_ashby_publication,
                 )
                 if output is not None:
                     output.parent.mkdir(parents=True, exist_ok=True)
@@ -1550,6 +1608,7 @@ def run_live_job_level_check(
                 check_application_forms=check_application_forms,
                 ashby_review_state=AshbyBoardReviewState() if approved_ashby else None,
                 ashby_review_boards=approved_ashby,
+                accept_ashby_publication=accept_ashby_publication,
             )
 
             # Repeat control: replay exact same verified job IDs through a second Review prepare.
@@ -1583,6 +1642,10 @@ def run_live_job_level_check(
                         evaluation_id="hcl-live-check-2",
                         candidate_job_ids=replay_ids,
                         evidence_sha256=batch_store.evidence_digest(us_brief.client_id, replay_ids),
+                        ashby_publication_proofs=tuple(
+                            proof for proof in (batch_store.get(row["batch_id"]).request.ashby_publication_proofs or ())
+                            if proof.job_id in replay_ids
+                        ) if accept_ashby_publication and row is not None else None,
                     ),
                 )
                 repeat_selected = len(replay_res.items)
@@ -1634,9 +1697,10 @@ def run_live_job_level_check(
                 )
 
             ashby_interrupted = bool(approved_ashby and any(
-                job["source"] == "ashby" and job["verification_status"] in {
-                    "rate_limited", "network_error", "provider_error", "malformed_response",
-                } for job in routing["jobs"]
+                job["source"] == "ashby" and (
+                    job["verification_status"] in {"rate_limited", "network_error", "provider_error", "malformed_response"}
+                    or job["verification_status"].startswith("form_http_")
+                ) for job in routing["jobs"]
             ))
             report: dict[str, Any] = {
                 "mode": "headcountlabs_live_job_check",
@@ -1657,6 +1721,8 @@ def run_live_job_level_check(
                 "verified_at_employer": routing["verified_at_employer"],
                 "eligible_review_count": routing["selected_for_review"],
                 **({"ashby_employer_review_count": routing["ashby_employer_review_count"]} if approved_ashby else {}),
+                **({"ashby_publication_verified_count": routing["ashby_publication_verified_count"]}
+                   if accept_ashby_publication else {}),
                 "repeat_control_selected": repeat_selected,
                 "deferred_counts": routing["deferred_counts"],
                 "dispositions": routing["dispositions"],
@@ -1687,6 +1753,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     live.add_argument("--output", type=Path, default=None)
     live.add_argument("--europe-rehearsal-countries", metavar="DE,PL,GB", default=None,
                       help="Explicit European ISO codes for a bounded disposable dual-region rehearsal")
+    live.add_argument("--accept-ashby-publication", action="store_true",
+                      help="Opt-in disposable Ashby publication date and exact application proof")
     live.add_argument("--ashby-review-board", action="append", default=[], metavar="BOARD",
                       help="Explicit approved Ashby board to check for uncertain Review (up to three)")
     live.add_argument("--check-application-forms", action="store_true",
@@ -1751,6 +1819,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         output=args.output,
         check_application_forms=args.check_application_forms,
         ashby_review_boards=args.ashby_review_board,
+        accept_ashby_publication=args.accept_ashby_publication,
         europe_rehearsal_countries=(args.europe_rehearsal_countries.split(",")
                                     if args.europe_rehearsal_countries is not None else None),
     )

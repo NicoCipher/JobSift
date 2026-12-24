@@ -5,6 +5,7 @@ successful application, delivery permission or an independent freshness check.
 """
 from __future__ import annotations
 
+import hashlib
 import re
 import uuid
 from dataclasses import dataclass
@@ -36,6 +37,17 @@ def _exact(job: Job, url: str) -> bool:
     except ValueError:
         return False
     segments = p.path.removeprefix("/").removesuffix("/").split("/")
+    if job.source == "ashby":
+        try:
+            posting = str(uuid.UUID(job.source_job_id))
+        except ValueError:
+            return False
+        return bool(
+            p.hostname == "jobs.ashbyhq.com" and not p.query
+            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", job.source_board_id)
+            and job.source_job_id == posting
+            and segments == [job.source_board_id, posting, "application"]
+        )
     if len(segments) not in (2, 3) or (len(segments) == 3 and segments[2] != "apply"):
         return False
     tenant, posting = segments[:2]
@@ -148,6 +160,8 @@ class _ApplicationForm(HTMLParser):
 class ApplicationProof:
     status: str
     requests: int
+    form_url: str | None = None
+    body_sha256: str | None = None
 
 
 def probe_application(job: Job, client: httpx.Client, *, remaining_requests: int) -> ApplicationProof:
@@ -210,7 +224,10 @@ def probe_application(job: Job, client: httpx.Client, *, remaining_requests: int
                 parser = _ApplicationForm(job, url)
                 parser.feed(raw.decode("utf-8"))
                 parser.close()
-                return ApplicationProof(parser.status(), calls)
+                status = parser.status()
+                if job.source == "ashby" and status == "visible_application_controls":
+                    return ApplicationProof(status, calls, url, hashlib.sha256(raw).hexdigest())
+                return ApplicationProof(status, calls)
             finally:
                 response.close()
     except (httpx.HTTPError, UnicodeError, ValueError, RecursionError):
