@@ -1736,3 +1736,10 @@ def test_postgres_greenhouse_exact_pair_hold_parity(migration_database, tmp_path
         function(repo)
     else:
         function(repo, tmp_path)
+
+
+
+def test_postgres_operator_delivered_count_projects_only_frozen_link(migration_database):
+    from test_operator_snapshot import exercise_delivered_today_projection
+
+    exercise_delivered_today_projection(PostgresRepository(migration_database))

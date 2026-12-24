@@ -1357,3 +1357,52 @@ def test_lever_exact_hosted_fallback_is_shared_native_and_headcount_route(tmp_pa
         with repository.connect() as c:
             batch_id = c.execute("SELECT batch_id FROM daily_batches").fetchone()[0]
         assert DailyBatchStore(repository).export_rows(batch_id)[0]["Job Link"] == hosted
+
+
+@pytest.mark.parametrize(("provider_country", "expected_decision", "expected_selected"), [
+    ("CY", "strong_match", 1), ("CZ", "strong_match", 1),
+    ("EE", "strong_match", 1), ("GR", "strong_match", 1),
+    ("SE", "strong_match", 1), ("SK", "strong_match", 1),
+    ("DE", "reject", 0), ("US", "reject", 0), ("KR", "reject", 0),
+    ("EU", "reject", 0), ("ZZ", "reject", 0), ("CY,US", "reject", 0),
+])
+def test_lever_index_route_respects_explicit_official_market_codes(
+    tmp_path, provider_country, expected_decision, expected_selected,
+):
+    # The index's Cyprus hint is non-authoritative. Only the employer detail
+    # may establish market fit. No real employer or application request.
+    scope = {"Cyprus", "Czechia", "Estonia", "Greece", "Sweden", "Slovakia"}
+    brief = US_BRIEF.model_copy(update={
+        "client_id": "europe-country-code-fixture",
+        "target_market": US_BRIEF.target_market.model_copy(update={"countries": scope}),
+    })
+    pid = "22222222-2222-4222-8222-222222222222"
+    link = f"https://jobs.eu.lever.co/acme/{pid}"
+    lead = extract_headcountlabs_lead(
+        _hcl_record("lever-country", link, "lever", country="CY"),
+        region="europe", allowed_countries={"CY", "CZ", "EE", "GR", "SE", "SK"},
+        brief=brief,
+    )
+    body = {
+        "id": pid, "text": "Software Engineer", "hostedUrl": link,
+        "applyUrl": link + "/apply", "workplaceType": "remote",
+        "country": provider_country, "categories": {"location": "Remote, Cyprus"},
+        "descriptionPlain": "Develop and maintain backend software.",
+        "createdAt": int((NOW - timedelta(hours=72)).timestamp() * 1000),
+    }
+    calls = []
+    def handler(request):
+        calls.append(str(request.url))
+        return httpx.Response(200, json=body)
+
+    repo = create_repository(tmp_path / "lever-country.sqlite3")
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = verify_and_route_leads(
+            [lead], repository=repo, brief=brief, now=NOW, client=client,
+            max_employer_requests=1, destination=tmp_path / "out.csv",
+        )
+    assert calls == [f"https://api.eu.lever.co/v0/postings/acme/{pid}?mode=json"]
+    assert result["employer_requests_sent"] == 1
+    assert result["jobs"][0]["freshness_status"] == "fresh_72h"
+    assert result["jobs"][0]["match_decision"] == expected_decision
+    assert result["selected_for_review"] == expected_selected

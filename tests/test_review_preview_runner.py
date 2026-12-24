@@ -421,3 +421,111 @@ def test_review_stale_retention_requires_consistent_precise_or_entire_day_eviden
     assert review_publication_known_stale(
         job=legacy, retention_posted_at=None, now=now+timedelta(hours=12),
     )
+
+
+def _add_second_preview(scope):
+    private = scope[3]
+    item = private.read(as_of=datetime.now(UTC))[0]
+    now = datetime.now(UTC)
+    post = UUID("01234567-89ab-4cde-8fab-0123456789ac")
+    second = type(item).model_validate({
+        **item.model_dump(mode="json"),
+        "provider_posting_id": str(post),
+        "canonical_url": f"https://jobs.ashbyhq.com/acme/{post}",
+        "observed_at": now,
+    })
+    assert private.stash(brief=scope[5], items=[second], withdrawn=[], observed_at=now) >= 1
+    return second
+
+
+def _prepare_exact(scope, evidence):
+    from job_scout.review_preview import prepare_review_preview
+
+    return prepare_review_preview(
+        repository=scope[3].repository, private=scope[3], authorization=scope[4],
+        provider=evidence.provider, board=evidence.board,
+        posting_id=str(evidence.provider_posting_id),
+    )
+
+
+def _assert_held_unpublished(capsys, action, reason):
+    assert json.loads(capsys.readouterr().out) == {
+        "action": action, "held_unpublished": 1,
+        "held_unpublished_reasons": {reason: 1},
+    }
+
+
+def test_changed_policy_unjournaled_receipt_does_not_starve_independent_candidate(invocation, capsys):
+    book, scope, path, policy, gateways = invocation
+    second = _add_second_preview(scope)
+    held = _prepare_exact(scope, second)
+    store = DailyBatchStore(scope[3].repository)
+    assert store.export_journal(held.batch_id) == (None, None)
+
+    # The explicit new policy still permits both Ashby items. It is NOT
+    # authority to change the previously frozen receipt's policy fingerprint.
+    policy["allowlist"].append(["gem", ["application_acceptance"]])
+    path.write_text(json.dumps(policy))
+    runner.main()
+    _assert_held_unpublished(capsys, "review_preview_delivered", "policy_changed")
+    assert book.appends == ["US Needs Review"] and len(gateways) == 1
+    assert book.rows["US Needs Review"][1][2] == fixture.URL
+    assert store.get(held.batch_id, preview=True) == held
+    assert store.export_journal(held.batch_id) == (None, None)
+
+    with pytest.raises(SystemExit):
+        runner.main()
+    _assert_held_unpublished(capsys, "review_preview_held", "policy_changed")
+    assert book.appends == ["US Needs Review"] and len(gateways) == 1
+    with scope[3].repository.connect() as c:
+        assert c.execute("SELECT COUNT(*) FROM exports").fetchone()[0] == 0
+        assert c.execute("SELECT COUNT(*) FROM group_deliveries").fetchone()[0] == 0
+
+
+def test_changed_public_row_unjournaled_receipt_does_not_starve_independent_candidate(invocation, capsys):
+    book, scope, _, _, gateways = invocation
+    second = _add_second_preview(scope)
+    held = _prepare_exact(scope, second)
+    now = datetime.now(UTC)
+    # This is the existing stronger employer observation replacement path,
+    # not direct mutation of encrypted evidence or the frozen receipt.
+    stronger = type(second).model_validate({
+        **second.model_dump(mode="json"),
+        "advertised_source": "ashby_public_board_latest_publication",
+        "title": "Senior Backend Engineer", "observed_at": now,
+    })
+    scope[3].stash(brief=scope[5], items=[stronger], withdrawn=[], observed_at=now)
+    assert scope[3].read(as_of=datetime.now(UTC))[0].title == "Senior Backend Engineer"
+    runner.main()
+    _assert_held_unpublished(capsys, "review_preview_delivered", "public_row_changed")
+    assert len(gateways) == 1 and book.appends == ["US Needs Review"]
+    assert book.rows["US Needs Review"][1][2] == fixture.URL
+    store = DailyBatchStore(scope[3].repository)
+    assert store.get(held.batch_id, preview=True) == held
+    assert store.export_journal(held.batch_id) == (None, None)
+    with pytest.raises(SystemExit):
+        runner.main()
+    _assert_held_unpublished(capsys, "review_preview_held", "public_row_changed")
+    assert len(gateways) == 1 and book.appends == ["US Needs Review"]
+
+
+def test_changed_policy_cannot_skip_pending_journal_or_attempt_peer_candidate(invocation, capsys):
+    book, scope, path, policy, gateways = invocation
+    second = _add_second_preview(scope)
+    held = _prepare_exact(scope, second)
+    book.lose = True
+    with pytest.raises(SystemExit):
+        runner.main()
+    assert _action(capsys) == "review_preview_held"
+    assert book.appends == ["US Needs Review"] and len(gateways) == 1
+    assert book.rows["US Needs Review"][1][2] == second.canonical_url
+    store = DailyBatchStore(scope[3].repository)
+    initial_journal = store.export_journal(held.batch_id)
+    assert all(initial_journal)
+    policy["allowlist"].append(["gem", ["application_acceptance"]])
+    path.write_text(json.dumps(policy))
+    with pytest.raises(SystemExit):
+        runner.main()
+    assert _action(capsys) == "review_preview_held"
+    assert len(gateways) == 1 and book.appends == ["US Needs Review"]
+    assert store.export_journal(held.batch_id) == initial_journal

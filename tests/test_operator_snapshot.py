@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import base64
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
+import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from job_scout.delivery_destinations import ClientSheetDestinationStore
@@ -13,9 +14,15 @@ from job_scout.delivery_profiles import (
 )
 from job_scout.domain.daily_batch import DailyBatchRequest
 from job_scout.domain.models import Job, JobMatch, SearchBrief
-from job_scout.normalization.core import content_fingerprint
+from job_scout.normalization.core import canonicalize_url, content_fingerprint
 from job_scout.operator_clients import OperatorClientStore
-from job_scout.operator_snapshot import main, snapshot
+from job_scout.operator_snapshot import (
+    _DELIVERED_ROWS_SQL,
+    _POSTGRES_DELIVERED_ROWS_SQL,
+    _day_window,
+    main,
+    snapshot,
+)
 from job_scout.orchestration.daily_batch import prepare_daily_batch
 from job_scout.review_snapshot import review_snapshot
 from job_scout.storage.daily_batches import DailyBatchStore
@@ -307,3 +314,139 @@ def test_review_snapshot_exposes_only_current_frozen_evidence(tmp_path):
         "evidence changed" in warning.casefold()
         for warning in changed["items"][0]["warnings"]
     )
+
+
+
+def exercise_delivered_today_projection(repo):
+    """Use actual frozen batch writes, then model previously confirmed delivery.
+
+    No real Sheet/database: the status timestamps below are deliberate historical
+    fixtures, not a claim of a publication test. The actual operator snapshot reads
+    these rows in its normal read transaction.
+    """
+    from test_daily_batch import posting, seed
+
+    profiles = ClientDeliveryProfileStore(repo)
+    now = datetime.now(UTC)
+
+    def register(client, destination_id):
+        destination = ClientSheetDestinationStore(repo).register_google_sheet(
+            client_id=client, destination_id=destination_id,
+            display_name=destination_id, spreadsheet=f"fixture-{client}-{destination_id}",
+            tab_name="Sheet1", column_mapping={
+                "Job Title": "JOB TITLE", "Company Name": "COMPANY NAME",
+                "Job Link": "LINKS", "Job Description": "DESCRIPTION",
+            }, gateway=FakeSheet(),
+        )
+        profile = profiles.upsert(
+            client_id=client, destination_id=destination_id,
+            sourcing_plan_id="remote-software-v1", daily_quota=500,
+            status="active", delivery_mode="review", timezone="Africa/Lagos",
+        )
+        return destination, profile
+
+    destination, profile = register("projection-main", "jobs")
+    peer_destination, peer_profile = register("projection-peer", "jobs-peer")
+    other_destination, other_profile = register("projection-main", "other-jobs")
+    start, end = _day_window(profile, now)
+
+    def freeze(client, dest, key, count, delivered_at):
+        jobs = [posting(
+            f"{key}-{i}",
+            description_text=(f"Role {key}-{i} — diverse synthetic text. " * 128),
+            company=f"Employer {key}-{i}", employer_id=f"emp-{key}-{i}",
+            canonical_url=f"https://fixture.invalid/{key}/{i}?utm_source=fixture",
+            job_url=f"https://fixture.invalid/{key}/{i}?utm_source=fixture",
+            posted_at=now, discovered_at=now, last_seen_at=now,
+        ) for i in range(count)]
+        seed(repo, jobs, client=client)
+        ids = tuple(job.id for job in jobs)
+        result = prepare_daily_batch(repository=repo, request=DailyBatchRequest(
+            client_id=client, destination=dest.logical_uri,
+            destination_id=dest.destination_id, destination_config_sha256=dest.config_sha256,
+            idempotency_key=key, requested_quota=count, evidence_scope_id=key,
+            evaluation_id=key, candidate_job_ids=ids,
+            evidence_sha256=DailyBatchStore(repo).evidence_digest(client, ids),
+        ))
+        assert result.selected_count == count
+        if delivered_at is not None:
+            with repo.connect() as c:
+                c.execute("UPDATE daily_batches SET status='delivered',delivered_at=? WHERE batch_id=?",
+                          (delivered_at.isoformat(), result.batch_id))
+        return result
+
+    main_batch = freeze("projection-main", destination, "main-today", 180, start)
+    freeze("projection-main", destination, "yesterday", 2, start - timedelta(microseconds=1))
+    freeze("projection-main", destination, "tomorrow", 1, end)
+    freeze("projection-main", destination, "pending", 1, None)
+    freeze("projection-peer", peer_destination, "peer-today", 1, start)
+    freeze("projection-main", other_destination, "other-today", 1, start)
+
+    params = (profile.client_id, destination.logical_uri, start.isoformat(), end.isoformat())
+    with repo.connect() as c:
+        existing = c.execute("SELECT ordinal,export_row_json FROM daily_batch_items "
+                             "WHERE batch_id=? ORDER BY ordinal LIMIT 3", (main_batch.batch_id,)).fetchall()
+        legacy_nul = json.loads(existing[0]["export_row_json"])
+        legacy_nul["Job Description"] += chr(0)
+        legacy_missing = json.loads(existing[1]["export_row_json"])
+        # Preserve unusual legacy missing-field count behavior exactly.
+        del legacy_missing["Job Link"]
+        legacy_null = json.loads(existing[2]["export_row_json"])
+        legacy_null["Job Link"] = None
+        fallback_rows = [json.dumps(v, ensure_ascii=False) for v in (legacy_nul, legacy_missing, legacy_null)]
+        for item, encoded in zip(existing, fallback_rows):
+            c.execute("UPDATE daily_batch_items SET export_row_json=? WHERE batch_id=? AND ordinal=?",
+                      (encoded, main_batch.batch_id, item["ordinal"]))
+        canonical = canonicalize_url(legacy_nul["Job Link"])
+        # A same-link observed receipt does not increase count; one new observed
+        # link does, alongside the exact destination's frozen delivered history.
+        for url, observed_at in ((canonical, start), ("https://fixture.invalid/manual", start),
+                                 ("https://fixture.invalid/old-manual", start - timedelta(microseconds=1))):
+            c.execute("INSERT INTO destination_observed_links "
+                      "(client_id,destination,normalized_url,first_observed_at) VALUES (?,?,?,?)",
+                      (profile.client_id, destination.logical_uri, url, observed_at.isoformat()))
+        baseline = [r[0] for r in c.execute(_DELIVERED_ROWS_SQL, params).fetchall()]
+        assert len(baseline) == 180
+        if getattr(c, "is_postgres", False):
+            projected = [r[0] for r in c.execute(_POSTGRES_DELIVERED_ROWS_SQL, params).fetchall()]
+            assert len(projected) == len(baseline)
+            assert sorted(str(json.loads(r).get("Job Link", "")) for r in projected) == sorted(
+                str(json.loads(r).get("Job Link", "")) for r in baseline)
+            assert all(raw in projected for raw in fallback_rows)
+            raw_bytes = sum(len(r.encode("utf-8")) for r in baseline)
+            projected_bytes = sum(len(r.encode("utf-8")) for r in projected)
+            print(f"Operator delivered count PostgreSQL result payloads: {raw_bytes:,} to {projected_bytes:,} B")
+            assert projected_bytes < raw_bytes / 10
+        else:
+            # Explicitly a local shape comparison, not a PostgreSQL execution or
+            # Neon transfer estimate. Native CI measures the actual projection.
+            projected = [r if r in fallback_rows else json.dumps({"Job Link": json.loads(r)["Job Link"]})
+                         for r in baseline]
+            raw_bytes = sum(len(r.encode("utf-8")) for r in baseline)
+            projected_bytes = sum(len(r.encode("utf-8")) for r in projected)
+            print(f"Operator snapshot fixture logical payload shape: {raw_bytes:,} to {projected_bytes:,} B")
+            assert projected_bytes < raw_bytes / 10
+
+    state = snapshot(repo)
+    counts = {r["profile_id"]: r["delivered_today"] for r in state["profiles"]}
+    assert counts == {
+        delivery_profile_control_id(profile.client_id, profile.destination_id): 180,
+        delivery_profile_control_id(peer_profile.client_id, peer_profile.destination_id): 1,
+        delivery_profile_control_id(other_profile.client_id, other_profile.destination_id): 1,
+    }
+    assert "fixture.invalid" not in json.dumps(state)
+
+    # A corrupted legacy frozen row still fails the whole operator read; the
+    # projection must not convert corrupt evidence into a misleading count.
+    malformed = '{"Job Link":'
+    with repo.connect() as c:
+        c.execute("UPDATE daily_batch_items SET export_row_json=? WHERE batch_id=? AND ordinal=?",
+                  (malformed, main_batch.batch_id, existing[0]["ordinal"]))
+        if getattr(c, "is_postgres", False):
+            assert malformed in [r[0] for r in c.execute(_POSTGRES_DELIVERED_ROWS_SQL, params).fetchall()]
+    with pytest.raises(json.JSONDecodeError):
+        snapshot(repo)
+
+
+def test_delivered_today_snapshot_historical_rows_and_scope(tmp_path):
+    exercise_delivered_today_projection(SQLiteRepository(tmp_path / "delivered-count.sqlite3"))
