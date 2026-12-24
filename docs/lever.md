@@ -24,7 +24,13 @@ the completed contract audit found no additional normalization evidence there.
 URL. The collector prefers `descriptionPlain`, then `descriptionBodyPlain`,
 then HTML text. It preserves `location`, `allLocations`, team, department,
 country, workplace type, commitment, and `createdAt` as source evidence.
-Only safely mapped ISO country codes contribute semantic country eligibility.
+Only safely mapped ISO alpha-2 country codes in the shared country table
+contribute semantic country eligibility. The historical provider field-coverage
+report observed CY, CZ, EE, GR, SE and SK in addition to the initial cohort
+country codes; these exact official codes must not be dropped merely because
+the original allowlist omitted them. This does not authorize any new market:
+the configured brief still determines country eligibility. Unknown or malformed
+structured values stay unknown rather than inheriting a location label.
 Created time is retained as provenance, not claimed as a posting or update
 timestamp. Workplace type is limited to the provider's observed `remote`,
 `hybrid`, and `onsite` values; future values are unknown.

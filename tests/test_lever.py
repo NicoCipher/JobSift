@@ -343,3 +343,40 @@ def test_cli_routes_explicit_lever_target(monkeypatch: pytest.MonkeyPatch) -> No
     assert selected.board_id == "eu:acme"
     assert selected.lever == LeverTargetConfig(instance="eu", site="acme")
     assert isinstance(seen["collector"], LeverCollector)
+
+
+@pytest.mark.parametrize(("country_code", "expected"), [
+    # These explicit ISO country values occur in the saved official Lever
+    # field-coverage artifact (378 observed postings, 2026-09-06).
+    ("CY", "Cyprus"), ("CZ", "Czechia"), ("EE", "Estonia"),
+    ("GR", "Greece"), ("SE", "Sweden"), ("SK", "Slovakia"),
+    ("KR", "Korea, Republic of"), ("US", "United States"),
+    ("ZZ", None), ("EU", None), ("CY,US", None), ("Cyprus", None),
+])
+def test_structured_country_codes_from_saved_provider_contract(country_code, expected):
+    # A separate location label deliberately conflicts. Only the exact
+    # structured provider country may determine this posting's market.
+    row = raw_job(country=country_code, text="Software Engineer")
+    requests = []
+    result = collector_for([response([row])], requests).collect(target())
+    assert result.status == CollectionStatus.SUCCESS
+    assert len(requests) == 1
+    assert result.jobs[0].country == expected
+    assert result.jobs[0].eligible_countries == ({expected} if expected else set())
+    assert result.jobs[0].raw_metadata["country"] == country_code
+    assert result.jobs[0].remote_status == RemoteStatus.REMOTE
+    from job_scout.headcountlabs import load_us_brief
+    from job_scout.matching.matcher import match_job
+
+    us_brief = load_us_brief()
+    assert us_brief is not None
+    scope = {"Cyprus", "Czechia", "Estonia", "Greece", "Sweden", "Slovakia"}
+    scoped = us_brief.model_copy(update={
+        "target_market": us_brief.target_market.model_copy(update={"countries": scope}),
+    })
+    assert match_job(result.jobs[0], scoped).decision == (
+        "strong_match" if expected in scope else "reject"
+    )
+    assert match_job(result.jobs[0], us_brief).decision == (
+        "strong_match" if expected == "United States" else "reject"
+    )

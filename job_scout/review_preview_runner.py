@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -17,6 +18,7 @@ from job_scout.review_preview import (
     finalize_review_preview,
     prepare_review_preview,
 )
+from job_scout.storage.daily_batches import DailyBatchStore
 
 _POLICY_FIELDS = {
     "version", "client_id", "verified_destination_id", "verified_config_sha256",
@@ -83,6 +85,12 @@ def run_review_preview(*, repository, authorization, key, gateway_factory):
         ).fetchall()
         if len(pending) > 1:
             raise RetryableDestinationConflict("ambiguous pending Review preview")
+        if pending:
+            # A journal is never bypassed by policy drift or another candidate.
+            # Prove the exact immutable owning receipt before opening a gateway.
+            prior = DailyBatchStore._load(c, pending[0]["batch_id"], preview=True)
+            DailyBatchStore._require_generation(prior, pending[0]["generation_id"])
+            gate.check_binding(c, prior)
     if pending:
         result = finalize_review_preview(
             repository=repository, private=private, authorization=authorization,
@@ -92,6 +100,7 @@ def run_review_preview(*, repository, authorization, key, gateway_factory):
         return {"action": "review_preview_reconciled" if result.status == "delivered"
                 else "review_preview_held"}
 
+    held_unpublished = Counter()
     for evidence in private.read(as_of=datetime.now(UTC)):
         if not authorization.permits(evidence):
             continue
@@ -100,7 +109,8 @@ def run_review_preview(*, repository, authorization, key, gateway_factory):
         )
         with repository.connect() as c:
             existing = c.execute(
-                "SELECT status,client_id,destination FROM daily_batches WHERE preview_key=?",
+                "SELECT batch_id,status,client_id,destination,delivered_at,"
+                "export_before_sha256,export_after_sha256 FROM daily_batches WHERE preview_key=?",
                 (candidate_key,),
             ).fetchone()
             if existing and (existing["status"] == "delivered"
@@ -111,6 +121,34 @@ def run_review_preview(*, repository, authorization, key, gateway_factory):
                 gate._reject_known(c, evidence)
             except RetryableDestinationConflict:
                 continue
+            if (
+                existing and existing["status"] in {"prepared", "failed"}
+                and existing["delivered_at"] is None
+                and existing["export_before_sha256"] is None
+                and existing["export_after_sha256"] is None
+            ):
+                # An exact frozen receipt without any append journal is not
+                # authority to send changed public evidence or approval. Keep
+                # it immutable; hold only this candidate instead of starving
+                # independent currently eligible candidates.
+                prior = DailyBatchStore._load(c, existing["batch_id"], preview=True)
+                r = prior.request
+                if (
+                    r.client_id == authorization.client_id
+                    and r.destination == preview.logical_uri
+                    and r.destination_id == authorization.preview_destination_id
+                    and r.destination_config_sha256 == authorization.preview_config_sha256
+                    and r.verified_destination_id == authorization.verified_destination_id
+                    and r.verified_config_sha256 == authorization.verified_config_sha256
+                    and r.preview_key == candidate_key
+                    and (r.policy_sha256 != authorization.fingerprint or r.row != gate._row(evidence))
+                ):
+                    changed_policy = r.policy_sha256 != authorization.fingerprint
+                    changed_row = r.row != gate._row(evidence)
+                    reason = ("policy_and_public_row_changed" if changed_policy and changed_row
+                              else "policy_changed" if changed_policy else "public_row_changed")
+                    held_unpublished[reason] += 1
+                    continue
             # The legacy unresolved-journal uniqueness constraint is global by
             # logical destination, even across separately registered clients.
             # Never weaken it or send a peer's reconciliation to our gateway.
@@ -131,6 +169,16 @@ def run_review_preview(*, repository, authorization, key, gateway_factory):
             batch_id=prepared.batch_id, expected_generation_id=prepared.generation_id,
             sheets_gateway=gateway_factory(),
         )
-        return {"action": "review_preview_delivered" if result.status == "delivered"
-                else "review_preview_held"}
+        return {
+            "action": "review_preview_delivered" if result.status == "delivered" else "review_preview_held",
+            **({"held_unpublished": sum(held_unpublished.values()),
+                "held_unpublished_reasons": dict(sorted(held_unpublished.items()))}
+               if held_unpublished else {}),
+        }
+    if held_unpublished:
+        return {
+            "action": "review_preview_held",
+            "held_unpublished": sum(held_unpublished.values()),
+            "held_unpublished_reasons": dict(sorted(held_unpublished.items())),
+        }
     return {"action": "review_preview_empty"}

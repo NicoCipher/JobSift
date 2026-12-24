@@ -31,6 +31,7 @@ from job_scout.matching.attendance import (
     lever_public_requirements_show_attendance,
 )
 from job_scout.normalization.core import canonicalize_url, html_to_text
+from job_scout.normalization.country_codes import COUNTRY_CODES
 from job_scout.normalization.location import normalize_location
 
 PAGE_LIMIT = 50
@@ -39,16 +40,6 @@ USER_AGENT = "JobSift/0.1 (+https://github.com/NicoCipher/JobSift)"
 _API_HOSTS = {
     "global": "https://api.lever.co",
     "eu": "https://api.eu.lever.co",
-}
-_COUNTRY_CODES = {
-    "AT": "Austria",
-    "CA": "Canada",
-    "DE": "Germany",
-    "GB": "United Kingdom",
-    "IE": "Ireland",
-    "NG": "Nigeria",
-    "SG": "Singapore",
-    "US": "United States",
 }
 _WORKPLACE_TYPES = {
     "remote": RemoteStatus.REMOTE,
@@ -409,7 +400,13 @@ class LeverCollector:
     @staticmethod
     def _countries(country: str | None, inferred: set[str] | frozenset[str]) -> set[str]:
         if country and country.strip():
-            mapped = _COUNTRY_CODES.get(country.strip().upper())
+            # Lever's structured field is an ISO alpha-2 country code. Use
+            # the shared table rather than a small historical allowlist;
+            # retain unknown and malformed codes as unknown, and do not
+            # fall back to contradictory unstructured location labels. The
+            # shared UK/USA aliases are not ISO alpha-2 codes.
+            code = country.strip().upper()
+            mapped = COUNTRY_CODES.get(code) if len(code) == 2 and code != "UK" else None
             return {mapped} if mapped else set()
         return set(inferred)
 
