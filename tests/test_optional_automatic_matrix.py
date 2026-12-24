@@ -74,7 +74,8 @@ from job_scout.storage.daily_batches import DailyBatchStore
 
 
 @pytest.mark.parametrize("route",["board","index"])
-def test_all_seven_optional_providers_run_automatic_shared_pipeline(repo,monkeypatch,tmp_path,route):  # noqa: F811
+@pytest.mark.parametrize("sets_cookie",[False,True])
+def test_all_seven_optional_providers_run_automatic_shared_pipeline(repo,monkeypatch,tmp_path,route,sets_cookie):  # noqa: F811
     brief,sheet,dest,grant=mixed_setup(repo,monkeypatch,tmp_path,cap=15)
     scopes=[(provider,frozenset({board})) for provider,board,country in [line.split('|') for line in SCOPES]]
     for provider,boards in scopes:
@@ -133,7 +134,15 @@ def test_all_seven_optional_providers_run_automatic_shared_pipeline(repo,monkeyp
         if req.url.path=="/v1/jobs/count":return httpx.Response(200,json={"count":len(index_leads) if route=="index" else 0})
         assert route=="index" and req.url.path=="/v1/jobs"
         return httpx.Response(200,json={"data":index_leads,"next_cursor":None})
-    monkeypatch.setattr(source_discovery.httpx,"Client",lambda **kw:REAL_CLIENT(transport=httpx.MockTransport(respond),**kw))
+    def public_response(req):
+        is_employer = req.url.host != "api.headcountlabs.com"
+        if is_employer:
+            assert "cookie" not in req.headers and "authorization" not in req.headers
+        response = respond(req)
+        if is_employer and sets_cookie:
+            response.headers["Set-Cookie"] = "anonymous_fixture=1; Path=/; Secure"
+        return response
+    monkeypatch.setattr(source_discovery.httpx,"Client",lambda **kw:REAL_CLIENT(transport=httpx.MockTransport(public_response),**kw))
     monkeypatch.setattr(source_discovery,"create_repository",lambda _:repo)
     def runner(*args,**kwargs):return headcountlabs.HeadcountLabsDiscovery(*args,**kwargs,us_brief=brief,delay_seconds=0,clock=lambda:clock["now"])
     observed=set();results=[]; selected_total=0; initial_rows=len(sheet.values)

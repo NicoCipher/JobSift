@@ -350,7 +350,11 @@ in this bounded sample is not proof an entire employer is unsuitable. The
 summary shows only public employer-post evidence and proven link candidates,
 not deliveries or actual delivery-history proof. Mixing this explicit evidence
 mode with another discovery mode is refused before any employer request. No
-scope or actual live test is authorized merely by adding the code.
+scope or actual live test is authorized merely by adding the code. Public
+scoped board and exact vacancy requests use stateless cookie jars; provider
+Set-Cookie responses are not retained or sent back. Explicit Cookie and
+Authorization headers remain blocked, as do unapproved URLs and redirects.
+Provider throttling or authentication requirements still hold the candidate.
 
 The protected scheduled publication feature can also consume existing exact
 automatic proof receipts on a no-work inventory tick. No cron or logical

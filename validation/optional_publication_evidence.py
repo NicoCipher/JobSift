@@ -33,7 +33,7 @@ from job_scout.recruitee_board_publication import collect_recruitee_board
 from job_scout.recruitee_identity import _BOARD as RECRUITEE_BOARD
 from job_scout.recruitee_identity import exact_recruitee_coordinates
 from job_scout.recruitee_publication import verify_recruitee_publication
-from job_scout.scoped_provider_requests import scoped_job_get_urls
+from job_scout.scoped_provider_requests import public_cookie_jar, scoped_job_get_urls
 from job_scout.storage.daily_batches import DailyBatchStore
 from job_scout.storage.sqlite import SQLiteRepository
 from job_scout.teamtailor_board_publication import collect_teamtailor_board
@@ -125,20 +125,27 @@ def run_evidence(raw_scopes,*,now=None,client_factory=None):
             _,parser,collect,verify,template=_ADAPTERS[scope.provider]
             board_url=template.format(board=scope.board)
             allowed={board_url}
-            state={"used":0,"blocked":False}
+            state={"used":0,"blocked":False,"request_holds":[],"http_statuses":[]}
             def fence(request, *, state=state, scope=scope, allowed=allowed):
                 nonlocal total
-                if (state["blocked"] or state["used"]>=scope.cap or total>=MAX_EMPLOYER_REQUESTS or request.method!="GET"
-                        or str(request.url) not in allowed or "authorization" in request.headers or "cookie" in request.headers):
+                reason = ("provider_throttle" if state["blocked"] else
+                          "request_cap" if state["used"]>=scope.cap or total>=MAX_EMPLOYER_REQUESTS else
+                          "method" if request.method!="GET" else
+                          "unapproved_endpoint" if str(request.url) not in allowed else
+                          "credential_header" if "authorization" in request.headers or "cookie" in request.headers else None)
+                if reason is not None:
+                    if reason not in state["request_holds"]: state["request_holds"].append(reason)
                     raise httpx.RequestError("disposable evidence request held",request=request)
                 state["used"]+=1
                 total+=1
             def throttle(response, *, state=state):
+                state["http_statuses"].append(response.status_code)
                 if response.status_code in (403,429) or "Retry-After" in response.headers:
                     state["blocked"]=True
             result={"provider":scope.provider,"board":scope.board,"country":scope.country,"board_status":"unobserved",
                     "status":"held","matching_hints":0,"verified":False}
             with (client_factory or httpx.Client)(timeout=20.0,follow_redirects=False,trust_env=False,
+                    cookies=public_cookie_jar(),
                     event_hooks={"request":[fence],"response":[throttle]}) as client:
                 cache={}
                 try:
@@ -168,7 +175,7 @@ def run_evidence(raw_scopes,*,now=None,client_factory=None):
                                               proof_type=type(proof).__name__,published_at=job.posted_at.isoformat() if job.posted_at else None)
                 except (httpx.HTTPError,ValueError,TypeError):
                     result["status"]="evidence_held"
-            result["requests"]=state["used"]
+            result.update(requests=state["used"], request_holds=state["request_holds"], http_statuses=state["http_statuses"])
             results.append(result)
         # A disposable diagnostic cannot be an alternate inventory or publisher.
         with repo.connect() as connection:
