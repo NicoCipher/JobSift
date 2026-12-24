@@ -28,17 +28,18 @@ IDS=[str(UUID(int=900+i)) for i in range(8)]
 
 
 @pytest.mark.parametrize("cap",[5,15])
-def test_normal_entrypoint_visits_every_stable_listing_within_grant_checks(repo,monkeypatch,tmp_path,cap):  # noqa: F811
+@pytest.mark.parametrize("stride",[1,2])
+def test_normal_entrypoint_visits_every_stable_listing_within_grant_checks(repo,monkeypatch,tmp_path,cap,stride):  # noqa: F811
     brief,sheet,dest,base=mixed_setup(repo,monkeypatch,tmp_path,cap=cap)
     tt_boards=frozenset({"tt-a","tt-b","tt-c"})
     monkeypatch.setattr(teamtailor_private_review,"TEAMTAILOR_PRIVATE_REVIEW_ALLOWED_BOARDS",tt_boards)
     monkeypatch.setattr(pinpoint_private_review,"PINPOINT_PRIVATE_REVIEW_ALLOWED_BOARDS",frozenset({BOARD}))
     grants=(("pinpoint",frozenset({BOARD})),("teamtailor",tt_boards))
-    slot=int(NOW.timestamp())//(8*3600)
+    slot=int(NOW.timestamp())//(8*3600)//stride
     group_count=4 if cap==5 else 2
-    revisit_hours=group_count*8
+    revisit_hours=group_count*8*stride
     slot-=slot%group_count  # Pinpoint is the stable first board/group.
-    at={"value":datetime.fromtimestamp(slot*8*3600,tz=UTC)+timedelta(minutes=44)}
+    at={"value":datetime.fromtimestamp(slot*8*3600*stride,tz=UTC)+timedelta(minutes=44)}
     class Clock(datetime):
         @classmethod
         def now(cls,tz=None):return at["value"].astimezone(tz) if tz else at["value"].replace(tzinfo=None)
@@ -76,7 +77,7 @@ def test_normal_entrypoint_visits_every_stable_listing_within_grant_checks(repo,
     for visit in range(8):
         at["value"]=first+timedelta(hours=revisit_hours*visit)
         grant=replace(base,provider_boards=grants,board_discovery_enabled=True,expires_at=at["value"]+timedelta(hours=1),
-                      reservation_id=str(uuid4()),reservation_sha256="a"*64)
+                      reservation_id=str(uuid4()),reservation_sha256="a"*64,rotation_stride=stride,expected_region="us" if stride==2 else None)
         before=len(calls)
         result=source_discovery.run_once(database=Path(repo.path),base_registry_path=Path("config/source_registries/production_active_v1.json"),
             output=tmp_path/"report.json",max_health_checks=60,enable_headcountlabs=True,now=at["value"],

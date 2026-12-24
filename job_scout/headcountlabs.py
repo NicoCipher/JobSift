@@ -823,6 +823,8 @@ class HeadcountLabsDiscovery:
         candidate_extractor: Callable[[str], dict[str, Any] | None] | None = None,
         lead_handler: Callable[..., dict[str, Any]] | None = None,
         resume_context: str | None = None,
+        only_region: str | None = None,
+        publication_cursor_scope: str | None = None,
         clock: Callable[[], datetime] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -850,6 +852,12 @@ class HeadcountLabsDiscovery:
         self.candidate_extractor = candidate_extractor or _default_candidate_extractor
         self.lead_handler = lead_handler
         self.resume_context = resume_context
+        if (only_region not in (None, "us", "eu")
+                or (only_region is None) != (publication_cursor_scope is None)
+                or publication_cursor_scope is not None and not re.fullmatch(r"[0-9a-f]{64}", publication_cursor_scope)):
+            raise ValueError("invalid scoped publication region or cursor")
+        self.only_region = only_region
+        self.publication_cursor_scope = publication_cursor_scope
         self._clock = clock or (lambda: datetime.now(UTC))
         self._sleep = sleep_fn
         self._requests_sent = 0
@@ -1300,6 +1308,10 @@ class HeadcountLabsDiscovery:
         page_progress = None
         projection = LEAD_LIST_PROJECTION
         expected_scope = {"countries": list(countries), "title": build_title_advanced(brief)}
+        if self.publication_cursor_scope is not None:
+            # A newly authorized profile must not inherit a completed
+            # watermark from a search that could not prepare its vacancies.
+            expected_scope["publication_scope"] = self.publication_cursor_scope
         if state.get("mode") == "filtered-list-v1" and state.get("scope") == expected_scope:
             try:
                 if state.get("complete"):
@@ -1658,7 +1670,14 @@ class HeadcountLabsDiscovery:
             ("us", _countries_from_brief(self.us_brief, US_REGION_COUNTRIES), self.us_brief),
             ("eu", self.eu_countries, self.eu_brief),
         )
-        both_configured = bool(self.us_brief and self.eu_brief and self.eu_countries)
+        if self.only_region is not None:
+            # One paired-policy slot owns one region. Do not silently advance
+            # the other region's index watermark without its exact authority.
+            for region, _countries, _brief in region_specs:
+                if region != self.only_region:
+                    base_report["regions"][region] = {"region": region, "status": "skipped", "reason": "other_scope_slot"}
+            region_specs = tuple(spec for spec in region_specs if spec[0] == self.only_region)
+        both_configured = bool(self.only_region is None and self.us_brief and self.eu_brief and self.eu_countries)
         share = (remaining_run_records + 1) // 2 if both_configured and remaining_run_records else None
         # New cursors use a page no larger than either region's ordinary
         # share, even when the peer has unused capacity this run.

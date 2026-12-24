@@ -63,6 +63,8 @@ class PublicationPreparationGrant:
     reservation_id: str | None = None
     reservation_sha256: str | None = None
     board_discovery_enabled: bool = False
+    rotation_stride: int = 1
+    expected_region: str | None = None
 
 
 class TeamtailorDiscoveryPreparation:
@@ -202,6 +204,12 @@ class TeamtailorDiscoveryPreparation:
         from job_scout.workable_private_review import _region_scope
 
         region = _region_scope(self.registration.brief)
+        self.rotation_stride = getattr(grant, "rotation_stride", 1)
+        expected_region = getattr(grant, "expected_region", None)
+        if (type(self.rotation_stride) is not int
+                or (self.rotation_stride, expected_region) not in ((1, None), (2, "us"), (2, "eu"))
+                or expected_region is not None and (region is None or region[0] != expected_region)):
+            raise ValueError("publication grant region does not match registered brief")
         board_providers = {"teamtailor", "pinpoint", "recruitee", "personio", "breezy"} | ({"gem"} if region and region[0] == "us" else set())
         if grant.max_requests>=8:
             board_providers.add("workable")
@@ -456,10 +464,10 @@ class TeamtailorDiscoveryPreparation:
             if not groups or sum(minimum(p) for p, _ in groups[-1]) + cost > self.board_budget:
                 groups.append([])
             groups[-1].append(coordinate)
-        self.ideal_board_revisit_hours = 8 * len(groups)
+        self.ideal_board_revisit_hours = 8 * len(groups) * self.rotation_stride
         if budget < 3:
             return 0, 0
-        slot = int(self.clock().timestamp()) // (8 * 3600)
+        slot = int(self.clock().timestamp()) // (8 * 3600) // self.rotation_stride
         visit = slot // len(groups)
         group = groups[slot % len(groups)]
         # An unexpectedly reduced allowance must not always favor the same

@@ -216,6 +216,14 @@ def test_exact_cli_prepares_and_independent_release_never_replays_grant(repo, mo
     assert store.get_cursor(discovery_source="publication-grant-v1",query_id=policy["grant_id"]) is None
     assert not calls
 
+    # A paired-policy slot cannot claim a brief from the other region.
+    wrong_region=dict(policy,rotation_stride=2,expected_region="eu")
+    path.write_text(json.dumps(wrong_region))
+    monkeypatch.setattr(sys,"argv",argv+[sha256(path.read_bytes()).hexdigest()])
+    with pytest.raises(SystemExit): invoke()
+    assert store.get_cursor(discovery_source="publication-grant-v1",query_id=policy["grant_id"]) is None
+    assert not calls
+
     # An ambiguous commit is charged, but cannot lead to provider requests.
     path.write_text(json.dumps(policy))
     monkeypatch.setattr(sys,"argv",argv+[digest])
@@ -414,3 +422,130 @@ def test_scheduled_entrypoint_prepares_real_disposable_batch_once(repo, monkeypa
         invoke()
     assert calls == before and sheet.append_calls == 1
     assert not list(tmp_path.glob("jobsift-publication-*"))
+
+
+@pytest.mark.parametrize("board_only",[False,True])
+def test_paired_existing_slots_prepare_each_region_once_without_skipping_index(repo,monkeypatch,tmp_path,board_only):  # noqa: F811
+    from test_teamtailor_board_publication import feed_item
+
+    from job_scout import (
+        delivery_profiles,
+        headcountlabs,
+        live_runner,
+        scoped_publication_workflow,
+        teamtailor_private_review,
+    )
+    from job_scout.headcount_europe import load_active_europe_brief
+    from job_scout.headcountlabs import build_title_advanced
+    from job_scout.orchestration import daily_batch as delivery
+    from job_scout.publication_grant_policy import scheduled_slot_policy
+    from job_scout.storage import daily_batches, sqlite
+
+    us,us_sheet,us_dest,us_grant=mixed_setup(repo,monkeypatch,tmp_path,cap=6)
+    from test_job34_paired_delivery import Sheet, destination
+
+    from job_scout.headcountlabs_verify import _europe_rehearsal_brief
+    from job_scout.operator_clients import OperatorClientStore
+
+    eu=_europe_rehearsal_brief(us,["PL"])
+    eu_sheet=Sheet("paired-slot-eu")
+    eu_dest=destination(repo,eu.client_id,eu_sheet)
+    eu_plan="fixture-paired-slot-europe"
+    delivery_profiles.ClientDeliveryProfileStore(repo).upsert(client_id=eu.client_id,destination_id=eu_dest.destination_id,
+        sourcing_plan_id=eu_plan,daily_quota=5,timezone="UTC",status="active",delivery_mode="review")
+    eu_managed=OperatorClientStore(repo).upsert(client_id=eu.client_id,display_name="Fixture EU",destination_id=eu_dest.destination_id,
+        destination_name="Fixture EU",sourcing_plan_id=eu_plan,brief=eu)
+    eu_grant=replace(us_grant,client_id=eu.client_id,profile_id=delivery_profiles.delivery_profile_control_id(eu.client_id,eu_dest.destination_id),
+        config=replace(us_grant.config,destination_id=eu_dest.destination_id),brief_sha256=eu_managed.brief_sha256,destination_sha256=eu_dest.config_sha256)
+    monkeypatch.setattr(headcountlabs,"load_us_brief",lambda:us)
+    assert load_active_europe_brief(repo,plan_dir=Path("config/sourcing_plans")) is not None
+    eu_board="teamtailor-eu-fixture"
+    monkeypatch.setattr(teamtailor_private_review,"TEAMTAILOR_PRIVATE_REVIEW_ALLOWED_BOARDS",frozenset({BOARD,eu_board}))
+    slots={"us":(us,us_sheet,us_dest,us_grant,BOARD,POST,"US","United States"),
+           "eu":(eu,eu_sheet,eu_dest,eu_grant,eu_board,"123457","PL","Poland")}
+    now={"value":NOW+timedelta(minutes=50)}
+    class Clock(datetime):
+        @classmethod
+        def now(cls,tz=None):return now["value"].astimezone(tz) if tz else now["value"].replace(tzinfo=None)
+    for module in (daily_batches,sqlite,live_runner,delivery_profiles):monkeypatch.setattr(module,"datetime",Clock)
+    def no_gateway(*_a,**_k):pytest.fail("acquisition cannot write to a sheet")
+    monkeypatch.setattr(live_runner,"GoogleSheetsGateway",no_gateway)
+    monkeypatch.setattr(delivery,"GoogleSheetsGateway",no_gateway)
+    policy={"version":"publication-preparation-recurring-v2","valid_from":NOW.isoformat(),
+            "valid_until":(NOW+timedelta(days=1)).isoformat(),"max_requests":6,"scopes":[
+        {"region":region,"client_id":grant.client_id,"profile_id":grant.profile_id,"destination_id":dest.destination_id,
+         "brief_sha256":grant.brief_sha256,"destination_sha256":dest.config_sha256,
+         "provider_boards":[["teamtailor",[board]]],"board_discovery_enabled":board_only}
+        for region,(_brief,_sheet,dest,grant,board,_post,_country,_name) in slots.items()]}
+    raw=json.dumps(policy).encode()
+    store=SourceDiscoveryStore(repo)
+    # Normal earlier index cursors did not have this exact publication scope.
+    for region,(brief,_sheet,_dest,_grant,_board,_post,country,_name) in slots.items():
+        store.set_cursor(discovery_source="headcountlabs",query_id=f"region:{region}",crawl_id=json.dumps({
+            "mode":"filtered-list-v1","scope":{"countries":[country],"title":build_title_advanced(brief)},
+            "started_at":NOW.isoformat(),"complete":True}),page=0,pages=1,updated_at=NOW)
+    (tmp_path/"config").symlink_to(Path("config").resolve(),target_is_directory=True)
+    monkeypatch.chdir(tmp_path)
+    for key,value in {"GITHUB_EVENT_NAME":"schedule","GITHUB_REF":"refs/heads/main","GITHUB_RUN_ATTEMPT":"1",
+        "JOBSIFT_PUBLICATION_REQUESTED":"false","JOBSIFT_DISCOVERY_CRON":"43 0,8,16 * * *",
+        "JOBSIFT_SCHEDULED_PUBLICATION_ENABLED":"true","JOBSIFT_REVIEWED_GREENHOUSE_REQUESTED":"false",
+        "JOBSIFT_HEADCOUNTLABS_ENABLED":"true","JOBSIFT_PERSISTENCE_BACKEND":"postgres",
+        "JOBSIFT_PROVISIONING_KEY":base64.urlsafe_b64encode(KEY).decode().rstrip("="),
+        "NEON_DATABASE_URL":"postgresql://fixture.invalid/never","RUNNER_TEMP":str(tmp_path),"JOBSIFT_DATABASE":str(repo.path)}.items():
+        monkeypatch.setenv(key,value)
+    monkeypatch.setattr(source_discovery,"utc_now",lambda:now["value"])
+    monkeypatch.setattr(source_discovery,"create_repository",lambda _:repo)
+    active={};calls=[]
+    def respond(req):
+        region=active["region"];_brief,_sheet,_dest,_grant,board,post,country,name=slots[region]
+        url=f"https://{board}.teamtailor.com/jobs/{post}-software-engineer";apply=url+"/applications/new"
+        calls.append(str(req.url));assert req.method=="GET"
+        if str(req.url)==f"https://{board}.teamtailor.com/jobs.rss":
+            assert board_only
+            return httpx.Response(200,text="<rss><channel>"+feed_item(url)+"</channel></rss>")
+        if str(req.url)==url:
+            return page({**DETAIL,"identifier":{"value":post},"applicantLocationRequirements":{"@type":"Country","name":name},
+                         "jobLocation":[{"address":{"addressCountry":country}}]},extra=f'<a href="{apply}">Apply</a>')
+        if str(req.url)==apply:return httpx.Response(200,text=FORM,headers={"content-type":"text/html"})
+        assert req.url.host=="api.headcountlabs.com"
+        if req.url.path=="/v1/usage/analytics":return httpx.Response(200,json={"data":[]})
+        assert req.url.params["country"]==country and "updated_since" not in req.url.params
+        if req.url.path=="/v1/jobs/count":return httpx.Response(200,json={"count":0 if board_only else 1})
+        assert not board_only and req.url.path=="/v1/jobs"
+        record=_hcl_record(f"paired-{region}",url,"teamtailor",country=country,source_posting_id=post)
+        record["postings"][0]["application_url"]["value"]=apply
+        return httpx.Response(200,json={"data":[record],"next_cursor":None})
+    monkeypatch.setattr(source_discovery.httpx,"Client",lambda **kw:REAL_CLIENT(transport=httpx.MockTransport(respond),**kw))
+    real=source_discovery.run_once
+    def runner(*args,**kwargs):return headcountlabs.HeadcountLabsDiscovery(*args,**kwargs,us_brief=us,delay_seconds=0,clock=lambda:now["value"])
+    def run_once(**kwargs):return real(**kwargs,now=now["value"],headcountlabs_factory=runner,
+        discovery_factory=lambda *_a,**_k:type("NoCC",(),{"discover":lambda self,**_: {}})())
+    monkeypatch.setattr(source_discovery,"run_once",run_once)
+    def invoke():
+        monkeypatch.setenv("JOBSIFT_PUBLICATION_POLICY_B64",base64.b64encode(raw).decode())
+        monkeypatch.setenv("JOBSIFT_PUBLICATION_POLICY_SHA256",sha256(raw).hexdigest())
+        scoped_publication_workflow.main()
+    seen=set()
+    for _ in range(2):
+        slot=json.loads(scheduled_slot_policy(raw,now=now["value"]))
+        region=slot["expected_region"];active["region"]=region;seen.add(region)
+        brief,sheet,dest,_grant,board,_post,_country,_name=slots[region]
+        peer="eu" if region=="us" else "us"
+        peer_cursor=store.get_cursor(discovery_source="headcountlabs",query_id=f"region:{peer}")
+        before=len(calls);invoke()
+        assert store.get_cursor(discovery_source="headcountlabs",query_id=f"region:{peer}")==peer_cursor
+        employer=[u for u in calls[before:] if "teamtailor.com" in u]
+        assert len(employer)==(3 if board_only else 2)
+        assert all(board in u for u in employer)
+        assert store.get_cursor(discovery_source="publication-grant-v1",query_id=slot["grant_id"])
+        report=json.loads(Path("source-discovery-result/report.json").read_text())
+        assert report["headcountlabs"]["regions"][peer]["reason"]=="other_scope_slot"
+        if board_only:assert report["headcountlabs"]["ideal_board_revisit_hours"]==16
+        batch=DailyBatchStore(repo).recover_unresolved(brief.client_id,dest.logical_uri)
+        assert batch.selected_count==1 and sheet.append_calls==0
+        assert finalize_daily_batch(repository=repo,batch_id=batch.batch_id,sheets_gateway=sheet).status=="delivered"
+        before=list(calls)
+        with pytest.raises(SystemExit,match="rejected or failed"):invoke()
+        assert calls==before and sheet.append_calls==1
+        now["value"]+=timedelta(hours=8)
+    assert seen=={"us","eu"} and us_sheet.append_calls==eu_sheet.append_calls==1
