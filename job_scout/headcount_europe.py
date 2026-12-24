@@ -34,7 +34,8 @@ def load_active_europe_brief(repository, *, plan_dir: Path) -> SearchBrief | Non
             ).fetchone()
             if destination is None:
                 return None
-            ClientSheetDestinationStore._from_row(destination)
+            if ClientSheetDestinationStore._from_row(destination).purpose != "verified":
+                return None
             # A present managed row must match exactly. A mismatch is not
             # permission to fall back to a file plan with different rules.
             managed = None

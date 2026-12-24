@@ -13,6 +13,7 @@ from job_scout.domain.daily_batch import (
     DailyBatchResult,
     RetryableDestinationConflict,
 )
+from job_scout.domain.review_preview import REVIEW_PURPOSE, ReviewPreviewResult, same_review_link
 from job_scout.export.csv_exporter import CSV_COLUMNS
 from job_scout.storage.daily_batches import digest
 
@@ -256,13 +257,18 @@ class ClientSheetPublisher:
 
     def __init__(
         self,
-        result: DailyBatchResult,
+        result: DailyBatchResult | ReviewPreviewResult,
         gateway: SheetsGateway,
         destination: ClientSheetDestination,
     ):
         self.result = result
         self.gateway = gateway
         self.destination = destination
+        self.preview = isinstance(result, ReviewPreviewResult)
+        if destination.purpose != (REVIEW_PURPOSE if self.preview else "verified"):
+            raise BatchConflict("batch and registered destination purposes differ")
+        if self.preview and destination.preview_of_destination_id != result.request.verified_destination_id:
+            raise BatchConflict("Review preview belongs to a different verified destination")
         if result.request.client_id != destination.client_id:
             raise BatchConflict("batch client does not own this delivery destination")
         if result.request.destination_id != destination.destination_id:
@@ -320,12 +326,21 @@ class ClientSheetPublisher:
                 "header_sha256": self.destination.header_sha256,
                 "row_count": max(0, len(values) - 1),
                 "owned_values": body,
+                **({"purpose": REVIEW_PURPOSE} if self.preview else {}),
             }
         )
 
     def _rows(self, frozen: list[dict[str, str]]) -> list[list[str]]:
         if len(frozen) != len(self.result.items):
             raise BatchConflict("frozen rows do not match prepared batch items")
+        if self.preview:
+            expected = [self.result.request.row.export()]
+            if frozen != expected:
+                raise BatchConflict("Review preview public receipt changed")
+            output = [""] * len(self.header)
+            for source, target in self.destination.column_mapping.items():
+                output[self.header.index(target)] = expected[0][source]
+            return [output]
         prepared = self.result.assembled_at.astimezone(UTC).isoformat()
         rows = []
         for row, item in zip(frozen, self.result.items):
@@ -344,6 +359,11 @@ class ClientSheetPublisher:
 
     def plan(self, frozen: list[dict[str, str]]) -> tuple[str, str]:
         values = self._read()
+        if self.preview:
+            link_index = self.target_index[self.destination.column_mapping["Job Link"]]
+            if any(same_review_link(self.result.request.row.canonical_url, row[link_index])
+                   for row in values[1:]):
+                raise RetryableDestinationConflict("Review preview link already visible without a journal")
         batch_target = self.destination.column_mapping.get("Batch ID")
         if batch_target is not None:
             index = self.header.index(batch_target)

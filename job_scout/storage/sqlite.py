@@ -888,6 +888,7 @@ class SQLiteRepository:
         before_import: Callable[[object], None] | None = None,
     ) -> tuple[int, int]:
         """Persist links already visible in a client destination as prior surfacing."""
+        from job_scout.delivery_destinations import reject_preview_target
         from job_scout.history import source_identity
         from job_scout.normalization.core import canonicalize_url
 
@@ -907,6 +908,7 @@ class SQLiteRepository:
         inserted = 0
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            reject_preview_target(connection, client_id, destination)
             if before_import is not None:
                 before_import(connection)
             for normalized, identity in sorted(unique.items()):
