@@ -66,6 +66,9 @@ class DailyBatchRequest(BatchModel):
     # not original publication and must not impose a new rule on other ATSs.
     ashby_publication_proofs: tuple[AshbyPublicationProof, ...] | None = None
     employer_publication_proofs: tuple[EmployerPublicationProof, ...] | None = None
+    # Explicit automatic-profile proof preparation authority; omission preserves
+    # historical review-only receipt serialization.
+    managed_proof_delivery_mode: Literal["auto"] | None = None
 
     @model_serializer(mode="wrap")
     def preserve_legacy_serialization(self, handler):
@@ -76,6 +79,8 @@ class DailyBatchRequest(BatchModel):
             serialized.pop("ashby_publication_proofs", None)
         if self.employer_publication_proofs is None:
             serialized.pop("employer_publication_proofs", None)
+        if self.managed_proof_delivery_mode is None:
+            serialized.pop("managed_proof_delivery_mode", None)
         return serialized
 
     @field_validator("original_publication_proofs", "ashby_publication_proofs", "employer_publication_proofs")
@@ -176,6 +181,16 @@ class DailyBatchRequest(BatchModel):
             or not {proof.job_id for proof in self.employer_publication_proofs} <= set(self.candidate_job_ids)
         ):
             raise ValueError("employer publication proof requires strict evaluated candidate scope")
+        if self.managed_proof_delivery_mode is not None and (
+            self.include_needs_review or not self.destination.startswith("client-sheet://")
+            or not self.destination_id or not self.destination_config_sha256
+            or not (self.brief_revision_id or "").startswith("operator-r")
+            or self.ashby_publication_proofs is None and self.employer_publication_proofs is None
+            or set(self.candidate_job_ids) != {
+                proof.job_id for proof in (*(self.ashby_publication_proofs or ()), *(self.employer_publication_proofs or ()))
+            }
+        ):
+            raise ValueError("automatic managed publication requires exact verified-only proof scope")
         if self.observation_expires_at is not None and (
             self.observation_expires_at.utcoffset() is None
             or self.completeness != "partial"

@@ -285,7 +285,8 @@ def test_exact_cli_prepares_and_independent_release_never_replays_grant(repo, mo
 
 
 @pytest.mark.parametrize("board_only", [False, True])
-def test_scheduled_entrypoint_prepares_real_disposable_batch_once(repo, monkeypatch, tmp_path, board_only):  # noqa: F811
+@pytest.mark.parametrize("auto_profile", [False, True])
+def test_scheduled_entrypoint_prepares_real_disposable_batch_once(repo, monkeypatch, tmp_path, board_only, auto_profile):  # noqa: F811
     """Existing scheduled wrapper -> real CLI -> mock employer -> durable Review."""
     from job_scout import scoped_publication_workflow
     from job_scout.publication_grant_policy import scheduled_slot_policy
@@ -301,6 +302,21 @@ def test_scheduled_entrypoint_prepares_real_disposable_batch_once(repo, monkeypa
     monkeypatch.setattr(daily_batches, "datetime", SlotDateTime)
     monkeypatch.setattr(sqlite, "datetime", SlotDateTime)
     brief, sheet, dest, grant = mixed_setup(repo, monkeypatch, tmp_path, cap=3)
+    from job_scout import delivery_profiles, live_runner
+    from job_scout.orchestration import daily_batch as delivery
+
+    monkeypatch.setattr(live_runner, "datetime", SlotDateTime)
+    monkeypatch.setattr(delivery_profiles, "datetime", SlotDateTime)
+    if auto_profile:
+        profile_store = delivery_profiles.ClientDeliveryProfileStore(repo)
+        profile = profile_store.get(brief.client_id, dest.destination_id)
+        profile_store.upsert(client_id=profile.client_id, destination_id=profile.destination_id,
+            sourcing_plan_id=profile.sourcing_plan_id, daily_quota=profile.daily_quota,
+            timezone=profile.timezone, status="active", delivery_mode="auto")
+    def no_gateway(*_args, **_kwargs):
+        pytest.fail("acquisition must never instantiate a Sheet gateway")
+    monkeypatch.setattr(live_runner, "GoogleSheetsGateway", no_gateway)
+    monkeypatch.setattr(delivery, "GoogleSheetsGateway", no_gateway)
     policy = {
         "version": "publication-preparation-recurring-v1", "client_id": grant.client_id,
         "profile_id": grant.profile_id, "destination_id": dest.destination_id,
@@ -310,6 +326,8 @@ def test_scheduled_entrypoint_prepares_real_disposable_batch_once(repo, monkeypa
     }
     if board_only:
         policy.update(board_discovery_enabled=True, max_requests=6)
+    if auto_profile:
+        policy["delivery_mode"] = "auto"
     raw = json.dumps(policy).encode()
     slot_grant = json.loads(scheduled_slot_policy(raw, now=now))
     (tmp_path / "config").symlink_to(Path("config").resolve(), target_is_directory=True)
@@ -379,7 +397,18 @@ def test_scheduled_entrypoint_prepares_real_disposable_batch_once(repo, monkeypa
     independent = SQLiteRepository(repo.path, initialized_only=True)
     batch = DailyBatchStore(independent).recover_unresolved(brief.client_id, dest.logical_uri)
     assert batch.selected_count == 1
-    assert finalize_daily_batch(repository=independent, batch_id=batch.batch_id, sheets_gateway=sheet).status == "delivered"
+    assert batch.request.managed_proof_delivery_mode == ("auto" if auto_profile else None)
+    if auto_profile:
+        assert not batch.request.include_needs_review
+        monkeypatch.setattr(live_runner, "GoogleSheetsGateway", lambda: sheet)
+        monkeypatch.setattr(delivery, "GoogleSheetsGateway", lambda: sheet)
+        managed = delivery_profiles.ClientDeliveryProfileStore(independent).get(brief.client_id, dest.destination_id)
+        live_runner.run_once(grant.config, repository=independent, brief_override=brief,
+            plan_id_override=managed.sourcing_plan_id, brief_revision_id_override=batch.request.brief_revision_id,
+            brief_sha256_override=batch.request.brief_sha256)
+        assert DailyBatchStore(independent).get(batch.batch_id).status == "delivered"
+    else:
+        assert finalize_daily_batch(repository=independent, batch_id=batch.batch_id, sheets_gateway=sheet).status == "delivered"
     before = list(calls)
     with pytest.raises(SystemExit, match="rejected or failed"):
         invoke()

@@ -78,6 +78,7 @@ class CommittedWorkableClaim:
             or any(ch not in "0123456789abcdef" for ch in grant.brief_sha256)
             or not isinstance(grant.expires_at, datetime) or grant.expires_at.utcoffset() is None
             or not self.reserved_at < grant.expires_at <= self.reserved_at + timedelta(seconds=50)
+            or grant.delivery_mode not in ("review", "auto")
             or type(grant.total_request_cap) is not int
             or not 3 <= grant.total_request_cap <= _NATIVE_DETAIL_BUDGET + 1
         ):

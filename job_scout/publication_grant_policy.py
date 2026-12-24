@@ -17,6 +17,8 @@ _FIELDS = {
 
 
 _BOARD_MODE = "board_discovery_enabled"
+_DELIVERY_MODE = "delivery_mode"
+_OPTIONAL = {_BOARD_MODE, _DELIVERY_MODE}
 
 
 def _unique(pairs):
@@ -38,8 +40,9 @@ def load_publication_grant(
         raise ValueError("publication policy does not match its pinned digest")
     policy = json.loads(raw, object_pairs_hook=_unique)
     if (
-        not isinstance(policy, dict) or set(policy) - {_BOARD_MODE} != _FIELDS
+        not isinstance(policy, dict) or set(policy) - _OPTIONAL != _FIELDS
         or type(policy.get(_BOARD_MODE, False)) is not bool
+        or policy.get(_DELIVERY_MODE, "review") not in ("review", "auto")
         or policy["version"] != "publication-preparation-v1"
         or any(not isinstance(policy[name], str) or not policy[name]
                for name in _FIELDS - {"provider_boards", "max_requests"})
@@ -77,6 +80,7 @@ def load_publication_grant(
         auto_release=False, allow_partial=False, run_once=True,
         destination_id=policy["destination_id"], profile_managed=True,
         source_before_delivery=False, max_profile_batch_size=policy["max_requests"],
+        prepare_for_auto_profile=policy.get(_DELIVERY_MODE, "review") == "auto",
     )
     return PublicationPreparationGrant(
         config, client_id, profile_id, policy["brief_sha256"], policy["destination_sha256"],
@@ -94,8 +98,9 @@ def scheduled_slot_policy(raw: bytes, *, now: datetime) -> bytes:
     policy = json.loads(raw, object_pairs_hook=_unique)
     expected = (_FIELDS - {"grant_id", "expires_at"}) | {"valid_from", "valid_until"}
     if (
-        not isinstance(policy, dict) or set(policy) - {_BOARD_MODE} != expected
+        not isinstance(policy, dict) or set(policy) - _OPTIONAL != expected
         or type(policy.get(_BOARD_MODE, False)) is not bool
+        or policy.get(_DELIVERY_MODE, "review") not in ("review", "auto")
         or policy["version"] != "publication-preparation-recurring-v1"
         or now.utcoffset() is None
         or not all(isinstance(policy[name], str) for name in ("valid_from", "valid_until"))

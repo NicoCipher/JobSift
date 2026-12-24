@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Literal
 
 import httpx
 
@@ -30,6 +31,7 @@ class WorkablePublicationGrant:
     brief_sha256: str
     expires_at: datetime
     total_request_cap: int
+    delivery_mode: Literal["review", "auto"] = "review"
 
 
 class ReservedRequestGuard:
@@ -74,6 +76,8 @@ def valid_preparation_config(config, grant):
     return (
         type(config) is LiveRunnerConfig and config.profile_managed
         and config.destination_id == grant.destination_id
+        and grant.delivery_mode in ("review", "auto")
+        and config.prepare_for_auto_profile == (grant.delivery_mode == "auto")
         and config.run_once and not config.source_before_delivery
         and not config.auto_release and not config.manual_export
         and not config.discard_prepared and not config.validation_only
@@ -114,7 +118,7 @@ def prepare_reserved_publication(*, repository, config, grant, board, observatio
         or managed.brief.client_id != grant.client_id
         or managed.brief_sha256 != grant.brief_sha256
         or brief_sha256(managed.brief) != grant.brief_sha256
-        or profile.status != "active" or profile.delivery_mode != "review"
+        or profile.status != "active" or profile.delivery_mode != grant.delivery_mode
         or profile_store.delivered_today(profile, now=guard.clock()) >= profile.daily_quota
         or not source_publish_allowed("workable", SimpleNamespace(
             client_id=grant.client_id, destination_id=grant.destination_id,
@@ -147,7 +151,7 @@ def prepare_reserved_publication(*, repository, config, grant, board, observatio
             and latest.brief_sha256 == grant.brief_sha256
             and brief_sha256(latest.brief) == grant.brief_sha256
             and latest.sourcing_plan_id == managed.sourcing_plan_id == current.sourcing_plan_id
-            and current.status == "active" and current.delivery_mode == "review"
+            and current.status == "active" and current.delivery_mode == grant.delivery_mode
             and target.config_sha256 == destination.config_sha256
         )
 

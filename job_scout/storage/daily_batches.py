@@ -1039,7 +1039,8 @@ class DailyBatchStore:
             not request.destination.startswith("client-sheet://")
             or not (request.brief_revision_id or "").startswith("operator-r")
             or not (
-                request.ashby_publication_proofs
+                request.managed_proof_delivery_mode is not None
+                or request.ashby_publication_proofs
                 or any(p.source in {"teamtailor", "pinpoint", "gem", "recruitee", "workable"}
                        for p in request.employer_publication_proofs or ())
             )
@@ -1069,7 +1070,7 @@ class DailyBatchStore:
             or provisioning_payload_sha256(json.loads(managed["search_brief_json"])) != request.brief_sha256
             or managed["sourcing_plan_id"] != profile["sourcing_plan_id"]
             or not (request.evidence_scope_id or "").startswith(managed["sourcing_plan_id"] + ":")
-            or profile["status"] != "active" or profile["delivery_mode"] != "review"
+            or profile["status"] != "active" or profile["delivery_mode"] != (request.managed_proof_delivery_mode or "review")
             or destination["status"] != "ready" or destination["purpose"] != "verified"
             or destination["config_sha256"] != request.destination_config_sha256
         ):

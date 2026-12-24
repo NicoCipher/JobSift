@@ -69,15 +69,18 @@ def registered(repo, monkeypatch, tmp_path, *, cap=4, profile_status="active", m
 
 @pytest.mark.parametrize("scenario", [
     "success", "default_off", "cap", "expired_start", "expired_after_native",
-    "expired_before_form", "throttled", "unconfirmed", "paused", "auto", "missing_grant",
+    "expired_before_form", "throttled", "unconfirmed", "paused", "auto", "auto_authorized", "missing_grant",
     "wrong_digest", "profile_paused_in_form", "clock_rollback", "native_budget", "wrong_database",
 ])
 def test_reserved_canary_exact_proof_uses_existing_prepare_only(repo, monkeypatch, tmp_path, scenario):  # noqa: F811
     gateway, dest, claim, config = registered(
         repo, monkeypatch, tmp_path, cap=3 if scenario in {"cap", "native_budget"} else 4,
         profile_status="paused" if scenario == "paused" else "active",
-        mode="auto" if scenario == "auto" else "review",
+        mode="auto" if scenario in {"auto", "auto_authorized"} else "review",
     )
+    if scenario == "auto_authorized":
+        claim = replace(claim, publication_grant=replace(claim.publication_grant,delivery_mode="auto"))
+        config = replace(config,prepare_for_auto_profile=True)
     if scenario == "missing_grant":
         claim = replace(claim, publication_grant=None)
     if scenario == "wrong_database":
@@ -134,7 +137,7 @@ def test_reserved_canary_exact_proof_uses_existing_prepare_only(repo, monkeypatc
     assert gateway.append_calls == 0
     store = DailyBatchStore(repo)
     batch = store.recover_unresolved(BRIEF.client_id, dest.logical_uri)
-    if scenario == "success":
+    if scenario in {"success", "auto_authorized"}:
         assert fixture.calls == [WIDGET, DETAIL, URL, URL+"/apply"]
         assert len(opened) == 1 and len(claimant.confirmed) == 1
         assert result["authorized_employer_requests"] == 4
@@ -142,6 +145,20 @@ def test_reserved_canary_exact_proof_uses_existing_prepare_only(repo, monkeypatc
         assert result["publication_verified"] == result["publication_selected"] == 1
         assert batch.selected_count == 1 and len(batch.request.employer_publication_proofs) == 1
         assert batch.request.employer_publication_proofs[0].observed_form_url == URL+"/apply"
+        assert batch.request.managed_proof_delivery_mode == ("auto" if scenario=="auto_authorized" else None)
+        if scenario=="auto_authorized":
+            from job_scout import live_runner
+            from job_scout.orchestration import daily_batch as delivery
+            from job_scout.storage.sqlite import SQLiteRepository
+
+            independent=SQLiteRepository(repo.path,initialized_only=True)
+            profile=ClientDeliveryProfileStore(independent).get(BRIEF.client_id,dest.destination_id)
+            monkeypatch.setattr(live_runner,"GoogleSheetsGateway",lambda:gateway)
+            monkeypatch.setattr(delivery,"GoogleSheetsGateway",lambda:gateway)
+            live_runner.run_once(replace(config,prepare_for_auto_profile=False),repository=independent,
+                brief_override=BRIEF,plan_id_override=profile.sourcing_plan_id,
+                brief_revision_id_override=batch.request.brief_revision_id,brief_sha256_override=batch.request.brief_sha256)
+            assert DailyBatchStore(independent).get(batch.batch_id).status=="delivered" and gateway.append_calls==1
     else:
         assert batch is None
         if scenario in {"expired_start", "missing_grant"}:

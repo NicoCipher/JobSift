@@ -99,6 +99,8 @@ class LiveRunnerConfig:
     degraded_refresh: FanInReport | None = None
     include_delivered_selected_jobs: bool = True
     priority_greenhouse_evidence: tuple[FanInReport, dict] | None = None
+    # Internal producer only. Must not release any batch during acquisition.
+    prepare_for_auto_profile: bool = False
 
     def __post_init__(self) -> None:
         if self.degraded_refresh is not None and (
@@ -462,6 +464,13 @@ def run_once(
         or any(not isinstance(proof, EMPLOYER_PUBLICATION_PROOF_TYPES) for proof in employer_publication_proofs)
     ):
         raise ValueError("Employer publication proofs require explicit preparation-only shared inventory scope")
+    if config.prepare_for_auto_profile and (
+        ashby_publication_proofs is None and employer_publication_proofs is None
+        or not config.profile_managed or not config.run_once or config.validation_only
+        or config.auto_release or config.manual_export or config.discard_prepared
+        or config.source_before_delivery or config.degraded_refresh is not None
+    ):
+        raise ValueError("automatic profile proof producer requires explicit preparation-only authority")
     config.database_path.parent.mkdir(parents=True, exist_ok=True)
     config.csv_path.parent.mkdir(parents=True, exist_ok=True)
     config.reports_dir.mkdir(parents=True, exist_ok=True)
@@ -614,7 +623,13 @@ def run_once(
                 raise ValueError("max_profile_batch_size must be at least 1")
             effective_quota = min(effective_quota, config.max_profile_batch_size)
         profile_auto_release = profile.delivery_mode == "auto"
-        if (ashby_publication_proofs is not None or employer_publication_proofs is not None) and profile_auto_release:
+        if config.prepare_for_auto_profile:
+            if not profile_auto_release:
+                raise ValueError("automatic proof preparation scope requires active automatic profile mode")
+            # Acquisition is preparation only; the independently authorized
+            # ordinary managed delivery runner recovers this exact receipt.
+            profile_auto_release = False
+        elif (ashby_publication_proofs is not None or employer_publication_proofs is not None) and profile_auto_release:
             raise ValueError("Ashby publication proof intake requires a Review-mode profile")
     degraded = config.degraded_refresh
     observation_expires_at = None
@@ -1082,6 +1097,7 @@ def run_once(
         source_failures=failures,
         ashby_publication_proofs=scoped_ashby_proofs,
         employer_publication_proofs=scoped_employer_proofs,
+        managed_proof_delivery_mode="auto" if config.prepare_for_auto_profile else None,
     )
     batch = prepare_daily_batch(repository=repository, request=request)
     if config.manual_export:
@@ -1105,7 +1121,7 @@ def run_once(
     if (
         profile is not None
         and not config.validation_only
-        and profile.delivery_mode == "review"
+        and (profile.delivery_mode == "review" or config.prepare_for_auto_profile)
         and batch.selected_count == 0
     ):
         empty_payload = _batch_payload(

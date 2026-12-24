@@ -188,7 +188,8 @@ class TeamtailorDiscoveryPreparation:
             or managed.brief_sha256 != granted.brief_sha256
             or _stable_brief_fingerprint(registered) != _stable_brief_fingerprint(managed.brief)
             or managed.sourcing_plan_id != profile.sourcing_plan_id
-            or profile.status != "active" or profile.delivery_mode != "review"
+            or profile.status != "active"
+            or profile.delivery_mode != ("auto" if granted.config.prepare_for_auto_profile else "review")
             or destination.config_sha256 != granted.destination_sha256
             or profile_store.remaining_today(profile, now=self.clock()) <= 0
         ):
