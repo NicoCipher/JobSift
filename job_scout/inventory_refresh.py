@@ -668,14 +668,27 @@ def load_target_selection_state(
         for target_identity in approved
     }
     with repository.connect() as connection:
-        observed_rows = connection.execute(
-            "SELECT target_identity,last_observed_at "
-            "FROM inventory_target_coverage_state"
-        ).fetchall()
-        discovered_rows = connection.execute(
-            "SELECT target_identity,first_discovered_at "
-            "FROM source_discovery_targets"
-        ).fetchall()
+        # Only exact currently approved identities affect fairness. Join both
+        # indexed timestamp tables once per bounded group, rather than sending
+        # the ever-growing historical/inactive registry back to the planner.
+        identities = tuple(sorted(approved))
+        for offset in range(0, len(identities), 500):
+            chunk = identities[offset:offset + 500]
+            values = ",".join("(CAST(? AS TEXT))" for _ in chunk)
+            rows = connection.execute(
+                f"WITH approved(target_identity) AS (VALUES {values}) "
+                "SELECT a.target_identity,o.last_observed_at,d.first_discovered_at "
+                "FROM approved a "
+                "LEFT JOIN inventory_target_coverage_state o ON a.target_identity=o.target_identity "
+                "LEFT JOIN source_discovery_targets d ON a.target_identity=d.target_identity "
+                "WHERE o.target_identity IS NOT NULL OR d.target_identity IS NOT NULL",
+                chunk,
+            ).fetchall()
+            for row in rows:
+                state[row["target_identity"]].update(
+                    last_observed_at=row["last_observed_at"],
+                    first_discovered_at=row["first_discovered_at"],
+                )
 
         if defer_repeated_invalid_targets:
             trial_approved = approved
@@ -700,16 +713,6 @@ def load_target_selection_state(
                 if timedelta(0) <= age < timedelta(hours=1):
                     state[HPE_TARGET_ID]["retry_deferred"] = "yes"
 
-    for row in observed_rows:
-        target_identity = row["target_identity"]
-        if target_identity in state:
-            state[target_identity]["last_observed_at"] = row["last_observed_at"]
-    for row in discovered_rows:
-        target_identity = row["target_identity"]
-        if target_identity in state:
-            state[target_identity]["first_discovered_at"] = row[
-                "first_discovered_at"
-            ]
     return state
 
 
