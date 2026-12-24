@@ -28,7 +28,7 @@ on:
         type: boolean
         default: false
       headcountlabs_optional_index_check:
-        description: Isolated optional ATS indexed evidence (US, DE/GB/PL, max 100 free records and 30 GETs, no delivery)
+        description: Isolated targeted optional ATS indexed evidence (US, DE/GB/PL, max 100 free records, 14 index requests and 30 employer GETs, no delivery)
         required: false
         type: boolean
         default: false
@@ -278,7 +278,7 @@ jobs:
           fi
           report="$(mktemp)"
           trap 'rm -f "$report"' EXIT
-          python -m validation.indexed_optional_evidence > "$report"
+          python -m validation.indexed_optional_evidence --targeted > "$report"
           python - "$report" <<'PY' >> "$GITHUB_STEP_SUMMARY"
           import html
           import json
@@ -286,8 +286,10 @@ jobs:
           with open(sys.argv[1], encoding="utf-8") as f:
               report = json.load(f)
           print("### Disposable indexed optional provider evidence")
-          print(f"Status: {html.escape(report['status'])}; verified candidates: {report['verified_candidates']}; free records: {report['api_records_consumed']}/{report['record_cap']}; employer GETs: {report['external_requests']}/{report['request_cap']}")
+          print(f"Status: {html.escape(report['status'])}; verified candidates: {report['verified_candidates']}; free records: {report['api_records_consumed']}/{report['record_cap']}; employer GETs: {report['external_requests']}/{report['request_cap']}; index requests: {report['api_requests_sent']}/14")
           print(html.escape(report["attribution"]))
+          for query in report.get("targeted_queries", []):
+              print(f"- Targeted {html.escape(query['region'] + ' / ' + query['provider'])}: {int(query['returned'])} returned, {int(query['mapped'])} mapped; further results: {bool(query['continuation'])}")
           for region, counts in report["indexed_counts"].items():
               print(f"- {region.upper()} indexed source counts: " + ", ".join(f"{html.escape(provider)}={int(count)}" for provider, count in counts.items()))
           for row in report["providers"]:
