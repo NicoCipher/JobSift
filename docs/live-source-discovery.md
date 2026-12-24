@@ -306,3 +306,29 @@ another approved provider in its group. Four-board replay ideal revisit falls
 from 32 to 16 hours at grant 15, with all eight stable job coordinates reached
 and no increase in the grant or schedule. The ideal metric now counts stable
 groups, not individual boards; actual coverage can still be less.
+
+The optional pinned `publication-preparation-recurring-v2` policy can contain
+exactly two distinct registered scopes (`region` US and Europe), one shared
+`max_requests` limit, and the existing bounded validity interval. It alternates
+US and Europe on the existing 8-hour slots without adding any cron job or
+request allowance. Each slot has the same repository-wide durable claim ID
+as legacy policy, regardless of scope order or policy changes; the chosen
+region must match the registered brief before any employer or index request.
+The opt-in paired route searches only the selected region in that slot, so
+the unselected region's watermark does not advance without its authority. A
+new exact publication scope reseeds its recent search once, rather than
+inheriting a watermark from an earlier unqualified discovery mode. Board group
+rotation uses the logical region visit number and reports the 16-hour regional
+stride, not the global 8-hour schedule. Ordinary single-scope policy remains
+unchanged. This is alternating regional coverage, not simultaneous optional
+publication for two profiles, and actual provider enrollment, registered
+destinations, current employer/form evidence and live authorization remain
+separate. The policy is not configured by this release.
+For this explicit paired mode only, an unchanged, exactly scoped pending-page
+marker may survive 18 hours (16 hours to the next regional slot plus its
+existing two-hour execution window). The old six-hour marker would expire
+before every next regional slot, repeating completed employer checks and
+potentially starving pending candidates. A changed scope/page or older marker
+restarts safely; the marker is not publication proof and pending vacancies
+are still fully verified against the current 72-hour rule. Legacy manual and
+single-scope retention remains six hours.

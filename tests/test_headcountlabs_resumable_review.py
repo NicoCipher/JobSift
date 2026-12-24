@@ -364,3 +364,37 @@ def test_watermark_only_continuation_uses_current_next_cursor(tmp_path):
     state = json.loads(store.get_cursor(discovery_source=HEADCOUNTLABS_DISCOVERY_SOURCE,
         query_id="region:us")["crawl_id"])
     assert state["complete"]
+
+
+@pytest.mark.parametrize("variant",["same_scope","changed_scope","outside_next_slot"])
+def test_paired_regional_next_slot_retries_only_pending_unchanged_leads(tmp_path,variant):
+    from job_scout.headcountlabs import _lead_resume_key
+
+    store=SourceDiscoveryStore(create_repository(tmp_path/"paired-cursor.sqlite3"))
+    records=[_hcl_record(f"job-{i}",f"https://job-boards.greenhouse.io/10alabs/jobs/{i}","greenhouse") for i in range(1,4)]
+    observed=[];attempted=[];phase=0
+    def transport(request):
+        assert request.url.params.get("country")=="US" or request.url.path=="/v1/usage/analytics"
+        if request.url.path=="/v1/usage/analytics":return httpx.Response(200,json={"data":[]})
+        if request.url.path=="/v1/jobs/count":return httpx.Response(200,json={"count":len(records)})
+        return httpx.Response(200,json={"data":records,"next_cursor":None})
+    def handle(leads,brief,at,pending):
+        observed.append(pending)
+        chosen=[lead for lead in leads if pending is None or _lead_resume_key(lead) in pending]
+        attempted.append([lead.job_id for lead in chosen])
+        if phase==0:return {"retry_required":1,"_retry_lead_keys":[_lead_resume_key(leads[-1])]}
+        return {"retry_required":0}
+    def run(at,scope):
+        with httpx.Client(transport=httpx.MockTransport(transport)) as client:
+            return HeadcountLabsDiscovery(client,store,api_key="fixture-key",enabled=True,delay_seconds=0,max_records_per_run=3,
+                allow_unconfigured_europe=False,lead_handler=handle,resume_context=scope,only_region="us",
+                publication_cursor_scope=scope,us_brief=US_BRIEF).discover(base_target_identities=set(),observed_at=at)
+    assert run(NOW,"a"*64)["retry_required"]==1
+    phase=1
+    delay=19 if variant=="outside_next_slot" else 16
+    assert run(NOW+timedelta(hours=delay),"b"*64 if variant=="changed_scope" else "a"*64)["retry_required"]==0
+    assert attempted[0]==["job-1","job-2","job-3"]
+    if variant=="same_scope":
+        assert observed[1] is not None and attempted[1]==["job-3"]
+    else:
+        assert observed[1] is None and attempted[1]==["job-1","job-2","job-3"]

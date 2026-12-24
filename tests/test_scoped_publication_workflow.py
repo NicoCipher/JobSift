@@ -224,3 +224,50 @@ def test_scheduled_mode_reuses_exact_cron_and_private_authority_only():
     assert "${{ secrets.JOBSIFT_SCHEDULED_PUBLICATION_POLICY_SHA256 }}" in step
     assert "run: python -m job_scout.scoped_publication_workflow" in step
     assert "group: jobsift-live-source-discovery" in text
+
+
+def _paired_policy(legacy):
+    common={key:legacy[key] for key in ("valid_from","valid_until","max_requests")}
+    us={key:value for key,value in legacy.items() if key not in common and key!="version"}
+    eu={**us,"client_id":"PRIVATE-EU-CLIENT","profile_id":"PRIVATE-EU-PROFILE",
+        "destination_id":"PRIVATE-EU-DEST","brief_sha256":"c"*64,"destination_sha256":"d"*64}
+    return {"version":"publication-preparation-recurring-v2",**common,
+            "scopes":[{**us,"region":"us"},{**eu,"region":"eu"}]}
+
+
+def test_paired_recurring_policy_alternates_registered_scope_without_extra_slot(recurring_policy,tmp_path):
+    from job_scout.publication_grant_policy import load_publication_grant, scheduled_slot_policy
+
+    paired=_paired_policy(recurring_policy)
+    now=datetime(2026,12,24,0,50,tzinfo=UTC)
+    legacy_id=json.loads(scheduled_slot_policy(json.dumps(recurring_policy).encode(),now=now))["grant_id"]
+    selections=[]
+    for index in range(3):
+        at=now+timedelta(hours=8*index)
+        raw=scheduled_slot_policy(json.dumps(paired).encode(),now=at)
+        policy=json.loads(raw)
+        path=tmp_path/"policy.json"; path.write_bytes(raw)
+        grant=load_publication_grant(path,hashlib.sha256(raw).hexdigest(),database=tmp_path/"fixture.sqlite",
+            output=tmp_path/"report.json",client_id=policy["client_id"],profile_id=policy["profile_id"],now=at)
+        assert grant.rotation_stride==2 and grant.max_requests==15
+        assert grant.expected_region==policy["expected_region"]
+        assert json.loads(scheduled_slot_policy(json.dumps({**paired,"scopes":list(reversed(paired["scopes"]))}).encode(),now=at))["grant_id"]==grant.reservation_id
+        selections.append((grant.expected_region,grant.profile_id,grant.reservation_id))
+    assert selections[0][2]==legacy_id
+    assert selections[0][:2]==selections[2][:2] and selections[0][0]!=selections[1][0]
+    assert len({item[2] for item in selections})==3
+
+
+@pytest.mark.parametrize("change",["same_region","same_client","same_profile","same_destination","extra_budget","bad_digest"])
+def test_paired_recurring_policy_rejects_ambiguous_or_malformed_peer(recurring_policy,change):
+    from job_scout.publication_grant_policy import scheduled_slot_policy
+    paired=_paired_policy(recurring_policy)
+    left,right=paired["scopes"]
+    if change=="same_region":right["region"]=left["region"]
+    if change=="same_client":right["client_id"]=left["client_id"]
+    if change=="same_profile":right["profile_id"]=left["profile_id"]
+    if change=="same_destination":right["destination_id"]=left["destination_id"]
+    if change=="extra_budget":right["max_requests"]=15
+    if change=="bad_digest":right["brief_sha256"]="invalid"
+    with pytest.raises(ValueError):
+        scheduled_slot_policy(json.dumps(paired).encode(),now=datetime(2026,12,24,0,50,tzinfo=UTC))

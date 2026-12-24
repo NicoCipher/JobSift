@@ -1026,6 +1026,18 @@ def run_once(
                     })
                     return result
 
+                rotation_options = {}
+                if teamtailor_preparation is not None and getattr(teamtailor_preparation.grant, "expected_region", None):
+                    granted = teamtailor_preparation.grant
+                    rotation_options = {
+                        "only_region": granted.expected_region,
+                        "publication_cursor_scope": sha256_json({
+                            "client": granted.client_id, "profile": granted.profile_id,
+                            "brief": granted.brief_sha256, "destination": granted.destination_sha256,
+                            "delivery_mode": "auto" if granted.config.prepare_for_auto_profile else "review",
+                            "boards": {provider: sorted(boards) for provider, boards in teamtailor_preparation.providers.items()},
+                        }),
+                    }
                 hcl_runner = (headcountlabs_factory or HeadcountLabsDiscovery)(
                     client,
                     store,
@@ -1037,6 +1049,7 @@ def run_once(
                     allow_unconfigured_europe=False,
                     lead_handler=handle_leads if direct_limit else None,
                     resume_context=resume_context if direct_limit else None,
+                    **rotation_options,
                 )
                 headcountlabs_report = hcl_runner.discover(
                     base_target_identities=set(approved),
