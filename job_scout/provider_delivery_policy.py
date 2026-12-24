@@ -33,6 +33,17 @@ def source_publish_allowed(source: str, request) -> bool:
     )
 
 
+def greenhouse_export_link_held(job) -> bool:
+    """An older numeric-ID inventory row cannot bypass the new collection fence."""
+    if job.source != "greenhouse" or not job.source_job_id.isascii() or not job.source_job_id.isdecimal():
+        return False
+    from job_scout.greenhouse_identity import greenhouse_url_conflicts
+
+    if len(job.source_job_id) > 20:
+        return True
+    return greenhouse_url_conflicts(str(job.apply_url or job.canonical_url), job.source_board_id, int(job.source_job_id))
+
+
 # Narrow stopgap for two verified vacancy families. These official public IDs
 # do not generalize to a new alias or another board. Retire when the real
 # vacancy-history policy is deployed; never infer identity from a job title.

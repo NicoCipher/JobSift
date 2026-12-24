@@ -103,3 +103,17 @@ history even if its full payload is absent. The old-created/recently
 refreshed public date remains held: without authoritative employer
 publication-event evidence, a deliberate date refresh cannot establish a
 genuine reopen or remove a known-copy/previous-delivery hold.
+
+Greenhouse URL validation also precedes incremental retention. The
+employer-supplied application URL may use a hosted board/post path, an
+explicit hosted embed board/token, a documented exact numeric hosted
+route, or an employer-configured custom location. The custom
+`gh_jid` must agree with the requested posting when present;
+unbound generic landings and conflicting/duplicate selectors are held.
+See the provider's [hosted URL](https://support.greenhouse.io/hc/en-us/articles/360020561392-Job-post-URL-for-Greenhouse-hosted-job-posts)
+and [non-hosted URL](https://support.greenhouse.io/hc/en-us/articles/360020774051-Job-post-URL-for-non-Greenhouse-hosted-job-posts)
+documentation. A faulty warm index cannot reuse a revision, advance the
+board checkpoint or close a missing sibling. The shared selection and
+fresh append checks also hold prior numeric-ID records with unbound
+links; already-confirmed append recovery remains unchanged. No extra
+HTTP requests or constructed application URLs are involved.

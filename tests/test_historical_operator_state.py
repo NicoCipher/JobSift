@@ -352,3 +352,17 @@ def test_optional_provider_only_documented_route_variations_are_equivalent():
         "https://[malformed",
     ):
         assert source_identity(unknown) == (None, None, None)
+
+
+def test_explicit_greenhouse_embed_history_is_exact_identity_without_guessing_custom_board(tmp_path):
+    embed = "https://boards.greenhouse.io/embed/job_app?for=acme&token=123"
+    assert source_identity(embed) == ("greenhouse", "acme", "123")
+    assert source_identity(embed+"&token=123") == (None, None, None)
+    assert source_identity(embed+"&gh_jid=999") == (None, None, None)
+    assert source_identity("https://careers.example/jobs?gh_jid=123") == (None, None, None)
+    candidate = job("123", url="https://job-boards.greenhouse.io/acme/jobs/123")
+    repo = SQLiteRepository(tmp_path/"greenhouse-embed-history.sqlite")
+    import_records(repo, record(embed))
+    repo.upsert_job(candidate)
+    assert repo.is_historically_surfaced(candidate, "taiwo", "csv")
+    assert repo.select_deliveries([candidate], "taiwo", "csv") == []

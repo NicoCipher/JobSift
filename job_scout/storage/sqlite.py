@@ -257,6 +257,10 @@ class SQLiteRepository:
                 if getattr(connection, "is_postgres", False) else
                 ", json_extract(payload_json,'$.raw_metadata.employer_publication_required') AS proof_required"
             )
+        from job_scout.greenhouse_pair import CONFLICT, PAIR, field, preserve_pair
+
+        if job.source == "greenhouse":
+            marker_column += f", {field(connection, 'jobs', PAIR)} AS greenhouse_pair, {field(connection, 'jobs', CONFLICT)} AS greenhouse_conflict"
         row = connection.execute(
             "SELECT id, content_fingerprint" + marker_column
             + " FROM jobs WHERE source=? AND source_board_id=? AND source_job_id=?",
@@ -291,6 +295,8 @@ class SQLiteRepository:
             else JobLifecycle.SEEN
         )
         job.id = row["id"]
+        if job.source == "greenhouse":
+            preserve_pair(job, row["greenhouse_pair"], row["greenhouse_conflict"])
         if job.source in {"workable", "ashby"} and row["proof_required"] in (1, "true"):
             job.raw_metadata = {**job.raw_metadata, "employer_publication_required": True}
         connection.execute(
@@ -436,6 +442,8 @@ class SQLiteRepository:
         invalidated_at: datetime,
     ) -> int:
         """Close retained payloads without keeping full descriptions past invalidation."""
+        from job_scout.greenhouse_pair import compact_metadata
+
         current = self._aware(invalidated_at).isoformat()
         count = 0
         for source, board_id, source_job_id in dict.fromkeys(identities):
@@ -493,9 +501,7 @@ class SQLiteRepository:
                 update={
                     "description_text": None,
                     "description_html": None,
-                    "raw_metadata": ({"employer_publication_required": True}
-                                     if job.source in {"workable", "ashby"} and
-                                     job.raw_metadata.get("employer_publication_required") is True else {}),
+                    "raw_metadata": compact_metadata(job),
                     "offices": [],
                 }
             )
@@ -541,6 +547,8 @@ class SQLiteRepository:
         now: datetime | None = None,
     ) -> dict[str, int]:
         """Purge stale active payloads while retaining minimal delivery identity."""
+        from job_scout.greenhouse_pair import compact_metadata, pair_group_exposure
+
         if retention_hours < 1:
             raise ValueError("retention_hours must be at least 1")
         current = self._aware(now or datetime.now(UTC))
@@ -638,6 +646,8 @@ class SQLiteRepository:
                     job.source == "ashby" and job.raw_metadata.get("employer_publication_required") is True
                 )
 
+                keep_identity_row |= pair_group_exposure(connection, job, has_batches=has_batches)
+
                 # Keep only exact stale, relevant Review identities beyond full
                 # payload retention. This is independent of incremental planning
                 # and does not retain rejected/undated/merely seen vacancies.
@@ -686,9 +696,7 @@ class SQLiteRepository:
                         update={
                             "description_text": None,
                             "description_html": None,
-                            "raw_metadata": ({"employer_publication_required": True}
-                                     if job.source in {"workable", "ashby"} and
-                                     job.raw_metadata.get("employer_publication_required") is True else {}),
+                            "raw_metadata": compact_metadata(job),
                             "offices": [],
                         }
                     )
@@ -771,17 +779,22 @@ class SQLiteRepository:
             return row[0]
 
     def select_deliveries(self, jobs: list[Job], client_id: str, destination: str) -> list[Job]:
+        from job_scout.greenhouse_pair import pair_holds
         from job_scout.posting_freshness import (
             MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS,
             requires_staged_employer_proof,
         )
+        from job_scout.provider_delivery_policy import greenhouse_export_link_held
 
         representatives: dict[str, Job] = {}
         with self.connect() as connection:
+            greenhouse_held = pair_holds(connection, jobs)
             for job in sorted(jobs, key=representative_key):
+                if job.id in greenhouse_held:
+                    continue
                 # The old unjournaled CSV path carries no typed authority.
                 # Check stored proof-stage markers too, not just stale caller data.
-                if job.source in MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS:
+                if job.source in MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS or greenhouse_export_link_held(job):
                     continue
                 if job.source in {"workable", "ashby"}:
                     pg = getattr(connection, "is_postgres", False)

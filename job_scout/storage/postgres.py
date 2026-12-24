@@ -378,6 +378,8 @@ class PostgresRepository(SQLiteRepository):
                 "encode(sha256(convert_to(payload_json,'UTF8')),'hex') AS payload_sha256 "
                 + (",CASE WHEN source IN ('workable','ashby') THEN payload_json::jsonb->'raw_metadata'->>'employer_publication_required' "
                    "ELSE NULL END AS proof_required " if any(identity[0] in {"workable", "ashby"} for identity in chunk) else "")
+                + (",CASE WHEN source='greenhouse' THEN payload_json::jsonb->'raw_metadata'->>'greenhouse_parent_pair_sha256' END AS greenhouse_pair, "
+                   "CASE WHEN source='greenhouse' THEN payload_json::jsonb->'raw_metadata'->>'greenhouse_parent_pair_conflict' END AS greenhouse_conflict " if any(identity[0] == "greenhouse" for identity in chunk) else "")
                 + "FROM jobs WHERE (source,source_board_id,source_job_id) IN "
                 f"({placeholders})",
                 [value for identity in chunk for value in identity],
@@ -663,6 +665,8 @@ class PostgresRepository(SQLiteRepository):
         if not values:
             return {}
 
+        from job_scout.greenhouse_pair import CONFLICT, PAIR, preserve_pair
+
         known = self._existing_jobs_in_connection(connection, values)
         states: dict[str, JobLifecycle] = {}
         rows = []
@@ -675,12 +679,16 @@ class PostgresRepository(SQLiteRepository):
                 "proof_required" in set(previous.keys()) and previous["proof_required"] in ("true", True, 1)
             ):
                 job.raw_metadata = {**job.raw_metadata, "employer_publication_required": True}
+            if job.source == "greenhouse" and previous is not None:
+                preserve_pair(job, previous["greenhouse_pair"], previous["greenhouse_conflict"])
             if previous is None:
                 state = JobLifecycle.NEW
                 known[identity] = {
                     "id": job.id,
                     "content_fingerprint": job.content_fingerprint,
                     "proof_required": job.source in {"workable", "ashby"} and job.raw_metadata.get("employer_publication_required") is True,
+                    "greenhouse_pair": job.raw_metadata.get(PAIR),
+                    "greenhouse_conflict": job.raw_metadata.get(CONFLICT),
                 }
             else:
                 job.id = previous["id"]
@@ -693,6 +701,8 @@ class PostgresRepository(SQLiteRepository):
                     "id": job.id,
                     "content_fingerprint": job.content_fingerprint,
                     "proof_required": job.source in {"workable", "ashby"} and job.raw_metadata.get("employer_publication_required") is True,
+                    "greenhouse_pair": job.raw_metadata.get(PAIR),
+                    "greenhouse_conflict": job.raw_metadata.get(CONFLICT),
                 }
             states[job.id] = state
             payload = json.dumps(
@@ -830,6 +840,14 @@ class PostgresRepository(SQLiteRepository):
                     COALESCE(j.source='ashby' AND
                         j.payload_json::jsonb->'raw_metadata'->>'employer_publication_required'='true',
                         FALSE) AS ashby_proof_required,
+                    COALESCE(j.source='greenhouse' AND (
+                        j.payload_json::jsonb->'raw_metadata'->>'greenhouse_parent_pair_conflict'='true' OR
+                        (j.payload_json::jsonb->'raw_metadata'->>'greenhouse_parent_pair_sha256' IS NOT NULL AND EXISTS (
+                        SELECT 1 FROM posting_delivery_groups g WHERE g.job_id=j.id AND (
+                            EXISTS (SELECT 1 FROM group_deliveries d WHERE d.group_id=g.group_id) OR
+                            EXISTS (SELECT 1 FROM daily_batch_items i JOIN daily_batches b ON b.batch_id=i.batch_id
+                                    WHERE i.delivery_group_id=g.group_id AND b.export_after_sha256 IS NOT NULL)
+                        )))), FALSE) AS greenhouse_pair_exposure,
                     EXISTS (
                         SELECT 1
                         FROM daily_batches b
@@ -874,11 +892,11 @@ class PostgresRepository(SQLiteRepository):
                     COUNT(*) FILTER (WHERE unresolved) AS skipped_unresolved,
                     COUNT(*) FILTER (
                         WHERE NOT unresolved
-                          AND (selected_batch OR candidate_batch OR delivered OR exported OR ashby_proof_required)
+                          AND (selected_batch OR candidate_batch OR delivered OR exported OR ashby_proof_required OR greenhouse_pair_exposure)
                     ) AS compacted_jobs,
                     COUNT(*) FILTER (
                         WHERE NOT unresolved
-                          AND NOT (selected_batch OR candidate_batch OR delivered OR exported OR ashby_proof_required)
+                          AND NOT (selected_batch OR candidate_batch OR delivered OR exported OR ashby_proof_required OR greenhouse_pair_exposure)
                     ) AS deleted_jobs
                 FROM jobsift_prune_candidates
                 """
@@ -978,7 +996,11 @@ class PostgresRepository(SQLiteRepository):
                         'description_html',NULL,
                         'raw_metadata',CASE WHEN source IN ('workable','ashby') AND
                             payload_json::jsonb->'raw_metadata'->>'employer_publication_required'='true'
-                            THEN '{"employer_publication_required":true}'::jsonb ELSE '{}'::jsonb END,
+                            THEN '{"employer_publication_required":true}'::jsonb
+                            WHEN source='greenhouse' THEN jsonb_strip_nulls(jsonb_build_object(
+                                'greenhouse_parent_pair_sha256',payload_json::jsonb->'raw_metadata'->'greenhouse_parent_pair_sha256',
+                                'greenhouse_parent_pair_conflict',payload_json::jsonb->'raw_metadata'->'greenhouse_parent_pair_conflict'))
+                            ELSE '{}'::jsonb END,
                         'offices','[]'::jsonb
                     )
                 )::text,
@@ -987,7 +1009,7 @@ class PostgresRepository(SQLiteRepository):
                     SELECT id
                     FROM jobsift_prune_candidates
                     WHERE NOT unresolved
-                      AND (selected_batch OR candidate_batch OR delivered OR exported OR ashby_proof_required)
+                      AND (selected_batch OR candidate_batch OR delivered OR exported OR ashby_proof_required OR greenhouse_pair_exposure)
                 )
                 """,
                 (JobLifecycle.CLOSED.value,),
@@ -1001,7 +1023,7 @@ class PostgresRepository(SQLiteRepository):
                 JOIN jobsift_prune_candidates t ON t.id=p.job_id
                 WHERE NOT t.unresolved
                   AND NOT (
-                      t.selected_batch OR t.candidate_batch OR t.delivered OR t.exported OR t.ashby_proof_required
+                      t.selected_batch OR t.candidate_batch OR t.delivered OR t.exported OR t.ashby_proof_required OR t.greenhouse_pair_exposure
                   )
                 """
             )
@@ -1009,19 +1031,19 @@ class PostgresRepository(SQLiteRepository):
                 "DELETE FROM delivery_keys WHERE job_id IN ("
                 "SELECT id FROM jobsift_prune_candidates "
                 "WHERE NOT unresolved AND NOT "
-                "(selected_batch OR candidate_batch OR delivered OR exported OR ashby_proof_required))"
+                "(selected_batch OR candidate_batch OR delivered OR exported OR ashby_proof_required OR greenhouse_pair_exposure))"
             )
             connection.execute(
                 "DELETE FROM posting_delivery_groups WHERE job_id IN ("
                 "SELECT id FROM jobsift_prune_candidates "
                 "WHERE NOT unresolved AND NOT "
-                "(selected_batch OR candidate_batch OR delivered OR exported OR ashby_proof_required))"
+                "(selected_batch OR candidate_batch OR delivered OR exported OR ashby_proof_required OR greenhouse_pair_exposure))"
             )
             connection.execute(
                 "DELETE FROM jobs WHERE id IN ("
                 "SELECT id FROM jobsift_prune_candidates "
                 "WHERE NOT unresolved AND NOT "
-                "(selected_batch OR candidate_batch OR delivered OR exported OR ashby_proof_required))"
+                "(selected_batch OR candidate_batch OR delivered OR exported OR ashby_proof_required OR greenhouse_pair_exposure))"
             )
             connection.execute(
                 """

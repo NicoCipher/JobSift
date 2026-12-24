@@ -11,6 +11,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from job_scout.breezy_identity import exact_breezy_coordinates
+from job_scout.greenhouse_identity import greenhouse_embed_identity
 from job_scout.normalization.core import canonicalize_url
 from job_scout.personio_identity import exact_personio_coordinates
 from job_scout.pinpoint_identity import pinpoint_history_coordinates
@@ -65,6 +66,7 @@ def source_identity(url: str) -> tuple[str | None, str | None, str | None]:
     # redirects, credentials, or unrelated application destinations.
     for source, coordinates in (
         ("workable", exact_workable_coordinates(url)),
+        ("greenhouse", greenhouse_embed_identity(url)),
         ("pinpoint", pinpoint_history_coordinates(url)),
         ("personio", exact_personio_coordinates(url, allow_application=True)),
         ("teamtailor", exact_teamtailor_coordinates(url, allow_application=True)),

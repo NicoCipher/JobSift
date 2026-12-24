@@ -147,6 +147,7 @@ class _CapacityJob:
         self.discovered_at = now
         self.last_seen_at = now
         self.description_text = None
+        self.raw_metadata = {}
         self.eligible_countries = set()
         self.country = None
 
@@ -405,7 +406,8 @@ def test_exact_unchanged_payload_uses_lightweight_seen_update():
     )
     identity = (before.source, before.source_board_id, before.source_job_id)
     previous = {"id": before.id, "content_fingerprint": before.content_fingerprint,
-                "payload_sha256": hashlib.sha256(payload.encode()).hexdigest()}
+                "payload_sha256": hashlib.sha256(payload.encode()).hexdigest(),
+                "greenhouse_pair": None, "greenhouse_conflict": None}
     repository._existing_jobs_in_connection = lambda _conn, _jobs: {identity: previous}
     grouped = []
     repository._assign_groups_bulk_in_connection = lambda _conn, jobs: grouped.extend(jobs)

@@ -1391,3 +1391,47 @@ def test_frozen_export_link_fence_does_not_treat_other_urls_as_public_legacy_hos
     from job_scout.provider_delivery_policy import known_duplicate_or_stale_export_link
 
     assert not known_duplicate_or_stale_export_link(f"{origin}/kalepa/jobs/6296297004")
+
+
+def test_greenhouse_legacy_numeric_url_guard_holds_wrong_link_but_keeps_exact_sibling(repo):
+    malformed = "https://boards.greenhouse.io/embed/job_app?for=acme&token=99"
+    valid = "https://careers.example/jobs?gh_jid=2"
+    bad = posting(1, job_url=malformed, canonical_url=malformed)
+    good = posting(2, job_url=valid, canonical_url=valid)
+    seed(repo, [bad, good])
+    assert repo.select_deliveries([bad, good], CLIENT, "csv") == [good]
+    dest = sheet_destination("example123", "Sheet1")
+    batch = prepare(repo, request(repo, dest, [bad, good]))
+    assert batch.selected_count == 1
+    assert batch.items[0].representative_job_id == good.id
+    gateway = FakeSheets()
+    result = batches.finalize_daily_batch(repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway)
+    assert result.status == "delivered" and gateway.append_calls == 1
+    assert gateway.values[1][SHEET_COLUMNS.index("Job Link")] == valid
+
+
+@pytest.mark.parametrize("already_appended", [False, True])
+def test_greenhouse_old_prepared_unsafe_link_never_fresh_appends_but_confirmed_recovery_stays_exact(
+    repo, monkeypatch, already_appended,
+):
+    from job_scout.storage import daily_batches as storage
+
+    invalid = "https://job-boards.greenhouse.io/acme"
+    old = posting(1, job_url=invalid, canonical_url=invalid)
+    seed(repo, [old])
+    dest = sheet_destination("example123", "Sheet1")
+    gateway = FakeSheets()
+    # Create an exact receipt under the prior software version, before the
+    # new URL protection. The existing journal, if committed, is not rewritten.
+    with monkeypatch.context() as prior:
+        prior.setattr(batches, "greenhouse_export_link_held", lambda _: False)
+        prior.setattr(storage, "greenhouse_export_link_held", lambda _: False)
+        batch = prepare(repo, request(repo, dest, [old]))
+        assert batch.selected_count == 1
+        if already_appended:
+            gateway.uncertain = True
+            result = batches.finalize_daily_batch(repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway)
+            assert result.status == "failed" and gateway.append_calls == 1
+    result = batches.finalize_daily_batch(repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway)
+    assert result.status == ("delivered" if already_appended else "failed")
+    assert gateway.append_calls == int(already_appended)

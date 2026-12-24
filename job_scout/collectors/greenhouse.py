@@ -4,7 +4,7 @@ import re
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import urlsplit
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, ValidationError, field_validator
@@ -16,7 +16,8 @@ from job_scout.domain.models import (
     Job,
     SourceTarget,
 )
-from job_scout.greenhouse_request import _HOSTED as _GREENHOUSE_HOSTED
+from job_scout.greenhouse_identity import greenhouse_url_conflicts
+from job_scout.greenhouse_pair import PAIR, official_pair
 from job_scout.greenhouse_request import greenhouse_request
 from job_scout.incremental_collection import IncrementalTargetState
 from job_scout.incremental_funnel import greenhouse_index_revision, select_index_details
@@ -35,20 +36,6 @@ _DEADLINE_TIME = re.compile(
 )
 
 
-def _greenhouse_hosted_url_conflicts(url: str, board: str, post_id: int) -> bool:
-    """Recognize contradictory conventional hosted coordinates, not custom URL proof."""
-    parsed = urlsplit(url)
-    if parsed.hostname not in _GREENHOUSE_HOSTED:
-        return False
-    parts = [unquote(part) for part in parsed.path.strip("/").split("/")]
-    if len(parts) != 3 or parts[1] != "jobs" or not parts[2].isascii() or not parts[2].isdigit():
-        return False
-    expected = str(post_id)
-    return (
-        parts[0].casefold() != board.casefold()
-        or parts[2] != expected
-        or any(value != expected for value in parse_qs(parsed.query, keep_blank_values=True).get("gh_jid", ()))
-    )
 
 
 class _Location(BaseModel):
@@ -575,7 +562,7 @@ class GreenhouseCollector:
 
     @staticmethod
     def _validate_hosted_coordinates(item: _GreenhouseJob, board: str) -> None:
-        if _greenhouse_hosted_url_conflicts(str(item.absolute_url), board, item.id):
+        if greenhouse_url_conflicts(str(item.absolute_url), board, item.id):
             raise ValueError("Greenhouse hosted URL posting mismatch")
 
     def _normalize(self, item: _GreenhouseJob, target: SourceTarget) -> Job:
@@ -604,6 +591,13 @@ class GreenhouseCollector:
             "absolute_url": str(item.absolute_url),
             "employment_type_evidence": employment_evidence,
         }
+        extra = item.model_extra or {}
+        pair = official_pair(extra.get("internal_job_id"), extra.get("requisition_id"))
+        official = urlsplit(str(item.absolute_url))
+        if (pair is not None and official.scheme == "https" and official.netloc in {"boards.greenhouse.io", "job-boards.greenhouse.io"}
+                and official.path.rstrip("/") == f"/{target.board_id}/jobs/{item.id}"
+                and not official.fragment):
+            raw_metadata[PAIR] = pair
         return Job(
             id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"greenhouse:{target.board_id}:{item.id}")),
             source=self.source,
