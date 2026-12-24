@@ -1,6 +1,7 @@
 """Disposable indexed exact-job proof for optional ATSs, not production enrollment."""
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import tempfile
@@ -14,10 +15,14 @@ from job_scout.domain.models import MatchDecision, UnknownEligibilityPolicy
 from job_scout.headcountlabs import (
     HEADCOUNTLABS_ATTRIBUTION,
     HEADCOUNTLABS_USER_AGENT,
+    LEAD_LIST_FIELDS,
+    LEAD_LIST_PROJECTION,
     MONTHLY_RECORD_CAP,
     HeadcountLabsDiscovery,
+    HeadcountLabsStopError,
     load_us_brief,
     resolve_api_key,
+    unwrap_field,
 )
 from job_scout.headcountlabs_verify import _dual_discovery_status, _europe_rehearsal_brief
 from job_scout.matching.matcher import match_job
@@ -31,6 +36,7 @@ from validation.optional_publication_evidence import _ADAPTERS, _REMOTE_ENV
 EU_COUNTRIES = ("DE", "PL", "GB")
 RECORD_CAP = 100
 EMPLOYER_CAP = 30  # One exact attempt/provider/region, Workable uses up to four GETs.
+TARGETED_API_CAP = 14  # One usage preflight and one list per provider/region (Gem US only).
 _KNOWN_PROVIDERS = set(_ADAPTERS) | {"greenhouse", "ashby", "lever", "workday", "smartrecruiters"}
 
 
@@ -69,7 +75,64 @@ def _choose(leads, provider, region, now):
     return len(relevant),len(eligible),eligible[0] if eligible else None
 
 
-def run_indexed_evidence(*,api_key=None,now=None,hcl_client=None,ats_factory=None):
+def _targeted_index(discovery, *, us, eu, now, leads):
+    """One documented simple-title/source page per scope; no counts or retries.
+
+    Keep the diagnostic off production cursors, and count charged records even
+    when internal routing selects a different sibling ATS. The shared extractor
+    still receives the complete record, never a hand-selected posting.
+    """
+    scopes = [(region, brief, countries, provider)
+              for provider in _ADAPTERS
+              for region, brief, countries in (("us", us, ("US",)), ("eu", eu, EU_COUNTRIES))
+              if not (provider == "gem" and region == "eu")]
+    diagnostics = []
+    spent = 0
+    try:
+        month_used = discovery._preflight_usage(now)
+        for i, (region, brief, countries, provider) in enumerate(scopes):
+            budget = min(RECORD_CAP - spent, discovery.monthly_record_cap - month_used)
+            if budget < 1:
+                return {"status": "bounded_complete" if spent >= RECORD_CAP else "quota_exhausted",
+                        "records_consumed": discovery._records_consumed, "requests_sent": discovery._requests_sent,
+                        "targeted_queries": diagnostics}
+            # Reserve a fair share for every remaining scope; unspent earlier
+            # allocations carry forward, rather than being spent on one ATS.
+            page_limit = min(budget, 15, max(1, budget // (len(scopes) - i)))
+            params = {"country": ",".join(sorted(countries)), "work_arrangement": "remote", "currentness": "current",
+                      "stale": "false", "has_application_url": "true", "source": provider,
+                      "title": "software engineer", "posted_since": (now - timedelta(hours=84)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                      "sort": "updated", "limit": page_limit, "fields": LEAD_LIST_PROJECTION}
+            before = discovery._records_consumed
+            body, month_used = discovery._request_json("/v1/jobs", params=params, now=now,
+                                                       expect_records=True, known_used=month_used)
+            page = body.get("data")
+            if not isinstance(page, list) or len(page) > page_limit or any(
+                    not isinstance(record, dict) or not set(LEAD_LIST_FIELDS) <= record.keys()
+                    or not isinstance(record["currentness"], str) or type(record["stale"]) is not bool
+                    or not isinstance(record["job_id"], str) or not record["job_id"]
+                    or not isinstance(unwrap_field(record["locations"]), list)
+                    or not isinstance(record["postings"], list)
+                    or any(not isinstance(posting, dict) for posting in record["postings"]) for record in page):
+                raise HeadcountLabsStopError("malformed_response", "targeted projected list page incomplete")
+            spent += max(len(page), discovery._records_consumed - before)
+            if spent > RECORD_CAP:
+                raise RuntimeError("targeted index record cap exceeded")
+            ingested = discovery.ingest_records(page, region=region, allowed_countries=set(countries), brief=brief,
+                base_target_identities=set(), observed_at=now, query_id=f"disposable:{region}:{provider}",
+                snapshot_id="disposable-targeted", queue_board_fallback=False)
+            selected = [lead for lead in ingested["_leads"] if lead.source_platform == provider]
+            leads[region].extend(selected)
+            diagnostics.append({"region": region, "provider": provider, "returned": len(page), "mapped": len(selected),
+                                "continuation": bool(body.get("next_cursor"))})
+        status = "bounded_complete"
+    except HeadcountLabsStopError as exc:
+        status = exc.reason
+    return {"status": status, "records_consumed": discovery._records_consumed,
+            "requests_sent": discovery._requests_sent, "targeted_queries": diagnostics}
+
+
+def run_indexed_evidence(*,api_key=None,now=None,hcl_client=None,ats_factory=None,targeted=False):
     if any(os.getenv(name) for name in _REMOTE_ENV) or os.getenv("JOBSIFT_PERSISTENCE_BACKEND", "sqlite") not in ("", "sqlite"):
         raise ValueError("disposable indexed evidence refuses remote database configuration")
     current=now or datetime.now(UTC)
@@ -96,13 +159,15 @@ def run_indexed_evidence(*,api_key=None,now=None,hcl_client=None,ats_factory=Non
         own=hcl_client is None
         client=hcl_client or httpx.Client(timeout=30,headers={"User-Agent":HEADCOUNTLABS_USER_AGENT},trust_env=False,follow_redirects=False)
         try:
-            raw=HeadcountLabsDiscovery(client,SourceDiscoveryStore(repo),api_key=key,enabled=True,
-                monthly_record_cap=MONTHLY_RECORD_CAP,max_records_per_run=RECORD_CAP,max_requests_per_run=12,
-                us_brief=us,eu_brief=eu,allow_unconfigured_europe=False,lead_handler=collect).discover(base_target_identities=set(),observed_at=current)
+            discovery=HeadcountLabsDiscovery(client,SourceDiscoveryStore(repo),api_key=key,enabled=True,
+                monthly_record_cap=MONTHLY_RECORD_CAP,max_records_per_run=RECORD_CAP,max_requests_per_run=TARGETED_API_CAP if targeted else 12,
+                us_brief=us,eu_brief=eu,allow_unconfigured_europe=False,lead_handler=collect)
+            raw=(_targeted_index(discovery,us=us,eu=eu,now=current,leads=leads) if targeted else
+                 discovery.discover(base_target_identities=set(),observed_at=current))
         finally:
             if own:client.close()
         if raw["records_consumed"]>RECORD_CAP:raise RuntimeError("disposable index record cap exceeded")
-        status=_dual_discovery_status(raw,RECORD_CAP)
+        status=raw["status"] if targeted else _dual_discovery_status(raw,RECORD_CAP)
         for region,brief in (("us",us),("eu",eu)):
             for provider in _ADAPTERS:
                 if provider=="gem" and region=="eu":continue
@@ -160,11 +225,15 @@ def run_indexed_evidence(*,api_key=None,now=None,hcl_client=None,ats_factory=Non
             "attribution":HEADCOUNTLABS_ATTRIBUTION,"record_cap":RECORD_CAP,"api_records_consumed":raw["records_consumed"],
             "api_requests_sent":raw["requests_sent"],"request_cap":EMPLOYER_CAP,"external_requests":total,
             "indexed_counts":{region:dict(sorted(Counter(lead.source_platform if lead.source_platform in _KNOWN_PROVIDERS else "other" for lead in group).items())) for region,group in leads.items()},
-            "verified_candidates":sum(row["verified"] for row in rows),"providers":rows}
+            "verified_candidates":sum(row["verified"] for row in rows),"providers":rows,
+            "targeted_queries":raw.get("targeted_queries",[])}
 
 
 def main():
-    try:print(json.dumps(run_indexed_evidence(),sort_keys=True))
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--targeted",action="store_true")
+    options=parser.parse_args()
+    try:print(json.dumps(run_indexed_evidence(targeted=options.targeted),sort_keys=True))
     except (ValueError,RuntimeError):raise SystemExit("disposable indexed evidence rejected or failed") from None
 
 

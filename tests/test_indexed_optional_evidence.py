@@ -45,7 +45,7 @@ from test_teamtailor_private_review import POST as TT_POST
 from validation import indexed_optional_evidence as evidence
 
 
-@pytest.mark.parametrize("scenario", ["all", "pinpoint_throttle", "monthly_floor", "bounded", "index_partial"])
+@pytest.mark.parametrize("scenario", ["all", "pinpoint_throttle", "monthly_floor", "bounded", "index_partial", "targeted", "targeted_partial"])
 def test_actual_index_discovery_optional_exact_verification(monkeypatch,scenario):
     monkeypatch.setattr(evidence,"load_us_brief",lambda:US_BRIEF)
     monkeypatch.setattr("job_scout.headcountlabs.time.sleep",lambda _duration:None)
@@ -82,6 +82,12 @@ def test_actual_index_discovery_optional_exact_verification(monkeypatch,scenario
         country=req.url.params["country"]
         assert country in {"US","DE,GB,PL"}
         selected=records if country=="US" else eu_records
+        if scenario in {"targeted","targeted_partial"}:
+            assert req.url.path=="/v1/jobs" and req.url.params["title"]=="software engineer"
+            assert "title_advanced" not in req.url.params
+            provider=req.url.params["source"]
+            selected=[record for record in selected if any(p["source"]==provider for p in record["postings"])]
+            if scenario=="targeted_partial" and country!="US":return httpx.Response(429,headers={"Retry-After":"60"},json={})
         if req.url.path=="/v1/jobs/count":return httpx.Response(200,json={"count":len(selected)})
         if scenario=="index_partial" and country!="US":return httpx.Response(429,headers={"Retry-After":"60"},json={})
         assert req.url.path=="/v1/jobs"
@@ -112,17 +118,23 @@ def test_actual_index_discovery_optional_exact_verification(monkeypatch,scenario
         pytest.fail("unexpected employer request")
     with httpx.Client(transport=httpx.MockTransport(hcl_handler)) as hcl:
         result=evidence.run_indexed_evidence(api_key="jc_live_test",now=NOW,hcl_client=hcl,
-            ats_factory=lambda **kw:httpx.Client(transport=httpx.MockTransport(respond),**kw))
+            ats_factory=lambda **kw:httpx.Client(transport=httpx.MockTransport(respond),**kw),
+            targeted=scenario in {"targeted","targeted_partial"})
     assert result["production_writes"] is False and result["confirmed_deliveries"]==0
     assert result["record_cap"]==100 and result["request_cap"]==30
     assert result["external_requests"]==len(calls)<=30
-    if scenario in {"monthly_floor","index_partial"}:
+    if scenario in {"monthly_floor","index_partial","targeted_partial"}:
         assert not calls and result["verified_candidates"]==0
         assert result["status"] not in {"success","bounded_complete"}
         return
     assert result["status"] in {"success","bounded_complete"},result
-    assert result["api_records_consumed"]==(100 if scenario=="bounded" else len(records)+1),result
-    assert result["indexed_counts"]["us"]["greenhouse"]>=1
+    if scenario=="targeted":
+        assert result["api_requests_sent"]==14 and len(result["targeted_queries"])==13
+        assert result["api_records_consumed"]==len(records)  # eight US non-native, one EU
+        assert "greenhouse" not in result["indexed_counts"]["us"]
+    else:
+        assert result["api_records_consumed"]==(100 if scenario=="bounded" else len(records)+1),result
+        assert result["indexed_counts"]["us"]["greenhouse"]>=1
     assert result["verified_candidates"]==(7 if scenario=="pinpoint_throttle" else 8),result
     assert len(calls)==(17 if scenario=="pinpoint_throttle" else 18)
     assert all("link" in row for row in result["providers"] if row["verified"])
@@ -166,7 +178,7 @@ def test_indexed_summary_omits_unproven_links(tmp_path,monkeypatch,capsys):
     summary=tmp_path/"summary.py"
     summary.write_text("\n".join(line[10:] for line in script.splitlines()))
     report=tmp_path/"report.json"
-    report.write_text(json.dumps({"status":"success","verified_candidates":1,"api_records_consumed":5,"record_cap":100,"external_requests":2,"request_cap":30,"attribution":"Headcount Labs","indexed_counts":{"us":{"pinpoint":2}},"providers":[
+    report.write_text(json.dumps({"status":"success","verified_candidates":1,"api_records_consumed":5,"record_cap":100,"api_requests_sent":2,"external_requests":2,"request_cap":30,"attribution":"Headcount Labs","indexed_counts":{"us":{"pinpoint":2}},"providers":[
         {"region":"us","provider":"pinpoint","indexed":2,"exact_hints":2,"status":"employer_publication_verified","requests":2,"verified":True,"title":"<unsafe>","link":"https://public.example/valid"},
         {"region":"eu","provider":"teamtailor","indexed":1,"exact_hints":1,"status":"held","requests":0,"verified":False,"title":"private","link":"https://unproven.example/never"}]}))
     monkeypatch.setattr(sys,"argv",["summary",str(report)])
@@ -174,3 +186,27 @@ def test_indexed_summary_omits_unproven_links(tmp_path,monkeypatch,capsys):
     output=capsys.readouterr().out
     assert "&lt;unsafe&gt;" in output and "https://public.example/valid" in output
     assert "unproven.example" not in output and "private" not in output
+
+
+def test_targeted_sample_shares_record_budget_across_all_scopes(monkeypatch):
+    monkeypatch.setattr(evidence,"load_us_brief",lambda:US_BRIEF)
+    monkeypatch.setattr("job_scout.headcountlabs.time.sleep",lambda _duration:None)
+    queries=[]
+    def hcl(req):
+        if req.url.path=="/v1/usage/analytics":return httpx.Response(200,json={"data":[]})
+        assert req.url.path=="/v1/jobs" and "title_advanced" not in req.url.params
+        country=req.url.params["country"];provider=req.url.params["source"]
+        limit=int(req.url.params["limit"])
+        queries.append((country,provider,limit))
+        rows=[_hcl_record(f"{country}-{provider}-{i}","https://unapproved.example/job",provider,
+                          country="US" if country=="US" else "PL",source_posting_id="invalid") for i in range(limit)]
+        return httpx.Response(200,json={"data":rows,"next_cursor":"not-followed"},headers={"X-Data-Records-Charged":str(len(rows))})
+    def forbid(_req):pytest.fail("no exact provider hint; no employer GET allowed")
+    with httpx.Client(transport=httpx.MockTransport(hcl)) as client:
+        result=evidence.run_indexed_evidence(api_key="jc_live_test",now=NOW,hcl_client=client,
+            ats_factory=lambda **kw:httpx.Client(transport=httpx.MockTransport(forbid),**kw),targeted=True)
+    assert result["api_records_consumed"]==100 and result["api_requests_sent"]==14
+    assert len(queries)==13 and len({(country,provider) for country,provider,_ in queries})==13
+    assert all(1<=limit<=15 for _,_,limit in queries) and sum(limit for _,_,limit in queries)==100
+    assert result["verified_candidates"]==0 and result["external_requests"]==0
+    assert all(row["continuation"] for row in result["targeted_queries"])
