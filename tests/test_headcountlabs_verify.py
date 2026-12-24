@@ -740,3 +740,75 @@ def test_workable_details_never_fall_back_to_aggregated_title():
         result = verify_single_posting(_workable_headcount_lead(), client=client, now=NOW)
     assert result.verification_status == "malformed_response"
     assert result.job is None
+
+
+@pytest.mark.parametrize("outcome", ["stale", "newer_closure", "fresh"])
+def test_cached_direct_observation_keeps_original_time_and_freshness(tmp_path, outcome):
+    from job_scout.headcountlabs_verify import (
+        DirectVerificationRunState,
+        persist_admitted_verified_leads,
+    )
+
+    link = "https://job-boards.greenhouse.io/acme/jobs/123"
+    lead = extract_headcountlabs_lead(
+        _hcl_record("shared", link, "greenhouse"),
+        region="us", allowed_countries={"US"}, brief=US_BRIEF,
+    )
+    second_brief = US_BRIEF.model_copy(update={
+        "client_id": "europe-fixture",
+        "target_market": US_BRIEF.target_market.model_copy(update={"countries": {"Germany"}}),
+    })
+    published = NOW - timedelta(hours=72) + timedelta(seconds=1)
+    calls = []
+
+    def handler(request):
+        calls.append(str(request.url))
+        return httpx.Response(200, json={
+            "id": 123, "title": "Software Engineer", "absolute_url": link,
+            "location": {"name": "Remote, Germany"},
+            "content": "<p>Build backend software.</p>",
+            "first_published": published.isoformat(),
+        })
+
+    repo = create_repository(tmp_path / "cached-race.sqlite3")
+    state = DirectVerificationRunState()
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        def run(brief, at):
+            return persist_admitted_verified_leads(
+                [lead], repository=repo, brief=brief, now=at, client=client,
+                approved_companies={"greenhouse:acme": "Acme"},
+                direct_verification_state=state,
+            )
+
+        assert run(US_BRIEF, NOW)["rejected_brief"] == 1
+        if outcome == "newer_closure":
+            # Simulate a board observation closing the job after the first
+            # direct fetch but before a second brief consumes its cache.
+            observed_job = next(iter(state.observations.values())).result.job
+            assert observed_job is not None
+            with repo.connect() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                repo._upsert_jobs_in_connection(
+                    connection, [observed_job.model_copy(update={
+                        "discovered_at": NOW, "last_seen_at": NOW,
+                    })], NOW.isoformat(),
+                )
+                repo._compact_invalidated_identities_in_connection(
+                    connection, [("greenhouse", "acme", "123")],
+                    invalidated_at=NOW + timedelta(milliseconds=250),
+                )
+        at = NOW + (
+            timedelta(seconds=2) if outcome == "stale" else timedelta(milliseconds=500)
+        )
+        report = run(second_brief, at)
+        assert report["employer_requests_sent"] == 0
+        assert len(calls) == 1
+        with repo.connect() as connection:
+            saved = connection.execute("SELECT lifecycle,last_seen_at FROM jobs").fetchone()
+        if outcome == "stale":
+            assert report["rejected_freshness"] == 1 and saved is None
+        elif outcome == "newer_closure":
+            assert report["held_newer_observation"] == 1 and saved["lifecycle"] == "closed"
+        else:
+            assert report["persisted_jobs"] == 1
+            assert datetime.fromisoformat(saved["last_seen_at"]) == NOW
