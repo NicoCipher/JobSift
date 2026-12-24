@@ -325,3 +325,156 @@ def test_personio_first_failure_preserves_exact_proof(monkeypatch, age, reason, 
     assert row["first_failure"]==reason and row["evidence_held"]==held and row["definitely_ineligible"]==ineligible
     assert row["attempted_candidates"]==1 and row["unattempted_hints"]==0
     assert len(calls)==(2 if age==73 else 3)
+
+
+@pytest.mark.parametrize(("scenario","four","attempts","verified","definite","held","gets"), [
+    ("open",True,4,4,0,0,9),
+    ("mixed",True,4,1,1,2,7),
+    ("throttle",True,2,1,0,1,4),
+    ("form_throttle",True,2,1,0,1,5),
+    ("retry_after_success_shape",True,2,1,0,1,5),
+    ("board_throttle",True,0,0,0,0,1),
+    ("open",False,1,1,0,0,3),
+])
+def test_exact_kreative_multiple_sample_within_hard_cap(monkeypatch, scenario, four, attempts, verified, definite, held, gets):
+    import json
+    from datetime import timedelta
+
+    monkeypatch.setattr(evidence,"load_us_brief",lambda:US_BRIEF)
+    board="kreative-technologies-llc"
+    origin=f"https://{board}.breezy.hr"
+    posts=[f"{n:012x}" for n in range(1,6)]
+    duplicate="000000000099"
+    urls={post:f"{origin}/p/{post}-software-engineer" for post in posts}
+    calls=[]
+
+    def response(req):
+        url=str(req.url)
+        assert req.method=="GET" and "cookie" not in req.headers and "authorization" not in req.headers
+        assert url not in calls
+        calls.append(url)
+        if url==origin+"/json":
+            if scenario=="board_throttle":
+                return httpx.Response(429,headers={"Retry-After":"60"})
+            # Two identical provider IDs are ambiguous; the real board parser
+            # removes both. Five unique matching hints remain.
+            return httpx.Response(200,json=[
+                {"id":post,"friendly_id":post+"-software-engineer","name":"Senior Software Engineer",
+                 "locations":[{"is_remote":True}]} for post in [*posts,duplicate,duplicate]
+            ])
+        for n,post in enumerate(posts):
+            if url==urls[post]:
+                if scenario=="throttle" and n==1:
+                    return httpx.Response(429,headers={"Retry-After":"60"})
+                detail={**BREEZY_DETAIL,"identifier":{"value":post},
+                        "hiringOrganization":{"name":"Fixture Employer"},
+                        "description":f"<p>Develop distinct software module {n}. All team sessions are virtual.</p>"}
+                if scenario=="mixed" and n==0:detail["datePosted"]=(NOW-timedelta(hours=73)).isoformat()
+                if scenario=="mixed" and n==1:detail.pop("datePosted")
+                if scenario=="mixed" and n in {0,1,3}:detail["description"]+="PRIVATE-HELD-CONTENT"
+                return breezy_page(detail,link=url+"/apply")
+            if url==urls[post]+"/apply":
+                if scenario=="form_throttle" and n==1:
+                    return httpx.Response(429,headers={"Retry-After":"60"})
+                if scenario=="retry_after_success_shape" and n==1:
+                    return httpx.Response(200,text=FORM,headers={"Retry-After":"60","Content-Type":"text/html"})
+                return httpx.Response(404 if scenario=="mixed" and n==3 else 200,text=FORM,
+                                      headers={"content-type":"text/html"})
+        pytest.fail("unexpected or duplicate exact coordinate request")
+
+    result=evidence.run_evidence([evidence.KREATIVE_SCOPE],kreative_four=four,now=NOW,
+        client_factory=lambda **kwargs:httpx.Client(transport=httpx.MockTransport(response),**kwargs))
+    row=result["boards"][0]
+    assert result["request_cap"]==(9 if four else 3) and result["external_requests"]==gets==len(calls)
+    assert result["attempted_candidates"]==attempts==verified+definite+held
+    assert result["matching_hints"]==(0 if scenario=="board_throttle" else 5)
+    assert result["unattempted_hints"]==result["matching_hints"]-attempts
+    assert result["verified_candidates"]==verified and result["definitely_ineligible"]==definite and result["evidence_held"]==held
+    assert result["production_writes"] is False and result["confirmed_deliveries"]==0
+    assert len(calls)==len(set(calls))
+    if four:
+        assert row["minimum_new_attempts_vs_run_13"]==max(0,attempts-1)
+        assert len(row["verified_links"])==verified
+        assert sum(row["first_failure_counts"].values())==definite+held
+        encoded=json.dumps(result)
+        assert "PRIVATE-HELD-CONTENT" not in encoded and duplicate not in encoded
+        proven={item["link"] for item in row["verified_links"]}
+        assert all(url not in encoded for url in urls.values() if url+"/apply" not in proven)
+        if scenario=="mixed":
+            assert row["first_failure_counts"]=={"stale_publication":1,"publication_time_unproven":1,"exact_form_not_found":1}
+    else:
+        assert "verified_links" not in row and row["verified"]
+
+
+@pytest.mark.parametrize("scopes", [
+    [], ["breezy|other-board|US"], ["breezy|kreative-technologies-llc|PL"],
+    ["breezy|kreative-technologies-llc|US","gem|gem-fixture|US"],
+])
+def test_kreative_four_refuses_other_or_combined_scope_before_http(scopes):
+    with pytest.raises(ValueError,match="exact Kreative"):
+        evidence.run_evidence(scopes,kreative_four=True,client_factory=lambda **_:pytest.fail("HTTP must not be created"))
+
+
+@pytest.mark.parametrize(("scope","index","headcount","expected"), [
+    ("breezy|kreative-technologies-llc|US","false","false",0),
+    ("","false","false",2),
+    ("breezy|other-board|US","false","false",2),
+    ("breezy|kreative-technologies-llc|US;gem|gem-fixture|US","false","false",2),
+    ("breezy|kreative-technologies-llc|US","true","false",2),
+    ("breezy|kreative-technologies-llc|US","false","true",2),
+])
+def test_workflow_explicit_kreative_mode_has_no_fallback(tmp_path,scope,index,headcount,expected):
+    import os
+    import subprocess
+    from textwrap import dedent
+
+    text=Path(".github/workflows/review-source-search.yml").read_text()
+    assert "optional_publication_kreative_four:" in text
+    assert text.count("inputs.optional_publication_kreative_four != true")==3
+    step=text.split("- name: Check exact optional employer publication",1)[1].split("- name: Search public sources",1)[0]
+    assert "secrets." not in step
+    script=dedent(step.split("run: |",1)[1]).split('python - "$report"',1)[0]
+    fake=tmp_path/"python"
+    fake.write_text('#!/bin/bash\nprintf "%s\\n" "$@" > "$CAPTURE"\n')
+    fake.chmod(0o755)
+    capture=tmp_path/"args"
+    result=subprocess.run(["bash","-e","-c",script],env={**os.environ,"SCOPES":scope,
+        "KREATIVE_FOUR":"true","INDEX_CHECK":index,"HEADCOUNT_CHECK":headcount,"FORM_CHECK":"false",
+        "EUROPE_REHEARSAL":"","KNOWN_BOARD_REVIEW":"false","BOARD_URLS":"","CAPTURE":str(capture),
+        "PATH":f"{tmp_path}:{os.environ['PATH']}"},capture_output=True,check=False)
+    assert result.returncode==expected
+    if expected==0:
+        assert capture.read_text().splitlines()==["-m","validation.optional_publication_evidence",
+                                               "--scope",evidence.KREATIVE_SCOPE,"--kreative-four"]
+    else:
+        assert not capture.exists()
+
+
+def test_kreative_summary_shows_multiple_verified_links_only(tmp_path,monkeypatch,capsys):
+    import json
+    import runpy
+    import sys
+
+    text=Path(".github/workflows/review-source-search.yml").read_text()
+    step=text.split("- name: Check exact optional employer publication",1)[1].split("- name: Search public sources",1)[0]
+    script=step.split('python - "$report" <<\'PY\' >> "$GITHUB_STEP_SUMMARY"\n',1)[1].split("\n          PY",1)[0]
+    summary=tmp_path/"summary.py"
+    summary.write_text("\n".join(line[10:] for line in script.splitlines()))
+    report=tmp_path/"report.json"
+    report.write_text(json.dumps({"verified_candidates":2,"external_requests":8,"request_cap":9,
+        "matching_hints":5,"attempted_candidates":4,"unattempted_hints":1,"definitely_ineligible":1,"evidence_held":1,
+        "boards":[{"provider":"breezy","board":"kreative-technologies-llc","country":"US",
+          "status":"bounded_sample_complete","requests":8,"matching_hints":5,"verified":True,
+          "attempted_candidates":4,"unattempted_hints":1,"definitely_ineligible":1,"evidence_held":1,
+          "verified_links":[{"title":"First verified role","link":"https://kreative-technologies-llc.breezy.hr/p/000000000001-role/apply"},
+                            {"title":"Second verified role","link":"https://kreative-technologies-llc.breezy.hr/p/000000000002-role/apply"}],
+          "first_failure_counts":{"stale_publication":1,"publication_time_unproven":1},
+          "minimum_new_attempts_vs_run_13":3,"link":"https://unproven.invalid/hold","title":"PRIVATE-HELD-TITLE"}]}))
+    monkeypatch.setattr(sys,"argv",["summary",str(report)])
+    runpy.run_path(str(summary))
+    out=capsys.readouterr().out
+    assert "2 verified; 1 definitely ineligible; 1 held for evidence" in out
+    assert "Minimum newly attempted vs run #13 (exact IDs from prior run were not retained): 3" in out
+    assert "First verified role" in out and "Second verified role" in out
+    assert "publication_time_unproven (1)" in out and "stale_publication (1)" in out
+    assert "unproven.invalid" not in out and "PRIVATE-HELD" not in out

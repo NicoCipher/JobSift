@@ -1130,11 +1130,17 @@ class HeadcountLabsDiscovery:
 
         header_remaining = _safe_int_header(response.headers, "X-Data-Records-Remaining")
         if header_remaining is not None:
-            header_limit = _safe_int_header(response.headers, "X-Data-Records-Limit") or self.free_allowance
+            explicit_limit = _safe_int_header(response.headers, "X-Data-Records-Limit")
+            header_limit = explicit_limit or self.free_allowance
             implied_used = max(header_limit - header_remaining, 0)
-            # Reserve the safety buffer between monthly_record_cap and free_allowance.
+            # The official monthly allowance headers report total and remaining.
+            # Only a sane same-response pair for this configured free allowance
+            # is authoritative even above the reserve. Never lower known usage.
+            # https://headcountlabs.com/docs/rate-limits/
             buffer = max(self.free_allowance - self.monthly_record_cap, 0)
-            if header_limit >= self.free_allowance and header_remaining <= buffer:
+            if explicit_limit == self.free_allowance and header_remaining <= explicit_limit:
+                updated_used = max(updated_used, implied_used)
+            elif header_limit >= self.free_allowance and header_remaining <= buffer:
                 updated_used = max(updated_used, self.monthly_record_cap)
             elif header_limit <= self.monthly_record_cap:
                 updated_used = max(updated_used, implied_used)

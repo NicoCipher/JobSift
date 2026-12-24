@@ -132,6 +132,7 @@ def test_actual_index_discovery_optional_exact_verification(monkeypatch,scenario
         assert result["api_requests_sent"]==14 and len(result["targeted_queries"])==13
         assert result["api_records_consumed"]==len(records)  # eight US non-native, one EU
         assert "greenhouse" not in result["indexed_counts"]["us"]
+        assert all(not row.get("coordinate_rejections") for row in result["targeted_queries"])
     else:
         assert result["api_records_consumed"]==(100 if scenario=="bounded" else len(records)+1),result
         assert result["indexed_counts"]["us"]["greenhouse"]>=1
@@ -178,7 +179,7 @@ def test_indexed_summary_omits_unproven_links(tmp_path,monkeypatch,capsys):
     summary=tmp_path/"summary.py"
     summary.write_text("\n".join(line[10:] for line in script.splitlines()))
     report=tmp_path/"report.json"
-    report.write_text(json.dumps({"status":"success","verified_candidates":1,"api_records_consumed":5,"record_cap":100,"api_requests_sent":2,"external_requests":2,"request_cap":30,"attribution":"Headcount Labs","indexed_counts":{"us":{"pinpoint":2}},"providers":[
+    report.write_text(json.dumps({"status":"success","verified_candidates":1,"api_records_consumed":5,"record_cap":100,"api_requests_sent":2,"external_requests":2,"request_cap":30,"attribution":"Headcount Labs","indexed_counts":{"us":{"pinpoint":2}},"targeted_queries":[{"region":"eu","provider":"teamtailor","returned":1,"mapped":1,"continuation":False,"coordinate_rejections":{"unsupported_host_or_path":1}}],"providers":[
         {"region":"us","provider":"pinpoint","indexed":2,"exact_hints":2,"status":"employer_publication_verified","requests":2,"verified":True,"title":"<unsafe>","link":"https://public.example/valid"},
         {"region":"eu","provider":"teamtailor","indexed":1,"exact_hints":1,"status":"held","requests":0,"verified":False,"title":"private","link":"https://unproven.example/never"}]}))
     monkeypatch.setattr(sys,"argv",["summary",str(report)])
@@ -186,6 +187,7 @@ def test_indexed_summary_omits_unproven_links(tmp_path,monkeypatch,capsys):
     output=capsys.readouterr().out
     assert "&lt;unsafe&gt;" in output and "https://public.example/valid" in output
     assert "unproven.example" not in output and "private" not in output
+    assert "Coordinate rejections: unsupported_host_or_path=1" in output
 
 
 def test_targeted_sample_shares_record_budget_across_all_scopes(monkeypatch):
@@ -210,3 +212,88 @@ def test_targeted_sample_shares_record_budget_across_all_scopes(monkeypatch):
     assert all(1<=limit<=15 for _,_,limit in queries) and sum(limit for _,_,limit in queries)==100
     assert result["verified_candidates"]==0 and result["external_requests"]==0
     assert all(row["continuation"] for row in result["targeted_queries"])
+
+
+
+def test_targeted_no_hint_coordinate_rejections_are_bounded_and_private(monkeypatch):
+    import json
+
+    monkeypatch.setattr(evidence, "load_us_brief", lambda: US_BRIEF)
+    monkeypatch.setattr("job_scout.headcountlabs.time.sleep", lambda _: None)
+    short = "https://apply.workable.com/j/WORKABLE001/"
+    short_other = "https://apply.workable.com/j/WORKABLE002/"
+    bad_workable = "https://foreign-workable-marker.example/never"
+    bad_teamtailor = "https://foreign-teamtailor-marker.example/jobs/private-marker"
+
+    def row(provider, id_suffix, url, *, apply=None, source_id=None, country="US"):
+        record = _hcl_record("private-record-marker-"+id_suffix, url, provider,
+            country=country, source_posting_id=source_id, title="Software Engineer private-title-marker")
+        if apply is not None:
+            record["postings"][0]["application_url"]["value"] = apply
+        return record
+
+    def without_urls(record):
+        for name in ("application_url", "posting_url"):
+            record["postings"][0][name] = {"state": "unknown"}
+        return record
+
+    wk_records = [
+        row("workable", "short-only", short, source_id="WORKABLE001"),
+        row("workable", "conflict", WK_URL, apply=short_other, source_id="WORKABLE001"),
+        row("workable", "foreign", bad_workable, source_id="WORKABLE001"),
+        without_urls(row("workable", "missing", short, source_id="WORKABLE001")),
+        row("workable", "no-id", short),
+        row("workable", "wrong-id", short, source_id="WORKABLE002"),
+        row("workable", "outside-scope", "https://apply.workable.com/unapproved-fixture/j/WORKABLE001", source_id="WORKABLE001"),
+    ]
+    tt_other = TT_URL.replace("teamtailor-fixture.teamtailor.com", "other-fixture.teamtailor.com")
+    tt_records = [
+        row("teamtailor", "foreign", bad_teamtailor, source_id=TT_POST, country="PL"),
+        row("teamtailor", "conflict", TT_URL, apply=tt_other, source_id=TT_POST, country="PL"),
+        row("teamtailor", "wrong-id", TT_URL, source_id="123456789", country="PL"),
+        row("teamtailor", "no-id", TT_URL, country="PL"),
+        without_urls(row("teamtailor", "missing", TT_URL, source_id=TT_POST, country="PL")),
+    ]
+    ambiguous = row("teamtailor", "ambiguous", bad_teamtailor, source_id=TT_POST, country="PL")
+    ambiguous["postings"].append(dict(ambiguous["postings"][0]))
+    tt_records.append(ambiguous)
+    # A repeated index record ID is ambiguous even if one row looks parseable.
+    tt_records.extend([row("teamtailor", "repeated-id", bad_teamtailor, source_id=TT_POST, country="PL") for _ in range(2)])
+    calls = []
+    def hcl(req):
+        calls.append(req.url.path)
+        if req.url.path == "/v1/usage/analytics":
+            return httpx.Response(200, json={"data": []})
+        provider, country = req.url.params["source"], req.url.params["country"]
+        records = wk_records if (provider, country) == ("workable", "US") else (
+            tt_records if (provider, country) == ("teamtailor", "DE,GB,PL") else []
+        )
+        assert len(records) <= int(req.url.params["limit"])
+        return httpx.Response(200, json={"data": records}, headers={"X-Data-Records-Charged": str(len(records))})
+
+    def forbid(_req):
+        pytest.fail("diagnostic cannot add an employer GET")
+
+    with httpx.Client(transport=httpx.MockTransport(hcl)) as client:
+        result = evidence.run_indexed_evidence(api_key="jc_live_test", now=NOW, hcl_client=client,
+            ats_factory=lambda **kw: httpx.Client(transport=httpx.MockTransport(forbid), **kw), targeted=True)
+    queries = {(q["region"], q["provider"]): q for q in result["targeted_queries"]}
+    wc = queries[("us", "workable")]["coordinate_rejections"]
+    tc = queries[("eu", "teamtailor")]["coordinate_rejections"]
+    assert wc == {"board_not_in_scope": 1, "boardless_only": 1, "conflicting_coordinates": 1,
+                  "missing_source_posting_id": 1, "missing_url": 1,
+                  "source_posting_id_mismatch": 1, "unsupported_host_or_path": 1}
+    assert tc == {"ambiguous_postings": 1, "conflicting_coordinates": 1,
+                  "missing_source_posting_id": 1, "missing_url": 1,
+                  "source_posting_id_mismatch": 1, "unsupported_host_or_path": 1,
+                  "unclassified": 2}
+    assert sum(wc.values()) == queries[("us", "workable")]["mapped"] == len(wk_records)
+    assert sum(tc.values()) == queries[("eu", "teamtailor")]["mapped"] == len(tt_records)
+    assert result["api_requests_sent"] == len(calls) == 14
+    assert result["api_records_consumed"] == len(wk_records) + len(tt_records)
+    assert result["external_requests"] == result["verified_candidates"] == 0
+    assert all(item["exact_hints"] == 0 for item in result["providers"])
+    serialized = json.dumps(result)
+    for marker in ("private-record-marker", "private-title-marker", "foreign-teamtailor-marker",
+                   "foreign-workable-marker", "WORKABLE001", TT_POST, "private-marker"):
+        assert marker not in serialized

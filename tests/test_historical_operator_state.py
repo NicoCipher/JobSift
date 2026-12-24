@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import zipfile
 from dataclasses import dataclass
+from xml.sax.saxutils import escape, quoteattr
 
 import pytest
 
@@ -366,3 +368,68 @@ def test_explicit_greenhouse_embed_history_is_exact_identity_without_guessing_cu
     repo.upsert_job(candidate)
     assert repo.is_historically_surfaced(candidate, "taiwo", "csv")
     assert repo.select_deliveries([candidate], "taiwo", "csv") == []
+
+
+
+def test_blacklist_import_requires_explicit_sheet_name_and_preserves_provenance(tmp_path):
+    # Only synthetic worksheet fixtures, including negative and draft labels.
+    sheets = {
+        "Blacklisted!!!!": [(3, ["Fixture North"]), (7, ["Do not bid here"]), (11, ["", "Fixture West"])],
+        "  bLaCkLiSt  ": [(2, ["Fixture East"])],
+        "BLACKLISTED": [(8, ["Fixture South"])],
+        "Not Blacklisted": [(2, ["Not Restricted"])],
+        "Blacklist exclusions": [(2, ["Excluded From List"])],
+        "Blacklist review drafts": [(2, ["Not Approved"])],
+        "Blacklist Backup": [(2, ["Archived Candidate"])],
+        "Company Blacklist": [(2, ["Unknown List"])],
+        "Unblacklisted": [(2, ["Restored Candidate"])],
+        "History": [(1, ["TITLE", "COMPANY NAME", "LINKS", "STATUS"]),
+                    (2, ["Engineer", "Not Applied Co", "https://jobs.example.invalid/a", "Not Applied"])],
+    }
+    path = tmp_path / "explicit-sheets.xlsx"
+    namespace = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    rel_namespace = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    package_namespace = "http://schemas.openxmlformats.org/package/2006/relationships"
+    with zipfile.ZipFile(path, "w") as archive:
+        workbook_sheets = []
+        relationships = []
+        for index, (name, rows) in enumerate(sheets.items(), start=1):
+            workbook_sheets.append(f'<sheet name={quoteattr(name)} sheetId="{index}" r:id="rId{index}"/>')
+            relationships.append(f'<Relationship Id="rId{index}" Target="worksheets/sheet{index}.xml"/>')
+            lines = []
+            for number, values in rows:
+                cells = "".join(f'<c r="{chr(65 + col)}{number}" t="inlineStr"><is><t>'
+                                f'{escape(value)}</t></is></c>' for col, value in enumerate(values))
+                lines.append(f'<row r="{number}">{cells}</row>')
+            archive.writestr(f"xl/worksheets/sheet{index}.xml",
+                             f'<worksheet xmlns="{namespace}"><sheetData>{"".join(lines)}</sheetData></worksheet>')
+        archive.writestr("xl/workbook.xml",
+                         f'<workbook xmlns="{namespace}" xmlns:r="{rel_namespace}">'
+                         f'<sheets>{"".join(workbook_sheets)}</sheets></workbook>')
+        archive.writestr("xl/_rels/workbook.xml.rels",
+                         f'<Relationships xmlns="{package_namespace}">{"".join(relationships)}</Relationships>')
+
+    evidence = explicit_blacklist_evidence(path)
+    assert evidence == [
+        HistoricalBlacklistEvidence("Fixture North", "company", "Blacklisted!!!!", 3),
+        HistoricalBlacklistEvidence("Do not bid here", "note", "Blacklisted!!!!", 7),
+        HistoricalBlacklistEvidence("Fixture West", "company", "Blacklisted!!!!", 11),
+        HistoricalBlacklistEvidence("Fixture East", "company", "  bLaCkLiSt  ", 2),
+        HistoricalBlacklistEvidence("Fixture South", "company", "BLACKLISTED", 8),
+    ]
+    records = historical_records(path)
+    assert len(records) == 1 and records[0].operator_status == "not_applied"
+    repo = SQLiteRepository(tmp_path / "synthetic.sqlite")
+    for client in ("fixture-us", "fixture-eu"):
+        assert repo.import_historical_records(client_id=client, workbook_sha256="d" * 64,
+                                              records=records, blacklist_evidence=evidence) == (1, 0)
+    assert repo.import_historical_records(client_id="fixture-us", workbook_sha256="d" * 64,
+                                          records=records, blacklist_evidence=evidence) == (0, 1)
+    with repo.connect() as connection:
+        saved = connection.execute(
+            "SELECT client_id,value,kind,source_sheet,source_row FROM historical_blacklist_evidence ORDER BY id"
+        ).fetchall()
+    assert [tuple(row) for row in saved] == [
+        (client, e.value, e.kind, e.source_sheet, e.source_row)
+        for client in ("fixture-us", "fixture-eu") for e in evidence
+    ]
