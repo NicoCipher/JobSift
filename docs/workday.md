@@ -64,6 +64,9 @@ committed contract retains its small summaries and provenance.
 does not provide a distinct application URL, so `apply_url` stays empty. HTML
 `jobDescription`, title, structured country, location/additional locations,
 `remoteType`, `timeType`, and date-only `startDate` are retained conservatively.
+The observed calendar date retains its existing UTC-midnight interpretation.
+If a time is supplied, it must have an explicit offset and is converted to UTC;
+an offsetless or malformed timestamp leaves publication age unknown.
 Only documented/observed Remote, Hybrid and In-Office values map to work mode;
 only Full time and Part time map to employment type. `postedOn` is relative text,
 so it remains source metadata rather than an invented timestamp. `updated_at` and

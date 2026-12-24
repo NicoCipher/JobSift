@@ -15,7 +15,7 @@ import uuid
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from email.utils import parsedate_to_datetime
 from functools import partial
 from typing import Any
@@ -798,8 +798,15 @@ class WorkdayCollector:
         if not isinstance(value, str):
             return None
         try:
-            return datetime.fromisoformat(value).replace(tzinfo=UTC)
-        except ValueError:
+            stamp = datetime.fromisoformat(value)
+            if stamp.utcoffset() is not None:
+                return stamp.astimezone(UTC)
+            # Workday's observed startDate is a calendar day. Preserve its
+            # established conservative UTC-midnight mapping without treating
+            # an offsetless time-of-day as authoritative publication evidence.
+            day = date.fromisoformat(value)
+            return datetime(day.year, day.month, day.day, tzinfo=UTC)
+        except (ValueError, OverflowError):
             return None
 
     @staticmethod
