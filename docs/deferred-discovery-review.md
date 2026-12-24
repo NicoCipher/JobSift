@@ -208,3 +208,26 @@ no operational grant issuer or workflow activation is introduced, and
 a real fresh accepting employer posting has not yet been independently
 validated for this provider. The archived Davies page is stale even though
 the separately archived form contains real application controls.
+
+### Mixed provider preparation (inactive by default)
+
+A trusted `PublicationPreparationGrant` binds the existing managed Review
+profile, brief and registered destination to an immutable set of exact
+provider/account scopes and one shared employer-request allowance. The older
+Teamtailor and Pinpoint grants retain their single-provider behavior. The
+normal discovery handler can prepare Teamtailor, Pinpoint and Gem candidates
+in one invocation and one ordinary `DailyBatchRequest`, without accessing a
+Sheet in source preparation. Gem's public exact-detail API, same-post hosted
+application form, per-post publication time and internal/requisition identity
+are all independently checked. Gem remains limited to U.S. remote; an
+European brief does not authorize Gem requests. Existing scoped provider
+allowlists are still empty by default and no scheduled grant issuer exists.
+
+The disposable mixed-provider replay used six mocked employer GETs for
+three selected U.S. candidates in one batch, and four for two European
+candidates with no Gem request. With only four requests available, the
+first batch held the remaining Gem lead in the existing page cursor; a
+pending receipt blocked any further employer request, and after independent
+receipt completion the next authorized invocation needed only the two
+Gem GETs. This demonstrates preparation/recovery in a fixture, not real
+fresh job volume, live Sheet delivery, or a production activation.
