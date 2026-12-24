@@ -1038,6 +1038,7 @@ def verify_and_route_leads(
     # and probes share the original employer request cap. No production call site
     # enables this option or treats a form as verified delivery.
     application_proofs: dict[str, str] = {}
+    application_proof_requests: dict[str, int] = {}
     if check_application_forms:
         halted = any(res.verification_status == "rate_limited" for res in finalized_results)
         for job in verified_jobs:
@@ -1045,15 +1046,18 @@ def verify_and_route_leads(
                 continue
             if halted:
                 application_proofs[job.id] = "form_rate_limit_held"
+                application_proof_requests[job.id] = 0
                 continue
             proof = probe_application(job, client, remaining_requests=max_employer_requests - employer_requests)
             employer_requests += proof.requests
             application_proofs[job.id] = proof.status
+            application_proof_requests[job.id] = proof.requests
             if proof.status == "form_rate_limited":
                 halted = True
 
     return {
-        **({"application_proofs": application_proofs} if check_application_forms else {}),
+        **({"application_proofs": application_proofs,
+            "application_proof_requests": application_proof_requests} if check_application_forms else {}),
         "total_leads": len(finalized_results),
         "employer_requests_sent": employer_requests,
         "verified_at_employer": len(verified_jobs),
@@ -1193,6 +1197,8 @@ def _run_dual_region_rehearsal(
     halted = False
     verification_interrupted = False
     regions: dict[str, dict[str, Any]] = {}
+    unattempted_forms: list[tuple[str, Job]] = []
+    attempted_form_ids: set[str] = set()
     for region, brief in (("us", us_brief), ("eu", eu_brief)):
         # The peer receives unused capacity; neither can exceed the total cap.
         cap = min(remaining, (employer_cap + 1) // 2) if region == "us" else remaining
@@ -1224,10 +1230,11 @@ def _run_dual_region_rehearsal(
         # only supported provider IDs, no board names, job links or raw text.
         proof_postings = []
         if check_application_forms:
+            attempted_form_ids.update(job_id for job_id, count in routing["application_proof_requests"].items() if count)
             with repository.connect() as connection:
                 for job_id, status in routing["application_proofs"].items():
                     row = connection.execute(
-                        "SELECT source, source_job_id FROM jobs WHERE id=?", (job_id,),
+                        "SELECT source, source_job_id, payload_json FROM jobs WHERE id=?", (job_id,),
                     ).fetchone()
                     if row and row["source"] in SINGLE_POSTING_PROVIDERS and re.fullmatch(
                         r"[A-Za-z0-9_-]{1,100}", row["source_job_id"]
@@ -1235,6 +1242,10 @@ def _run_dual_region_rehearsal(
                         proof_postings.append({
                             "source": row["source"], "posting_id": row["source_job_id"], "status": status,
                         })
+                        # Only probes never sent at all can reclaim peer capacity.
+                        # A redirect that consumed a GET is not retried.
+                        if status == "budget_held" and routing["application_proof_requests"].get(job_id) == 0:
+                            unattempted_forms.append((region, Job.model_validate_json(row["payload_json"])))
         regions[region] = {
             "search_status": raw.get("regions", {}).get(region, {}).get("status", "not_reached"),
             "search_stop_reason": (raw.get("regions", {}).get(region, {}).get("stopped_reason")
@@ -1250,6 +1261,39 @@ def _run_dual_region_rehearsal(
                 "application_proof_postings": proof_postings,
             } if check_application_forms else {}),
         }
+
+    # Once both regions have had their initial slice, recycle slack only for
+    # previously unattempted selected forms. Never repeat details or a partial
+    # redirect, and stop on interruptions/throttling. The shared cap is unchanged.
+    if check_application_forms and not halted and not verification_interrupted:
+        for region, job in unattempted_forms:
+            if remaining <= 0:
+                break
+            if job.id in attempted_form_ids:
+                continue
+            result = regions[region]
+            posting = [p for p in result["application_proof_postings"]
+                       if p["source"] == job.source and p["posting_id"] == job.source_job_id]
+            # The public diagnostic identity is intentionally board-free. Do not
+            # rewrite ambiguous posting identities or probe them again.
+            if len(posting) != 1 or posting[0]["status"] != "budget_held":
+                continue
+            proof = probe_application(job, ats_client, remaining_requests=remaining)
+            remaining -= proof.requests
+            if remaining < 0:
+                raise ValueError("Isolated employer request cap exceeded")
+            if proof.requests:
+                attempted_form_ids.add(job.id)
+            result["employer_requests_sent"] += proof.requests
+            counts = result["application_proofs"]
+            counts["budget_held"] -= 1
+            if not counts["budget_held"]:
+                del counts["budget_held"]
+            counts[proof.status] = counts.get(proof.status, 0) + 1
+            posting[0]["status"] = proof.status
+            if proof.status in {"form_rate_limited", "form_request_held"} or proof.status.startswith("form_http_"):
+                verification_interrupted = True
+                break
 
     # Counts are per region, not a de-duplicated delivered yield. Never return
     # raw posting data/URLs or provider exception text in this rehearsal mode.
