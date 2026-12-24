@@ -91,6 +91,11 @@ def review_snapshot(repository, *, profile_id: str, batch_id: str) -> dict[str, 
             result.request.match_scope_id,
         )
         candidates_by_id = {candidate.job.id: candidate for candidate in candidates}
+        employer_history_held = {
+            candidate.job.id for candidate in candidates
+            if batches._has_bound_employer_proof(result.request, candidate.job)
+            and batches._employer_history_held(connection, candidate.job, batch_id=result.batch_id)
+        }
         delivered_groups = batches._delivered_groups(
             connection,
             (candidate.group_id for candidate in candidates),
@@ -136,10 +141,10 @@ def review_snapshot(repository, *, profile_id: str, batch_id: str) -> dict[str, 
             evidence_verified
             and not candidate.lifecycle_blocks_publication
             and freshness is None
-            and not candidate.historical
+            and not candidate.historical and job.id not in employer_history_held
             and candidate.group_id not in delivered_groups
             and candidate.match.decision in selectable
-            and (result.request.ashby_publication_proofs is None or job.source != "ashby"
+            and (not result.request.requires_strong_posting_proof(job.source)
                  or candidate.match.decision is MatchDecision.STRONG_MATCH)
         )
         all_release_ready = all_release_ready and release_ready
@@ -155,14 +160,14 @@ def review_snapshot(repository, *, profile_id: str, batch_id: str) -> dict[str, 
             warnings.append("Posting age is unknown and the client policy does not allow unknown age.")
         elif freshness == "posting_time_invalid":
             warnings.append("The posting time is invalid for delivery.")
-        if candidate.historical:
+        if candidate.historical or job.id in employer_history_held:
             warnings.append("This job now appears in the client's prior-surfacing history.")
         if candidate.group_id in delivered_groups:
             warnings.append("An equivalent job has already been delivered to this destination.")
         if candidate.match.decision is MatchDecision.NEEDS_REVIEW:
             warnings.append("The deterministic matcher requires human review for this job.")
         elif candidate.match.decision not in selectable or (
-            result.request.ashby_publication_proofs is not None and job.source == "ashby"
+            result.request.requires_strong_posting_proof(job.source)
             and candidate.match.decision is not MatchDecision.STRONG_MATCH
         ):
             warnings.append("This job is no longer eligible under the prepared batch policy.")

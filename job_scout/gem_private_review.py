@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -36,7 +37,7 @@ def _unique_pairs(pairs):
     return fields
 
 
-def _typed_observation(detail, *, board, post, url, brief, now):
+def _typed_observation(detail, *, board, post, url, brief, now, return_job=False):
     scope = _region_scope(brief)
     if scope is None or scope[0] != "us" or "US" not in scope[1]:
         return None
@@ -50,38 +51,50 @@ def _typed_observation(detail, *, board, post, url, brief, now):
         return None
     advertised = _aware_utc(detail.get("first_published_at"))
     max_age = timedelta(hours=min(brief.posting_freshness.max_age_hours or 72, 72))
-    if advertised is None or not timedelta(0) <= now - advertised < max_age:
+    if advertised is None or not timedelta(0) <= now - advertised <= max_age:
         return None
-    # Publication is per post, not the parent requisition. Missing, future,
-    # date-only, contradictory or older creation signals cannot widen Review.
+    if not return_job and now - advertised == max_age:
+        return None
+    # A verified per-post first-publication policy permits an older draft.
+    # Existing private Review remains conservative about old creation signals.
     created = _aware_utc(detail.get("created_at"))
     updated = _aware_utc(detail.get("updated_at"))
     if (
-        created is None or not now - max_age < created <= advertised
+        created is None or created > advertised
+        or (not return_job and created <= now - max_age)
         or updated is None or not advertised <= updated <= now
     ):
         return None
     job = Job(
-        id=f"gem-private:{board}:{post}", source="gem", source_job_id=post, source_board_id=board,
-        title=title, company=f"Gem account: {board}", job_url=url, canonical_url=url,
+        id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"gem:{board}:{post}")), source="gem", source_job_id=post, source_board_id=board,
+        title=title, company=f"Gem account: {board}", job_url=url, canonical_url=url, apply_url=url,
         description_text=description_text, description_html=description,
         eligible_countries={"United States"}, country="United States",
         remote_status=RemoteStatus.REMOTE, location_text="United States - Remote",
         posted_at=advertised, discovered_at=now, last_seen_at=now,
-        content_fingerprint=hashlib.sha256(description.encode()).hexdigest(),
-        raw_metadata={"review_only": True},
+        content_fingerprint=hashlib.sha256(json.dumps(
+            [title, description, detail["location"], detail["location_type"]],
+            sort_keys=True, separators=(",", ":"),
+        ).encode()).hexdigest(),
+        raw_metadata={k: detail[k] for k in (
+            "id", "internal_job_id", "requisition_id", "absolute_url", "location",
+            "location_type", "first_published_at", "created_at", "updated_at",
+        )} | {"review_only": True},
     )
     # This transient object only checks role/country/attendance. It is never
     # persisted or used as verified age evidence.
     if match_job(job, brief).decision is not MatchDecision.STRONG_MATCH:
         return None
-    return GemReviewEvidence(
+    if return_job and now - advertised == max_age:
+        return None, job
+    evidence = GemReviewEvidence(
         board=board, provider_posting_id=post, canonical_url=url,
         title=_compact(title, 160), employer=f"Gem account: {board}",
         client_id=brief.client_id, brief_sha256=_stable_brief_fingerprint(brief),
         region="us", countries_matching_scope=("US",), observed_at=now,
         advertised_at=advertised, expires_at=min(now + timedelta(hours=6), advertised + max_age),
     )
+    return (evidence, job) if return_job else evidence
 
 
 def approved_gem_coordinates(url: object) -> tuple[str, str] | None:
@@ -127,49 +140,63 @@ def known_gem_withdrawal(lead, brief) -> tuple[str, str] | None:
     return (f"gem:{coordinates[0]}", coordinates[1]) if negative else None
 
 
-def observe_exact_gem_review(*, posting_url, brief, now, client):
+def _observe_exact_gem_posting(*, posting_url, brief, now, client, authorized_boards, for_publication=False):
     """Shared exact observation, no storage or verified inventory side effects.
 
     Caller authenticates private scope. Return only bounded status, evidence,
     count; transient failures must not be mistaken for exact closure.
     """
-    coordinates = approved_gem_coordinates(posting_url)
+    coordinates = exact_gem_coordinates(posting_url)
     scope = _region_scope(brief)
-    if coordinates is None or now.utcoffset() is None or scope is None or scope[0] != "us":
-        return "unavailable", None, 0
+    if coordinates is None or coordinates[0] not in authorized_boards or now.utcoffset() is None or scope is None or scope[0] != "us":
+        return "unavailable", None, 0, None
     board, post = coordinates
     endpoint = f"{_ORIGIN}/{board}/job_posts/{post}"
     try:
         with client.stream("GET", endpoint, follow_redirects=False) as response:
             if response.history or str(response.url) != endpoint:
-                return "unavailable", None, 1
+                return "unavailable", None, 1, None
             if response.status_code == 410:
-                return "held", None, 1
+                return "held", None, 1, None
             if response.status_code == 429 or response.status_code >= 500:
-                return "retry", None, 1
+                return "retry", None, 1, None
             if response.status_code != 200 or response.headers.get(
                 "content-type", ""
             ).split(";")[0].strip().lower() != "application/json":
-                return "unavailable", None, 1
+                return "unavailable", None, 1, None
             body = bytearray()
             for chunk in response.iter_bytes():
                 body.extend(chunk)
                 if len(body) > _MAX_BYTES:
-                    return "unavailable", None, 1
+                    return "unavailable", None, 1, None
             detail = json.loads(body, object_pairs_hook=_unique_pairs)
             if not isinstance(detail, dict):
-                return "unavailable", None, 1
+                return "unavailable", None, 1, None
             identity = _identity(detail, board)
             if identity is None or identity[0] != post or detail.get("absolute_url") != posting_url:
-                return "unavailable", None, 1
-            evidence = _typed_observation(
-                detail, board=board, post=post, url=posting_url, brief=brief, now=now,
+                return "unavailable", None, 1, None
+            observation = _typed_observation(
+                detail, board=board, post=post, url=posting_url, brief=brief, now=now, return_job=for_publication,
             )
-            return ("review" if evidence is not None else "held"), evidence, 1
+            if observation is None:
+                return "held", None, 1, None
+            if for_publication:
+                evidence, job = observation
+                return "review", evidence, 1, job
+            return "review", observation, 1, None
     except httpx.HTTPError:
-        return "retry", None, 1
+        return "retry", None, 1, None
     except (UnicodeError, ValueError, TypeError):
-        return "unavailable", None, 1
+        return "unavailable", None, 1, None
+
+
+
+def observe_exact_gem_review(*, posting_url, brief, now, client):
+    status, evidence, count, _ = _observe_exact_gem_posting(
+        posting_url=posting_url, brief=brief, now=now, client=client,
+        authorized_boards=GEM_PRIVATE_REVIEW_ALLOWED_BOARDS,
+    )
+    return status, evidence, count
 
 
 def run_manual_gem_review(

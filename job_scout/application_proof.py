@@ -37,6 +37,12 @@ def _exact(job: Job, url: str) -> bool:
     except ValueError:
         return False
     segments = p.path.removeprefix("/").removesuffix("/").split("/")
+    if job.source == "gem":
+        from job_scout.gem_identity import exact_gem_coordinates
+
+        # Public Job Board API documents absolute_url as the hosted exact
+        # posting/application page. No undocumented /apply or API submit route.
+        return exact_gem_coordinates(url) == (job.source_board_id, job.source_job_id)
     if job.source == "ashby":
         try:
             posting = str(uuid.UUID(job.source_job_id))
@@ -225,7 +231,7 @@ def probe_application(job: Job, client: httpx.Client, *, remaining_requests: int
                 parser.feed(raw.decode("utf-8"))
                 parser.close()
                 status = parser.status()
-                if job.source == "ashby" and status == "visible_application_controls":
+                if job.source in {"ashby", "gem"} and status == "visible_application_controls":
                     return ApplicationProof(status, calls, url, hashlib.sha256(raw).hexdigest())
                 return ApplicationProof(status, calls)
             finally:

@@ -16,7 +16,12 @@ from pydantic import (
 )
 
 from job_scout.domain.models import UnknownEligibilityPolicy
-from job_scout.posting_freshness import AshbyPublicationProof, OriginalPublicationProof
+from job_scout.posting_freshness import (
+    MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS,
+    AshbyPublicationProof,
+    EmployerPublicationProof,
+    OriginalPublicationProof,
+)
 
 
 class BatchConflict(ValueError):
@@ -60,6 +65,7 @@ class DailyBatchRequest(BatchModel):
     # Separate authority, scope and wire field: latest employer publication is
     # not original publication and must not impose a new rule on other ATSs.
     ashby_publication_proofs: tuple[AshbyPublicationProof, ...] | None = None
+    employer_publication_proofs: tuple[EmployerPublicationProof, ...] | None = None
 
     @model_serializer(mode="wrap")
     def preserve_legacy_serialization(self, handler):
@@ -68,9 +74,11 @@ class DailyBatchRequest(BatchModel):
             serialized.pop("original_publication_proofs", None)
         if self.ashby_publication_proofs is None:
             serialized.pop("ashby_publication_proofs", None)
+        if self.employer_publication_proofs is None:
+            serialized.pop("employer_publication_proofs", None)
         return serialized
 
-    @field_validator("original_publication_proofs", "ashby_publication_proofs")
+    @field_validator("original_publication_proofs", "ashby_publication_proofs", "employer_publication_proofs")
     @classmethod
     def canonical_proofs(cls, values):
         if values is None:
@@ -86,14 +94,24 @@ class DailyBatchRequest(BatchModel):
 
     @property
     def uses_bound_publication_proof(self) -> bool:
-        return self.original_publication_proofs is not None or self.ashby_publication_proofs is not None
+        return any(proofs is not None for proofs in (
+            self.original_publication_proofs, self.ashby_publication_proofs, self.employer_publication_proofs,
+        ))
 
     def requires_publication_proof(self, source: str) -> bool:
-        return self.original_publication_proofs is not None or (
+        return source in MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS or self.original_publication_proofs is not None or (
             source == "ashby" and self.ashby_publication_proofs is not None
         )
 
-    def publication_proof_for(self, job_id: str, source: str) -> OriginalPublicationProof | AshbyPublicationProof | None:
+    def requires_strong_posting_proof(self, source: str) -> bool:
+        return source in MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS or (
+            source == "ashby" and self.ashby_publication_proofs is not None
+        )
+
+    def publication_proof_for(self, job_id: str, source: str) -> OriginalPublicationProof | AshbyPublicationProof | EmployerPublicationProof | None:
+        if source in MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS:
+            return next((proof for proof in self.employer_publication_proofs or ()
+                         if proof.source == source and proof.job_id == job_id), None)
         if source == "ashby" and self.ashby_publication_proofs is not None:
             proofs = self.ashby_publication_proofs
             index = bisect_left(proofs, job_id, key=lambda proof: proof.job_id)
@@ -147,6 +165,12 @@ class DailyBatchRequest(BatchModel):
             or not {proof.job_id for proof in self.ashby_publication_proofs} <= set(self.candidate_job_ids)
         ):
             raise ValueError("Ashby publication proof requires strict evaluated candidate scope")
+        if self.employer_publication_proofs is not None and (
+            self.freshness_evaluated_at is None
+            or self.freshness_evaluated_at.utcoffset() is None
+            or not {proof.job_id for proof in self.employer_publication_proofs} <= set(self.candidate_job_ids)
+        ):
+            raise ValueError("employer publication proof requires strict evaluated candidate scope")
         if self.observation_expires_at is not None and (
             self.observation_expires_at.utcoffset() is None
             or self.completeness != "partial"

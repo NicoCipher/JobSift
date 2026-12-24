@@ -24,7 +24,11 @@ from job_scout.export.batch_sheets import (
     sheet_destination,
 )
 from job_scout.orchestration.daily_batch import finalize_daily_batch, prepare_daily_batch
-from job_scout.posting_freshness import AshbyPublicationProof
+from job_scout.posting_freshness import (
+    EMPLOYER_PUBLICATION_PROOF_TYPES,
+    AshbyPublicationProof,
+    EmployerPublicationProof,
+)
 from job_scout.search_brief import load_search_brief
 from job_scout.shard_fanin import FanInReport
 from job_scout.sourcing_plan import (
@@ -442,6 +446,7 @@ def run_once(
     recent_inventory_snapshot: RecentInventorySnapshot | None = None,
     recent_inventory_snapshot_loader: Callable[[], RecentInventorySnapshot] | None = None,
     ashby_publication_proofs: tuple[AshbyPublicationProof, ...] | None = None,
+    employer_publication_proofs: tuple[EmployerPublicationProof, ...] | None = None,
 ) -> dict[str, object]:
     # Explicit trusted producer handoff only; never deserialize an authority
     # from arbitrary Job.raw_metadata or an environment variable. Existing
@@ -452,6 +457,11 @@ def run_once(
         or any(not isinstance(proof, AshbyPublicationProof) for proof in ashby_publication_proofs)
     ):
         raise ValueError("Ashby publication proofs require explicit preparation-only shared inventory scope")
+    if employer_publication_proofs is not None and (
+        config.source_before_delivery or config.auto_release or config.manual_export or config.discard_prepared
+        or any(not isinstance(proof, EMPLOYER_PUBLICATION_PROOF_TYPES) for proof in employer_publication_proofs)
+    ):
+        raise ValueError("Employer publication proofs require explicit preparation-only shared inventory scope")
     config.database_path.parent.mkdir(parents=True, exist_ok=True)
     config.csv_path.parent.mkdir(parents=True, exist_ok=True)
     config.reports_dir.mkdir(parents=True, exist_ok=True)
@@ -603,7 +613,7 @@ def run_once(
                 raise ValueError("max_profile_batch_size must be at least 1")
             effective_quota = min(effective_quota, config.max_profile_batch_size)
         profile_auto_release = profile.delivery_mode == "auto"
-        if ashby_publication_proofs is not None and profile_auto_release:
+        if (ashby_publication_proofs is not None or employer_publication_proofs is not None) and profile_auto_release:
             raise ValueError("Ashby publication proof intake requires a Review-mode profile")
     degraded = config.degraded_refresh
     observation_expires_at = None
@@ -633,6 +643,8 @@ def run_once(
         unresolved.request.ashby_publication_proofs is None
     ):
         return {"action": "ashby_publication_scope_hold", "batch_id": unresolved.batch_id}
+    if employer_publication_proofs is not None and unresolved is not None:
+        return {"action": "employer_publication_scope_hold", "batch_id": unresolved.batch_id}
     if degraded is not None and unresolved is not None:
         # Reconcile-only when the append already landed. Never allow a degraded
         # run to publish an older pending batch outside its observed job set.
@@ -1026,10 +1038,14 @@ def run_once(
     evaluation_id = (
         f"{scope}:{brief.client_id}:{evaluation.evaluated_at.astimezone(UTC).isoformat()}"
     )
-    candidate_id_set = set(candidate_ids) if ashby_publication_proofs is not None else set()
+    candidate_id_set = set(candidate_ids)
     scoped_ashby_proofs = (
         tuple(proof for proof in ashby_publication_proofs if proof.job_id in candidate_id_set)
         if ashby_publication_proofs is not None else None
+    )
+    scoped_employer_proofs = (
+        tuple(proof for proof in employer_publication_proofs if proof.job_id in candidate_id_set)
+        if employer_publication_proofs is not None else None
     )
     request = DailyBatchRequest(
         client_id=brief.client_id,
@@ -1050,6 +1066,7 @@ def run_once(
         freshness_evaluated_at=(
             evaluation.evaluated_at
             if brief.posting_freshness.max_age_hours is not None or scoped_ashby_proofs is not None
+            or scoped_employer_proofs is not None
             else None
         ),
         observation_expires_at=observation_expires_at,
@@ -1063,6 +1080,7 @@ def run_once(
         completeness=completeness,
         source_failures=failures,
         ashby_publication_proofs=scoped_ashby_proofs,
+        employer_publication_proofs=scoped_employer_proofs,
     )
     batch = prepare_daily_batch(repository=repository, request=request)
     if config.manual_export:

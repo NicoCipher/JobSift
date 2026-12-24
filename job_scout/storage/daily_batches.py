@@ -842,6 +842,13 @@ class DailyBatchStore:
                 replace(
                     v,
                     delivered=v.group_id in delivered_groups,
+                    # Guard parent aliases only after binding exact typed evidence.
+                    # Missing/invalid provider proof is a proof hold, not proof
+                    # that the job appears in delivery history.
+                    historical=v.historical or (
+                        self._has_bound_employer_proof(request, v.job)
+                        and self._employer_history_held(c, v.job)
+                    ),
                     employer_recently_delivered=v.employer_key in recent_employers,
                 )
                 for v in candidates
@@ -918,6 +925,21 @@ class DailyBatchStore:
             raise _ScopedObservationExpired(
                 "prepared posting is no longer fresh at delivery: source observation expired"
             )
+
+    @staticmethod
+    def _has_bound_employer_proof(request, job):
+        if job.source != "gem":
+            return False
+        proof = request.publication_proof_for(job.id, job.source)
+        return proof is not None and proof.matches(job)
+
+    @staticmethod
+    def _employer_history_held(c, job, *, batch_id=None):
+        if job.source == "gem":
+            from job_scout.gem_publication import gem_history_hold
+
+            return gem_history_hold(c, job, batch_id=batch_id)
+        return False
 
     @staticmethod
     def _verify_posting_freshness(request, job, evaluated_at):
@@ -1017,7 +1039,7 @@ class DailyBatchStore:
             self._verify_posting_freshness(result.request, v.job, datetime.now(UTC))
             if (
                 v.evidence_sha256 != expected[v.job.id]
-                or v.historical
+                or v.historical or self._employer_history_held(c, v.job, batch_id=result.batch_id)
                 or v.match.decision
                 not in (
                     {MatchDecision.STRONG_MATCH, MatchDecision.POSSIBLE_MATCH}
@@ -1027,7 +1049,7 @@ class DailyBatchStore:
                         else set()
                     )
                 )
-                or (result.request.ashby_publication_proofs is not None and v.job.source == "ashby"
+                or (result.request.requires_strong_posting_proof(v.job.source)
                     and v.match.decision is not MatchDecision.STRONG_MATCH)
                 or v.group_id in delivered_groups
             ):
