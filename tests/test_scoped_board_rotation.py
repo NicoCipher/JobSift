@@ -63,7 +63,7 @@ def test_normal_entrypoint_visits_every_stable_listing_within_grant_checks(repo,
             detail={**DETAIL,"identifier":{"value":post},"datePosted":(now-timedelta(hours=1)).isoformat(),
                     "validThrough":(now+timedelta(days=1)).isoformat(),"hiringOrganization":{"name":"Fixture"}}
             return page(detail,link=url+"/applications/new")
-        if req.url.host=="tt-a.teamtailor.com":
+        if req.url.host in {f"{board}.teamtailor.com" for board in tt_boards}:
             assert req.url.path=="/jobs.rss"
             return httpx.Response(200,text="<rss><channel></channel></rss>")
         assert req.url.host=="api.headcountlabs.com"
@@ -86,6 +86,9 @@ def test_normal_entrypoint_visits_every_stable_listing_within_grant_checks(repo,
         employer=[x for x in calls[before:] if "pinpointhq.com" in x or "teamtailor.com" in x]
         assert len(employer)<=max(3,cap//2) and employer.count(FEED)==1
         assert employer.count("https://tt-a.teamtailor.com/jobs.rss")==int(cap==15)
+        # Every spillover remains inside the existing reserved allowance and
+        # visits each approved board at most once, without moving the primary.
+        assert all(employer.count(f"https://{board}.teamtailor.com/jobs.rss")<=1 for board in tt_boards)
         batch=DailyBatchStore(repo).recover_unresolved(brief.client_id,dest.logical_uri)
         if batch:
             assert finalize_daily_batch(repository=repo,batch_id=batch.batch_id,sheets_gateway=sheet).status=="delivered"
