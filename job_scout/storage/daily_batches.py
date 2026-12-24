@@ -35,6 +35,7 @@ from job_scout.normalization.company import employer_key
 from job_scout.posting_freshness import (
     EMPLOYER_PUBLICATION_PROOF_TYPES,
     delivery_posting_freshness_disposition,
+    requires_staged_employer_proof,
     requires_workable_employer_proof,
 )
 from job_scout.provider_delivery_policy import (
@@ -958,7 +959,7 @@ class DailyBatchStore:
 
     @staticmethod
     def _verify_posting_freshness(request, job, evaluated_at):
-        strict = request.requires_publication_proof(job.source) or requires_workable_employer_proof(job)
+        strict = request.requires_publication_proof(job.source) or requires_staged_employer_proof(job)
         value = delivery_posting_freshness_disposition(
             job=job, proof=request.publication_proof_for(job.id, job.source),
             require_original_proof=strict, max_age_hours=request.max_posting_age_hours,
@@ -1028,7 +1029,11 @@ class DailyBatchStore:
         if (
             not request.destination.startswith("client-sheet://")
             or not (request.brief_revision_id or "").startswith("operator-r")
-            or not any(p.source in {"teamtailor", "pinpoint", "gem", "recruitee"} for p in request.employer_publication_proofs or ())
+            or not (
+                request.ashby_publication_proofs
+                or any(p.source in {"teamtailor", "pinpoint", "gem", "recruitee"}
+                       for p in request.employer_publication_proofs or ())
+            )
         ):
             return
         from job_scout.operator_clients import provisioning_payload_sha256
@@ -1105,7 +1110,7 @@ class DailyBatchStore:
                         else set()
                     )
                 )
-                or (result.request.requires_strong_posting_proof(v.job.source)
+                or ((result.request.requires_strong_posting_proof(v.job.source) or requires_staged_employer_proof(v.job))
                     and v.match.decision is not MatchDecision.STRONG_MATCH)
                 or v.group_id in delivered_groups
             ):

@@ -19,7 +19,7 @@ from job_scout.operator_clients import OperatorClientStore
 from job_scout.operator_transport import seal_evidence, transport_key
 from job_scout.posting_freshness import (
     delivery_posting_freshness_disposition,
-    requires_workable_employer_proof,
+    requires_staged_employer_proof,
 )
 from job_scout.storage.daily_batches import DailyBatchStore
 from job_scout.storage.factory import create_repository
@@ -131,7 +131,7 @@ def review_snapshot(repository, *, profile_id: str, batch_id: str) -> dict[str, 
         evidence_verified = candidate.evidence_sha256 == item["evidence_sha256"]
         job = candidate.job
         proof = result.request.publication_proof_for(job.id, job.source)
-        requires_proof = result.request.requires_publication_proof(job.source) or requires_workable_employer_proof(job)
+        requires_proof = result.request.requires_publication_proof(job.source) or requires_staged_employer_proof(job)
         freshness = delivery_posting_freshness_disposition(
             job=job,
             proof=proof,
@@ -147,7 +147,7 @@ def review_snapshot(repository, *, profile_id: str, batch_id: str) -> dict[str, 
             and not candidate.historical and job.id not in employer_history_held
             and candidate.group_id not in delivered_groups
             and candidate.match.decision in selectable
-            and (not result.request.requires_strong_posting_proof(job.source)
+            and (not (result.request.requires_strong_posting_proof(job.source) or requires_staged_employer_proof(job))
                  or candidate.match.decision is MatchDecision.STRONG_MATCH)
         )
         all_release_ready = all_release_ready and release_ready
@@ -172,7 +172,7 @@ def review_snapshot(repository, *, profile_id: str, batch_id: str) -> dict[str, 
         if candidate.match.decision is MatchDecision.NEEDS_REVIEW:
             warnings.append("The deterministic matcher requires human review for this job.")
         elif candidate.match.decision not in selectable or (
-            result.request.requires_strong_posting_proof(job.source)
+            (result.request.requires_strong_posting_proof(job.source) or requires_staged_employer_proof(job))
             and candidate.match.decision is not MatchDecision.STRONG_MATCH
         ):
             warnings.append("This job is no longer eligible under the prepared batch policy.")

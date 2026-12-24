@@ -640,9 +640,9 @@ def run_once(
         repository, client_id=brief.client_id, destination=destination
     )
 
-    if ashby_publication_proofs is not None and unresolved is not None and (
-        unresolved.request.ashby_publication_proofs is None
-    ):
+    if ashby_publication_proofs is not None and unresolved is not None:
+        # Explicit source preparation never reconciles or releases an older
+        # batch even if it also carries Ashby proof; that is a separate action.
         return {"action": "ashby_publication_scope_hold", "batch_id": unresolved.batch_id}
     if employer_publication_proofs is not None and unresolved is not None:
         return {"action": "employer_publication_scope_hold", "batch_id": unresolved.batch_id}

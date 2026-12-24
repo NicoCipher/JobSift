@@ -231,3 +231,29 @@ pending receipt blocked any further employer request, and after independent
 receipt completion the next authorized invocation needed only the two
 Gem GETs. This demonstrates preparation/recovery in a fixture, not real
 fresh job volume, live Sheet delivery, or a production activation.
+
+### Explicit scoped Ashby publication handoff (inactive by default)
+
+The same `PublicationPreparationGrant` may include an `ashby` board scope,
+but only with the existing explicit Ashby board Review opt-in and already
+authorized exact board identities in the registered/admitted source snapshot.
+A grant never admits an employer by itself. Ashby shares its existing bounded
+board cache with ordinary encrypted Review, including the maximum of three
+distinct board captures. A cold exact publication check reserves two request
+slots (board and exact form); another posting on a captured board needs only
+one additional form slot. All requests count inside the same granted and
+existing direct budgets.
+
+Successful Ashby staging requires the existing exact publication and form
+proof, uses the sticky staged-identity guard, and includes only selected
+jobs in the existing managed Review receipt. A mixed receipt preserves Ashby's
+legacy `ashby_publication_proofs` tuple alongside the discriminated
+`employer_publication_proofs` tuple for other providers. The final managed scope
+and freshness gates recheck both kinds. Source preparation never reconciles or
+releases an existing receipt, including another Ashby proof receipt.
+
+Disposable tests observed one board GET and two form GETs for two exact
+same-board fixture jobs, and one board/form plus one Gem detail/form for two
+providers in one batch. Capped later leads remained pending until the first
+batch was independently confirmed. No operational grant issuer, live workflow
+or real Sheet activity is introduced, and these results are not real link yield.

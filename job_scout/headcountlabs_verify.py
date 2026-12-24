@@ -800,6 +800,35 @@ def persist_admitted_verified_leads(
                     posting = lead.provider_posting_id
                     if not posting or (board, posting) in withdrawals:
                         continue
+                    if teamtailor_preparation is not None and teamtailor_preparation.includes("ashby", board):
+                        key = ("ashby", identity, posting)
+                        if key in seen:
+                            counts["duplicate_leads"] += 1
+                            continue
+                        status, review, requests, retry = teamtailor_preparation.verify(
+                            lead, brief, now=now, client=client, lead_key=lead_key,
+                            remaining_requests=ashby_remaining_requests - counts["employer_requests_sent"],
+                            ashby_state=ashby_review_state,
+                            ashby_employer=approved_companies[identity] or f"Ashby account: {board}",
+                        )
+                        counts["employer_requests_sent"] += requests
+                        counts[f"ashby_review_{status}"] += 1
+                        if requests or not retry or status == "employer_publication_verified":
+                            seen.add(key)
+                        if retry:
+                            counts["retry_required"] += 1
+                            retry_lead_keys.add(lead_key)
+                        if status == "employer_publication_verified":
+                            counts["ashby_publication_verified"] += 1
+                            counts["verified_jobs"] += 1
+                        elif status in {
+                            "rejected_unlisted", "rejected_freshness", "rejected_brief",
+                            "form_closed_signal", "known_edit_or_contradiction",
+                        }:
+                            withdrawals.add((board, posting))
+                        elif review is not None and len(pending_review) < 60:
+                            pending_review.setdefault((board, posting), review)
+                        continue
                     status, review, requests = observe_ashby_board_review(
                         lead, brief, employer=approved_companies[identity] or f"Ashby account: {board}",
                         now=now, client=client, state=ashby_review_state,
@@ -992,7 +1021,7 @@ def persist_admitted_verified_leads(
         **dict(counts),
         "verified_jobs": counts["verified_jobs"],
         "employer_requests_sent": counts["employer_requests_sent"],
-        "persisted_jobs": persisted + sum(counts[f"{provider}_publication_verified"] for provider in ("teamtailor", "pinpoint", "gem", "recruitee")),
+        "persisted_jobs": persisted + sum(counts[f"{provider}_publication_verified"] for provider in ("teamtailor", "pinpoint", "gem", "recruitee", "ashby")),
         **({"_retry_lead_keys": sorted(retry_lead_keys)} if track_retry_leads else {}),
     }
 

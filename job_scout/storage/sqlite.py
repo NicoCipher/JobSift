@@ -251,7 +251,7 @@ class SQLiteRepository:
         self, connection: sqlite3.Connection, job: Job, now: str
     ) -> JobLifecycle:
         marker_column = ""
-        if job.source == "workable":
+        if job.source in {"workable", "ashby"}:
             marker_column = (
                 ", payload_json::jsonb->'raw_metadata'->>'employer_publication_required' AS proof_required"
                 if getattr(connection, "is_postgres", False) else
@@ -291,7 +291,7 @@ class SQLiteRepository:
             else JobLifecycle.SEEN
         )
         job.id = row["id"]
-        if job.source == "workable" and row["proof_required"] in (1, "true"):
+        if job.source in {"workable", "ashby"} and row["proof_required"] in (1, "true"):
             job.raw_metadata = {**job.raw_metadata, "employer_publication_required": True}
         connection.execute(
             "UPDATE jobs SET canonical_url=?, content_fingerprint=?, last_seen_at=?, "
@@ -494,7 +494,7 @@ class SQLiteRepository:
                     "description_text": None,
                     "description_html": None,
                     "raw_metadata": ({"employer_publication_required": True}
-                                     if job.source == "workable" and
+                                     if job.source in {"workable", "ashby"} and
                                      job.raw_metadata.get("employer_publication_required") is True else {}),
                     "offices": [],
                 }
@@ -631,6 +631,13 @@ class SQLiteRepository:
                     for value in (selected_batch, candidate_batch, delivered, exported)
                 )
 
+                # A successful typed Ashby stage may not have reached a
+                # prepared receipt. Keep its compact identity marker anyway;
+                # deleting it would reopen the legacy delivery bypass.
+                keep_identity_row |= (
+                    job.source == "ashby" and job.raw_metadata.get("employer_publication_required") is True
+                )
+
                 # Keep only exact stale, relevant Review identities beyond full
                 # payload retention. This is independent of incremental planning
                 # and does not retain rejected/undated/merely seen vacancies.
@@ -680,7 +687,7 @@ class SQLiteRepository:
                             "description_text": None,
                             "description_html": None,
                             "raw_metadata": ({"employer_publication_required": True}
-                                     if job.source == "workable" and
+                                     if job.source in {"workable", "ashby"} and
                                      job.raw_metadata.get("employer_publication_required") is True else {}),
                             "offices": [],
                         }
@@ -766,21 +773,21 @@ class SQLiteRepository:
     def select_deliveries(self, jobs: list[Job], client_id: str, destination: str) -> list[Job]:
         from job_scout.posting_freshness import (
             MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS,
-            requires_workable_employer_proof,
+            requires_staged_employer_proof,
         )
 
         representatives: dict[str, Job] = {}
         with self.connect() as connection:
             for job in sorted(jobs, key=representative_key):
                 # The old unjournaled CSV path carries no typed authority.
-                # Check the stored Workable marker too, not just stale caller data.
+                # Check stored proof-stage markers too, not just stale caller data.
                 if job.source in MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS:
                     continue
-                if job.source == "workable":
+                if job.source in {"workable", "ashby"}:
                     pg = getattr(connection, "is_postgres", False)
                     marker = ("payload_json::jsonb->'raw_metadata'->>'employer_publication_required'='true'"
                               if pg else "json_extract(payload_json,'$.raw_metadata.employer_publication_required')=1")
-                    if requires_workable_employer_proof(job) or connection.execute(
+                    if requires_staged_employer_proof(job) or connection.execute(
                         f"SELECT 1 FROM jobs WHERE id=? AND {marker}", (job.id,),
                     ).fetchone():
                         continue

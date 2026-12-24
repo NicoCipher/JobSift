@@ -27,7 +27,10 @@ from job_scout.export.batch_sheets import (
     parse_sheet_destination,
 )
 from job_scout.export.csv_exporter import export_row
-from job_scout.posting_freshness import delivery_posting_freshness_disposition
+from job_scout.posting_freshness import (
+    delivery_posting_freshness_disposition,
+    requires_staged_employer_proof,
+)
 from job_scout.provider_delivery_policy import (
     known_duplicate_or_stale_posting,
     source_publish_allowed,
@@ -67,7 +70,7 @@ def _freshness_disposition(request, candidate) -> str | None:
     if candidate.lifecycle_blocks_publication:
         return "posting_closed"
     if (
-        request.requires_strong_posting_proof(job.source)
+        (request.requires_strong_posting_proof(job.source) or requires_staged_employer_proof(job))
         and candidate.match.decision is not MatchDecision.STRONG_MATCH
     ):
         return "provider_publication_paused"
