@@ -36,3 +36,20 @@ authoritative. The existing independent finalizer must still be separately
 authorized to release the prepared batch; a preparation grant never releases
 or changes Google Sheets. No workflow dispatch, scheduler or production switch
 is added by this CLI code.
+
+The existing live-source-discovery workflow additionally supports a separate
+manual boolean input, `publication_preparation_v1`, default false. A scheduled
+run, rerun, non-main ref, conflicting reviewed-Greenhouse dispatch, disabled
+Headcount setting, invalid protected key, or missing policy fails closed for
+this mode; it does not fall back to ordinary discovery.
+
+A separately approved operator would have to provision protected GitHub Secrets
+`JOBSIFT_PUBLICATION_POLICY_B64` (standard base64 of exact policy bytes) and
+`JOBSIFT_PUBLICATION_POLICY_SHA256` (separately pinned lowercase SHA-256).
+The existing `JOBSIFT_PROVISIONING_KEY`, Headcount key, enabled Headcount
+setting and authoritative PostgreSQL binding are required. The raw policy and
+scope never belong in workflow inputs, repository files, public arguments,
+logs or artifacts. The runner uses a private temporary file and the same
+existing CLI validation/reservation path; cleanup occurs on exit. Secrets
+are declarations only, not proof they exist or that an operator has authorized
+activation. No issuer or recurring dispatch is provided by this code.
