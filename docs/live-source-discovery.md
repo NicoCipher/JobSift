@@ -350,7 +350,18 @@ in this bounded sample is not proof an entire employer is unsuitable. The
 summary shows only public employer-post evidence and proven link candidates,
 not deliveries or actual delivery-history proof. Mixing this explicit evidence
 mode with another discovery mode is refused before any employer request. No
-scope or actual live test is authorized merely by adding the code. Public
+scope or actual live test is authorized merely by adding the code.
+The separate isolated `headcountlabs_optional_index_check` mode uses the existing
+role-first regional Headcount discovery with a hard 100 free-record allowance
+(US and explicitly DE/GB/PL only), shared free-tier preflight and no remote
+database. For each of seven optional ATSs it selects at most one exact indexed
+vacancy per region (Gem US only, Workable existing canary boards only). Index
+publication hints only rank diagnostic samples; the existing employer exact
+publication and form proof gates decide validity. A hard 30-employer-GET cap
+and exact endpoint fence are independent of the provider counter. No real board
+admission or production write; aggregate counts and only fully verified public
+links appear in the summary, never raw held lead data. The diagnostic must not
+be dispatched without explicit scope and resource approval. Public
 scoped board and exact vacancy requests use stateless cookie jars; provider
 Set-Cookie responses are not retained or sent back. Explicit Cookie and
 Authorization headers remain blocked, as do unapproved URLs and redirects.

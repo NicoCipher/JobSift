@@ -27,6 +27,11 @@ on:
         required: false
         type: boolean
         default: false
+      headcountlabs_optional_index_check:
+        description: Isolated optional ATS indexed evidence (US, DE/GB/PL, max 100 free records and 30 GETs, no delivery)
+        required: false
+        type: boolean
+        default: false
       optional_publication_scopes:
         description: Explicit isolated optional employer coordinates, provider|board|country separated by semicolons or newlines (max seven, no delivery)
         required: false
@@ -54,7 +59,7 @@ jobs:
       - name: Install JobSift without delivery extras
         run: python -m pip install -e .
       - name: Check Headcount Labs job-level auth and routing (no Neon/Sheets)
-        if: ${{ inputs.headcountlabs_check == true && inputs.optional_publication_scopes == '' }}
+        if: ${{ inputs.headcountlabs_check == true && inputs.optional_publication_scopes == '' && inputs.headcountlabs_optional_index_check != true }}
         env:
           HEADCOUNTLABS_API_KEY: ${{ secrets.HEADCOUNTLABS_API_KEY }}
           EUROPE_REHEARSAL: ${{ inputs.headcountlabs_europe_rehearsal }}
@@ -132,7 +137,7 @@ jobs:
               raise SystemExit("Isolated Headcount API check did not complete successfully.")
           PY
       - name: Check exact optional employer publication and application form (no Neon/Sheets)
-        if: ${{ inputs.optional_publication_scopes != '' }}
+        if: ${{ inputs.optional_publication_scopes != '' && inputs.headcountlabs_optional_index_check != true }}
         env:
           SCOPES: ${{ inputs.optional_publication_scopes }}
           HEADCOUNT_CHECK: ${{ inputs.headcountlabs_check }}
@@ -178,7 +183,7 @@ jobs:
           print("No production admission, real history checks, database/Sheets writes, application submissions, or delivery. Valid candidates are not confirmed new Sheet links.")
           PY
       - name: Search public sources and show only aggregate evidence
-        if: ${{ inputs.headcountlabs_check != true && inputs.optional_publication_scopes == '' }}
+        if: ${{ inputs.headcountlabs_check != true && inputs.optional_publication_scopes == '' && inputs.headcountlabs_optional_index_check != true }}
         env:
           BOARD_URLS: ${{ inputs.board_urls }}
           KNOWN_BOARD_REVIEW: ${{ inputs.known_board_review }}
@@ -254,4 +259,50 @@ jobs:
                       f"{name}={count}" for name, count in sorted(gaps.items()) if count
                   ))
           print("No production admission, client delivery, delivery-history check, or uploads.")
+          PY
+      - name: Check indexed optional employer evidence (no Neon/Sheets)
+        if: ${{ inputs.headcountlabs_optional_index_check == true }}
+        env:
+          HEADCOUNTLABS_API_KEY: ${{ secrets.HEADCOUNTLABS_API_KEY }}
+          HEADCOUNT_CHECK: ${{ inputs.headcountlabs_check }}
+          FORM_CHECK: ${{ inputs.headcountlabs_form_check }}
+          EUROPE_REHEARSAL: ${{ inputs.headcountlabs_europe_rehearsal }}
+          KNOWN_BOARD_REVIEW: ${{ inputs.known_board_review }}
+          BOARD_URLS: ${{ inputs.board_urls }}
+          SCOPES: ${{ inputs.optional_publication_scopes }}
+        run: |
+          set -euo pipefail
+          if [[ "$HEADCOUNT_CHECK" != "false" || "$FORM_CHECK" != "false" || -n "$EUROPE_REHEARSAL" || "$KNOWN_BOARD_REVIEW" != "false" || -n "$BOARD_URLS" || -n "$SCOPES" ]]; then
+            echo "Choose only one isolated validation mode." >&2
+            exit 2
+          fi
+          report="$(mktemp)"
+          trap 'rm -f "$report"' EXIT
+          python -m validation.indexed_optional_evidence > "$report"
+          python - "$report" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import html
+          import json
+          import sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              report = json.load(f)
+          print("### Disposable indexed optional provider evidence")
+          print(f"Status: {html.escape(report['status'])}; verified candidates: {report['verified_candidates']}; free records: {report['api_records_consumed']}/{report['record_cap']}; employer GETs: {report['external_requests']}/{report['request_cap']}")
+          print(html.escape(report["attribution"]))
+          for region, counts in report["indexed_counts"].items():
+              print(f"- {region.upper()} indexed source counts: " + ", ".join(f"{html.escape(provider)}={int(count)}" for provider, count in counts.items()))
+          for row in report["providers"]:
+              name = html.escape(row["region"] + " / " + row["provider"])
+              status = html.escape(row["status"])
+              print(f"- {name}: {status}; {row['indexed']} indexed, {row['exact_hints']} exact hints; {row['requests']} GETs")
+              if row.get("http_statuses") or row.get("request_holds"):
+                  codes = ", ".join(str(int(code)) for code in row["http_statuses"]) or "none"
+                  holds = ", ".join(html.escape(reason) for reason in row["request_holds"]) or "none"
+                  print(f"  - HTTP statuses: {codes}; local holds: {holds}")
+              if row["verified"]:
+                  title = html.escape(" ".join(row["title"].split()))
+                  link = html.escape(row["link"])
+                  print(f"  - <code>{title}</code>: <{link}>")
+          print("No production admission, real history checks, database/Sheets writes, application submissions, or delivery. Valid candidates are not confirmed new Sheet links.")
+          if report["status"] not in {"success", "bounded_complete"}:
+              raise SystemExit("Disposable indexed discovery stopped or was incomplete.")
           PY
