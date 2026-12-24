@@ -190,7 +190,8 @@ class TeamtailorDiscoveryPreparation:
         self.spent = 0
         self.board_attempted = False
         self.board_scope_count = 0
-        self.board_throttled_provider = None
+        self.ideal_board_revisit_hours = 0
+        self.board_throttled_providers: set[str] = set()
         self.workable_widgets = {}
         self.page = {}
         self.attempted_coordinates: set[tuple[str, str, str]] = set()
@@ -408,7 +409,7 @@ class TeamtailorDiscoveryPreparation:
         return status, evidence[0] if len(evidence) == 1 else None, actual, retry
 
     def collect_board(self, brief, *, client, remaining_requests, excluded, held_providers=(), resume_keys=None):
-        """Spend one reserved slice on a targeted board, before shared prepare.
+        """Spend one reserved slice across a bounded board group before shared prepare.
 
         A list entry only selects a candidate. Its exact employer page and
         form pass the very same proof and history gates as an indexed lead.
@@ -427,8 +428,6 @@ class TeamtailorDiscoveryPreparation:
             return 0, 0
         self.board_attempted = True
         budget = min(self.board_budget, remaining_requests, self.grant.max_requests - self.spent)
-        if budget < 3:
-            return 0, 0
         collectors = {
             "teamtailor": (collect_teamtailor_board, "https://{board}.teamtailor.com/jobs.rss"),
             "pinpoint": (collect_pinpoint_board, "https://{board}.pinpointhq.com/postings.json"),
@@ -445,13 +444,50 @@ class TeamtailorDiscoveryPreparation:
         self.board_scope_count = len(boards)
         if not boards:
             return 0, 0
-        # Rotate predictably across approved boards using UTC time, not yield.
-        slot = int(self.clock().timestamp()) // (8 * 3600)
-        provider, board = boards[slot % len(boards)]
-        if provider in held_providers:
-            self.board_throttled_provider = provider
+        # Each board needs a list plus a complete exact detail/form attempt
+        # (Workable includes one additional detail request). Pack stable groups
+        # only within the already reserved allowance, not an expanded budget.
+        def minimum(provider):
+            return 4 if provider == "workable" else 3
+
+        groups = []
+        for coordinate in boards:
+            cost = minimum(coordinate[0])
+            if not groups or sum(minimum(p) for p, _ in groups[-1]) + cost > self.board_budget:
+                groups.append([])
+            groups[-1].append(coordinate)
+        self.ideal_board_revisit_hours = 8 * len(groups)
+        if budget < 3:
             return 0, 0
-        collect, template = collectors[provider]
+        slot = int(self.clock().timestamp()) // (8 * 3600)
+        visit = slot // len(groups)
+        group = groups[slot % len(groups)]
+        # An unexpectedly reduced allowance must not always favor the same
+        # member of a group. Full reserved slices reach every group member.
+        if budget < sum(minimum(p) for p, _ in group):
+            offset = visit % len(group)
+            group = group[offset:] + group[:offset]
+        used_total = verified_total = 0
+        for i, (provider, board) in enumerate(group):
+            if provider in held_providers or provider in self.board_throttled_providers:
+                self.board_throttled_providers.add(provider)
+                continue
+            remaining = budget - used_total
+            if remaining < minimum(provider) or not self.active(brief):
+                continue
+            later = sum(minimum(p) for p, _ in group[i + 1:]
+                        if p not in held_providers and p not in self.board_throttled_providers)
+            allocation = remaining - later if remaining >= minimum(provider) + later else remaining
+            used, verified = self._collect_one_board(
+                brief, client=client, provider=provider, board=board, collector=collectors[provider],
+                budget=allocation, visit=visit, excluded=excluded, resume_keys=resume_keys,
+            )
+            used_total += used
+            verified_total += verified
+        return used_total, verified_total
+
+    def _collect_one_board(self, brief, *, client, provider, board, collector, budget, visit, excluded, resume_keys):
+        collect, template = collector
         url = template.format(board=board)
         used = 0
 
@@ -470,7 +506,8 @@ class TeamtailorDiscoveryPreparation:
             client.event_hooks["request"].remove(fence)
             self.spent += used
         if status != "observed":
-            self.board_throttled_provider = provider if status == "rate_limited" else None
+            if status == "rate_limited":
+                self.board_throttled_providers.add(provider)
             return used, 0
         verified = 0
         if leads:
@@ -479,7 +516,7 @@ class TeamtailorDiscoveryPreparation:
             # Rotate by this board's visit number, not the global slot. A
             # shared factor of board_count and lead_count must never strand
             # an otherwise eligible stable list member indefinitely.
-            offset = (slot // len(boards)) % len(leads)
+            offset = visit % len(leads)
             leads = leads[offset:] + leads[:offset]
         for lead in leads:
             if budget - used < (3 if provider=="workable" else 2) or not self.active(brief):
@@ -500,7 +537,7 @@ class TeamtailorDiscoveryPreparation:
             if result == "employer_publication_verified":
                 verified += 1
             if result in {"retry", "form_rate_limited", "form_request_held"}:
-                self.board_throttled_provider = provider
+                self.board_throttled_providers.add(provider)
                 break
         return used, verified
 

@@ -94,3 +94,45 @@ def test_optional_provider_board_uses_existing_scoped_runtime(repo,monkeypatch,t
         assert sheet.append_calls==1
     else:
         assert (PIN_APPLY if provider=="pinpoint" else GEM_URL) not in provider_calls
+
+
+@pytest.mark.parametrize("scenario", ["both_open", "first_throttled"])
+def test_one_reserved_slice_reaches_two_approved_boards(repo,monkeypatch,tmp_path,scenario):  # noqa: F811
+    brief,sheet,dest,grant=mixed_setup(repo,monkeypatch,tmp_path,cap=15)
+    grant=replace(grant,provider_boards=(("pinpoint",frozenset({PIN_BOARD})),("gem",frozenset({"gem-fixture"}))),board_discovery_enabled=True)
+    calls=[]
+    def respond(req):
+        url=str(req.url);calls.append(url);assert req.method=="GET"
+        if url==GEM_FEED:
+            if scenario=="first_throttled":return httpx.Response(429,headers={"Retry-After":"60"})
+            return httpx.Response(200,json=[GEM_PAYLOAD])
+        if url==GEM_API:return httpx.Response(200,json=GEM_PAYLOAD)
+        if url==GEM_URL:return httpx.Response(200,text=GEM_FORM,headers={"content-type":"text/html"})
+        if url==PIN_FEED:
+            return httpx.Response(200,json={"data":[{"path":f"/en/postings/{PIN_POST}","url":PIN_URL,"title":PIN_DETAIL["title"],"job":{"id":"123"},"workplace_type":"remote"}]})
+        if url==PIN_URL:return pin_page({**PIN_DETAIL,"hiringOrganization":{"name":"Fixture"}},link=PIN_APPLY)
+        if url==PIN_APPLY:return httpx.Response(200,text=PIN_FORM,headers={"content-type":"text/html"})
+        assert req.url.host=="api.headcountlabs.com"
+        if req.url.path=="/v1/usage/analytics":return httpx.Response(200,json={"data":[]})
+        if req.url.path=="/v1/jobs/count":return httpx.Response(200,json={"count":0})
+        raise AssertionError("empty index must not fetch records")
+    monkeypatch.setattr(source_discovery.httpx,"Client",lambda **kw:REAL_CLIENT(transport=httpx.MockTransport(respond),**kw))
+    monkeypatch.setattr(source_discovery,"create_repository",lambda _:repo)
+    def runner(*args,**kwargs):return headcountlabs.HeadcountLabsDiscovery(*args,**kwargs,us_brief=brief,delay_seconds=0,clock=lambda:NOW)
+    report=source_discovery.run_once(database=Path(repo.path),base_registry_path=Path("config/source_registries/production_active_v1.json"),
+        output=tmp_path/"report.json",max_health_checks=60,enable_headcountlabs=True,now=NOW,
+        headcountlabs_factory=runner,discovery_factory=lambda *_a,**_k:type("NoCC",(),{"discover":lambda self,**_: {}})(),
+        deferred_review_binding=(grant.client_id,grant.profile_id,KEY),publication_preparation_grant=grant)
+    assert calls.count(GEM_FEED)==calls.count(PIN_FEED)==1
+    provider_calls=[url for url in calls if "pinpointhq.com" in url or "gem.com" in url]
+    expected=2 if scenario=="both_open" else 1
+    assert len(provider_calls)==(6 if expected==2 else 4)
+    assert report["headcountlabs"]["board_publication_requests"]==len(provider_calls)
+    assert report["headcountlabs"]["board_scope_count"]==2
+    assert report["headcountlabs"]["ideal_board_revisit_hours"]==8
+    assert report["headcountlabs"]["pinpoint_publication_prepared"]==1
+    assert report["headcountlabs"]["gem_publication_prepared"]==expected-1
+    batch=DailyBatchStore(repo).recover_unresolved(brief.client_id,dest.logical_uri)
+    assert batch.selected_count==expected and sheet.append_calls==0
+    assert finalize_daily_batch(repository=repo,batch_id=batch.batch_id,sheets_gateway=sheet).status=="delivered"
+    assert sheet.append_calls==1

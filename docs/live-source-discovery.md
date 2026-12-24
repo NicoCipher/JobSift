@@ -183,9 +183,9 @@ activate live sourcing, authorize a real profile, or prove all provider routes.
 No secrets, workflow settings, or production data are changed by this patch.
 
 When the pinned policy independently opts into `board_discovery_enabled`,
-Teamtailor can also supply candidates from one approved employer RSS listing.
+Teamtailor can also supply candidates from approved employer RSS listings.
 The bounded grant reserves a small part of its existing request allowance for
-a rotating approved board (minimum total grant of five), and the indexed path
+a rotating group of approved boards (minimum total grant of five), and the indexed path
 cannot consume that reserved portion. The RSS is bounded to 100 rows/1 MB and
 is not a source of publication or form authority; only a current exact employer
 page and independently visible application controls can prepare a candidate.
@@ -279,7 +279,7 @@ A four-board/eight-stable-candidate moving-clock regression reaches all eight
 coordinates at both grant caps 5 and 15 without exceeding request limits. The
 old same-factor rotation skipped candidates indefinitely. This is fairness,
 not a 72-hour coverage guarantee. The count-only report states ideal board
-revisit hours (eight hours per scoped board before delays/detail caps) and
+revisit hours (eight hours per stable board group before delays/detail caps) and
 flags when that ideal already exceeds the freshness window. Wider direct
 coverage needs a measured budget and existing-runtime allocation, not silent
 repeated full scans or weaker proof.
@@ -296,3 +296,13 @@ allowance before core ATS verification. A mixed Greenhouse/Teamtailor replay
 with five indexed leads and five total employer requests now gives the board
 its three authorized requests; the other three indexed leads retain retry
 keys rather than silently losing their place. No allocation or cadence grows.
+
+A sufficiently funded existing board slice can also reach two approved boards
+in one slot, instead of visiting only one board even when its eligible
+vacancy needs just three of the seven reserved requests. Stable groups reserve the minimum
+complete proof cost for each board (three GETs, four for Workable); smaller
+scopes retain one-board behavior. A throttle on one provider does not suppress
+another approved provider in its group. Four-board replay ideal revisit falls
+from 32 to 16 hours at grant 15, with all eight stable job coordinates reached
+and no increase in the grant or schedule. The ideal metric now counts stable
+groups, not individual boards; actual coverage can still be less.
