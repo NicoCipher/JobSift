@@ -1064,6 +1064,7 @@ def test_dual_rehearsal_rejects_invalid_scope_before_request(invalid):
 @pytest.mark.parametrize("scenario", [
     "both", "bounded", "one_record", "us_throttle", "monthly_floor",
     "provider_429", "provider_401", "provider_invalid", "provider_network",
+    "reuse_slack", "partial_redirect", "reuse_throttle",
 ])
 def test_dual_rehearsal_uses_actual_discovery_shared_limits(tmp_path, monkeypatch, scenario):
     from job_scout.headcountlabs import MONTHLY_RECORD_CAP
@@ -1081,7 +1082,8 @@ def test_dual_rehearsal_uses_actual_discovery_shared_limits(tmp_path, monkeypatc
         scope = request.url.params["country"]
         assert scope in {"US", "DE,GB,PL"}
         if request.url.path == "/v1/jobs/count":
-            return httpx.Response(200, json={"count": 20})
+            count = 1 if scope != "US" and scenario in {"reuse_slack", "partial_redirect", "reuse_throttle"} else 20
+            return httpx.Response(200, json={"count": count})
         assert request.url.path == "/v1/jobs"
         if scope != "US" and scenario.startswith("provider_"):
             if scenario == "provider_network":
@@ -1123,8 +1125,12 @@ def test_dual_rehearsal_uses_actual_discovery_shared_limits(tmp_path, monkeypatc
                 "jobAd": {"sections": {"jobDescription": {"text": f"Remote software engineer role {group}-{index}"}}},
             })
         assert request.url.host == "jobs.smartrecruiters.com"
-        if scenario == "us_throttle":
+        if scenario == "us_throttle" or (
+            scenario == "reuse_throttle" and "G2Board" in str(request.url)
+        ):
             return httpx.Response(429, headers={"Retry-After": "60"})
+        if scenario == "partial_redirect" and "G1Board1" in str(request.url) and request.url.path.endswith("/apply"):
+            return httpx.Response(302, headers={"Location": str(request.url).removesuffix("/apply")})
         return httpx.Response(
             200, text='<form><input type="email"><input type="file" name="resume">'
             '<button type="submit">Submit</button></form>', headers={"Content-Type": "text/html"},
@@ -1168,6 +1174,23 @@ def test_dual_rehearsal_uses_actual_discovery_shared_limits(tmp_path, monkeypatc
     assert {scope for scope, _ in requested} == {"US", "DE,GB,PL"}
     assert report["api_records_consumed"] == sum(n for _, n in requested) <= 25
     assert regions["us"]["indexed_leads"] and regions["eu"]["indexed_leads"]
+    if scenario == "reuse_throttle":
+        assert report["status"] == "partial"
+        assert regions["us"]["employer_requests_sent"] == 8
+        assert regions["eu"]["application_proofs"]["form_rate_limited"] == 1
+        return
+    if scenario in {"reuse_slack", "partial_redirect"}:
+        assert report["status"] == "success"
+        assert regions["us"]["employer_requests_sent"] > 8
+        assert regions["eu"]["employer_requests_sent"] == 2
+        assert report["employer_requests_sent"] <= 15
+        assert regions["us"]["application_proofs"]["visible_application_controls"] > 2
+        if scenario == "partial_redirect":
+            redirects = [p for p in regions["us"]["application_proof_postings"]
+                         if p["posting_id"] == "744000151101"]
+            assert len(redirects) == 1 and redirects[0]["status"] == "budget_held"
+            assert sum("G1Board1" in u and "/apply" in u for u in employer_calls) == 1
+        return
     if scenario == "us_throttle":
         assert report["status"] == "partial" and report["reason"] == "employer_verification_incomplete"
         assert regions["us"]["application_proofs"]["form_rate_limited"] == 1
