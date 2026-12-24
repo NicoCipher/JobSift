@@ -121,7 +121,7 @@ def operator_status(value: str) -> str:
 
 def historical_records(path: str | Path) -> list[HistoricalRecord]:
     records = []
-    for link in read_historical_links(Path(path)):
+    for link in read_historical_links(Path(path), exclude_review_preview=True):
         source, board, job = source_identity(link.url)
         records.append(
             HistoricalRecord(

@@ -146,7 +146,8 @@ class DeferredReviewStore:
             or provisioning_payload_sha256(json.loads(managed["search_brief_json"])) != config.brief_sha256
         ):
             raise ValueError("Review profile does not authorize this brief")
-        ClientSheetDestinationStore._from_row(dest)
+        if ClientSheetDestinationStore._from_row(dest).purpose != "verified":
+            raise ValueError("Review scope requires a verified parent destination")
         return config
 
     def _registered_brief(self, c, client_id: str) -> str:
@@ -356,15 +357,19 @@ class DeferredReviewStore:
                 c.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             else:
                 c.execute("BEGIN")
-            row = self._read_row(c)
-            if row is None or datetime.fromisoformat(row["updated_at"]) > as_of:
-                return []
-            client_id, fingerprint, records, holds = self._open(row["sealed"])
-            if fingerprint != self._registered_brief(c, client_id):
-                return []
-            permitted = [
-                item for item in records if item.client_id == client_id and item.brief_sha256 == fingerprint
-                and item.observed_at <= as_of < item.expires_at and self._id(item) not in holds
-            ]
-            closed = self._closed(c, {self._id(item) for item in permitted})
-            return [item for item in permitted if self._id(item) not in closed]
+            return self._read_locked(c, as_of=as_of)
+
+    def _read_locked(self, c, *, as_of: datetime) -> list[ReviewEvidence]:
+        """Read current permitted private evidence under an existing writer lock."""
+        row = self._read_row(c)
+        if row is None or datetime.fromisoformat(row["updated_at"]) > as_of:
+            return []
+        client_id, fingerprint, records, holds = self._open(row["sealed"])
+        if fingerprint != self._registered_brief(c, client_id):
+            return []
+        permitted = [
+            item for item in records if item.client_id == client_id and item.brief_sha256 == fingerprint
+            and item.observed_at <= as_of < item.expires_at and self._id(item) not in holds
+        ]
+        closed = self._closed(c, {self._id(item) for item in permitted})
+        return [item for item in permitted if self._id(item) not in closed]

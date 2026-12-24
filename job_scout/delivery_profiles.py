@@ -216,6 +216,8 @@ class ClientDeliveryProfileStore:
         if row is None:
             raise BatchConflict("client sheet destination not found")
         destination = ClientSheetDestinationStore._from_row(row)
+        if destination.purpose != "verified":
+            raise BatchConflict("ordinary delivery profile requires a verified destination")
         if value.status == "active" and destination.status != "ready":
             raise BatchConflict("active profile requires a ready delivery destination")
 

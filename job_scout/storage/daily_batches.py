@@ -24,6 +24,13 @@ from job_scout.domain.daily_batch import (
     RetryableDestinationConflict,
 )
 from job_scout.domain.models import Job, JobLifecycle, JobMatch, MatchDecision
+from job_scout.domain.review_preview import (
+    REVIEW_MATCHING_SCOPE,
+    REVIEW_PURPOSE,
+    ReviewPreviewRequest,
+    ReviewPreviewResult,
+    receipt_generation,
+)
 from job_scout.normalization.company import employer_key
 from job_scout.posting_freshness import delivery_posting_freshness_disposition
 from job_scout.provider_delivery_policy import (
@@ -46,6 +53,10 @@ CREATE TABLE IF NOT EXISTS daily_batches (
   assembled_at TEXT NOT NULL, delivered_at TEXT,
   request_json TEXT NOT NULL, counts_json TEXT NOT NULL, dedupe_version TEXT NOT NULL,
   export_before_sha256 TEXT, export_after_sha256 TEXT, error TEXT,
+  purpose TEXT NOT NULL DEFAULT 'verified' CHECK(purpose IN ('verified','needs_review')),
+  preview_key TEXT UNIQUE,
+  CHECK((purpose='verified' AND preview_key IS NULL) OR
+        (purpose='needs_review' AND preview_key IS NOT NULL)),
   UNIQUE(client_id, destination, idempotency_key)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS uq_pending_batch_destination
@@ -367,10 +378,35 @@ class DailyBatchStore:
         return digest([(v.job.id, v.evidence_sha256) for v in candidates])
 
     @staticmethod
-    def _load(c, batch_id):
+    def _load(c, batch_id, *, preview=False):
         row = c.execute("SELECT * FROM daily_batches WHERE batch_id=?", (batch_id,)).fetchone()
         if row is None:
             raise BatchConflict("batch not found")
+        purpose = row["purpose"] if "purpose" in set(row.keys()) else "verified"
+        if preview:
+            if purpose != REVIEW_PURPOSE:
+                raise BatchConflict("not a Review preview batch")
+            request = ReviewPreviewRequest.model_validate_json(row["request_json"])
+            if (
+                row["generation_id"] != receipt_generation(request)
+                or batch_id != str(uuid5(NAMESPACE_URL, canonical([REVIEW_PURPOSE, request.preview_key])))
+                or request.preview_key != row["preview_key"]
+                or request.client_id != row["client_id"]
+                or request.destination != row["destination"]
+                or request.idempotency_key != row["idempotency_key"]
+                or row["selected_count"] != 1
+                or row["requested_quota"] != 1
+                or row["shortfall"] != 0
+                or json.loads(row["counts_json"]) != {"preview_rows": 1}
+            ):
+                raise BatchConflict("Review preview receipt identity changed")
+            return ReviewPreviewResult(
+                batch_id=batch_id, generation_id=row["generation_id"], request=request,
+                status=row["status"], assembled_at=row["assembled_at"],
+                delivered_at=row["delivered_at"], error=row["error"],
+            )
+        if purpose != "verified":
+            raise BatchConflict("ordinary delivery cannot read a Review preview receipt")
         # Batch status only exposes item metadata. Frozen export rows can
         # contain long descriptions and are read separately by review/delivery.
         items = c.execute(
@@ -402,9 +438,9 @@ class DailyBatchStore:
             ),
         )
 
-    def get(self, batch_id):
+    def get(self, batch_id, *, preview=False):
         with self.repository.connect() as c:
-            return self._load(c, batch_id)
+            return self._load(c, batch_id, preview=preview)
 
     def export_journal(
         self, batch_id: str, *, expected_generation_id: str | None = None
@@ -655,6 +691,7 @@ class DailyBatchStore:
                 if not stale_unpublished:
                     return self._load(c, row["batch_id"])
                 batch_id = row["batch_id"]
+                self._load(c, batch_id)
                 c.execute("DELETE FROM daily_batch_candidates WHERE batch_id=?", (batch_id,))
                 c.execute("DELETE FROM daily_batch_items WHERE batch_id=?", (batch_id,))
                 c.execute("DELETE FROM daily_batches WHERE batch_id=?", (batch_id,))
@@ -666,7 +703,11 @@ class DailyBatchStore:
             return self._frozen_rows(c, result)
 
     @staticmethod
-    def _frozen_rows(c, result: DailyBatchResult) -> list[dict[str, str]]:
+    def _frozen_rows(
+        c, result: DailyBatchResult | ReviewPreviewResult
+    ) -> list[dict[str, str]]:
+        if isinstance(result, ReviewPreviewResult):
+            return [result.request.row.export()]
         rows = [
             json.loads(row[0])
             for row in c.execute(
@@ -724,11 +765,18 @@ class DailyBatchStore:
             result = DailyBatchStore._load(connection, batch_id)
             return result, DailyBatchStore._frozen_rows(connection, result)
 
+    @staticmethod
+    def _assert_ordinary_destination(c, request):
+        from job_scout.delivery_destinations import reject_preview_target
+
+        reject_preview_target(c, request.client_id, request.destination)
+
     def prepare(self, request, assemble):
         from job_scout.strict_release_guard import check_locked_preparation
 
         with self.repository.connect() as c:
             c.execute("BEGIN IMMEDIATE")
+            self._assert_ordinary_destination(c, request)
             old = c.execute(
                 "SELECT batch_id,request_json FROM daily_batches "
                 "WHERE client_id=? AND destination=? AND idempotency_key=?",
@@ -889,8 +937,22 @@ class DailyBatchStore:
         peer = paired_delivery_peer(result.request.client_id, result.request.destination)
         if peer is None:
             return
+        columns = {r["name"] for r in c.execute("PRAGMA table_info(daily_batches)")}
         for chunk in _chunks(tuple(i.representative_job_id for i in result.items)):
             placeholders = ",".join("?" for _ in chunk)
+            if "preview_key" in columns:
+                preview = c.execute(
+                    "SELECT 1 FROM daily_batches b JOIN jobs j ON b.preview_key="
+                    "(? || '|' || j.source || '|' || j.source_board_id || '|' || j.source_job_id) "
+                    "WHERE b.purpose='needs_review' AND b.status!='delivered' "
+                    "AND b.export_after_sha256 IS NOT NULL "
+                    f"AND j.id IN ({placeholders}) LIMIT 1",
+                    [REVIEW_MATCHING_SCOPE, *chunk],
+                ).fetchone()
+                if preview:
+                    raise RetryableDestinationConflict(
+                        "overlapping uncertain Review preview; reconcile it first"
+                    )
             hit = c.execute(
                 "SELECT 1 FROM daily_batches b "
                 "JOIN daily_batch_items i ON i.batch_id=b.batch_id "
@@ -987,17 +1049,18 @@ class DailyBatchStore:
         error,
         *,
         expected_generation_id: str | None = None,
+        preview: bool = False,
     ):
         with self.repository.connect() as c:
             c.execute("BEGIN IMMEDIATE")
-            result = self._load(c, batch_id)
+            result = self._load(c, batch_id, preview=preview)
             generation_id = self._require_generation(result, expected_generation_id)
             c.execute(
                 "UPDATE daily_batches SET status='failed',error=? WHERE batch_id=? "
                 "AND generation_id=? AND status!='delivered'",
                 (str(error), batch_id, generation_id),
             )
-            return self._load(c, batch_id)
+            return self._load(c, batch_id, preview=preview)
 
     @staticmethod
     def _providers_allowed(result, rows):
@@ -1053,11 +1116,30 @@ class DailyBatchStore:
         reconcile_only: bool = False,
         confirmed_existing_only: bool = False,
         publish_checked=None,
+        preview_gate=None,
     ):
         """Journal and deliver only the exact generation that was guarded."""
         if confirmed_existing_only and (not reconcile_only or expected_generation_id is None):
             raise ValueError("confirmed-only recovery requires an exact generation and reconcile-only mode")
         from job_scout.strict_release_guard import _scope_errors, check_locked_scope
+
+        preview = preview_gate is not None
+        if preview and (confirmed_existing_only or publish_checked is None):
+            raise ValueError("Review preview requires its explicit append-time gate")
+
+        def verify_selected(c, result):
+            if preview:
+                preview_gate.verify(c, result)
+                return ()
+            return self._verify_selected(c, result)
+
+        def check_peer(c, result):
+            if not preview:
+                self._check_peer_uncertain(c, result)
+
+        def verify_window(result):
+            if not preview:
+                self._verify_observation_window(result)
 
         generation_id = expected_generation_id
         journal_created = False
@@ -1085,13 +1167,16 @@ class DailyBatchStore:
         try:
             with self.repository.connect() as c:
                 c.execute("BEGIN IMMEDIATE")
-                result = self._load(c, batch_id)
+                result = self._load(c, batch_id, preview=preview)
                 generation_id = self._require_generation(result, generation_id)
                 if result.status == "delivered":
                     return result
                 require_paired_registered_sheet(result.request.client_id, result.request.destination)
                 paired = paired_delivery_peer(result.request.client_id, result.request.destination)
-                if not confirmed_existing_only:
+                if preview:
+                    preview_gate.check_binding(c, result)
+                elif not confirmed_existing_only:
+                    self._assert_ordinary_destination(c, result.request)
                     pinned_binding = check_locked_scope(
                         c, result.request, batch_id, generation_id=generation_id,
                     )
@@ -1108,17 +1193,17 @@ class DailyBatchStore:
                 if reconcile_only and journal is None:
                     raise RetryableDestinationConflict("no journaled append to reconcile")
                 if journal is None:
-                    self._check_peer_uncertain(c, result)
-                    self._verify_selected(c, result)
+                    check_peer(c, result)
+                    verify_selected(c, result)
                     rows = self._frozen_rows(c, result)
-                    if not self._providers_allowed(result, rows):
+                    if not preview and not self._providers_allowed(result, rows):
                         # There is no external append journal; the existing
                         # stale-unpublished path may safely prepare a new batch.
                         raise BatchConflict(
                             "prepared posting is no longer fresh at delivery: provider publication paused"
                         )
                     before, after = plan(rows)
-                    self._verify_observation_window(result)
+                    verify_window(result)
                     if pinned_binding is not None:
                         check_locked_scope(
                             c, result.request, batch_id, generation_id=generation_id,
@@ -1133,13 +1218,20 @@ class DailyBatchStore:
                     owned_journal = (before, after, result.error)
             with self.repository.connect() as c:
                 c.execute("BEGIN IMMEDIATE")
-                result = self._load(c, batch_id)
+                result = self._load(c, batch_id, preview=preview)
                 self._require_generation(result, generation_id)
                 if result.status == "delivered":
                     return result
                 strict_binding = None
-                if not confirmed_existing_only:
+                if preview:
                     try:
+                        preview_gate.check_binding(c, result)
+                    except RetryableDestinationConflict as refusal:
+                        restore_before_send(c, refusal)
+                        raise
+                elif not confirmed_existing_only:
+                    try:
+                        self._assert_ordinary_destination(c, result.request)
                         strict_binding = check_locked_scope(
                             c, result.request, batch_id, generation_id=generation_id,
                             pinned_binding=pinned_binding,
@@ -1174,8 +1266,8 @@ class DailyBatchStore:
                         raise RetryableDestinationConflict("exact existing append is not proved")
                 current = inspect()
                 rows = self._frozen_rows(c, result)
-                provider_paused = not self._providers_allowed(result, rows)
-                require_original_proof = result.request.original_publication_proofs is not None
+                provider_paused = not preview and not self._providers_allowed(result, rows)
+                require_original_proof = not preview and result.request.original_publication_proofs is not None
                 selected_jobs = ()
                 if current != after:
                     if provider_paused:
@@ -1189,10 +1281,10 @@ class DailyBatchStore:
                             "destination differs from both journal states; reconcile"
                         )
                     if (
-                        result.request.observation_expires_at is not None
+                        getattr(result.request, "observation_expires_at", None) is not None
                         or strict_binding is not None
                         or require_original_proof
-                        or paired is not None
+                        or paired is not None or preview
                     ) and not journal_created:
                         # An unchanged read cannot rule out a delayed Sheets append.
                         # A later invocation can reconcile the after state, but may
@@ -1204,13 +1296,13 @@ class DailyBatchStore:
                         )
                         raise RetryableDestinationConflict(message)
                     try:
-                        self._check_peer_uncertain(c, result)
+                        check_peer(c, result)
                     except RetryableDestinationConflict as refusal:
                         restore_before_send(c, refusal)
                         raise
                     try:
-                        selected_jobs = self._verify_selected(c, result)
-                        self._verify_observation_window(result)
+                        selected_jobs = verify_selected(c, result)
+                        verify_window(result)
                     except (
                         _ScopedObservationExpired, _OriginalPublicationHeld, _PostingLifecycleHeld,
                     ) as error:
@@ -1237,9 +1329,9 @@ class DailyBatchStore:
                     not mapped_sheet_already_confirmed
                     and not reconcile_only
                     and not provider_paused
-                    and (current != after or result.request.observation_expires_at is None)
+                    and (current != after or getattr(result.request, "observation_expires_at", None) is None)
                 ):
-                    if strict_binding is None and not require_original_proof and paired is None:
+                    if strict_binding is None and not require_original_proof and paired is None and not preview:
                         publish(rows, before, after)
                     else:
                         if publish_checked is None:
@@ -1248,10 +1340,10 @@ class DailyBatchStore:
                             )
 
                         def verify_before_append():
-                            if paired is not None:
+                            if paired is not None or preview:
                                 try:
-                                    self._check_peer_uncertain(c, result)
-                                    self._verify_selected(c, result)
+                                    check_peer(c, result)
+                                    verify_selected(c, result)
                                 except BatchConflict as error:
                                     raise _StrictPreSendHold(str(error)) from None
                             if strict_binding is not None:
@@ -1286,48 +1378,49 @@ class DailyBatchStore:
                                 c, batch_id, generation_id, owned_journal, before, after, error,
                             )
                 now = datetime.now(UTC).isoformat()
-                selected_ids = [
-                    item.representative_job_id for item in result.items
-                ]
-                current_groups = self._groups_for_jobs(c, selected_ids)
-                missing_groups = [
-                    job_id for job_id in selected_ids if job_id not in current_groups
-                ]
-                if missing_groups:
-                    raise BatchConflict(
-                        f"posting has no delivery group: {missing_groups[0]}"
+                if not preview:
+                    selected_ids = [
+                        item.representative_job_id for item in result.items
+                    ]
+                    current_groups = self._groups_for_jobs(c, selected_ids)
+                    missing_groups = [
+                        job_id for job_id in selected_ids if job_id not in current_groups
+                    ]
+                    if missing_groups:
+                        raise BatchConflict(
+                            f"posting has no delivery group: {missing_groups[0]}"
+                        )
+                    c.executemany(
+                        "INSERT OR IGNORE INTO group_deliveries VALUES (?,?,?,?,?)",
+                        [
+                            (
+                                current_groups[item.representative_job_id],
+                                result.request.client_id,
+                                result.request.destination,
+                                item.representative_job_id,
+                                now,
+                            )
+                            for item in result.items
+                        ],
                     )
-                c.executemany(
-                    "INSERT OR IGNORE INTO group_deliveries VALUES (?,?,?,?,?)",
-                    [
-                        (
-                            current_groups[item.representative_job_id],
-                            result.request.client_id,
-                            result.request.destination,
-                            item.representative_job_id,
-                            now,
-                        )
-                        for item in result.items
-                    ],
-                )
-                c.executemany(
-                    "INSERT OR IGNORE INTO exports VALUES (?,?,?,?)",
-                    [
-                        (
-                            item.representative_job_id,
-                            result.request.client_id,
-                            result.request.destination,
-                            now,
-                        )
-                        for item in result.items
-                    ],
-                )
+                    c.executemany(
+                        "INSERT OR IGNORE INTO exports VALUES (?,?,?,?)",
+                        [
+                            (
+                                item.representative_job_id,
+                                result.request.client_id,
+                                result.request.destination,
+                                now,
+                            )
+                            for item in result.items
+                        ],
+                    )
                 c.execute(
                     "UPDATE daily_batches SET status='delivered',delivered_at=?,error=NULL "
                     "WHERE batch_id=?",
                     (now, batch_id),
                 )
-                return self._load(c, batch_id)
+                return self._load(c, batch_id, preview=preview)
         except Exception as error:
             if pre_send_refusal is not None:
                 if isinstance(error, RetryableDestinationConflict):
@@ -1350,5 +1443,6 @@ class DailyBatchStore:
             }:
                 raise
             return self.fail(
-                batch_id, error, expected_generation_id=generation_id
+                batch_id, "Review preview append outcome uncertain; reconcile" if preview else error,
+                expected_generation_id=generation_id, preview=preview,
             )

@@ -304,12 +304,54 @@ def run_active_profiles(
     return results
 
 
+def _review_preview_invocation(database_path: Path, control_id: str | None) -> bool:
+    """Explicit preview-only invocation; default profile runner is unchanged."""
+    enabled = os.getenv("JOBSIFT_REVIEW_PREVIEW_MODE")
+    policy_path = os.getenv("JOBSIFT_REVIEW_PREVIEW_POLICY_FILE")
+    if enabled in {None, "false"} and policy_path is None:
+        return False
+    from job_scout.deferred_review_store import PRIVATE_REVIEW_ERRORS
+    from job_scout.operator_transport import transport_key
+    from job_scout.review_preview_runner import load_preview_policy, run_review_preview
+    from job_scout.strict_release_guard import active_binding
+
+    try:
+        if (
+            enabled != "true" or not policy_path or not control_id
+            or os.getenv("JOBSIFT_FAN_IN_REPORT") is not None
+            or os.getenv("JOBSIFT_CYPHER_RANKED") == "true"
+            or active_binding() is not None
+        ):
+            raise ValueError("incompatible or missing Review preview controls")
+        authorization = load_preview_policy(Path(policy_path))
+        if control_id != delivery_profile_control_id(
+            authorization.client_id, authorization.verified_destination_id,
+        ):
+            raise ValueError("Review preview requires its exact profile control")
+        key = transport_key(os.getenv("JOBSIFT_PROVISIONING_KEY", "").strip())
+        if key is None:
+            raise ValueError("Review preview protected key required")
+        repository = create_repository(database_path, initialized_only=True)
+        result = run_review_preview(
+            repository=repository, authorization=authorization, key=key,
+            gateway_factory=GoogleSheetsGateway,
+        )
+    except (*PRIVATE_REVIEW_ERRORS, RuntimeError):
+        result = {"action": "review_preview_held"}
+    print(json.dumps(result, sort_keys=True))
+    if result["action"] == "review_preview_held":
+        raise SystemExit(1)
+    return True
+
+
 def main() -> None:
     database_path = Path(os.getenv("JOBSIFT_DATABASE", "/tmp/jobsift.sqlite3"))
     plan_dir = Path(os.getenv("JOBSIFT_PLAN_DIR", "config/sourcing_plans"))
     reports_dir = Path(os.getenv("JOBSIFT_REPORTS_DIR", "/tmp/jobsift-runs"))
     retention_hours = int(os.getenv("JOBSIFT_INVENTORY_RETENTION_HOURS", "72"))
     control_id = os.getenv("JOBSIFT_PROFILE_CONTROL_ID", "").strip() or None
+    if _review_preview_invocation(database_path, control_id):
+        return
     if retention_hours < 1:
         raise ValueError("JOBSIFT_INVENTORY_RETENTION_HOURS must be at least 1")
     report_path = os.getenv("JOBSIFT_FAN_IN_REPORT")

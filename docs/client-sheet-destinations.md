@@ -176,3 +176,95 @@ Release is blocked if:
 
 A failed release remains recoverable through the existing batch journal. JobSift
 never silently changes the destination or column mapping to make a write succeed.
+
+## Dormant Needs Review preview receipts
+
+The explicit code-only `prepare_review_preview` / `finalize_review_preview`
+entry points use the **same** registered client worksheet publisher, global
+writer lock, and durable before/after append journal as ordinary delivery.
+The preview purpose is separate; a receipt has no posting, match, ordinary
+batch-item, verified-export or group-delivery foreign key, and contributes
+nothing to verified quota or history. Its generation binds the public row,
+purpose, parent registration and approval fingerprint. The immutable public
+preview row contains only the direct employer link, title, company, and the
+digest-covered label `Needs Review — Not Verified`. Private evidence and
+missing-proof reasons stay on the encrypted Review path. An uncertain response
+requires reconciliation; an unchanged read is not permission to append again.
+A confirmed preview does not prevent later ordinary verified promotion. The
+paired-region ordinary dedupe fence applies to that later verified receipt.
+
+This is an **inactive code capability, not an enabled feature**. The existing
+profile runner has an explicit preview-only invocation described below; no
+scheduled workflow, deployed setting, configuration file or UI switch enables it.
+Missing-proof allowances and provider opt-ins default to empty; each requested provider and exact allowed missing-proof combination
+must be explicitly approved. Existing private evidence and the current brief
+are checked again under the writer lock immediately before a possible append.
+The initial preview receipt is scoped to one exact uncertain posting across
+the paired US/Europe profiles; it does not invent freshness, form acceptance,
+or practical-equivalence proof.
+
+Activation prerequisites, **not performed by this change**:
+
+* Review the exact optional missing-proof policy, any source licensing or
+  required attribution, and the audience's permission to see the public
+  preview. A hidden/protected tab is not a privacy boundary.
+* Confirm both actual verified regional registrations, and approve a separate,
+  initially empty tab in the corresponding workbook with the explicit Review
+  Disposition header mapping. Register its actual numeric worksheet ID; a tab
+  name alone cannot authorize publication or a legacy history import.
+* Existing PostgreSQL installations require a separately reviewed schema
+  installation using the purpose/preview-key additions in
+  `job_scout/storage/postgres_review_preview_receipt_migration.sql`. No
+  runtime initializer or scheduler applies this file. Older databases continue
+  using their existing verified path; preview registration fails closed before
+  a Sheet read when the exact schema is unavailable. Fresh disposable
+  SQLite/PostgreSQL bootstrap includes the new columns; existing SQLite needs
+  a separately reviewed migration or a new disposable database.
+* Keep the preview and ordinary destinations separate. Direct verified history
+  reconciliation refuses the preview URI and unpinned legacy physical URIs
+  for its workbook. Historical import excludes labeled Needs Review tabs and
+  exact unverified disposition rows; an exported workbook whose preview label
+  and provenance were manually stripped is not verified evidence.
+* Prove the hosted permissions, approved activation configuration and actual
+  isolated provider evidence before allowing any preview publication. The
+  local replay is synthetic; it does not prove a delivered real link, a real
+  Europe destination, or an enabled automatic mode.
+
+
+### Explicit preview-only invocation (currently unconfigured)
+
+The existing `python -m job_scout.profile_delivery_runner` entrypoint does not
+look at any private Review evidence by default. An isolated invocation requires
+**all** of the following, and never runs the usual verified profile loop:
+
+* `JOBSIFT_REVIEW_PREVIEW_MODE=true` and
+  `JOBSIFT_REVIEW_PREVIEW_POLICY_FILE` pointing to an explicitly approved policy
+  document, with the established `JOBSIFT_PROFILE_CONTROL_ID` exactly matching
+  the active registered parent profile.
+* The established protected `JOBSIFT_PROVISIONING_KEY` in the runtime; no key
+  in a policy document or logs.
+* A policy document with exactly these fields: `version`
+  (`review-preview-v1`), `client_id`, `verified_destination_id`,
+  `verified_config_sha256`, `preview_destination_id`,
+  `preview_config_sha256`, and `allowlist`. The latter is a nonempty, sorted,
+  duplicate-free array of provider + exact sorted missing-proof list pairs.
+  No sample disposition is hereby approved. A policy omission, contradiction,
+  or changed registration holds before Sheets access. Do not reuse a policy
+  from another profile.
+* No strict delivery binding, ranked manual run, or fan-in report in this
+  invocation. The mode is independent of the ordinary profile's review/auto
+  selection and does not change it.
+
+Each invocation may reconcile **one** unresolved preview receipt, or publish
+at most one newly eligible row. It checks the exact registered active parent,
+existing encrypted records, policy, and numeric preview worksheet identity.
+Pending recovery takes priority even after evidence expiry; an unchanged or
+ambiguous read holds without a repeated append. It reports only the
+content-free actions (empty, delivered, reconciled, held); held is a failing
+exit. No source fetch, ordinary verification release, or verified history
+import is performed by this mode.
+
+This is a bounded invocation of the existing runner, not a new scheduler.
+No checked-in activation policy or workflow calls it. The activation
+prerequisites above still apply; the preview-only path may not be enabled
+merely by enabling an ordinary profile or existing private Review feature.
