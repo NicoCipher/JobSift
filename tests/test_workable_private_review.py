@@ -223,3 +223,172 @@ def test_invalid_exact_observation_never_reaches_private_review(registration, ch
     assert response == {"mode": "manual_workable_private_review", "status": "held",
                         "employer_requests": 1, "review_links_added": 0}
     assert deferred_review_snapshot(repo, profile_id=profile, key=KEY, as_of=NOW)["items"] == []
+
+
+POST = "WORKABLE001"
+ENDPOINT = f"https://apply.workable.com/api/v2/accounts/flosum/jobs/{POST}"
+
+
+def _scoped_record(job_id="workable-scoped", *, url=URL, code=POST):
+    from test_headcountlabs_verify import _hcl_record
+
+    return _hcl_record(job_id, url, "workable", source_posting_id=code)
+
+
+@pytest.mark.parametrize("backend", ["sqlite"])
+def test_scoped_workable_run_once_reuses_manual_observer_and_existing_private_store(registration, monkeypatch, tmp_path, capsys):
+    from pathlib import Path
+
+    from job_scout import headcountlabs, source_discovery
+
+    repo, db, brief, profile = registration
+    store = DeferredReviewStore(repo, profile_id=profile, key=KEY)
+    record = _scoped_record()
+    record["postings"][0]["application_url"]["value"] += "/apply"
+    calls = []
+    real = httpx.Client
+    runner = headcountlabs.HeadcountLabsDiscovery
+    monkeypatch.setenv("HEADCOUNTLABS_API_KEY", "fixture-key")
+
+    def employer(request):
+        calls.append(str(request.url))
+        if str(request.url) == ENDPOINT:
+            return httpx.Response(200, json=PAYLOAD)
+        assert request.url.host == "api.headcountlabs.com"
+        if request.url.path == "/v1/usage/analytics":
+            return httpx.Response(200, json={"data": []})
+        if request.url.path == "/v1/jobs/count":
+            return httpx.Response(200, json={"count": 1})
+        assert request.url.path == "/v1/jobs"
+        return httpx.Response(200, json={"data": [record], "next_cursor": None})
+
+    def make_runner(client, discovery_store, **kwargs):
+        return runner(client, discovery_store, **kwargs, us_brief=brief, delay_seconds=0, clock=lambda: NOW)
+
+    with real(transport=httpx.MockTransport(employer)) as client:
+        ingested = runner(client, SourceDiscoveryStore(repo)).ingest_records(
+            [record], region="us", allowed_countries={"US"}, brief=brief,
+            base_target_identities=set(), observed_at=NOW, query_id="fixture", snapshot_id="fixture",
+        )
+        lead = ingested["_leads"][0]
+        assert lead.private_review_url == URL and lead.rejection_reason is None
+        assert ingested["new_targets"] == 0
+        headcountlabs_verify.persist_admitted_verified_leads(
+            [lead], repository=repo, brief=brief, now=NOW, client=client, approved_companies={},
+            deferred_review_store=store,
+        )
+        assert calls == []  # manual/canary authorization never implies automatic scope
+        monkeypatch.setattr(workable_private_review, "WORKABLE_SCOPED_REVIEW_ALLOWED_BOARDS", frozenset({"flosum"}))
+        headcountlabs_verify.persist_admitted_verified_leads(
+            [lead], repository=repo, brief=brief, now=NOW, client=client, approved_companies={},
+        )
+        assert calls == []  # no registered private sink
+
+    monkeypatch.setattr(headcountlabs, "load_us_brief", lambda: brief)
+    monkeypatch.setattr(source_discovery.httpx, "Client", lambda **kw: real(
+        transport=httpx.MockTransport(employer), **kw,
+    ))
+    result = source_discovery.run_once(
+        database=db, base_registry_path=Path("config/source_registries/production_active_v1.json"),
+        output=tmp_path / "workable-report.json", max_health_checks=12, enable_headcountlabs=True,
+        now=NOW, headcountlabs_factory=make_runner,
+        discovery_factory=lambda *_a, **_k: type("NoCC", (), {"discover": lambda self, **_: {"queries_failed": 0}})(),
+        deferred_review_binding=(brief.client_id, profile, KEY),
+    )
+    assert calls.count(ENDPOINT) == 1
+    report = result["headcountlabs"]
+    assert report["employer_requests_sent"] == 1
+    assert report["verified_jobs"] == report["persisted_jobs"] == 0
+    prior = store.read(as_of=NOW)
+    assert len(prior) == 1 and prior[0].canonical_url == URL
+    assert prior[0].original_publication_verified is prior[0].application_acceptance_verified is False
+    with real(transport=httpx.MockTransport(employer)) as client:
+        # Manual consent remains unchanged; exact replay shares one encrypted card and expiry.
+        monkeypatch.setattr(workable_private_review, "WORKABLE_SCOPED_REVIEW_ALLOWED_BOARDS", frozenset())
+        manual = workable_private_review.run_manual_workable_review(
+            database=db, client_id=brief.client_id, profile_id=profile, posting_url=URL,
+            now=NOW + timedelta(minutes=1), http_client=client,
+        )
+        assert manual["status"] == "private_review_available" and manual["review_links_added"] == 0
+        assert store.read(as_of=NOW + timedelta(minutes=1)) == prior
+    assert calls.count(ENDPOINT) == 2
+    assert URL not in (tmp_path / "workable-report.json").read_text()
+    assert URL not in capsys.readouterr().out
+    with repo.connect() as c:
+        for table in ("jobs", "job_matches", "daily_batches", "group_deliveries", "exports"):
+            assert c.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
+        assert not c.execute(
+            "SELECT target_identity FROM source_discovery_targets WHERE target_identity=?", ("workable:flosum",),
+        ).fetchone()
+
+
+@pytest.mark.parametrize("backend", ["sqlite"])
+def test_scoped_workable_exact_identity_hold_throttle_and_peer_isolation(registration, monkeypatch):
+    repo, _db, brief, profile = registration
+    store = DeferredReviewStore(repo, profile_id=profile, key=KEY)
+    old = deferred_ashby_evidence(extract_headcountlabs_lead(
+        _ashby(1), region="us", allowed_countries={"US"}, brief=brief,
+    ), brief, observed_at=NOW)
+    assert old is not None
+    store.stash(brief=brief, items=(old,), withdrawn=(), observed_at=NOW)
+    monkeypatch.setattr(workable_private_review, "WORKABLE_SCOPED_REVIEW_ALLOWED_BOARDS", frozenset({"flosum", "foreign"}))
+    calls = []
+    state = {"status": 200, "body": PAYLOAD}
+    throttled = set()
+
+    def handler(request):
+        calls.append(str(request.url))
+        return httpx.Response(state["status"], json=state["body"])
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        def run(records, at=NOW, scoped_brief=brief):
+            leads = [extract_headcountlabs_lead(
+                value, region="us", allowed_countries={"US"}, brief=scoped_brief,
+            ) for value in records]
+            return headcountlabs_verify.persist_admitted_verified_leads(
+                leads, repository=repo, brief=scoped_brief, now=at, client=client,
+                approved_companies={}, deferred_review_store=store, private_review_throttled_sources=throttled,
+            )
+
+        exact = _scoped_record()
+        wrong = _scoped_record("other-id", code="WORKABLE002")
+        wrong["postings"][0]["latest_application_check"] = {"result": "closed"}
+        ambiguous = _scoped_record("two-urls")
+        ambiguous["postings"][0]["application_url"]["value"] = URL.replace(POST, "WORKABLE002")
+        siblings = _scoped_record("two-siblings")
+        siblings["postings"].append(siblings["postings"][0] | {"latest_application_check": {"result": "closed"}})
+        # Saved Headcount Workable records had matching source ID but these
+        # boardless listing + apply URL shapes. Never infer the employer board.
+        generic = _scoped_record("generic-route", url=URL.replace("/flosum", ""))
+        generic["postings"][0]["application_url"]["value"] += "/apply"
+        assert extract_headcountlabs_lead(
+            generic, region="us", allowed_countries={"US"}, brief=brief,
+        ).private_review_url is None
+        run([wrong, ambiguous, siblings, _scoped_record("unknown", code=None),
+             _scoped_record("foreign", url=URL.replace("flosum", "foreign")),
+             _scoped_record("wrong-origin", url=URL.replace("apply.workable.com", "apply.workable.com.invalid")),
+             generic])
+        assert calls == []
+        assert run([exact, exact])["private_deferred_review_stored"] == 1
+        assert len(store.read(as_of=NOW)) == 2 and calls == [ENDPOINT]
+        state.update(body={**PAYLOAD, "shortcode": "WORKABLE002"})
+        run([exact], NOW + timedelta(minutes=1))
+        assert len(store.read(as_of=NOW + timedelta(minutes=1))) == 2  # malformed identity isn't closure
+        closed = _scoped_record("closed")
+        closed["postings"][0]["latest_application_check"] = {"result": "closed"}
+        run([closed], NOW + timedelta(minutes=2), brief.model_copy(update={"target_roles": ["Backend Engineer"]}))
+        assert len(store.read(as_of=NOW + timedelta(minutes=2))) == 2
+        run([exact, closed], NOW + timedelta(minutes=3))
+        assert store.read(as_of=NOW + timedelta(minutes=3)) == [old]
+        assert calls == [ENDPOINT, ENDPOINT]
+        # Fresh advertised date alone cannot recover an exact tombstone or stale original observation.
+        state.update(body={**PAYLOAD, "published": (NOW - timedelta(days=4)).isoformat()})
+        assert run([exact], NOW + timedelta(minutes=4))["private_deferred_review_stored"] == 0
+        assert store.read(as_of=NOW + timedelta(minutes=4)) == [old]
+        state["status"] = 429
+        peer = _scoped_record("peer", url=URL.replace(POST, "WORKABLE002"), code="WORKABLE002")
+        result = run([exact, exact, peer], NOW + timedelta(minutes=5))
+        assert result["employer_requests_sent"] == 1 and result["retry_required"] == 2
+        assert result["duplicate_leads"] == 1
+        assert run([peer], NOW + timedelta(minutes=6))["employer_requests_sent"] == 0
+        assert calls == [ENDPOINT] * 4

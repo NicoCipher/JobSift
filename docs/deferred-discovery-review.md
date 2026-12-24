@@ -39,6 +39,23 @@ projection may show its direct employer posting, not an unverified application
 form. No original date or acceptance proof is claimed, no verified inventory or
 delivery is created, and the command prints only a private-review status/count.
 
+The same observer can serve the explicitly registered Headcount private Review
+path only for a separately reviewed account allowlist, empty by default and
+restricted to the existing four Workable accounts. The manual and canary
+allowlist does not grant this authority. All supplied exact posting/application
+URLs and the index source ID must agree on the same shortcode, and the index
+needs listed/remote/in-scope evidence without exact contradictions. Two saved
+Headcount Workable records identified their shortcodes but supplied only generic
+`apply.workable.com/j/<shortcode>[/apply]` links, without employer board identity.
+Both are held without redirect resolution or employer-name guesses. No account
+may be enabled until exact board-bound identity evidence is established. One
+exact request counts against the existing shared
+discovery budget; provider throttle and retry hold the page. Explicit matched
+negative evidence withdraws only the matching card. No extra requests with
+default settings, board queue admission, canary changes, inventory/delivery, or
+new workflow. A `single_posting_verifiable` diagnostic counts routing capability,
+not publication-ready Workable links.
+
 ## Manual Gem exact observation (disabled pending account approval)
 
 The existing verification CLI also accepts `review-gem-exact`. Its exact
