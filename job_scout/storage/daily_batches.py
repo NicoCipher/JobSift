@@ -842,7 +842,13 @@ class DailyBatchStore:
                 replace(
                     v,
                     delivered=v.group_id in delivered_groups,
-                    historical=v.historical or self._employer_history_held(c, v.job),
+                    # Guard parent aliases only after binding exact typed evidence.
+                    # Missing/invalid provider proof is a proof hold, not proof
+                    # that the job appears in delivery history.
+                    historical=v.historical or (
+                        self._has_bound_employer_proof(request, v.job)
+                        and self._employer_history_held(c, v.job)
+                    ),
                     employer_recently_delivered=v.employer_key in recent_employers,
                 )
                 for v in candidates
@@ -919,6 +925,13 @@ class DailyBatchStore:
             raise _ScopedObservationExpired(
                 "prepared posting is no longer fresh at delivery: source observation expired"
             )
+
+    @staticmethod
+    def _has_bound_employer_proof(request, job):
+        if job.source != "gem":
+            return False
+        proof = request.publication_proof_for(job.id, job.source)
+        return proof is not None and proof.matches(job)
 
     @staticmethod
     def _employer_history_held(c, job, *, batch_id=None):

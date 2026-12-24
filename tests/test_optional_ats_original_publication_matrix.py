@@ -89,9 +89,13 @@ def test_optional_ats_keeps_missing_and_wrong_opening_proof_out_of_delivery(
             ),
         ),
     )
-    if provider == "workable":
+    # Workable remains canary-gated. Gem now requires its typed employer
+    # publication AND exact application evidence; an original-only
+    # synthetic attestation must not bypass that new mandatory proof.
+    if provider in {"workable", "gem"}:
         assert batch.selected_count == 0
         assert batch.counts.provider_paused_suppressed_groups == len(jobs)
+        assert batch.counts.historically_suppressed_groups == 0
         assert not dest.exists()
         return
 

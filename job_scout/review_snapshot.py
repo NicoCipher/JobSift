@@ -93,7 +93,8 @@ def review_snapshot(repository, *, profile_id: str, batch_id: str) -> dict[str, 
         candidates_by_id = {candidate.job.id: candidate for candidate in candidates}
         employer_history_held = {
             candidate.job.id for candidate in candidates
-            if batches._employer_history_held(connection, candidate.job, batch_id=result.batch_id)
+            if batches._has_bound_employer_proof(result.request, candidate.job)
+            and batches._employer_history_held(connection, candidate.job, batch_id=result.batch_id)
         }
         delivered_groups = batches._delivered_groups(
             connection,
