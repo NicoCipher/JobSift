@@ -96,7 +96,11 @@ def test_idle_workflow_reuses_existing_timer_and_lock_without_collection():
 
 @pytest.mark.skipif(POSTGRES_URL != "postgresql://postgres:postgres@127.0.0.1:5432/postgres",reason="native disposable PostgreSQL CI only")
 @pytest.mark.parametrize("scenario",["near_cutoff_idle","lost_append"])
-def test_native_pending_auto_proof_receipt_consumer(repo,migration_database,monkeypatch,tmp_path,scenario):  # noqa: F811
+def test_native_pending_auto_proof_receipt_consumer(migration_database,monkeypatch,tmp_path,scenario):  # noqa: F811
     from job_scout.storage.postgres import PostgresRepository
 
-    test_existing_no_work_tick_then_eligible_scheduled_consumer(PostgresRepository(migration_database,initialized_only=True),monkeypatch,tmp_path,scenario)
+    native = PostgresRepository(migration_database, initialized_only=True)
+    # The actual discovery entrypoint must reopen the same disposable native
+    # repository containing the registered fixture, not the default SQLite path.
+    monkeypatch.setattr(fixture.source_discovery, "create_repository", lambda _: native)
+    test_existing_no_work_tick_then_eligible_scheduled_consumer(native,monkeypatch,tmp_path,scenario)
