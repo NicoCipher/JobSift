@@ -349,11 +349,79 @@ class TeamtailorPublicationProof(BaseModel):
         )
 
 
+class PinpointPublicationProof(BaseModel):
+    """Employer-declared exact variant publication and observed form."""
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    job_id: str = Field(min_length=1)
+    source: Literal["pinpoint"] = "pinpoint"
+    board: str = Field(min_length=1)
+    provider_posting_id: str = Field(min_length=1)
+    canonical_url: str = Field(min_length=1)
+    content_fingerprint: str = Field(min_length=1)
+    content_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
+    authority: Literal["pinpoint_employer_declared_date_posted"] = "pinpoint_employer_declared_date_posted"
+    published_at: AwareDatetime
+    modified_at: AwareDatetime | None = None
+    valid_through: AwareDatetime | None = None
+    verified_at: AwareDatetime
+    application_url: str = Field(min_length=1)
+    observed_form_url: str = Field(min_length=1)
+    application_evidence: Literal["visible_application_controls"] = "visible_application_controls"
+    page_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    form_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def publication_order(self):
+        if self.published_at > self.verified_at or self.modified_at is not None and not (
+            self.published_at <= self.modified_at <= self.verified_at
+        ):
+            raise ValueError("invalid Pinpoint publication and edit order")
+        if self.valid_through is not None and self.valid_through <= self.verified_at:
+            raise ValueError("Pinpoint expired")
+        return self
+
+    @property
+    def publication_at(self):
+        return self.published_at
+
+    def matches(self, job: Job) -> bool:
+        from job_scout.application_proof import _exact
+        from job_scout.pinpoint_identity import exact_pinpoint_coordinates
+
+        raw = job.raw_metadata
+        try:
+            published = datetime.fromisoformat(raw["published_at"])
+            modified = datetime.fromisoformat(raw["modified_at"]) if raw["modified_at"] is not None else None
+            deadline = datetime.fromisoformat(raw["valid_through"]) if raw["valid_through"] is not None else None
+        except (KeyError, TypeError, ValueError):
+            return False
+        return (
+            (self.job_id, self.source, self.board, self.provider_posting_id,
+             self.canonical_url, self.content_fingerprint, self.application_url)
+            == (job.id, job.source, job.source_board_id, job.source_job_id,
+                str(job.canonical_url), job.content_fingerprint, str(job.apply_url))
+            and job.apply_url is not None
+            and exact_pinpoint_coordinates(self.canonical_url) == (self.board, self.provider_posting_id)
+            and _exact(job, self.application_url) and _exact(job, self.observed_form_url)
+            and raw.get("board") == self.board and raw.get("provider_posting_id") == self.provider_posting_id
+            and raw.get("jobLocationType") == "TELECOMMUTE"
+            and job.remote_status.value == "remote"
+            and raw.get("applicant_countries") == sorted(job.eligible_countries)
+            and raw.get("organization") == job.company
+            and raw.get("content_identity") == self.content_identity
+            and raw.get("page_sha256") == self.page_sha256 and raw.get("form_sha256") == self.form_sha256
+            and published.utcoffset() is not None
+            and (modified is None or modified.utcoffset() is not None)
+            and published == job.posted_at == self.published_at and modified == self.modified_at
+            and (deadline is None or deadline.utcoffset() is not None) and deadline == self.valid_through
+        )
+
+
 # New provider authorities can be added as discriminated variants without
 # changing the legacy OriginalPublicationProof/AshbyPublicationProof wire.
-EmployerPublicationProof = Annotated[GemPublicationProof | WorkablePublicationProof | TeamtailorPublicationProof, Field(discriminator="source")]
-EMPLOYER_PUBLICATION_PROOF_TYPES = (GemPublicationProof, WorkablePublicationProof, TeamtailorPublicationProof)
-MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS = frozenset({"gem", "teamtailor"})
+EmployerPublicationProof = Annotated[GemPublicationProof | WorkablePublicationProof | TeamtailorPublicationProof | PinpointPublicationProof, Field(discriminator="source")]
+EMPLOYER_PUBLICATION_PROOF_TYPES = (GemPublicationProof, WorkablePublicationProof, TeamtailorPublicationProof, PinpointPublicationProof)
+MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS = frozenset({"gem", "teamtailor", "pinpoint"})
 
 
 def delivery_posting_freshness_disposition(
@@ -385,6 +453,8 @@ def delivery_posting_freshness_disposition(
         return "posting_age_unknown"
     if proof.verified_at > evaluated_at or proof.publication_at > evaluated_at:
         return "posting_time_invalid"
+    if isinstance(proof, PinpointPublicationProof) and proof.valid_through is not None and evaluated_at >= proof.valid_through:
+        return "posting_age_unknown"
     # A captured form is a bounded observation, not perpetual acceptance.
     # Never release with that evidence after the existing uncertain Review TTL.
     if isinstance(proof, (AshbyPublicationProof, *EMPLOYER_PUBLICATION_PROOF_TYPES)) and evaluated_at >= proof.verified_at + timedelta(hours=6):

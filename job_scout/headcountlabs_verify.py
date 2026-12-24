@@ -728,7 +728,7 @@ def persist_admitted_verified_leads(
                 retry_lead_keys.add(lead_key)
                 continue
             if (
-                teamtailor_preparation is not None and provider == "teamtailor"
+                teamtailor_preparation is not None and provider == teamtailor_preparation.provider
                 and board in teamtailor_preparation.grant.boards
             ):
                 status, evidence, requests, retry = teamtailor_preparation.verify(
@@ -742,7 +742,7 @@ def persist_admitted_verified_leads(
                     counts["retry_required"] += 1
                     retry_lead_keys.add(lead_key)
                 if status == "employer_publication_verified":
-                    counts["teamtailor_publication_verified"] += 1
+                    counts[f"{provider}_publication_verified"] += 1
                     counts["verified_jobs"] += 1
                 elif status in {"retry", "form_rate_limited", "form_request_held"}:
                     private_throttled.add(provider)
@@ -977,7 +977,7 @@ def persist_admitted_verified_leads(
         **dict(counts),
         "verified_jobs": counts["verified_jobs"],
         "employer_requests_sent": counts["employer_requests_sent"],
-        "persisted_jobs": persisted + counts["teamtailor_publication_verified"],
+        "persisted_jobs": persisted + counts["teamtailor_publication_verified"] + counts["pinpoint_publication_verified"],
         **({"_retry_lead_keys": sorted(retry_lead_keys)} if track_retry_leads else {}),
     }
 

@@ -40,9 +40,14 @@ class TeamtailorPreparationGrant:
     max_requests: int
 
 
+@dataclass(frozen=True)
+class PinpointPreparationGrant(TeamtailorPreparationGrant):
+    """Same trusted preparation authority, scoped to Pinpoint variants."""
+
+
 class TeamtailorDiscoveryPreparation:
     def __init__(self, repository, grant, private_store, *, database, clock):
-        if type(grant) is not TeamtailorPreparationGrant:
+        if type(grant) not in (TeamtailorPreparationGrant, PinpointPreparationGrant):
             raise ValueError("invalid Teamtailor preparation grant")
         config = grant.config
         now = clock()
@@ -63,7 +68,26 @@ class TeamtailorDiscoveryPreparation:
             raise ValueError("invalid Teamtailor preparation grant")
         from job_scout.teamtailor_private_review import TEAMTAILOR_PRIVATE_REVIEW_ALLOWED_BOARDS
 
-        if not grant.boards <= TEAMTAILOR_PRIVATE_REVIEW_ALLOWED_BOARDS:
+        self.provider = "teamtailor" if type(grant) is TeamtailorPreparationGrant else "pinpoint"
+        if self.provider == "pinpoint":
+            from job_scout.pinpoint_identity import exact_pinpoint_coordinates
+            from job_scout.pinpoint_private_review import (
+                PINPOINT_PRIVATE_REVIEW_ALLOWED_BOARDS,
+                approved_pinpoint_coordinates,
+            )
+            from job_scout.pinpoint_publication import (
+                stage_pinpoint_publication,
+                verify_pinpoint_publication,
+            )
+
+            allowed = PINPOINT_PRIVATE_REVIEW_ALLOWED_BOARDS
+            self.coordinates, self.approved_coordinates = exact_pinpoint_coordinates, approved_pinpoint_coordinates
+            self.verify_publication, self.stage_publication = verify_pinpoint_publication, stage_pinpoint_publication
+        else:
+            allowed = TEAMTAILOR_PRIVATE_REVIEW_ALLOWED_BOARDS
+            self.coordinates, self.approved_coordinates = exact_teamtailor_coordinates, approved_teamtailor_coordinates
+            self.verify_publication, self.stage_publication = verify_teamtailor_publication, stage_teamtailor_publication
+        if not grant.boards <= allowed:
             raise ValueError("Teamtailor boards lack existing scoped Review authorization")
         self.repository, self.grant, self.store, self.clock = repository, grant, private_store, clock
         self.started_at = now
@@ -123,7 +147,7 @@ class TeamtailorDiscoveryPreparation:
             return False
 
     def verify(self, lead, brief, *, now, client, remaining_requests, lead_key):
-        coordinates = approved_teamtailor_coordinates(lead.private_review_url)
+        coordinates = self.approved_coordinates(lead.private_review_url)
         if coordinates is None or coordinates[0] not in self.grant.boards:
             return "identity_unproven", None, 0, False
         cap = min(remaining_requests, self.grant.max_requests - self.spent)
@@ -142,7 +166,7 @@ class TeamtailorDiscoveryPreparation:
                 or request.method != "GET"
                 or "authorization" in request.headers or "cookie" in request.headers
                 or str(request.url) not in (expected, expected + "/applications/new")
-                or exact_teamtailor_coordinates(str(request.url), allow_application=True) != coordinates
+                or self.coordinates(str(request.url), allow_application=True) != coordinates
             ):
                 raise httpx.RequestError("scoped employer request held", request=request)
             actual += 1
@@ -159,7 +183,7 @@ class TeamtailorDiscoveryPreparation:
         client.event_hooks["request"].append(fence)
         client.event_hooks["response"].append(throttle)
         try:
-            status, _count, job, proof = verify_teamtailor_publication(
+            status, _count, job, proof = self.verify_publication(
                 lead, brief, now=now, client=client, repository=self.repository,
                 authorized_boards=self.grant.boards, remaining_requests=cap,
                 capture_review=evidence.append,
@@ -178,7 +202,7 @@ class TeamtailorDiscoveryPreparation:
             if not self.active(brief):
                 return "deferred_publication_scope", None, actual, True
             try:
-                staged = stage_teamtailor_publication(self.repository, job, brief, proof, now=self.clock())
+                staged = self.stage_publication(self.repository, job, brief, proof, now=self.clock())
             except (*PRIVATE_REVIEW_ERRORS, BatchConflict, RuntimeError):
                 return "deferred_publication_scope", None, actual, True
             if staged:

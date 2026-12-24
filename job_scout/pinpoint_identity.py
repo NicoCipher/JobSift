@@ -26,3 +26,19 @@ def exact_pinpoint_coordinates(url: object, *, allow_application: bool = False) 
 
 def pinpoint_url(board: str, post: str) -> str:
     return f"https://{board}.pinpointhq.com/en/postings/{post}"
+
+def pinpoint_history_coordinates(url: object) -> tuple[str, str] | None:
+    """Recognize the locale-free canonical URL observed on the official page.
+
+    History only, never employer request authorization or a parent alias.
+    """
+    exact = exact_pinpoint_coordinates(url, allow_application=True)
+    if exact is not None:
+        return exact
+    if not isinstance(url, str):
+        return None
+    match = re.fullmatch(
+        r"https://(" + _PINPOINT_BOARD.pattern + r")\.pinpointhq\.com/postings/(" + _PINPOINT_UUID.pattern + r")",
+        url,
+    )
+    return exact_pinpoint_coordinates(pinpoint_url(*match.groups())) if match is not None else None

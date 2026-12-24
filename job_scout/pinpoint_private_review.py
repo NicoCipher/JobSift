@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
+import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urljoin
@@ -18,7 +20,7 @@ from job_scout.matching.matcher import match_job
 from job_scout.normalization.core import html_to_text
 from job_scout.normalization.country_codes import country_name
 from job_scout.operator_transport import transport_key
-from job_scout.pinpoint_identity import exact_pinpoint_coordinates
+from job_scout.pinpoint_identity import exact_pinpoint_coordinates, pinpoint_history_coordinates
 from job_scout.review_evidence import PinpointReviewEvidence, _compact, _stable_brief_fingerprint
 from job_scout.storage.factory import create_repository
 from job_scout.workable_private_review import _aware_utc, _region_scope
@@ -70,7 +72,7 @@ def known_pinpoint_withdrawal(lead, brief) -> tuple[str, str] | None:
     return (f"pinpoint:{coordinates[0]}", coordinates[1]) if negative else None
 
 
-def _typed_observation(page, *, board, post, url, brief, now):
+def _typed_observation(page, *, board, post, url, brief, now, capture_publication=None, page_sha256=None):
     scope = _region_scope(brief)
     if scope is None:
         return "unavailable", None
@@ -103,8 +105,9 @@ def _typed_observation(page, *, board, post, url, brief, now):
         return "unavailable", None
     # Latest opening is only an advertised observation. Pinpoint documents
     # that reopening changes this date; the parent requisition remains unbound.
-    if now - advertised >= max_age:
+    if now - advertised > max_age or (now - advertised == max_age and capture_publication is None):
         return "held", None
+    deadline = None
     if detail.get("validThrough") is not None:
         deadline = _aware_utc(detail["validThrough"])
         if deadline is None:
@@ -133,6 +136,57 @@ def _typed_observation(page, *, board, post, url, brief, now):
     # Transient matcher object only. Never persist or use as verified freshness.
     if match_job(job, brief).decision is not MatchDecision.STRONG_MATCH:
         return "held", None
+    if capture_publication is not None:
+        from job_scout.teamtailor_private_review import _publication_timestamp
+
+        publication = _publication_timestamp(detail.get("datePosted"))
+        modified = _publication_timestamp(detail.get("dateModified")) if detail.get("dateModified") is not None else None
+        organization = detail.get("hiringOrganization")
+        company = organization.get("name") if isinstance(organization, dict) else None
+        # An observed locale-free canonical URL names the same UUID, not
+        # a separate parent or a permitted alternate GET.
+        visible_applications = {
+            urljoin(url, href) for href in getattr(page, "visible_links", ())
+            if isinstance(href, str) and "/applications/new" in href
+        }
+        canonical = getattr(page, "canonical", ())
+        published_meta = getattr(page, "published", ())
+        modified_meta = getattr(page, "modified", ())
+        if (
+            publication == advertised and page_sha256
+            and visible_applications == {url + "/applications/new"}
+            and not getattr(page, "has_base", False)
+            and (not canonical or len(canonical) == 1 and pinpoint_history_coordinates(canonical[0]) == (board, post)
+                 and not canonical[0].endswith("/applications/new"))
+            and (not published_meta or len(published_meta) == 1 and _publication_timestamp(published_meta[0]) == publication)
+            and (not modified_meta or len(modified_meta) == 1 and modified is not None
+                 and _publication_timestamp(modified_meta[0]) == modified)
+            and (detail.get("dateModified") is None or modified is not None and publication <= modified <= now)
+            and (detail.get("validThrough") is None or _publication_timestamp(detail.get("validThrough")) == deadline)
+            and isinstance(company, str) and company.strip()
+        ):
+            identity = hashlib.sha256(description_text.encode()).hexdigest()
+            fingerprint = hashlib.sha256(json.dumps([
+                title, description_text, sorted(observed), company.strip(),
+            ], separators=(",", ":")).encode()).hexdigest()
+            captured = Job.model_validate({
+                **job.model_dump(mode="json"),
+                "id": str(uuid.uuid5(uuid.NAMESPACE_URL, f"pinpoint:{board}:{post}")),
+                "company": company.strip(), "apply_url": url + "/applications/new",
+                "content_fingerprint": fingerprint,
+                "raw_metadata": {
+                    "review_only": True, "board": board, "provider_posting_id": post,
+                    "published_at": publication.isoformat(),
+                    "valid_through": deadline.isoformat() if deadline is not None else None,
+                    "modified_at": modified.isoformat() if modified is not None else None,
+                    "organization": company.strip(), "content_identity": identity,
+                    "page_sha256": page_sha256, "jobLocationType": "TELECOMMUTE",
+                    "applicant_countries": sorted(observed),
+                },
+            })
+            capture_publication(captured)
+    if now - advertised == max_age:
+        return "review", None
     return "review", PinpointReviewEvidence(
         board=board, provider_posting_id=post, canonical_url=url,
         title=_compact(title, 160), employer=f"Pinpoint account: {board}",
@@ -142,14 +196,18 @@ def _typed_observation(page, *, board, post, url, brief, now):
     )
 
 
-def observe_exact_pinpoint_review(*, posting_url, brief, now, client):
+def observe_exact_pinpoint_review(*, posting_url, brief, now, client, capture_publication=None, publication_boards=None):
     """One no-redirect GET to the exact variant. No board or form traversal."""
-    coordinates = approved_pinpoint_coordinates(posting_url)
+    for_publication = publication_boards is not None
+    coordinates = exact_pinpoint_coordinates(posting_url) if for_publication else approved_pinpoint_coordinates(posting_url)
+    if for_publication and (capture_publication is None or coordinates is None or coordinates[0] not in publication_boards):
+        return "unavailable", None, 0
     if coordinates is None or now.utcoffset() is None or _region_scope(brief) is None:
         return "unavailable", None, 0
     board, post = coordinates
     try:
-        with client.stream("GET", posting_url, follow_redirects=False) as response:
+        with client.stream("GET", posting_url, follow_redirects=False,
+                           **({"headers": {"Accept-Encoding": "identity"}, "auth": None} if for_publication else {})) as response:
             if response.history or str(response.url) != posting_url:
                 return "unavailable", None, 1
             if response.status_code == 410:
@@ -160,15 +218,36 @@ def observe_exact_pinpoint_review(*, posting_url, brief, now, client):
                 "content-type", ""
             ).split(";")[0].strip().lower() != "text/html":
                 return "unavailable", None, 1
+            lengths = response.headers.get_list("content-length")
+            if for_publication and (
+                response.headers.get("content-encoding", "identity").strip().lower() != "identity"
+                or "content-range" in response.headers or lengths and (
+                    len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdecimal()
+                    or len(lengths[0]) > 8 or not 0 < int(lengths[0]) <= _MAX_BYTES
+                    or "transfer-encoding" in response.headers
+                )
+            ):
+                return "unavailable", None, 1
             body = bytearray()
             for chunk in response.iter_bytes():
                 body.extend(chunk)
                 if len(body) > _MAX_BYTES:
                     return "unavailable", None, 1
-            page = _ExactPage()
+            if for_publication and (not body or lengths and len(body) != int(lengths[0])):
+                return "unavailable", None, 1
+            if for_publication:
+                from job_scout.teamtailor_private_review import _TeamtailorPage
+
+                page = _TeamtailorPage(capture_visibility=True)
+            else:
+                page = _ExactPage()
             page.feed(body.decode("utf-8"))
             page.close()
-            status, evidence = _typed_observation(page, board=board, post=post, url=posting_url, brief=brief, now=now)
+            status, evidence = _typed_observation(
+                page, board=board, post=post, url=posting_url, brief=brief, now=now,
+                capture_publication=capture_publication,
+                page_sha256=hashlib.sha256(body).hexdigest() if capture_publication is not None else None,
+            )
             return status, evidence, 1
     except httpx.HTTPError:
         return "retry", None, 1
