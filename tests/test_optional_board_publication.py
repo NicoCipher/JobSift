@@ -136,3 +136,62 @@ def test_one_reserved_slice_reaches_two_approved_boards(repo,monkeypatch,tmp_pat
     assert batch.selected_count==expected and sheet.append_calls==0
     assert finalize_daily_batch(repository=repo,batch_id=batch.batch_id,sheets_gateway=sheet).status=="delivered"
     assert sheet.append_calls==1
+
+
+@pytest.mark.parametrize("first_status", [200,429])
+def test_unused_reserved_board_checks_reach_next_approved_group(repo,monkeypatch,tmp_path,first_status):  # noqa: F811
+    """A quiet/throttled first group must not waste the already reserved seven GETs."""
+    from datetime import UTC, datetime
+
+    from test_teamtailor_board_publication import feed_item
+    from test_teamtailor_private_review import BOARD as TT_BOARD
+    from test_teamtailor_private_review import DETAIL as TT_DETAIL
+    from test_teamtailor_private_review import URL as TT_URL
+    from test_teamtailor_private_review import page as tt_page
+    from test_teamtailor_publication_proof import ANCHOR
+    from test_teamtailor_publication_proof import APPLY as TT_APPLY
+    from test_teamtailor_publication_proof import FORM as TT_FORM
+
+    from job_scout.storage import daily_batches, sqlite
+
+    brief,sheet,dest,grant=mixed_setup(repo,monkeypatch,tmp_path,cap=15)
+    slot=int(NOW.timestamp())//(8*3600)
+    slot+=(-slot)%2
+    at=datetime.fromtimestamp(slot*8*3600,tz=UTC)+timedelta(minutes=44)
+    class Clock(datetime):
+        @classmethod
+        def now(cls,tz=None):return at.astimezone(tz) if tz else at.replace(tzinfo=None)
+    monkeypatch.setattr(daily_batches,"datetime",Clock)
+    monkeypatch.setattr(sqlite,"datetime",Clock)
+    grant=replace(grant,board_discovery_enabled=True,expires_at=at+timedelta(hours=1))
+    tt_feed=f"https://{TT_BOARD}.teamtailor.com/jobs.rss"
+    calls=[]
+    def respond(req):
+        url=str(req.url);calls.append(url);assert req.method=="GET"
+        if url==GEM_FEED:
+            return httpx.Response(first_status,json=[])
+        if url==PIN_FEED:return httpx.Response(200,json={"data":[]})
+        if url==tt_feed:return httpx.Response(200,text="<rss><channel>"+feed_item(TT_URL)+"</channel></rss>")
+        if url==TT_URL:
+            detail={**TT_DETAIL,"datePosted":(at-timedelta(hours=1)).isoformat()}
+            return tt_page(detail,published=detail["datePosted"],modified=at.isoformat(),extra=ANCHOR)
+        if url==TT_APPLY:return httpx.Response(200,text=TT_FORM,headers={"content-type":"text/html"})
+        assert req.url.host=="api.headcountlabs.com"
+        if req.url.path=="/v1/usage/analytics":return httpx.Response(200,json={"data":[]})
+        if req.url.path=="/v1/jobs/count":return httpx.Response(200,json={"count":0})
+        pytest.fail("empty index must not fetch jobs")
+    monkeypatch.setattr(source_discovery.httpx,"Client",lambda **kw:REAL_CLIENT(transport=httpx.MockTransport(respond),**kw))
+    monkeypatch.setattr(source_discovery,"create_repository",lambda _:repo)
+    def runner(*args,**kwargs):return headcountlabs.HeadcountLabsDiscovery(*args,**kwargs,us_brief=brief,delay_seconds=0,clock=lambda:at)
+    report=source_discovery.run_once(database=Path(repo.path),base_registry_path=Path("config/source_registries/production_active_v1.json"),
+        output=tmp_path/"report.json",max_health_checks=60,enable_headcountlabs=True,now=at,
+        headcountlabs_factory=runner,discovery_factory=lambda *_a,**_k:type("NoCC",(),{"discover":lambda self,**_: {}})(),
+        deferred_review_binding=(grant.client_id,grant.profile_id,KEY),publication_preparation_grant=grant)
+    employer=[u for u in calls if "api.headcountlabs.com" not in u]
+    assert employer==[GEM_FEED,PIN_FEED,tt_feed,TT_URL,TT_APPLY],(employer,report["headcountlabs"])
+    assert report["headcountlabs"]["board_publication_requests"]==5
+    assert report["headcountlabs"]["teamtailor_publication_prepared"]==1
+    batch=DailyBatchStore(repo).recover_unresolved(brief.client_id,dest.logical_uri)
+    assert batch.selected_count==1 and sheet.append_calls==0
+    assert finalize_daily_batch(repository=repo,batch_id=batch.batch_id,sheets_gateway=sheet).status=="delivered"
+    assert sheet.append_calls==1

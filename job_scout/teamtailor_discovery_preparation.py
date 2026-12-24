@@ -448,29 +448,38 @@ class TeamtailorDiscoveryPreparation:
             return 0, 0
         slot = int(self.clock().timestamp()) // (8 * 3600) // self.rotation_stride
         visit = slot // len(groups)
-        group = groups[slot % len(groups)]
-        # An unexpectedly reduced allowance must not always favor the same
-        # member of a group. Full reserved slices reach every group member.
-        if budget < sum(minimum(p) for p, _ in group):
-            offset = visit % len(group)
-            group = group[offset:] + group[:offset]
+        # Preserve the guaranteed primary group and its allocation. If public
+        # lists or held candidates leave unused board checks, visit the next
+        # authorized groups once in cyclic order until a valid proof is found.
+        # Never borrow indexed checks,
+        # retry a throttled provider, or change the reserved allowance/cadence.
+        primary = slot % len(groups)
+        ordered_groups = groups[primary:] + groups[:primary]
         used_total = verified_total = 0
-        for i, (provider, board) in enumerate(group):
-            if provider in held_providers or provider in self.board_throttled_providers:
-                self.board_throttled_providers.add(provider)
-                continue
+        for group in ordered_groups:
             remaining = budget - used_total
-            if remaining < minimum(provider) or not self.active(brief):
-                continue
-            later = sum(minimum(p) for p, _ in group[i + 1:]
-                        if p not in held_providers and p not in self.board_throttled_providers)
-            allocation = remaining - later if remaining >= minimum(provider) + later else remaining
-            used, verified = self._collect_one_board(
-                brief, client=client, provider=provider, board=board, collector=collectors[provider],
-                budget=allocation, visit=visit, excluded=excluded, resume_keys=resume_keys,
-            )
-            used_total += used
-            verified_total += verified
+            if verified_total or remaining < 3 or not self.active(brief):
+                break
+            # A reduced allowance must not always favor the same member.
+            if remaining < sum(minimum(p) for p, _ in group):
+                offset = visit % len(group)
+                group = group[offset:] + group[:offset]
+            for i, (provider, board) in enumerate(group):
+                if provider in held_providers or provider in self.board_throttled_providers:
+                    self.board_throttled_providers.add(provider)
+                    continue
+                remaining = budget - used_total
+                if remaining < minimum(provider) or not self.active(brief):
+                    continue
+                later = sum(minimum(p) for p, _ in group[i + 1:]
+                            if p not in held_providers and p not in self.board_throttled_providers)
+                allocation = remaining - later if remaining >= minimum(provider) + later else remaining
+                used, verified = self._collect_one_board(
+                    brief, client=client, provider=provider, board=board, collector=collectors[provider],
+                    budget=allocation, visit=visit, excluded=excluded, resume_keys=resume_keys,
+                )
+                used_total += used
+                verified_total += verified
         return used_total, verified_total
 
     def _collect_one_board(self, brief, *, client, provider, board, collector, budget, visit, excluded, resume_keys):

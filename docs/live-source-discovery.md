@@ -355,6 +355,11 @@ scoped board and exact vacancy requests use stateless cookie jars; provider
 Set-Cookie responses are not retained or sent back. Explicit Cookie and
 Authorization headers remain blocked, as do unapproved URLs and redirects.
 Provider throttling or authentication requirements still hold the candidate.
+When the primary board group yields no verified candidate and its requests leave
+spare room, the same reserved board allowance can check later authorized groups
+cyclically, only once per board and never a throttled provider. Preserve the primary
+group guarantee and stop spillover once a group yields a verified posting. No indexed
+request budget, cadence, scope, or total cap changes.
 
 The protected scheduled publication feature can also consume existing exact
 automatic proof receipts on a no-work inventory tick. No cron or logical
