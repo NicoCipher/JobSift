@@ -17,6 +17,7 @@ const workflows = {
 
 type GithubRun = {
   id: number;
+  run_attempt?: number;
   event: string;
   status: string;
   conclusion: string | null;
@@ -43,6 +44,7 @@ type GithubJob = {
 
 type WorkflowRun = {
   id: number;
+  run_attempt: number | null;
   run_number: number;
   event: string;
   status: string;
@@ -152,6 +154,7 @@ async function workflowStatus(workflow: string, token: string) {
     url: definition.html_url,
     runs: runs.workflow_runs.map((run) => ({
       id: run.id,
+      run_attempt: validRunAttempt(run.run_attempt),
       run_number: run.run_number,
       event: run.event,
       status: run.status,
@@ -411,12 +414,38 @@ type SnapshotEvidence =
   | { state: "incomplete"; reason: string }
   | { state: "complete"; snapshot: AuthoritativeState };
 
-const snapshotEvidenceCache = new Map<number, SnapshotEvidence>();
-const funnelCache = new Map<number, Map<string, FunnelSnapshot>>();
+const snapshotEvidenceCache = new Map<string, SnapshotEvidence>();
+const funnelCache = new Map<string, Map<string, FunnelSnapshot>>();
 const MAX_RUN_CACHE_ENTRIES = 64;
 
-function rememberRunCache<T>(cache: Map<number, T>, runId: number, value: T) {
-  cache.set(runId, value);
+function validRunAttempt(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+function runJobsPath(run: WorkflowRun): string {
+  // A GitHub rerun retains the run ID. Read only the enumerated attempt,
+  // not whichever attempt happens to be latest when this request reaches GitHub.
+  const attempt = validRunAttempt(run.run_attempt);
+  const prefix = `/repos/${owner}/${repo}/actions/runs/${run.id}`;
+  return `${prefix}${attempt === null ? "" : `/attempts/${attempt}`}/jobs?per_page=100`;
+}
+
+function attemptRunUrl(run: WorkflowRun): string {
+  const attempt = validRunAttempt(run.run_attempt);
+  return attempt !== null && Number.isSafeInteger(run.id) && run.id > 0
+    ? `https://github.com/${owner}/${repo}/actions/runs/${run.id}/attempts/${attempt}`
+    : run.url;
+}
+
+function runEvidenceKey(run: WorkflowRun): string | null {
+  const attempt = validRunAttempt(run.run_attempt);
+  if (attempt === null || !Number.isFinite(Date.parse(run.updated_at))) return null;
+  return `${run.id}:${attempt}:${run.updated_at}`;
+}
+
+function rememberRunCache<T>(cache: Map<string, T>, key: string | null, value: T) {
+  if (key === null) return value;
+  cache.set(key, value);
   while (cache.size > MAX_RUN_CACHE_ENTRIES) {
     const oldest = cache.keys().next().value;
     if (oldest === undefined) break;
@@ -429,21 +458,22 @@ async function snapshotEvidenceForRun(
   candidate: SnapshotCandidate,
   token: string,
 ): Promise<SnapshotEvidence> {
-  if (candidate.run.status === "completed") {
-    const cached = snapshotEvidenceCache.get(candidate.run.id);
+  const key = runEvidenceKey(candidate.run);
+  if (candidate.run.status === "completed" && key !== null) {
+    const cached = snapshotEvidenceCache.get(key);
     if (cached) return cached;
   }
 
   try {
     const jobs = await github<{ jobs: GithubJob[] }>(
-      `/repos/${owner}/${repo}/actions/runs/${candidate.run.id}/jobs?per_page=100`,
+      runJobsPath(candidate.run),
       token,
     );
     const job = jobs.jobs.find((value) => value.name === candidate.jobName);
     if (!job) {
       const result: SnapshotEvidence = { state: "legacy" };
       return candidate.run.status === "completed"
-        ? rememberRunCache(snapshotEvidenceCache, candidate.run.id, result)
+        ? rememberRunCache(snapshotEvidenceCache, key, result)
         : result;
     }
     if (job.status !== "completed") {
@@ -466,7 +496,7 @@ async function snapshotEvidenceForRun(
       }
       const result: SnapshotEvidence = { state: "complete", snapshot };
       return candidate.run.status === "completed"
-        ? rememberRunCache(snapshotEvidenceCache, candidate.run.id, result)
+        ? rememberRunCache(snapshotEvidenceCache, key, result)
         : result;
     } catch {
       return {
@@ -485,19 +515,20 @@ async function snapshotEvidenceForRun(
 async function latestEvaluationFunnels(inventoryRuns: WorkflowRun[], token: string) {
   for (const run of inventoryRuns) {
     if (run.status !== "completed") continue;
-    const cached = funnelCache.get(run.id);
+    const key = runEvidenceKey(run);
+    const cached = key === null ? undefined : funnelCache.get(key);
     if (cached) {
       if (cached.size) return cached;
       continue;
     }
     try {
       const jobs = await github<{ jobs: GithubJob[] }>(
-        `/repos/${owner}/${repo}/actions/runs/${run.id}/jobs?per_page=100`,
+        runJobsPath(run),
         token,
       );
       const persist = jobs.jobs.find((value) => value.name === "persist-and-deliver");
       if (!persist || persist.conclusion !== "success") {
-        rememberRunCache(funnelCache, run.id, new Map());
+        rememberRunCache(funnelCache, key, new Map());
         continue;
       }
       const logs = await githubText(
@@ -505,7 +536,7 @@ async function latestEvaluationFunnels(inventoryRuns: WorkflowRun[], token: stri
         token,
       );
       const funnels = parseEvaluationProfiles(logs);
-      rememberRunCache(funnelCache, run.id, funnels);
+      rememberRunCache(funnelCache, key, funnels);
       if (funnels.size) return funnels;
     } catch {
       continue;
@@ -522,7 +553,7 @@ async function inProgressRunCanChangeState(
   if (candidate.run.status === "queued") return false;
   try {
     const jobs = await github<{ jobs: GithubJob[] }>(
-      `/repos/${owner}/${repo}/actions/runs/${candidate.run.id}/jobs?per_page=100`,
+      runJobsPath(candidate.run),
       token,
     );
     const mutation = jobs.jobs.find((value) => value.name === "persist-and-deliver");
@@ -715,7 +746,8 @@ async function latestOperatorSnapshot(
           status: requestedSnapshot.candidate.run.status,
           conclusion: requestedSnapshot.candidate.run.conclusion,
           run_number: requestedSnapshot.candidate.run.run_number,
-          url: requestedSnapshot.candidate.run.url,
+          run_attempt: requestedSnapshot.candidate.run.run_attempt,
+          url: attemptRunUrl(requestedSnapshot.candidate.run),
         }
       : null;
 
@@ -735,7 +767,8 @@ async function latestOperatorSnapshot(
         conclusion: chosen.run.conclusion,
         created_at: chosen.run.created_at,
         updated_at: chosen.run.updated_at,
-        url: chosen.run.url,
+        run_attempt: chosen.run.run_attempt,
+        url: attemptRunUrl(chosen.run),
         kind: chosen.kind,
       }
     : null;
