@@ -4,7 +4,8 @@ import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { UiIcon } from "@/components/ui-icon";
-import { readOperatorJson } from "@/lib/operator-response";
+import { ControlDispatchUnconfirmed, readOperatorJson, sendWorkflowCommand } from "@/lib/operator-response";
+import { clearUnconfirmedDispatch, readUnconfirmedDispatch, UNCONFIRMED_DISPATCH_PREFIX } from "@/lib/unconfirmed-control";
 import { OperatorFeedback, OperatorNotice } from "@/components/operator-notice";
 import { ExternalLink } from "@/components/external-link";
 import { useOperatorConfirmation } from "@/components/operator-confirmation";
@@ -295,6 +296,8 @@ export function OperationsControl({
   const [deliveryProfileOverride, setDeliveryProfileOverride] = useState("");
   const [awaitingFreshState, setAwaitingFreshState] = useState(false);
   const pendingControlRequestId = useRef<string | null>(null);
+  const uncertainRequestId = useRef<string | null>(null);
+  const uncorrelatedHold = useRef(false);
   const statePollTimer = useRef<number | null>(null);
 
   const latestSnapshot = status?.operator_snapshot;
@@ -386,6 +389,14 @@ export function OperationsControl({
 
   const loadStatus = useCallback(async () => {
     try {
+      const stored = readUnconfirmedDispatch();
+      if (!pendingControlRequestId.current && stored) {
+        pendingControlRequestId.current = stored;
+        uncertainRequestId.current = stored;
+        setAwaitingFreshState(true);
+        setMessageTone("warning");
+        setMessage(new ControlDispatchUnconfirmed(stored).message);
+      }
       const pendingId = pendingControlRequestId.current;
       const remembered = readRememberedFailure();
       const requestId = pendingId ?? remembered?.requestId ?? null;
@@ -398,14 +409,19 @@ export function OperationsControl({
       setStatusError("");
       const confirmedRequestId = pendingControlRequestId.current;
       if (
-        confirmedRequestId &&
+        confirmedRequestId && requestId === confirmedRequestId &&
+        (uncertainRequestId.current !== confirmedRequestId ||
+          (body.data.operator_snapshot.confirmed_run?.status === "completed" &&
+            Boolean(body.data.operator_snapshot.confirmed_run.conclusion))) &&
         hasConfirmedControlRequest(
           body.data.operator_snapshot,
           confirmedRequestId,
         )
       ) {
-        pendingControlRequestId.current = null;
-        setAwaitingFreshState(false);
+        clearUnconfirmedDispatch(confirmedRequestId);
+        pendingControlRequestId.current = readUnconfirmedDispatch();
+        uncertainRequestId.current = pendingControlRequestId.current;
+        setAwaitingFreshState(uncorrelatedHold.current || Boolean(pendingControlRequestId.current));
         const run = body.data.operator_snapshot.confirmed_run;
         if (run?.status === "completed" && run.conclusion === "success") {
           setFailedCommand(null);
@@ -421,6 +437,10 @@ export function OperationsControl({
         } else {
           setMessageTone("warning");
           setMessage("The latest state was received, but the operation result is not confirmed. Check activity before repeating any delivery.");
+        }
+        if (pendingControlRequestId.current || uncorrelatedHold.current) {
+          setMessageTone("warning");
+          setMessage(new ControlDispatchUnconfirmed(pendingControlRequestId.current).message);
         }
       } else if (remembered && hasConfirmedControlRequest(body.data.operator_snapshot, remembered.requestId)) {
         // An unrelated newer workflow is never evidence that this command succeeded.
@@ -438,62 +458,71 @@ export function OperationsControl({
     }
   }, []);
 
+  const pollForFreshState = useCallback((attempt = 0) => {
+    function schedule(index: number) {
+      if (statePollTimer.current !== null) window.clearTimeout(statePollTimer.current);
+      const delay = index < 8 ? 1500 : 5000;
+      statePollTimer.current = window.setTimeout(async () => {
+        await loadStatus();
+        if (pendingControlRequestId.current && index < 60) {
+          schedule(index + 1);
+        }
+      }, delay);
+    }
+    schedule(attempt);
+  }, [loadStatus]);
+
   useEffect(() => {
     let cancelled = false;
-    const remembered = readRememberedFailure();
-    const query = remembered
-      ? "?control_request_id=" + encodeURIComponent(remembered.requestId)
-      : "";
-    void fetch("/api/control/status" + query, { cache: "no-store" })
-      .then(readJson)
-      .then((body) => {
-        if (cancelled) return;
-        const data = (body as { data: ControlStatus }).data;
-        setStatus(data);
-        setStatusError("");
-        if (remembered && hasConfirmedControlRequest(data.operator_snapshot, remembered.requestId)) {
-          const run = data.operator_snapshot.confirmed_run;
-          if (run?.status === "completed" && run.conclusion === "failure") {
-            const failure = { requestId: remembered.requestId, runNumber: run.run_number, url: run.url };
-            setFailedCommand(failure);
-            rememberFailedOperation(failure);
-          }
-          // Neither a missing correlation nor another run's success clears this warning.
-        }
-      })
-      .catch((error: unknown) => {
-        if (cancelled) return;
-        setStatusError(error instanceof Error ? error.message : "Could not load control status.");
+    function refresh() {
+      void loadStatus().then(() => {
+        if (!cancelled && pendingControlRequestId.current) pollForFreshState();
       });
+    }
+    function onStorage(event: StorageEvent) {
+      if (!event.key?.startsWith(UNCONFIRMED_DISPATCH_PREFIX)) return;
+      if (event.newValue === "rejected" &&
+          event.key === UNCONFIRMED_DISPATCH_PREFIX + pendingControlRequestId.current) {
+        pendingControlRequestId.current = null;
+        uncertainRequestId.current = null;
+        setAwaitingFreshState(uncorrelatedHold.current);
+        setMessageTone("warning");
+        setMessage("The command was not accepted. Check the current state before trying again.");
+      }
+      refresh();
+    }
+    refresh();
+    window.addEventListener("storage", onStorage);
     return () => {
       cancelled = true;
-      if (statePollTimer.current !== null) {
-        window.clearTimeout(statePollTimer.current);
-      }
+      window.removeEventListener("storage", onStorage);
+      if (statePollTimer.current !== null) window.clearTimeout(statePollTimer.current);
     };
-  }, []);
-
-  function pollForFreshState(attempt = 0) {
-    if (statePollTimer.current !== null) {
-      window.clearTimeout(statePollTimer.current);
-    }
-    const delay = attempt < 8 ? 1500 : 5000;
-    statePollTimer.current = window.setTimeout(async () => {
-      await loadStatus();
-      if (pendingControlRequestId.current && attempt < 60) {
-        pollForFreshState(attempt + 1);
-      }
-    }, delay);
-  }
+  }, [loadStatus, pollForFreshState]);
 
   async function send(
     payload: Record<string, string>,
     options: { waitForState?: boolean } = {},
   ) {
+    const unresolved = readUnconfirmedDispatch();
+    if (unresolved) {
+      if (!pendingControlRequestId.current) {
+        pendingControlRequestId.current = unresolved;
+        uncertainRequestId.current = unresolved;
+      }
+      setAwaitingFreshState(true);
+      setMessageTone("warning");
+      setMessage(new ControlDispatchUnconfirmed(unresolved).message);
+      pollForFreshState();
+      return;
+    }
     const needsVerifiedState =
       payload.command === "inventory-refresh" ||
       (payload.command === "client-control" && payload.operation !== "list");
-    const waitForState = needsVerifiedState || options.waitForState === true;
+    // Even a list/snapshot command launches a worker. Give it the same
+    // correlation before dispatch, without requiring an already-complete
+    // snapshot for the explicit recovery operation.
+    const waitForState = payload.command === "client-control" || needsVerifiedState || options.waitForState === true;
     if (needsVerifiedState && !stateVerified) {
       setMessageTone("error");
       setMessage(
@@ -505,12 +534,13 @@ export function OperationsControl({
     setMessageTone("info");
     setMessage("");
     try {
-      const response = await fetch("/api/control/dispatch", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      const result = (await readJson(response)) as {
+      const result = (waitForState ? await sendWorkflowCommand(payload) : await readJson(
+        await fetch("/api/control/dispatch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        }),
+      )) as {
         data?: { control_request_id?: unknown };
       };
       if (waitForState) {
@@ -518,12 +548,14 @@ export function OperationsControl({
         const requestId = result.data?.control_request_id;
         if (!validControlRequestId(requestId)) {
           pendingControlRequestId.current = null;
+          uncorrelatedHold.current = true;
           setMessageTone("warning");
           setMessage(
             "Command accepted, but JobSift could not correlate its confirmation. Controls stay locked until you reload after the workflow finishes.",
           );
         } else {
           pendingControlRequestId.current = requestId.toLowerCase();
+          uncertainRequestId.current = pendingControlRequestId.current;
           setMessage("Command accepted. Waiting for JobSift to confirm the new state…");
           pollForFreshState();
         }
@@ -531,8 +563,18 @@ export function OperationsControl({
         setMessage("Command accepted by GitHub Actions.");
       }
     } catch (error) {
-      setMessageTone("error");
-      setMessage(error instanceof Error ? error.message : "Command failed.");
+      if (waitForState && error instanceof ControlDispatchUnconfirmed) {
+        setAwaitingFreshState(true);
+        pendingControlRequestId.current = error.controlRequestId;
+        uncertainRequestId.current = error.controlRequestId;
+        if (!error.controlRequestId) uncorrelatedHold.current = true;
+        setMessageTone("warning");
+        setMessage(error.message);
+        if (error.controlRequestId) pollForFreshState();
+      } else {
+        setMessageTone("error");
+        setMessage(error instanceof Error ? error.message : "Command failed.");
+      }
     } finally {
       setBusy(false);
     }

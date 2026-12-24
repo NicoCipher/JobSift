@@ -4,7 +4,8 @@ import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ManagedProfile } from "@/components/operations-control";
 import { UiIcon } from "@/components/ui-icon";
-import { readOperatorJson } from "@/lib/operator-response";
+import { ControlDispatchUnconfirmed, readOperatorJson, sendWorkflowCommand } from "@/lib/operator-response";
+import { clearUnconfirmedDispatch, readUnconfirmedDispatch, UNCONFIRMED_DISPATCH_PREFIX } from "@/lib/unconfirmed-control";
 import { OperatorFeedback, OperatorNotice } from "@/components/operator-notice";
 import { DeferredReview } from "@/components/deferred-review";
 import { ExternalLink } from "@/components/external-link";
@@ -183,6 +184,8 @@ export function ClientWorkspace({
   const [reviews, setReviews] = useState<Record<string, ReviewLoad>>({});
   const [removed, setRemoved] = useState<Record<string, number[]>>({});
   const pendingControlRequestId = useRef<string | null>(null);
+  const uncertainRequestId = useRef<string | null>(null);
+  const uncorrelatedHold = useRef(false);
   const statePollTimer = useRef<number | null>(null);
   const reviewPollTimer = useRef<number | null>(null);
   const mutationContext = useRef<{
@@ -235,6 +238,14 @@ export function ClientWorkspace({
 
   const loadStatus = useCallback(async () => {
     try {
+      const stored = readUnconfirmedDispatch();
+      if (!pendingControlRequestId.current && stored) {
+        pendingControlRequestId.current = stored;
+        uncertainRequestId.current = stored;
+        setAwaitingFreshState(true);
+        setMessageTone("warning");
+        setMessage(new ControlDispatchUnconfirmed(stored).message);
+      }
       const requestId = pendingControlRequestId.current;
       const url = requestId
         ? `/api/control/status?control_request_id=${encodeURIComponent(requestId)}`
@@ -244,13 +255,18 @@ export function ClientWorkspace({
       setStatus(body.data);
       setStatusError("");
       if (
-        requestId &&
+        requestId && pendingControlRequestId.current === requestId &&
+        (uncertainRequestId.current !== requestId ||
+          (body.data.operator_snapshot.confirmed_run?.status === "completed" &&
+            Boolean(body.data.operator_snapshot.confirmed_run.conclusion))) &&
         body.data.operator_snapshot.complete === true &&
         !body.data.operator_snapshot.truncated &&
         body.data.operator_snapshot.confirmed_control_request_id === requestId
       ) {
-        pendingControlRequestId.current = null;
-        setAwaitingFreshState(false);
+        clearUnconfirmedDispatch(requestId);
+        pendingControlRequestId.current = readUnconfirmedDispatch();
+        uncertainRequestId.current = pendingControlRequestId.current;
+        setAwaitingFreshState(uncorrelatedHold.current || Boolean(pendingControlRequestId.current));
         const context = mutationContext.current;
         mutationContext.current = null;
         const run = body.data.operator_snapshot.confirmed_run;
@@ -281,6 +297,10 @@ export function ClientWorkspace({
           setMessageTone("success");
           setMessage("JobSift confirmed the updated client state.");
         }
+        if (pendingControlRequestId.current || uncorrelatedHold.current) {
+          setMessageTone("warning");
+          setMessage(new ControlDispatchUnconfirmed(pendingControlRequestId.current).message);
+        }
       }
       return body.data;
     } catch (error) {
@@ -291,24 +311,48 @@ export function ClientWorkspace({
     }
   }, []);
 
+  const pollForFreshState = useCallback((attempt = 0) => {
+    function schedule(index: number) {
+      if (statePollTimer.current !== null) window.clearTimeout(statePollTimer.current);
+      const delay = index < 8 ? 1500 : 5000;
+      statePollTimer.current = window.setTimeout(async () => {
+        await loadStatus();
+        if (pendingControlRequestId.current && index < 60) {
+          schedule(index + 1);
+        }
+      }, delay);
+    }
+    schedule(attempt);
+  }, [loadStatus]);
+
   useEffect(() => {
-    void loadStatus();
+    let cancelled = false;
+    function refresh() {
+      void loadStatus().then(() => {
+        if (!cancelled && pendingControlRequestId.current) pollForFreshState();
+      });
+    }
+    function onStorage(event: StorageEvent) {
+      if (!event.key?.startsWith(UNCONFIRMED_DISPATCH_PREFIX)) return;
+      if (event.newValue === "rejected" &&
+          event.key === UNCONFIRMED_DISPATCH_PREFIX + pendingControlRequestId.current) {
+        pendingControlRequestId.current = null;
+        uncertainRequestId.current = null;
+        setAwaitingFreshState(uncorrelatedHold.current);
+        setMessageTone("warning");
+        setMessage("The command was not accepted. Check the current state before trying again.");
+      }
+      refresh();
+    }
+    refresh();
+    window.addEventListener("storage", onStorage);
     return () => {
+      cancelled = true;
+      window.removeEventListener("storage", onStorage);
       if (statePollTimer.current !== null) window.clearTimeout(statePollTimer.current);
       if (reviewPollTimer.current !== null) window.clearTimeout(reviewPollTimer.current);
     };
-  }, [loadStatus]);
-
-  function pollForFreshState(attempt = 0) {
-    if (statePollTimer.current !== null) window.clearTimeout(statePollTimer.current);
-    const delay = attempt < 8 ? 1500 : 5000;
-    statePollTimer.current = window.setTimeout(async () => {
-      await loadStatus();
-      if (pendingControlRequestId.current && attempt < 60) {
-        pollForFreshState(attempt + 1);
-      }
-    }, delay);
-  }
+  }, [loadStatus, pollForFreshState]);
 
   async function mutate(
     payload: Record<string, string>,
@@ -319,6 +363,18 @@ export function ClientWorkspace({
       clientName?: string;
     },
   ) {
+    const unresolved = readUnconfirmedDispatch();
+    if (unresolved) {
+      if (!pendingControlRequestId.current) {
+        pendingControlRequestId.current = unresolved;
+        uncertainRequestId.current = unresolved;
+      }
+      setAwaitingFreshState(true);
+      setMessageTone("warning");
+      setMessage(new ControlDispatchUnconfirmed(unresolved).message);
+      pollForFreshState();
+      return;
+    }
     if (!stateVerified) {
       setMessageTone("error");
       setMessage(
@@ -330,16 +386,12 @@ export function ClientWorkspace({
     setMessageTone("info");
     setMessage("");
     try {
-      const response = await fetch("/api/control/dispatch", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      const body = (await readJson(response)) as {
+      const body = (await sendWorkflowCommand(payload)) as {
         data?: { control_request_id?: unknown };
       };
       const requestId = body.data?.control_request_id;
       if (!validControlRequestId(requestId)) {
+        uncorrelatedHold.current = true;
         setMessageTone("warning");
         setMessage(
           "Command accepted, but JobSift could not correlate the confirmation. Controls remain locked until you reload after it finishes.",
@@ -349,12 +401,24 @@ export function ClientWorkspace({
       }
       mutationContext.current = context ?? null;
       pendingControlRequestId.current = requestId.toLowerCase();
+      uncertainRequestId.current = pendingControlRequestId.current;
       setAwaitingFreshState(true);
       setMessage("JobSift is applying the change…");
       pollForFreshState();
     } catch (error) {
-      setMessageTone("error");
-      setMessage(error instanceof Error ? error.message : "The JobSift command failed.");
+      if (error instanceof ControlDispatchUnconfirmed) {
+        mutationContext.current = context ?? null;
+        pendingControlRequestId.current = error.controlRequestId;
+        uncertainRequestId.current = error.controlRequestId;
+        if (!error.controlRequestId) uncorrelatedHold.current = true;
+        setAwaitingFreshState(true);
+        setMessageTone("warning");
+        setMessage(error.message);
+        if (error.controlRequestId) pollForFreshState();
+      } else {
+        setMessageTone("error");
+        setMessage(error instanceof Error ? error.message : "The JobSift command failed.");
+      }
     } finally {
       setBusy(false);
     }

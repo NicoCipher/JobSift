@@ -391,7 +391,7 @@ test("disabled client Sheet has a guarded re-enable action, not a repeated statu
   await page.route("**/api/control/dispatch", (route) => {
     operations.push((route.request().postDataJSON() as { operation: string }).operation);
     return route.fulfill({ status: 401, contentType: "application/json", body: JSON.stringify({
-      error: { message: "Owner sign-in is required." },
+      error: { code: "OWNER_AUTH_REQUIRED", message: "Owner sign-in is required." },
     }) });
   });
   await page.route("**/api/control/status**", (route) => route.fulfill({

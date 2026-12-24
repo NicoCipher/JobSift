@@ -1,3 +1,5 @@
+import { readUnconfirmedDispatch, rememberUnconfirmedDispatch, rejectUnconfirmedDispatch } from "./unconfirmed-control";
+
 export type OperatorResponseBody = {
   data?: unknown;
   error?: {
@@ -46,4 +48,83 @@ export async function readOperatorJson(
     );
   }
   return body;
+}
+
+
+export class ControlDispatchUnconfirmed extends Error {
+  readonly controlRequestId: string | null;
+
+  constructor(controlRequestId: string | null = null) {
+    super(controlRequestId
+      ? "JobSift could not confirm whether the command was accepted. Checking its original request; do not repeat it."
+      : "JobSift could not confirm whether the command was accepted. Check recorded activity before repeating it.");
+    this.name = "ControlDispatchUnconfirmed";
+    this.controlRequestId = controlRequestId;
+  }
+}
+
+/** Submit one worker command. A failed response is not evidence that it wasn't accepted. */
+export async function sendWorkflowCommand(payload: Record<string, string>) {
+  const unresolved = readUnconfirmedDispatch();
+  if (unresolved) throw new ControlDispatchUnconfirmed(unresolved);
+
+  // Generate the workflow's correlation before the POST so a lost browser
+  // response is recoverable too. UUID identifies evidence; it is not a
+  // server-side idempotency key and must never be used for an automatic retry.
+  if (typeof globalThis.crypto?.randomUUID !== "function") {
+    throw new Error("JobSift could not create a request reference. No command was sent.");
+  }
+  const requestId = globalThis.crypto.randomUUID();
+  if (!rememberUnconfirmedDispatch(requestId)) {
+    throw new Error("JobSift could not save the request reference in this browser. No command was sent.");
+  }
+
+  let response: Response;
+  try {
+    response = await fetch("/api/control/dispatch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...payload, control_request_id: requestId }),
+    });
+  } catch {
+    throw new ControlDispatchUnconfirmed(requestId);
+  }
+  if (response.ok) {
+    try {
+      if (response.status !== 202) throw new ControlDispatchUnconfirmed(requestId);
+      const body = await readOperatorJson(response, "JobSift control request failed.");
+      const data = body.data as { accepted?: unknown; control_request_id?: unknown } | undefined;
+      if (!data || data.accepted !== true || data.control_request_id !== requestId) {
+        throw new ControlDispatchUnconfirmed(requestId);
+      }
+      return body;
+    } catch {
+      throw new ControlDispatchUnconfirmed(requestId);
+    }
+  }
+
+  let error: { code?: unknown; stage?: unknown; control_request_id?: unknown } | undefined;
+  try {
+    error = (await response.clone().json())?.error;
+  } catch {
+    // A generic proxy error cannot tell us whether GitHub accepted the command.
+  }
+  const code = error?.code;
+  if (code === "CONTROL_DISPATCH_UNCONFIRMED") {
+    // Preserve the original ID even if an unexpected reply claims another ID.
+    throw new ControlDispatchUnconfirmed(requestId);
+  }
+  // Match the explicit errors that the authenticated dispatch handler
+  // returns before sending a worker command, or its exact verified upstream
+  // rejection. An untyped proxy reply (including 401/403/429) isn't proof.
+  const knownRejection =
+    (response.status === 400 && code === "VALIDATION_ERROR") ||
+    (response.status === 401 && code === "OWNER_AUTH_REQUIRED") ||
+    (response.status === 403 && code === "FORBIDDEN") ||
+    (response.status === 503 && (code === "CONTROL_NOT_CONFIGURED" || code === "OWNER_AUTH_NOT_CONFIGURED")) ||
+    (response.status === 502 && code === "CONTROL_DISPATCH_FAILED" &&
+      error?.stage === "workflow_dispatch" && error.control_request_id === requestId);
+  if (!knownRejection) throw new ControlDispatchUnconfirmed(requestId);
+  rejectUnconfirmedDispatch(requestId);
+  return readOperatorJson(response, "JobSift control request failed.");
 }
