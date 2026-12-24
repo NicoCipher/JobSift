@@ -9,7 +9,15 @@ from typing import Any
 from urllib.parse import quote, urlsplit
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, StrictBool, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    HttpUrl,
+    StrictBool,
+    ValidationError,
+    field_validator,
+)
 
 from job_scout.domain.models import (
     CollectionResult,
@@ -64,6 +72,20 @@ class _AshbyJob(BaseModel):
     employmentType: str | None = None
     jobUrl: HttpUrl
     applyUrl: HttpUrl | None = None
+
+    @field_validator("publishedAt", mode="before")
+    @classmethod
+    def _aware_publication(cls, value: object) -> datetime | None:
+        # The public API specifies an ISO DateTime string. Do not let the
+        # decoder turn an undocumented numeric epoch into freshness proof.
+        # Invalid or offsetless dates leave the exact posting identifiable.
+        if not isinstance(value, str):
+            return None
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+        return parsed if parsed.utcoffset() is not None else None
 
 
 class _Payload(BaseModel):

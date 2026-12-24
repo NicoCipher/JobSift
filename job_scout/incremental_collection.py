@@ -28,6 +28,7 @@ class IncrementalTargetState(BaseModel):
     active_posted_at_by_source_job_id: dict[str, datetime] = Field(default_factory=dict)
     provider_revisions: dict[str, str] = Field(default_factory=dict)
     board_etag: str | None = None
+    lightweight_detail_shape_miss_at: datetime | None = None
 
     @model_validator(mode="after")
     def validate_state(self) -> IncrementalTargetState:
@@ -37,6 +38,12 @@ class IncrementalTargetState(BaseModel):
             or self.known_source_job_ids or self.provider_revisions
         ):
             raise ValueError("invalid conditional employer board state")
+        if self.lightweight_detail_shape_miss_at is not None and (
+            self.source != "greenhouse"
+            or self.lightweight_detail_shape_miss_at.utcoffset() is None
+            or not self.provider_revisions
+        ):
+            raise ValueError("invalid lightweight detail shape evidence")
         known = self.known_source_job_ids
         if known != sorted(set(known)):
             raise ValueError("known provider ids must be unique and sorted")
@@ -98,14 +105,21 @@ def snapshot_incremental_target_state(
                     # it never substitutes for original publication evidence.
                     if missed.utcoffset() is not None and now - timedelta(hours=24) < missed <= checked:
                         can_reuse = False
+                revisions = {
+                    pid: record.rev for pid, record in sorted(old.postings.items())
+                    if can_reuse and record.status == "active" and record.rev
+                }
+                detail_miss = None
+                if revisions and source == "greenhouse" and old.last_lightweight_detail_shape_miss_at:
+                    missed = datetime.fromisoformat(old.last_lightweight_detail_shape_miss_at)
+                    if missed.utcoffset() is not None and now - timedelta(hours=24) < missed <= checked:
+                        detail_miss = missed
                 cached_states.append(IncrementalTargetState(
                     source=source, board_id=board_id,
                     known_source_job_ids=sorted(old.postings),
                     active_posted_at_by_source_job_id=publications,
-                    provider_revisions={
-                        pid: record.rev for pid, record in sorted(old.postings.items())
-                        if can_reuse and record.status == "active" and record.rev
-                    },
+                    provider_revisions=revisions,
+                    lightweight_detail_shape_miss_at=detail_miss,
                 ))
             except (TypeError, ValueError):
                 continue

@@ -47,3 +47,31 @@ a collector-to-fan-in runtime test. Test warm/cold behavior, freshness and
 matcher parity, retries and coverage; if there is no authoritative cheap
 change signal, document the actual fallback rather than treating an ID or
 posting date as a revision.
+
+A Greenhouse exact detail can omit office, department, metadata or content
+evidence needed for equivalent matching. When a detail independently agrees
+with the exact index identity, revision and publication but lacks that shape,
+and an authoritative complete full fallback commits, remember the observed
+detail-shape miss for at most 24 hours. Unchanged boards still use the cheap
+index. If the next warm index needs changed details during that interval,
+go directly to the ordinary full representation instead of downloading a
+known-incompatible detail first. Ordinary bulk reads, incomplete coverage or
+failed persistence do not extend the hold; the next eligible check after
+expiry can reconsider the detail shape. This is a transfer shortcut only:
+no new publication assumption, closure rule, or collector activation.
+
+SmartRecruiters' 26-hour incremental overlap now suppresses only an
+already-retained observation of the same publication. Unseen postings,
+ledger-only identities without an active payload, and changed employer
+publication timestamps inside the 72-hour window receive the ordinary
+exact detail. Older positive release dates remain excluded; an unknown
+date still requires exact detail or fails the existing age gate. No
+publisher/repost assumption, closure inference, or delivery proof changes.
+
+Greenhouse normalizes and includes retained eligible employer publications
+through the same inclusive 72-hour window. A matching warm revision in
+that window is retained without a detail request. Ledger-only identities
+or new rows still require exact observation. Date-only, offsetless and
+non-ISO wire values do not establish publication time; a previously known
+positive timestamp is not substituted for an explicitly malformed value.
+No new eligibility, closure or delivery rule is introduced.

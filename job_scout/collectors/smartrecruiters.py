@@ -60,10 +60,16 @@ class _Posting(BaseModel):
     experienceLevel: _Label | None = None
     ref: HttpUrl | None = None
 
-    @field_validator("releasedDate")
+    @field_validator("releasedDate", mode="before")
     @classmethod
-    def timezone_required(cls, value: datetime | None) -> datetime | None:
-        return value if value is not None and value.tzinfo is not None else None
+    def timezone_required(cls, value: Any) -> datetime | None:
+        if not isinstance(value, str):
+            return None
+        try:
+            stamp = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+        return stamp if stamp.utcoffset() is not None else None
 
 
 class _Section(BaseModel):
@@ -129,6 +135,7 @@ class SmartRecruitersCollector:
     base_url = "https://api.smartrecruiters.com/v1/companies"
     page_size = 100
     incremental_overlap = timedelta(hours=26)
+    publication_freshness_window = timedelta(hours=72)
 
     def __init__(
         self,
@@ -179,6 +186,7 @@ class SmartRecruitersCollector:
             "incremental_known_ids": 0,
             "incremental_reused_posted_at": 0,
             "incremental_stale_suppressed": 0,
+            "incremental_retained_overlap_suppressed": 0,
             "incremental_known_unknown_age_suppressed": 0,
         }
         board = target.board_id.strip()
@@ -196,6 +204,7 @@ class SmartRecruitersCollector:
         self.last_counts["incremental_known_ids"] = len(known_ids)
 
         indexed: list[_Posting] = []
+        invalid_index_dates: set[str] = set()
         errors: list[str] = []
         terminal_status: CollectionStatus | None = None
         total_found: int | None = None
@@ -236,7 +245,10 @@ class SmartRecruitersCollector:
                 page_items: list[_Posting] = []
                 for index, raw in enumerate(payload.content):
                     try:
-                        page_items.append(_Posting.model_validate(raw))
+                        item = _Posting.model_validate(raw)
+                        page_items.append(item)
+                        if raw.get("releasedDate") is not None and item.releasedDate is None:
+                            invalid_index_dates.add(item.id)
                     except (ValueError, ValidationError) as exc:
                         errors.append(f"posting[{offset + index}] rejected: {exc}")
                         self.last_counts["quarantined"] += 1
@@ -295,17 +307,34 @@ class SmartRecruitersCollector:
                 self.last_counts["index_fresh_24h"] += int(-300 <= age <= 86400)
             if state is not None:
                 previous_posted_at = active_posted.get(item.id)
-                if item.releasedDate is None and previous_posted_at is not None:
+                if (
+                    item.releasedDate is None and previous_posted_at is not None
+                    and previous_posted_at.utcoffset() is not None and item.id not in invalid_index_dates
+                ):
                     item = item.model_copy(update={"releasedDate": previous_posted_at})
                     self.last_counts["incremental_reused_posted_at"] += 1
                 effective_posted_at = item.releasedDate
                 if (
                     effective_posted_at is not None
-                    and self._outside_incremental_overlap(effective_posted_at)
+                    and self._outside_publication_freshness_window(effective_posted_at)
                 ):
                     self.last_counts["incremental_stale_suppressed"] += 1
                     continue
-                if effective_posted_at is None and item.id in known_ids:
+                # The shorter overlap only avoids rehydrating an already
+                # retained observation of the same publication. An unseen,
+                # ledger-only, or newly re-released posting can still meet
+                # the client's 72-hour gate and must receive exact detail.
+                if (
+                    effective_posted_at is not None and previous_posted_at is not None
+                    and effective_posted_at == previous_posted_at
+                    and self._outside_incremental_overlap(effective_posted_at)
+                ):
+                    self.last_counts["incremental_retained_overlap_suppressed"] += 1
+                    continue
+                if (
+                    effective_posted_at is None and item.id in known_ids
+                    and item.id not in invalid_index_dates
+                ):
                     self.last_counts["incremental_known_unknown_age_suppressed"] += 1
                     continue
             if self.title_filter is not None and not self.title_filter(item.name):
@@ -331,11 +360,16 @@ class SmartRecruitersCollector:
                     self.last_counts["quarantined"] += 1
                     terminal_status = failure.status
                     break
-                detail = _PostingDetails.model_validate(response.json())
+                raw_detail = response.json()
+                detail = _PostingDetails.model_validate(raw_detail)
                 if detail.active is False:
                     self.last_counts["vanished"] += 1
                     continue
-                detail = self._merge_index_evidence(detail, item)
+                detail = self._merge_index_evidence(
+                    detail, item, invalid_detail_date=(
+                        raw_detail.get("releasedDate") is not None and detail.releasedDate is None
+                    ),
+                )
                 self._validate_detail_identity(detail, item, board)
                 jobs.append(self._normalize(detail, target, board=board))
             except httpx.RequestError as exc:
@@ -374,6 +408,12 @@ class SmartRecruitersCollector:
         if posted_at.tzinfo is None:
             return False
         return datetime.now(UTC) - posted_at.astimezone(UTC) > cls.incremental_overlap
+
+    @classmethod
+    def _outside_publication_freshness_window(cls, posted_at: datetime) -> bool:
+        if posted_at.utcoffset() is None:
+            return False
+        return datetime.now(UTC) - posted_at.astimezone(UTC) > cls.publication_freshness_window
 
     @staticmethod
     def _validate_detail_identity(
@@ -433,9 +473,13 @@ class SmartRecruitersCollector:
             raise ValueError("hydrated posting company does not match requested target")
 
     @staticmethod
-    def _merge_index_evidence(detail: _PostingDetails, index: _Posting) -> _PostingDetails:
+    def _merge_index_evidence(
+        detail: _PostingDetails, index: _Posting, *, invalid_detail_date: bool = False,
+    ) -> _PostingDetails:
         updates: dict[str, object] = {}
         for field in ("releasedDate", "uuid", "refNumber"):
+            if field == "releasedDate" and invalid_detail_date:
+                continue
             if getattr(detail, field) is None and getattr(index, field) is not None:
                 updates[field] = getattr(index, field)
 

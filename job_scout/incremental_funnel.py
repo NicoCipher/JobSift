@@ -411,6 +411,7 @@ class BoardCheckpoint:
     planning_seeded_at: str | None = None
     last_full_payload_at: str | None = None
     last_lightweight_pub_miss_at: str | None = None
+    last_lightweight_detail_shape_miss_at: str | None = None
     postings: dict[str, PostingCheckpointRecord] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -427,6 +428,10 @@ class BoardCheckpoint:
             **(
                 {"last_lightweight_pub_miss_at": self.last_lightweight_pub_miss_at}
                 if self.last_lightweight_pub_miss_at is not None else {}
+            ),
+            **(
+                {"last_lightweight_detail_shape_miss_at": self.last_lightweight_detail_shape_miss_at}
+                if self.last_lightweight_detail_shape_miss_at is not None else {}
             ),
             "postings": {
                 pid: {key: value for key, value in asdict(rec).items() if key != "rev" or value is not None}
@@ -459,6 +464,7 @@ class BoardCheckpoint:
             planning_seeded_at=data.get("planning_seeded_at"),
             last_full_payload_at=data.get("last_full_payload_at"),
             last_lightweight_pub_miss_at=data.get("last_lightweight_pub_miss_at"),
+            last_lightweight_detail_shape_miss_at=data.get("last_lightweight_detail_shape_miss_at"),
             postings=postings,
         )
 
@@ -618,6 +624,7 @@ class IncrementalFunnel:
                         planning_seeded_at=prev.planning_seeded_at,
                         last_full_payload_at=prev.last_full_payload_at,
                         last_lightweight_pub_miss_at=prev.last_lightweight_pub_miss_at,
+                        last_lightweight_detail_shape_miss_at=prev.last_lightweight_detail_shape_miss_at,
                         postings=dict(prev.postings),
                     )
                 )
@@ -757,6 +764,7 @@ class IncrementalFunnel:
                     planning_seeded_at=prev.planning_seeded_at if prev else None,
                     last_full_payload_at=now_iso if full_payload else (prev.last_full_payload_at if prev else None),
                     last_lightweight_pub_miss_at=prev.last_lightweight_pub_miss_at if prev else None,
+                    last_lightweight_detail_shape_miss_at=prev.last_lightweight_detail_shape_miss_at if prev else None,
                     postings=next_postings,
                 )
             )

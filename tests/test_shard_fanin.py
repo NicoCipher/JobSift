@@ -1649,3 +1649,388 @@ def test_greenhouse_date_less_light_probe_is_not_repeated_after_committed_full_c
     with repo.connect() as connection:
         state = connection.execute("SELECT lifecycle FROM jobs WHERE source_job_id=?", (str(missing["id"]),)).fetchone()
     assert state["lifecycle"] != "closed"
+
+
+def test_greenhouse_detail_shape_backoff_requires_committed_full_fallback_and_preserves_membership(tmp_path, monkeypatch):
+    """The real planner/collector/fan-in remembers only a proven shape miss."""
+    from dataclasses import replace
+
+    import httpx
+
+    from job_scout.collectors.greenhouse import GreenhouseCollector
+    from job_scout.incremental_collection import snapshot_incremental_target_state
+    from job_scout.incremental_funnel import IncrementalCheckpointStore
+
+    registry = _registry()
+    repo = SQLiteRepository(tmp_path / "detail-shape.sqlite3")
+    checkpoint_path = tmp_path / "detail-shape-checkpoint.json"
+    initial = datetime.now(UTC) - timedelta(minutes=12)
+    fixture = json.loads(Path("tests/fixtures/greenhouse_jobs.json").read_text())
+    jobs = [
+        {**row, "absolute_url": f"https://boards.greenhouse.io/a/jobs/{row['id']}",
+         "first_published": initial.isoformat(), "updated_at": initial.isoformat(),
+         "departments": row.get("departments", []), "offices": row.get("offices", []),
+         "metadata": row.get("metadata", [])}
+        for row in fixture["jobs"]
+    ]
+    assert len(jobs) == 2
+    calls = []
+    fail_full = False
+    underfilled = False
+    wrong_detail_id = False
+
+    def handler(request):
+        parts = request.url.path.split("/")
+        board = parts[3]
+        content = request.url.params.get("content")
+        if board == "b":
+            return httpx.Response(200, json={"jobs": [], "meta": {"total": 0}})
+        if len(parts) == 5:
+            if content == "true" and fail_full:
+                response = httpx.Response(429)
+            else:
+                assert content in {"true", "false"}
+                rows = jobs if content == "true" else [
+                    {k: v for k, v in row.items() if k not in {"content", "departments", "offices", "metadata"}}
+                    for row in jobs
+                ]
+                response = httpx.Response(200, json={"jobs": rows, "meta": {"total": len(rows) + int(underfilled)}})
+            kind = content
+        else:
+            row = next(row for row in jobs if str(row["id"]) == parts[-1])
+            # The exact response is correlated to the lightweight row but
+            # lacks authoritative office/department/metadata evidence.
+            payload = {k: v for k, v in row.items() if k not in {"departments", "offices", "metadata"}}
+            if wrong_detail_id:
+                payload["id"] += 1
+            response = httpx.Response(200, json=payload)
+            kind = "detail"
+        calls.append((kind, len(response.content)))
+        return response
+
+    def factory(*args, **kwargs):
+        return GreenhouseCollector(httpx.Client(transport=httpx.MockTransport(handler)), **kwargs)
+
+    monkeypatch.setattr(inventory_refresh, "GreenhouseCollector", factory)
+
+    def collect(*, ignore_backoff=False, simulate_delayed_marker=None):
+        checkpoint = IncrementalCheckpointStore.load(checkpoint_path)
+        states = snapshot_incremental_target_state(repo, registry, checkpoint=checkpoint)
+        checkpoint.save_atomic(checkpoint_path)
+        a_state = next(state for state in states if state.board_id == "a")
+        if ignore_backoff:
+            states = [state.model_copy(update={"lightweight_detail_shape_miss_at": None}) for state in states]
+        if simulate_delayed_marker is not None:
+            states = [
+                state.model_copy(update={"lightweight_detail_shape_miss_at": simulate_delayed_marker})
+                if state.board_id == "a" else state for state in states
+            ]
+        plan, subset, manifest = inventory_refresh.build_refresh_plan(
+            registry=registry, cohort=0, incremental_target_state=states,
+        )
+        artifacts = [inventory_refresh.collect_refresh_shard(
+            registry=subset, manifest=manifest, plan=plan, shard_id=shard.shard_id,
+        ) for shard in manifest.shards]
+        a_target = next(target for artifact in artifacts for target in artifact.targets if target.target_identity == "greenhouse:a")
+        return a_state, a_target, (subset, manifest, artifacts)
+
+    def persist(values):
+        subset, manifest, artifacts = values
+        return persist_shard_artifacts(
+            repository=repo, registry=subset, manifest=manifest, artifacts=artifacts,
+            checkpoint_path=checkpoint_path,
+        )
+
+    def board():
+        return IncrementalCheckpointStore.load(checkpoint_path).get("greenhouse", "a")
+
+    def kinds():
+        return [kind for kind, _ in calls]
+
+    def normalized(target):
+        return [
+            job.model_dump(mode="json", exclude={"last_seen_at", "discovered_at"})
+            for job in target.jobs
+        ]
+
+    cold = persist(collect()[2])
+    assert cold.metrics.inventory_memberships == 2
+    assert kinds() == ["true"]
+    assert board().last_lightweight_detail_shape_miss_at is None
+    jobs[0]["updated_at"] = (initial + timedelta(minutes=1)).isoformat()
+    jobs[0]["content"] += "<p>A real edit with the same publication date.</p>"
+
+    # A contradictory detail object cannot establish the compatibility marker,
+    # even when the authoritative full fallback succeeds.
+    wrong_detail_id = True
+    calls.clear()
+    _, wrong, values = collect()
+    assert kinds() == ["false", "detail", "true"]
+    assert wrong.telemetry.get("lightweight_detail_shape_miss") is None
+    # Do not persist this synthetic contradictory reply; observe the same
+    # changed job with a correctly bound detail below.
+    wrong_detail_id = False
+
+    # A failed full fallback cannot commit an observed exact detail shape miss.
+    fail_full = True
+    calls.clear()
+    _, failed, values = collect()
+    assert kinds() == ["false", "detail", "true"]
+    assert failed.telemetry.get("lightweight_detail_shape_miss") == 1
+    assert persist(values).status == "partial"
+    assert board().last_lightweight_detail_shape_miss_at is None
+
+    fail_full = False
+    calls.clear()
+    _, baseline, values = collect()
+    assert kinds() == ["false", "detail", "true"]
+    assert baseline.telemetry.get("lightweight_detail_shape_miss") == 1
+    assert baseline.telemetry.get("full_board_payload") == 1
+    saved_checkpoint = checkpoint_path.read_bytes()
+    original_upsert = repo._upsert_job_in_connection
+
+    def fail_storage(*_args, **_kwargs):
+        raise RuntimeError("simulated detail-shape fan-in failure")
+
+    monkeypatch.setattr(repo, "_upsert_job_in_connection", fail_storage)
+    with pytest.raises(RuntimeError, match="detail-shape fan-in failure"):
+        persist(values)
+    assert checkpoint_path.read_bytes() == saved_checkpoint
+    assert board().last_lightweight_detail_shape_miss_at is None
+    monkeypatch.setattr(repo, "_upsert_job_in_connection", original_upsert)
+    baseline_report = persist(values)
+    assert baseline_report.status == "success" and baseline_report.metrics.inventory_memberships == 2
+    marker = board().last_lightweight_detail_shape_miss_at
+    assert marker == baseline.completed_at.isoformat()
+
+    # A compatible unchanged lightweight index remains cheap, even when
+    # the previous changed-job detail shape was known to be incomplete.
+    calls.clear()
+    a_state, warm, values = collect()
+    assert a_state.lightweight_detail_shape_miss_at == datetime.fromisoformat(marker)
+    assert kinds() == ["false"] and warm.telemetry.get("lightweight_index") == 1
+    unchanged = persist(values)
+    assert unchanged.metrics.inventory_memberships == 2
+    assert InventoryRunStore(repo).job_ids(unchanged.run_id) == InventoryRunStore(repo).job_ids(baseline_report.run_id)
+    assert board().last_lightweight_detail_shape_miss_at == marker
+
+    # The same changed input through the old path downloads one useless
+    # detail. The real checkpoint-enabled run preserves the exact full
+    # representation and authoritative closure without that request.
+    removed = jobs.pop()
+    reposted = initial + timedelta(minutes=2)
+    jobs[0]["updated_at"] = reposted.isoformat()
+    jobs[0]["first_published"] = reposted.isoformat()
+    jobs[0]["content"] += "<p>A genuine publisher date change.</p>"
+    calls.clear()
+    _, old_path, _ = collect(ignore_backoff=True)
+    assert kinds() == ["false", "detail", "true"]
+    old_bytes = sum(size for _, size in calls)
+    calls.clear()
+    _, new_path, values = collect()
+    assert kinds() == ["false", "true"]
+    new_bytes = sum(size for _, size in calls)
+    assert new_bytes < old_bytes
+    assert normalized(old_path) == normalized(new_path)
+    assert new_path.telemetry.get("full_board_payload") == 1
+    assert new_path.telemetry.get("lightweight_detail_shape_backoff") == 1
+    assert new_path.telemetry.get("lightweight_detail_shape_miss") is None
+    changed = persist(values)
+    assert changed.status == "success" and changed.metrics.inventory_memberships == 1
+    with repo.connect() as connection:
+        current = connection.execute("SELECT lifecycle,payload_json FROM jobs WHERE source_job_id=?", (str(jobs[0]["id"]),)).fetchone()
+        absent = connection.execute("SELECT lifecycle FROM jobs WHERE source_job_id=?", (str(removed["id"]),)).fetchone()
+    assert Job.model_validate_json(current["payload_json"]).posted_at == reposted
+    assert current["lifecycle"] != "closed" and absent["lifecycle"] == "closed"
+    assert board().postings[str(jobs[0]["id"])].pub == reposted.isoformat()
+    assert board().postings[str(removed["id"])].status == "closed"
+    assert board().last_lightweight_detail_shape_miss_at == marker
+    print(f"Greenhouse detail shape replay: 3 requests/{old_bytes} bytes -> 2 requests/{new_bytes} bytes")
+
+    # A subsequent underfilled full observation cannot infer closure or
+    # keep extending the marker.
+    underfilled = True
+    last = jobs.pop()
+    calls.clear()
+    _, incomplete, values = collect()
+    assert kinds() == ["false", "true"]
+    assert incomplete.telemetry.get("full_board_payload") is None
+    persist(values)
+    assert board().last_lightweight_detail_shape_miss_at == marker
+    with repo.connect() as connection:
+        assert connection.execute(
+            "SELECT lifecycle FROM jobs WHERE source_job_id=?", (str(last["id"]),),
+        ).fetchone()["lifecycle"] != "closed"
+
+    # Neither planning nor worker execution uses a marker past the original
+    # 24-hour hold, even if frequent full observations refreshed coverage.
+    underfilled = False
+    jobs.append(last)
+    jobs[0]["updated_at"] = (initial + timedelta(minutes=3)).isoformat()
+    checkpoint = IncrementalCheckpointStore.load(checkpoint_path)
+    expired = datetime.now(UTC) - timedelta(hours=24)
+    checkpoint.put(replace(board(), last_lightweight_detail_shape_miss_at=expired.isoformat()))
+    checkpoint.save_atomic(checkpoint_path)
+    # The collector checks the age again in case a validly planned task
+    # waited long enough that its marker expired before execution.
+    calls.clear()
+    _, delayed, _ = collect(simulate_delayed_marker=expired)
+    assert kinds() == ["false", "detail", "true"]
+    assert delayed.telemetry.get("lightweight_detail_shape_miss") == 1
+    calls.clear()
+    a_state, reconsidered, values = collect()
+    assert a_state.lightweight_detail_shape_miss_at is None
+    assert kinds() == ["false", "detail", "true"]
+    assert reconsidered.telemetry.get("lightweight_detail_shape_miss") == 1
+    persist(values)
+    assert board().last_lightweight_detail_shape_miss_at == reconsidered.completed_at.isoformat()
+
+
+def test_runtime_warm_greenhouse_restores_72h_membership_without_rehydrating_retained(tmp_path, monkeypatch):
+    import httpx
+
+    from job_scout import shard_collection
+    from job_scout.collectors import greenhouse
+    from job_scout.collectors.greenhouse import GreenhouseCollector
+    from job_scout.incremental_collection import snapshot_incremental_target_state
+    from job_scout.incremental_funnel import IncrementalCheckpointStore
+
+    registry = _registry()
+    repo = SQLiteRepository(tmp_path / "window.sqlite3")
+    checkpoint_path = tmp_path / "window.json"
+    current = datetime.now(UTC) + timedelta(seconds=5)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return current if tz is not None else current.replace(tzinfo=None)
+
+    monkeypatch.setattr(greenhouse, "datetime", Clock)
+    monkeypatch.setattr(shard_collection, "datetime", Clock)
+
+    def item(pid, age):
+        stamp = (current - age).isoformat()
+        return {
+            "id": pid, "title": "Software Engineer",
+            "absolute_url": f"https://boards.greenhouse.io/a/jobs/{pid}",
+            "location": {"name": "Remote, United States"},
+            "updated_at": stamp, "first_published": stamp,
+            "content": "<p>Build reliable software systems.</p>",
+            "departments": [{"name": "Engineering"}],
+            "offices": [{"name": "Remote", "location": "United States"}],
+            "metadata": [{"name": "Employment Type", "value": "Full Time"}],
+        }
+
+    items = {pid: item(pid, timedelta(hours=2)) for pid in range(104, 113)}
+    # Present at the exact inclusive 72-hour gate during the second round.
+    items[105] = item(105, timedelta(hours=71, minutes=59))
+    target = registry.targets[0].source_target()
+    repo.record_pruned_identities([
+        _job(target).model_copy(update={
+            "id": f"ledger-{pid}", "source_job_id": str(pid), "posted_at": None,
+            "job_url": f"https://boards.greenhouse.io/a/jobs/{pid}",
+            "canonical_url": f"https://boards.greenhouse.io/a/jobs/{pid}",
+        }) for pid in (101, 102)
+    ], pruned_at=current)
+    with repo.connect() as connection:
+        connection.execute("UPDATE job_identity_ledger SET was_delivered=1 WHERE source_job_id='101'")
+    calls = []
+    underfilled = False
+
+    def handler(request):
+        parts = request.url.path.split("/")
+        if parts[3] == "b":
+            response = httpx.Response(200, json={"jobs": [], "meta": {"total": 0}})
+        elif len(parts) == 5:
+            rows = list(items.values())
+            if request.url.params["content"] == "false":
+                rows = [{k: v for k, v in row.items() if k != "content"} for row in rows]
+            response = httpx.Response(200, json={"jobs": rows, "meta": {"total": len(rows) + int(underfilled)}})
+        else:
+            response = httpx.Response(200, json=items[int(parts[-1])])
+        calls.append((request.url.path, request.url.params.get("content"), len(response.content)))
+        return response
+
+    def factory(*args, **kwargs):
+        return GreenhouseCollector(httpx.Client(transport=httpx.MockTransport(handler)), **kwargs)
+
+    monkeypatch.setattr(inventory_refresh, "GreenhouseCollector", factory)
+
+    def run():
+        checkpoint = IncrementalCheckpointStore.load(checkpoint_path)
+        states = snapshot_incremental_target_state(repo, registry, checkpoint=checkpoint, observed_at=current - timedelta(seconds=1))
+        checkpoint.save_atomic(checkpoint_path)
+        plan, subset, manifest = inventory_refresh.build_refresh_plan(
+            registry=registry, cohort=0, incremental_target_state=states,
+        )
+        artifacts = [inventory_refresh.collect_refresh_shard(
+            registry=subset, manifest=manifest, plan=plan, shard_id=shard.shard_id,
+        ) for shard in manifest.shards]
+        report = persist_shard_artifacts(
+            repository=repo, registry=subset, manifest=manifest, artifacts=artifacts,
+            checkpoint_path=checkpoint_path, now=lambda: current,
+        )
+        return report
+
+    assert run().metrics.inventory_memberships == 9
+    with repo.connect() as connection:
+        retained_before = connection.execute(
+            "SELECT payload_json FROM jobs WHERE source_job_id='105'"
+        ).fetchone()["payload_json"]
+    current += timedelta(minutes=1)
+    items.update({
+        101: item(101, timedelta(hours=48)),
+        102: item(102, timedelta(hours=72, seconds=1)),
+        103: item(103, timedelta(hours=48)),
+    })
+    calls.clear()
+    ck = IncrementalCheckpointStore.load(checkpoint_path)
+    states = snapshot_incremental_target_state(repo, registry, checkpoint=ck, observed_at=current)
+    assert states[0].provider_revisions, (states, ck.get("greenhouse", "a"))
+    warm = run()
+    assert warm.metrics.normalized_job_records == 2, calls
+    assert warm.metrics.inventory_memberships == 11
+    assert [path for path, _, _ in calls if path.count("/") == 5] == [
+        "/v1/boards/a/jobs/101", "/v1/boards/a/jobs/103",
+    ]
+    with repo.connect() as connection:
+        rows = connection.execute("SELECT id,source_job_id,payload_json FROM jobs").fetchall()
+        assert connection.execute(
+            "SELECT was_delivered FROM job_identity_ledger WHERE source_job_id='101'"
+        ).fetchone()["was_delivered"] == 1
+    expected = {str(pid) for pid in (101, 103, *range(104, 113))}
+    assert {r["source_job_id"] for r in rows if r["id"] in InventoryRunStore(repo).job_ids(warm.run_id)} == expected
+    assert next(r["payload_json"] for r in rows if r["source_job_id"] == "105") == retained_before
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        cold = GreenhouseCollector(client).collect(target)
+    assert {j.source_job_id for j in cold.jobs if current - j.posted_at <= timedelta(hours=72)} == expected
+
+    # Closure requires complete coverage. Once the old row is absent, the
+    # complete warmed observation may close genuinely absent recent postings.
+    current += timedelta(minutes=1)
+    del items[102], items[105], items[112]
+    run()
+    with repo.connect() as connection:
+        row = connection.execute("SELECT lifecycle FROM jobs WHERE source_job_id='112'").fetchone()
+        assert row["lifecycle"] == "closed"
+    before = IncrementalCheckpointStore.load(checkpoint_path).get("greenhouse", "a")
+    current += timedelta(minutes=1)
+    underfilled = True
+    del items[111]
+    run()
+    with repo.connect() as connection:
+        assert connection.execute("SELECT lifecycle FROM jobs WHERE source_job_id='111'").fetchone()["lifecycle"] != "closed"
+    assert IncrementalCheckpointStore.load(checkpoint_path).get("greenhouse", "a").postings["111"].status == before.postings["111"].status
+
+    # Even against a previously proven warm publication, a new provider
+    # offsetless date must not silently become eligible by inheritance.
+    current += timedelta(minutes=1)
+    items[104]["first_published"] = "2026-12-23T12:00:00"
+    underfilled = False
+    calls.clear()
+    run()
+    with repo.connect() as connection:
+        payload = connection.execute("SELECT payload_json FROM jobs WHERE source_job_id='104'").fetchone()["payload_json"]
+    assert Job.model_validate_json(payload).posted_at is None
+    assert ("/v1/boards/a/jobs/104", None) in [call[:2] for call in calls]
