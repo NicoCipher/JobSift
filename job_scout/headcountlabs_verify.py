@@ -594,6 +594,11 @@ def persist_admitted_verified_leads(
         known_gem_withdrawal,
         observe_exact_gem_review,
     )
+    from job_scout.personio_private_review import (
+        approved_personio_coordinates,
+        known_personio_withdrawal,
+        observe_exact_personio_review,
+    )
     from job_scout.pinpoint_private_review import (
         approved_pinpoint_coordinates,
         known_pinpoint_withdrawal,
@@ -623,6 +628,10 @@ def persist_admitted_verified_leads(
         ),
         "teamtailor": (
             approved_teamtailor_coordinates, known_teamtailor_withdrawal, observe_exact_teamtailor_review,
+            {"us", "eu"},
+        ),
+        "personio": (
+            approved_personio_coordinates, known_personio_withdrawal, observe_exact_personio_review,
             {"us", "eu"},
         ),
         "breezy": (
@@ -708,7 +717,7 @@ def persist_admitted_verified_leads(
                     or numeric_id(index.get("source_posting_id")) != lead.provider_posting_id
                 ))
                 or index.get("source_platform") != provider or index.get("posting_status") != "listed"
-                or (provider in {"pinpoint", "teamtailor", "breezy", "workable"}
+                or (provider in {"pinpoint", "teamtailor", "breezy", "workable", "personio"}
                     and index.get("source_posting_id") != coordinates[1])
                 or (provider == "workable" and (
                     lead.ats_candidate.get("source") != "workable"
@@ -735,7 +744,7 @@ def persist_admitted_verified_leads(
                 counts["retry_required"] += 1
                 retry_lead_keys.add(lead_key)
                 continue
-            if teamtailor_preparation is not None and (
+            if (teamtailor_preparation is not None or provider == "personio") and (
                 ashby_remaining_requests - counts["employer_requests_sent"] <= 0
             ):
                 counts["retry_required"] += 1
@@ -1968,7 +1977,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                       help="Explicit approved Ashby board to check for uncertain Review (up to three)")
     live.add_argument("--check-application-forms", action="store_true",
                       help="Optional exact ATS application controls; shares employer request limit")
-    for provider in ("workable", "gem", "pinpoint", "teamtailor", "breezy"):
+    for provider in ("workable", "gem", "pinpoint", "teamtailor", "breezy", "personio"):
         private = sub.add_parser(
             f"review-{provider}-exact", help=f"Inspect one approved exact {provider} posting for private Review",
         )
@@ -2008,6 +2017,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         from job_scout.teamtailor_private_review import run_manual_teamtailor_review
 
         report = run_manual_teamtailor_review(
+            database=args.database, client_id=args.client_id, profile_id=args.profile_id,
+            posting_url=args.posting_url,
+        )
+        print(json.dumps(report, sort_keys=True))
+        return 0 if report["status"] != "unavailable" else 2
+    if args.command == "review-personio-exact":
+        from job_scout.personio_private_review import run_manual_personio_review
+
+        report = run_manual_personio_review(
             database=args.database, client_id=args.client_id, profile_id=args.profile_id,
             posting_url=args.posting_url,
         )

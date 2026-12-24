@@ -257,3 +257,21 @@ same-board fixture jobs, and one board/form plus one Gem detail/form for two
 providers in one batch. Capped later leads remained pending until the first
 batch was independently confirmed. No operational grant issuer, live workflow
 or real Sheet activity is introduced, and these results are not real link yield.
+
+### Exact scoped Personio uncertain Review
+
+Personio is a default-off, exact-origin private Review observer only. One
+bounded public vacancy GET may expose matching SSR job/company IDs and
+a precise employer `published_at` that corroborates the JSON-LD calendar
+day. It must also expose an explicit same-vacancy application anchor and
+strong role/remote-country evidence. Language EN/DE links are recognized
+as aliases only on the identical .de or .com origin; zones are never
+interchanged. The existing encrypted Review record retains only compact
+identity, times, title, employer and content hash; it never retains HTML,
+form/CSRF data, or the description. Known changed same-ID observations,
+known exact-content copies while observed in the existing Review snapshot,
+prior exact delivered history, stale results and withdrawals are held.
+The provider's separate form remains unproven (disabled initial submit,
+required inputs and CAPTCHA); no automatic verified release is enabled.
+The captured real Personio example is stale. The same shared Review
+authorization, expiry and separate uncertain-link policy remain in force.

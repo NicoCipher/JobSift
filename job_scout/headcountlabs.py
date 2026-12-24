@@ -28,6 +28,7 @@ import httpx
 from job_scout.breezy_identity import breezy_canonical_url, exact_breezy_coordinates
 from job_scout.europe_brief_policy import EUROPE_REGION_COUNTRIES, explicit_europe_countries
 from job_scout.gem_identity import exact_gem_coordinates
+from job_scout.personio_identity import exact_personio_coordinates, personio_page_url
 from job_scout.pinpoint_identity import exact_pinpoint_coordinates, pinpoint_url
 from job_scout.recruitee_identity import (
     exact_recruitee_coordinates,
@@ -458,7 +459,7 @@ def _posting_evidence(
             and arrangement in {"remote", "hybrid", "onsite", "on_site"} else None
         ),
     }
-    if posting is not None and posting.get("source") in {"gem", "pinpoint", "teamtailor", "breezy", "workable", "recruitee"}:
+    if posting is not None and posting.get("source") in {"gem", "pinpoint", "teamtailor", "breezy", "workable", "recruitee", "personio"}:
         evidence["observed_currentness"] = record.get("currentness")
         evidence["observed_stale"] = record.get("stale")
     if posting is not None and posting.get("source") == "ashby":
@@ -589,6 +590,21 @@ def _breezy_private_url(posting):
     return canonical[0]
 
 
+def _personio_private_url(posting):
+    if posting.get("source") != "personio":
+        return None
+    urls = [
+        value for field in ("posting_url", "application_url")
+        if (value := unwrap_field(posting.get(field))) is not None
+    ]
+    coordinates = [exact_personio_coordinates(url, allow_application=True) for url in urls]
+    if not coordinates or coordinates[0] is None or any(c != coordinates[0] for c in coordinates):
+        return None
+    if posting.get("source_posting_id") != coordinates[0][1]:
+        return None
+    return personio_page_url(urls[0])
+
+
 def _workable_private_url(posting):
     """Index source ID and all supplied URLs must bind to one exact shortcode."""
     if posting.get("source") != "workable":
@@ -635,13 +651,14 @@ def extract_headcountlabs_lead(
                 if isinstance(value, str) and 1 <= len(value) <= 2048:
                     private_url = value.strip()
                     break
-        if first_posting and first_source in {"gem", "pinpoint", "teamtailor", "breezy", "workable", "recruitee"} and sum(
+        if first_posting and first_source in {"gem", "pinpoint", "teamtailor", "breezy", "workable", "recruitee", "personio"} and sum(
             isinstance(p, dict) and p.get("source") == first_source for p in postings
         ) == 1:
             resolver = {
                 "gem": _gem_private_url, "pinpoint": _pinpoint_private_url,
                 "teamtailor": _teamtailor_private_url,
                 "breezy": _breezy_private_url,
+                "personio": _personio_private_url,
                 "workable": _workable_private_url,
                 "recruitee": _recruitee_private_url,
             }[first_source]
@@ -705,7 +722,7 @@ def extract_headcountlabs_lead(
                 saw_url = url
             # Explicit private-only provider: never allow a future general
             # extractor to route this source into the board-admission queue.
-            if source_platform in {"pinpoint", "teamtailor", "breezy", "recruitee"}:
+            if source_platform in {"pinpoint", "teamtailor", "breezy", "recruitee", "personio"}:
                 continue
             candidate = extractor(url) or _workable_candidate(url)
             if candidate is not None:
@@ -754,6 +771,7 @@ def extract_headcountlabs_lead(
         ("teamtailor", _teamtailor_private_url, exact_teamtailor_coordinates),
         ("breezy", _breezy_private_url, exact_breezy_coordinates),
         ("recruitee", _recruitee_private_url, exact_recruitee_coordinates),
+        ("personio", _personio_private_url, exact_personio_coordinates),
     ):
         candidates = [p for p in postings if isinstance(p, dict) and p.get("source") == provider]
         if len(candidates) != 1:

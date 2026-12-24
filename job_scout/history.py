@@ -12,6 +12,7 @@ from urllib.parse import unquote, urlsplit
 
 from job_scout.breezy_identity import exact_breezy_coordinates
 from job_scout.normalization.core import canonicalize_url
+from job_scout.personio_identity import exact_personio_coordinates
 from job_scout.pinpoint_identity import pinpoint_history_coordinates
 from job_scout.recruitee_identity import exact_recruitee_coordinates
 from job_scout.target_universe import (
@@ -27,11 +28,7 @@ _BOARD = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
 _WORKDAY_HOST = re.compile(r"^(?P<tenant>[a-z0-9][a-z0-9-]*)\.wd\d+\.myworkdayjobs\.com$")
 _LOCALE = re.compile(r"^[a-z]{2}(?:-[a-z]{2})?$")
 _WORKDAY_JOB_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,99}$")
-_PERSONIO_JOB = re.compile(
-    r"https://([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.jobs\.personio\.(?:de|com))"
-    r"/job/([1-9][0-9]{0,19})",
-    re.ASCII,
-)
+
 
 
 @dataclass(frozen=True)
@@ -69,17 +66,13 @@ def source_identity(url: str) -> tuple[str | None, str | None, str | None]:
     for source, coordinates in (
         ("workable", exact_workable_coordinates(url)),
         ("pinpoint", pinpoint_history_coordinates(url)),
+        ("personio", exact_personio_coordinates(url, allow_application=True)),
         ("teamtailor", exact_teamtailor_coordinates(url, allow_application=True)),
         ("breezy", exact_breezy_coordinates(url, allow_application=True)),
         ("recruitee", exact_recruitee_coordinates(url, allow_application=True)),
     ):
         if coordinates is not None:
             return source, *coordinates
-    # The existing Personio shadow collector scopes its board to the entire
-    # exact origin (including DE/COM); no captured separate form route or
-    # cross-origin alias has been established.
-    if personio := _PERSONIO_JOB.fullmatch(url):
-        return "personio", *personio.groups()
     try:
         parsed = urlsplit(url)
         host, parts = (parsed.hostname or "").casefold(), _parts(url)
