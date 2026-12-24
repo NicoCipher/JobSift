@@ -15,12 +15,13 @@ import sqlite3
 from collections import Counter
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
 from job_scout.dedupe.resolver import delivery_keys
 from job_scout.domain.models import Job, JobLifecycle
+from job_scout.domain.review_preview import REVIEW_CLIENTS, REVIEW_PROVIDERS
 from job_scout.incremental_collection import INCREMENTAL_SOURCES
 from job_scout.storage.sqlite import SQLiteRepository
 
@@ -820,6 +821,12 @@ class PostgresRepository(SQLiteRepository):
                     j.first_seen_at,
                     j.last_seen_at,
                     j.payload_json,
+                    NULLIF(e.posted_at,'') AS retention_posted_at,
+                    CASE WHEN NULLIF(j.payload_json::jsonb->>'posted_at','')
+                        ~ '(Z|[+-][0-9][0-9]:[0-9][0-9])$'
+                        THEN (j.payload_json::jsonb->>'posted_at')::timestamptz
+                        ELSE NULL END AS review_posted_at,
+                    j.payload_json::jsonb->'raw_metadata'->>'date_precision' AS date_precision,
                     EXISTS (
                         SELECT 1
                         FROM daily_batches b
@@ -879,8 +886,11 @@ class PostgresRepository(SQLiteRepository):
                 counts["deleted_jobs"] = int(summary["deleted_jobs"])
 
             # Keep the first descriptive snapshot; only promote the delivered bit.
+            # Additional Review-only retention is restricted to a dated stale
+            # deletion with a paired confirmed match, not every seen or rejected row.
+            review_provider_params = ",".join("?" for _ in REVIEW_PROVIDERS)
             connection.execute(
-                """
+                f"""
                 INSERT INTO job_identity_ledger (
                     source,source_board_id,source_job_id,canonical_url,employer_id,
                     company,first_seen_at,last_seen_at,pruned_at,was_delivered
@@ -898,7 +908,41 @@ class PostgresRepository(SQLiteRepository):
                     CASE WHEN delivered OR exported THEN 1 ELSE 0 END
                 FROM jobsift_prune_candidates
                 WHERE NOT unresolved
-                  AND payload_json::jsonb->>'source' IN (?,?)
+                  AND (
+                    payload_json::jsonb->>'source' IN (?,?)
+                    OR (
+                        NOT (selected_batch OR candidate_batch OR delivered OR exported)
+                        AND payload_json::jsonb->>'source' IN ({review_provider_params})
+                        AND review_posted_at IS NOT NULL
+                        AND (retention_posted_at IS NULL OR CASE
+                            WHEN retention_posted_at ~ '(Z|[+-][0-9][0-9]:[0-9][0-9])$'
+                            THEN retention_posted_at::timestamptz = review_posted_at
+                            ELSE FALSE END)
+                        AND CASE
+                            WHEN date_precision='utc_day'
+                                THEN review_posted_at::time='00:00:00'
+                                     AND review_posted_at + INTERVAL '24 hours' <= ?
+                            WHEN date_precision='instant' THEN review_posted_at < ?
+                            WHEN payload_json::jsonb->>'source'='workable' THEN FALSE
+                            WHEN date_precision IN ('day','date_only','civil_day')
+                              OR (date_precision IS NULL AND review_posted_at::time='00:00:00')
+                                THEN review_posted_at::time='00:00:00'
+                                     AND review_posted_at + INTERVAL '36 hours' <= ?
+                            ELSE date_precision IS NULL AND review_posted_at < ?
+                        END
+                        AND (
+                            EXISTS (
+                                SELECT 1 FROM job_matches m
+                                WHERE m.job_id=jobsift_prune_candidates.id AND m.client_id IN (?,?)
+                                AND m.decision IN ('strong_match','possible_match')
+                            ) OR EXISTS (
+                                SELECT 1 FROM scoped_job_matches m
+                                WHERE m.job_id=jobsift_prune_candidates.id AND m.client_id IN (?,?)
+                                AND m.decision IN ('strong_match','possible_match')
+                            )
+                        )
+                    )
+                  )
                 ON CONFLICT (source,source_board_id,source_job_id) DO UPDATE SET
                     was_delivered=GREATEST(
                         job_identity_ledger.was_delivered,
@@ -906,7 +950,11 @@ class PostgresRepository(SQLiteRepository):
                     )
                 WHERE job_identity_ledger.was_delivered < excluded.was_delivered
                 """,
-                (current.isoformat(), *sorted(INCREMENTAL_SOURCES)),
+                (
+                    current.isoformat(), *sorted(INCREMENTAL_SOURCES), *sorted(REVIEW_PROVIDERS),
+                    *((current - timedelta(hours=72)).isoformat(),) * 4,
+                    *sorted(REVIEW_CLIENTS), *sorted(REVIEW_CLIENTS),
+                ),
             )
 
             connection.execute(

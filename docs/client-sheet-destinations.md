@@ -192,6 +192,18 @@ missing-proof reasons stay on the encrypted Review path. An uncertain response
 requires reconciliation; an unchanged read is not permission to append again.
 A confirmed preview does not prevent later ordinary verified promotion. The
 paired-region ordinary dedupe fence applies to that later verified receipt.
+When a Review-provider posting with an explicitly dated publication older
+than 72 hours and a paired confirmed match is deleted by inventory retention,
+the existing minimal identity ledger preserves its exact provider/board/post
+identity. UTC-day publication evidence must have its complete possible day
+outside the 72-hour window; an ambiguous legacy civil-day boundary is
+also held until its entire day is stale. Thus a shorter inventory-retention
+window or a midnight representation alone cannot mark it known stale.
+Its later uncertain discovery hint cannot revive it in either
+Review tab. This does not retain undated, merely seen, rejected or unrelated
+jobs, and does not prevent a separately verified fresh publication from the
+ordinary delivery path. It cannot reconstruct identities already pruned
+before this safeguard.
 
 This is an **inactive code capability, not an enabled feature**. The existing
 profile runner has an explicit preview-only invocation described below; no

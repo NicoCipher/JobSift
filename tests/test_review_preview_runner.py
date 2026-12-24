@@ -2,7 +2,7 @@
 
 import base64
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 import pytest
@@ -12,6 +12,7 @@ from job_scout import profile_delivery_runner as runner
 from job_scout.delivery_destinations import ClientSheetDestinationStore
 from job_scout.delivery_profiles import ClientDeliveryProfileStore
 from job_scout.domain.daily_batch import BatchConflict, RetryableDestinationConflict
+from job_scout.matching.matcher import match_job
 from job_scout.review_preview_runner import load_preview_policy, run_review_preview
 from job_scout.storage.daily_batches import DailyBatchStore
 from job_scout.storage.source_discovery import SourceDiscoveryStore
@@ -229,3 +230,194 @@ def test_colliding_logical_destinations_isolate_peer_pending_receipts(repo):
     assert len(book.rows["US Needs Review"]) == len(book.rows["EU Needs Review"]) == 2
     assert ClientDeliveryProfileStore(repo).delivered_today(us[2]) == 0
     assert ClientDeliveryProfileStore(repo).delivered_today(eu[2]) == 0
+
+
+def test_known_pruned_posting_cannot_reappear_as_uncertain_preview(invocation, capsys):
+    book, scope, _, _, gateways = invocation
+    repo = scope[3].repository
+    # Earlier employer-authoritative publication is outside 72 hours.
+    # The encrypted Review item separately carries a deceptively fresh hint.
+    stale = fixture._normal_posting().model_copy(update={
+        "posted_at": datetime.now(UTC) - timedelta(hours=96),
+    })
+    repo.upsert_job(stale)
+    match = match_job(stale, scope[5])
+    assert match.decision.value in {"strong_match", "possible_match"}
+    repo.save_match(match)
+    counts = repo.prune_stale_inventory(retention_hours=72, now=datetime.now(UTC))
+    assert counts["deleted_jobs"] == 1
+    with repo.connect() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
+        row = connection.execute("SELECT source,source_board_id,source_job_id,was_delivered "
+                                 "FROM job_identity_ledger").fetchone()
+        assert tuple(row) == ("ashby", "acme", str(fixture.POST), 0)
+    assert len(scope[3].read(as_of=datetime.now(UTC))) == 1
+    runner.main()
+    assert _action(capsys) == "review_preview_empty"
+    assert not gateways and not book.appends
+    assert ClientDeliveryProfileStore(repo).delivered_today(scope[2]) == 0
+
+
+def test_pruned_stale_hint_blocked_in_both_regions_but_exact_verified_promotion_works(repo):
+    SourceDiscoveryStore(repo)
+    DailyBatchStore(repo)
+    book = fixture.Workbook()
+    us, eu = fixture._scope(repo, book, fixture.US), fixture._scope(repo, book, fixture.EU)
+    stale = fixture._normal_posting().model_copy(update={
+        "posted_at": datetime.now(UTC) - timedelta(hours=96),
+    })
+    repo.upsert_job(stale)
+    repo.save_scoped_match(match_job(stale, us[5]), "synthetic-scope")
+    assert repo.prune_stale_inventory(retention_hours=72, now=datetime.now(UTC))["deleted_jobs"] == 1
+    for scope in (us, eu):
+        assert run_review_preview(
+            repository=repo, authorization=scope[4], key=b"q"*32,
+            gateway_factory=lambda: pytest.fail("stale exact identity must hold before Sheet"),
+        ) == {"action": "review_preview_empty"}
+    # A separately bound genuine publication proof is independent of the
+    # uncertain lane. This fixture is a synthetic fresh verified observation,
+    # not a claim that the original employer actually republished.
+    fresh = fixture._normal_posting()
+    batch = fixture._ordinary(repo, us, fresh, "synthetic-exact-new-publication")
+    assert batch.selected_count == 1
+    from job_scout.orchestration.daily_batch import finalize_daily_batch
+    assert finalize_daily_batch(repository=repo, batch_id=batch.batch_id,
+                                sheets_gateway=book).status == "delivered"
+    assert book.appends == ["US Jobs"]
+    assert ClientDeliveryProfileStore(repo).delivered_today(us[2]) == 1
+    assert ClientDeliveryProfileStore(repo).delivered_today(eu[2]) == 0
+
+
+def test_narrow_review_retention_large_replay(repo):
+    SourceDiscoveryStore(repo)
+    DailyBatchStore(repo)
+    book = fixture.Workbook()
+    us = fixture._scope(repo, book, fixture.US)
+    now = datetime.now(UTC)
+    jobs, stale_relevant_ids = [], set()
+    index = 0
+
+    def make(age, *, related=True, title="Backend Engineer", scoped=False):
+        nonlocal index
+        index += 1
+        token = UUID(int=index)
+        base = fixture._normal_posting()
+        url = f"https://jobs.ashbyhq.com/acme/{token}"
+        job = type(base).model_validate({
+            **base.model_dump(),
+            "id": f"synthetic-{index}", "source_job_id": str(token), "title": title,
+            "job_url": url, "canonical_url": url, "apply_url": url+"/application",
+            "description_text": "Build backend services. " * 200,
+            "posted_at": None if age is None else now-timedelta(hours=age),
+            "discovered_at": now-timedelta(hours=96), "last_seen_at": now-timedelta(hours=96),
+            "content_fingerprint": f"synthetic-{index}",
+        })
+        jobs.append(job)
+        repo.upsert_job(job)
+        brief = us[5] if related else us[5].model_copy(update={"client_id": "unrelated"})
+        result = match_job(job, brief)
+        if scoped:
+            repo.save_scoped_match(result, "synthetic-scope")
+        else:
+            repo.save_match(result)
+        return job
+
+    for n in range(60):
+        job = make(96, scoped=n % 2 == 0)
+        stale_relevant_ids.add(job.source_job_id)
+    for _ in range(60):
+        make(96, title="Payroll Supervisor")
+    for _ in range(40):
+        make(None)
+    for _ in range(40):
+        make(96, related=False)
+    for _ in range(20):
+        make(48)  # Pruned by shorter inventory retention, not outside freshness.
+    for _ in range(20):
+        make(2)
+    with repo.connect() as c:
+        before = sum(len(row["payload_json"].encode()) for row in c.execute("SELECT payload_json FROM jobs"))
+    counts = repo.prune_stale_inventory(retention_hours=24, now=now)
+    assert counts["deleted_jobs"] == 220
+    with repo.connect() as c:
+        ledger = c.execute("SELECT * FROM job_identity_ledger ORDER BY source_job_id").fetchall()
+        assert {row["source_job_id"] for row in ledger} == stale_relevant_ids
+        assert all(row["was_delivered"] == 0 for row in ledger)
+        ledger_bytes = sum(len(json.dumps(dict(row), separators=(",", ":")).encode()) for row in ledger)
+        remaining = sum(len(row["payload_json"].encode()) for row in c.execute("SELECT payload_json FROM jobs"))
+    assert len(ledger) == 60
+    assert ledger_bytes < before - remaining
+    print(json.dumps({"synthetic_jobs": len(jobs), "pruned_jobs": counts["deleted_jobs"],
+                      "retained_exact_stale_identities": len(ledger), "ledger_logical_json_bytes": ledger_bytes,
+                      "removed_job_payload_json_bytes": before - remaining}, sort_keys=True))
+
+
+def test_workable_utc_day_is_only_retained_when_entire_day_is_stale(repo):
+    """Native UTC-day representation is not a midnight publication promise."""
+    from test_workable import DETAIL, ROW, collect
+
+    SourceDiscoveryStore(repo)
+    DailyBatchStore(repo)
+    book = fixture.Workbook()
+    us = fixture._scope(repo, book, fixture.US)
+    now = datetime(2026, 12, 24, 12, tzinfo=UTC)
+    controls = (
+        ("WORKABLE001", "2026-12-21", False),  # midnight is 84h old, day ends only 60h ago
+        ("WORKABLE002", "2026-12-20", True),   # entire UTC day outside 72h
+    )
+    for shortcode, day, _ in controls:
+        publication = datetime.fromisoformat(day).replace(tzinfo=UTC) + timedelta(hours=6)
+        result, _ = collect(
+            rows=[{**ROW, "shortcode": shortcode, "title": "Backend Engineer",
+                   "created_at": day, "published_on": day}],
+            detail={**DETAIL, "shortcode": shortcode, "title": "Backend Engineer",
+                    "published": publication.isoformat()},
+            now=publication + timedelta(hours=1),
+        )
+        job = result.jobs[0]
+        assert job.raw_metadata["date_precision"] == "utc_day"
+        repo.upsert_job(job)
+        match = match_job(job, us[5])
+        assert match.decision.value in {"strong_match", "possible_match"}
+        repo.save_match(match)
+
+    # Both full payloads remain eligible for ordinary conservative pruning.
+    assert repo.prune_stale_inventory(retention_hours=72, now=now)["deleted_jobs"] == 2
+    with repo.connect() as c:
+        rows = c.execute("SELECT source_job_id FROM job_identity_ledger WHERE source='workable'").fetchall()
+    assert {row["source_job_id"] for row in rows} == {shortcode for shortcode, _, retained in controls if retained}
+
+
+def test_review_stale_retention_requires_consistent_precise_or_entire_day_evidence():
+    from job_scout.retention import review_publication_known_stale
+
+    now = datetime(2026, 12, 24, 0, tzinfo=UTC)
+    base = fixture._normal_posting()
+    # Precisely 96 hours from midnight: all possible instants of the
+    # explicitly UTC day are strictly older than the 72-hour cutoff.
+    day = datetime(2026, 12, 20, 0, tzinfo=UTC)
+    workable = base.model_copy(update={
+        "source": "workable", "posted_at": day, "raw_metadata": {"date_precision": "utc_day"},
+    })
+    assert review_publication_known_stale(job=workable, retention_posted_at=None, now=now)
+    assert not review_publication_known_stale(
+        job=workable, retention_posted_at=None, now=now-timedelta(seconds=1),
+    )
+    assert not review_publication_known_stale(
+        job=workable, retention_posted_at=day-timedelta(days=1), now=now,
+    )
+    assert not review_publication_known_stale(
+        job=workable.model_copy(update={"raw_metadata": {}}), retention_posted_at=None, now=now,
+    )
+    # An explicitly precise actual instant need not wait for day end.
+    instant = workable.model_copy(update={
+        "posted_at": now-timedelta(hours=84), "raw_metadata": {"date_precision": "instant"},
+    })
+    assert review_publication_known_stale(job=instant, retention_posted_at=None, now=now)
+    # Legacy ambiguous midnight uses the latest possible civil-day instant
+    # across UTC offsets, unlike the explicitly UTC-corroborated Workable day.
+    legacy = base.model_copy(update={"posted_at": day, "raw_metadata": {}})
+    assert not review_publication_known_stale(job=legacy, retention_posted_at=None, now=now)
+    assert review_publication_known_stale(
+        job=legacy, retention_posted_at=None, now=now+timedelta(hours=12),
+    )

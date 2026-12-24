@@ -11,8 +11,9 @@ from uuid import NAMESPACE_URL, uuid5
 
 from job_scout.dedupe.resolver import delivery_keys, representative_key
 from job_scout.domain.models import Job, JobLifecycle, JobMatch
+from job_scout.domain.review_preview import REVIEW_CLIENTS, REVIEW_PROVIDERS
 from job_scout.incremental_collection import INCREMENTAL_SOURCES
-from job_scout.retention import retention_basis
+from job_scout.retention import retention_basis, review_publication_known_stale
 
 
 class CompatibleRow:
@@ -630,7 +631,23 @@ class SQLiteRepository:
                     for value in (selected_batch, candidate_batch, delivered, exported)
                 )
 
-                if job.source in INCREMENTAL_SOURCES:
+                # Keep only exact stale, relevant Review identities beyond full
+                # payload retention. This is independent of incremental planning
+                # and does not retain rejected/undated/merely seen vacancies.
+                retain_review_identity = (
+                    not keep_identity_row and job.source in REVIEW_PROVIDERS
+                    and review_publication_known_stale(
+                        job=job, retention_posted_at=retention_posted_at, now=current,
+                    )
+                    and connection.execute(
+                        "SELECT 1 FROM job_matches WHERE job_id=? AND client_id IN (?,?) "
+                        "AND decision IN ('strong_match','possible_match') UNION ALL "
+                        "SELECT 1 FROM scoped_job_matches WHERE job_id=? AND client_id IN (?,?) "
+                        "AND decision IN ('strong_match','possible_match') LIMIT 1",
+                        (job.id, *sorted(REVIEW_CLIENTS), job.id, *sorted(REVIEW_CLIENTS)),
+                    ).fetchone() is not None
+                )
+                if job.source in INCREMENTAL_SOURCES or retain_review_identity:
                     connection.execute(
                         "INSERT INTO job_identity_ledger "
                         "(source,source_board_id,source_job_id,canonical_url,employer_id,company,"
