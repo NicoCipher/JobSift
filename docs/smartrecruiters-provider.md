@@ -52,3 +52,56 @@ All 1,033 index records had timezone-bearing posting timestamps; 38 were <=24h o
 Reports and their original JSON digests are retained under `validation/smartrecruiters_provider_v1/evidence/`; the artifact ZIP digest is `aaa887d31ab1222b14146741c1ccc8fcf93bd35cbbb49faefc3ac56d35678416`. The earlier 500-record ServiceNow sample is also retained with its partial classification, rather than replaced with an inflated scale claim.
 
 This sample establishes a working contract and zero fresh qualifying yield for these four boards at this time. It cannot establish provider-wide daily capacity. Additional verified boards and repeated independent observations are needed before attributing meaningful contribution toward the 2,000/day ceiling. No criteria were relaxed to produce this result.
+
+## Optional exact application-form evidence
+
+The disposable Headcount job-level check has an optional
+`--check-application-forms` flag. It runs only after normal selection, uses
+remaining employer requests from the same cap, reserving up to three requests
+(one third, minimum one when the total is at least two and eligible exact form
+provider leads are present) before the detail loop. It reports its evidence
+separately from selection. No normal sourcing workflow enables the flag.
+
+SmartRecruiters listing/application URLs must name the exact company and
+numeric posting ID on `jobs.smartrecruiters.com`; only the existing
+`/<company>/<posting>[-slug][/apply]` route with no query or `oga=true` is
+accepted. Lever uses the exact instance/site/UUID route with optional
+`/apply` and no query. A redirect can receive at most one additional GET
+only when it stays on the same provider origin, company/site and posting.
+Unknown URL shapes or query parameters, absent/ambiguous Location headers,
+loops, throttling and exhausted budget remain held. No POST, credentials,
+cross-origin redirect, full board or form submission is attempted.
+
+A static, bounded official HTML response with an exact candidate form,
+email/name or resume inputs, and usable submit control supplies
+`visible_application_controls` evidence only. This is not a browser
+render, completed application, independent proof of acceptance, permission
+to deliver, or replacement for publication, brief and duplicate checks.
+Known closure signals and uncertainty remain separate from this evidence.
+Actual redirect destinations from the prior isolated HTTP 302 observations
+were not captured; the supported same-identity redirect is tested with
+synthetic responses, not asserted to match those observations.
+
+For an isolated dual-region rehearsal, explicitly pass European ISO country
+codes, for example `--europe-rehearsal-countries DE,PL,GB`. The copied
+SearchBrief retains strict remote, regional, freshness and employer-cap
+rules. The rehearsal uses the ordinary Headcount regional discovery
+allocator and two disposable Review routes with a shared maximum of 25
+index records and 15 employer requests. The first region receives a bounded
+share; unused requests can pass to the second. It does not register a real
+European profile or destination or turn on production sourcing. A
+throttled first region holds the second region's employer checks.
+The optional exact-form check uses those same request budgets.
+Reports count results per region (not distinct delivered links), and the
+manual workflow summary shows only aggregate evidence, never the exact
+posting IDs or any job links. Explicit blank/false workflow defaults
+preserve the previous US-only behavior.
+
+A rehearsal can report `bounded_complete` when the configured regional
+searches stop normally at the assigned record budget (including a cursor
+page that will not fit), or one region has explicitly exhausted the shared
+run cap. The original discovery status and each region's stop reason remain
+visible. Real provider failures, unexplained incomplete regions, exhaustion
+of the provider's monthly reserve, and interrupted employer verification
+are not promoted to a completed test. A bounded result is not exhaustive
+market coverage, nor evidence of delivery.

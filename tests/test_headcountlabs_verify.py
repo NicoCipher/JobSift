@@ -812,3 +812,445 @@ def test_cached_direct_observation_keeps_original_time_and_freshness(tmp_path, o
         else:
             assert report["persisted_jobs"] == 1
             assert datetime.fromisoformat(saved["last_seen_at"]) == NOW
+
+
+_FORM = """<html><body><form action="/AcmeCo/744000151-backend-engineer/apply">
+<input name="first_name"><input name="last_name"><input type="email" name="email">
+<button type="submit">Submit application</button></form></body></html>"""
+
+
+@pytest.mark.parametrize(("location", "body", "budget", "enabled", "expected", "expected_calls"), [
+    ("/AcmeCo/744000151-backend-engineer/apply", _FORM, 3, True, "visible_application_controls", 3),
+    ("/AcmeCo/744000151-backend-engineer/apply", _FORM, 2, True, "budget_held", 2),
+    ("/AcmeCo/744000151-backend-engineer/apply", _FORM, 3, False, None, 1),
+    ("/Other/744000151-backend-engineer/apply", _FORM, 3, True, "form_redirect_unproven", 2),
+    ("/AcmeCo/744000152-backend-engineer/apply", _FORM, 3, True, "form_redirect_unproven", 2),
+    ("https://example.org/AcmeCo/744000151-backend-engineer/apply", _FORM, 3, True, "form_redirect_unproven", 2),
+    ("https://jobs.smartrecruiters.com.evil/AcmeCo/744000151-backend-engineer/apply", _FORM, 3, True, "form_redirect_unproven", 2),
+    ("/AcmeCo/744000151-backend-engineer/apply?redirect=https://evil.test", _FORM, 3, True, "form_redirect_unproven", 2),
+    ("/AcmeCo/744000151-backend-engineer%2fapply", _FORM, 3, True, "form_redirect_unproven", 2),
+    ("https://name@jobs.smartrecruiters.com/AcmeCo/744000151-backend-engineer/apply", _FORM, 3, True, "form_redirect_unproven", 2),
+    ("https://jobs.smartrecruiters.com:444/AcmeCo/744000151-backend-engineer/apply", _FORM, 3, True, "form_redirect_unproven", 2),
+    ("//jobs.smartrecruiters.com/AcmeCo/744000151-backend-engineer/apply", _FORM, 3, True, "visible_application_controls", 3),
+    ("/AcmeCo/744000151-backend-engineer?oga=true", _FORM, 3, True, "form_redirect_unproven", 2),
+    ("/AcmeCo/744000151-backend-engineer/apply", '<div hidden>' + _FORM + '</div>', 3, True, "form_controls_unproven", 3),
+    ("/AcmeCo/744000151-backend-engineer/apply", _FORM.replace('<button type="submit">', '<button disabled type="submit">'), 3, True, "form_controls_unproven", 3),
+    ("/AcmeCo/744000151-backend-engineer/apply", _FORM.replace('action="/AcmeCo/', 'action="/Other/'), 3, True, "form_controls_unproven", 3),
+    ("/AcmeCo/744000151-backend-engineer/apply", _FORM + '<p>Applications are closed</p>', 3, True, "form_closed_signal", 3),
+    ("/AcmeCo/744000151-backend-engineer/apply", _FORM + _FORM, 3, True, "form_controls_unproven", 3),
+    ("/AcmeCo/744000151-backend-engineer/apply", None, 3, True, "form_closed_signal", 3),
+    ("/AcmeCo/744000151-backend-engineer/apply", 302, 3, True, "form_redirect_unproven", 3),
+    ("/AcmeCo/744000151-backend-engineer/apply", 429, 3, True, "form_rate_limited", 3),
+])
+def test_disposable_application_proof_uses_exact_redirect_with_shared_budget(
+    tmp_path, location, body, budget, enabled, expected, expected_calls,
+):
+    canonical = "https://jobs.smartrecruiters.com/AcmeCo/744000151-backend-engineer"
+    record = _hcl_record("sr-form", canonical, "smartrecruiters")
+    calls = []
+
+    def hcl_handler(request):
+        if request.url.path == "/v1/usage/analytics":
+            return httpx.Response(200, json={"data": []})
+        if request.url.path == "/v1/jobs/count":
+            return httpx.Response(200, json={"count": 1})
+        assert request.url.path == "/v1/jobs"
+        return httpx.Response(200, json={"data": [record]},
+                              headers={"X-Data-Records-Charged": "1"})
+
+    def ats_handler(request):
+        calls.append(str(request.url))
+        assert request.method == "GET"
+        assert "authorization" not in request.headers
+        if request.url.host == "api.smartrecruiters.com":
+            return httpx.Response(200, json={
+                "id": "744000151", "name": "Senior Software Engineer", "active": True,
+                "releasedDate": (NOW - timedelta(hours=8)).isoformat(),
+                "postingUrl": canonical, "applyUrl": canonical + "?oga=true",
+                "company": {"identifier": "AcmeCo", "name": "Acme Corp"},
+                "location": {"country": "us", "remote": True, "city": "Remote"},
+                "jobAd": {"sections": {"jobDescription": {"text": "Remote US software engineer"}}},
+            })
+        if str(request.url) == canonical + "?oga=true":
+            return httpx.Response(302, headers={"Location": location})
+        assert str(request.url) == canonical + "/apply"
+        if body is None:
+            return httpx.Response(410)
+        if isinstance(body, int):
+            return httpx.Response(body, headers={"Location": canonical})
+        return httpx.Response(200, text=body, headers={"Content-Type": "text/html"})
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(hcl_handler)) as hcl,
+        httpx.Client(transport=httpx.MockTransport(ats_handler), follow_redirects=True) as ats,
+    ):
+        report = run_live_job_level_check(
+            api_key="jc_live_test", now=NOW, hcl_client=hcl, ats_client=ats,
+            max_employer_requests=budget, check_application_forms=enabled,
+            output=tmp_path / "report.json",
+        )
+    assert report["status"] == "success"
+    assert report["production_writes"] is False
+    assert report["eligible_review_count"] == 1
+    assert report["employer_requests_sent"] == len(calls) == expected_calls
+    assert report["repeat_control_selected"] == 0
+    if enabled:
+        assert list(report["application_proofs"].values()) == [expected]
+    else:
+        assert "application_proofs" not in report
+
+
+@pytest.mark.parametrize(("host", "next_route", "expected", "count"), [
+    ("jobs.lever.co", None, "visible_application_controls", 1),
+    ("jobs.eu.lever.co", None, "visible_application_controls", 1),
+    ("jobs.lever.co", "same", "visible_application_controls", 2),
+    ("jobs.lever.co", "other", "form_redirect_unproven", 1),
+])
+def test_disposable_lever_proof_does_not_cross_instances(host, next_route, expected, count):
+    from job_scout.application_proof import probe_application
+    from job_scout.domain.models import Job
+
+    posting = "aabbccdd-1234-4444-8888-111122223333"
+    route = f"https://{host}/acme/{posting}"
+    job = Job(
+        id="job-probe", source="lever", source_job_id=posting,
+        source_board_id=("eu" if ".eu." in host else "global") + ":acme",
+        title="Software Engineer", company="Acme", job_url=route,
+        canonical_url=route, apply_url=route, content_fingerprint="probe",
+    )
+    requests = []
+    form = ('<form><input type="email"><input type="file" name="resume">'
+            '<button type="submit">Submit</button></form>')
+
+    def handler(request):
+        requests.append(request)
+        assert request.method == "GET"
+        assert "authorization" not in request.headers and "cookie" not in request.headers
+        if str(request.url) == route and next_route:
+            target = (route + "/apply" if next_route == "same"
+                      else f"https://jobs.eu.lever.co/acme/{posting}/apply")
+            return httpx.Response(302, headers={"Location": target})
+        return httpx.Response(200, text=form, headers={"Content-Type": "text/html"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler), auth=("private", "secret"),
+                      cookies={"private": "cookie"}, follow_redirects=True) as client:
+        result = probe_application(job, client, remaining_requests=2)
+    assert result.status == expected
+    assert len(requests) == result.requests == count
+
+
+def test_disposable_application_probe_dedupes_and_stops_globally_after_429(tmp_path):
+    canonical = "https://jobs.smartrecruiters.com/AcmeCo/744000151-backend-engineer"
+    posting = "aabbccdd-1234-4444-8888-111122223333"
+    other = f"https://jobs.lever.co/elseco/{posting}"
+    leads = [
+        extract_headcountlabs_lead(_hcl_record(f"sr-{i}", canonical, "smartrecruiters", employer="AcmeCo"),
+                                  region="us", allowed_countries={"US"}, brief=US_BRIEF)
+        for i in range(2)
+    ] + [
+        extract_headcountlabs_lead(_hcl_record("lever", other, "lever", employer="ElseCo"),
+                                  region="us", allowed_countries={"US"}, brief=US_BRIEF)
+    ]
+    calls = []
+
+    def handler(request):
+        calls.append(str(request.url))
+        if request.url.host == "api.smartrecruiters.com":
+            return httpx.Response(200, json={
+                "id": "744000151", "name": "Senior Software Engineer", "active": True,
+                "releasedDate": (NOW - timedelta(hours=8)).isoformat(),
+                "postingUrl": canonical, "applyUrl": canonical + "/apply",
+                "company": {"identifier": "AcmeCo", "name": "Acme Corp"},
+                "location": {"country": "us", "remote": True, "city": "Remote"},
+                "jobAd": {"sections": {"jobDescription": {"text": "Remote US software engineer"}}},
+            })
+        if request.url.host == "api.lever.co":
+            return httpx.Response(200, json={
+                "id": posting, "text": "Software Engineer", "hostedUrl": other,
+                "applyUrl": other + "/apply", "descriptionPlain": "Remote US software engineer.",
+                "categories": {"location": "Remote, United States"}, "country": "US",
+                "workplaceType": "remote", "createdAt": int((NOW - timedelta(hours=6)).timestamp() * 1000),
+            })
+        assert request.url.host == "jobs.smartrecruiters.com"
+        return httpx.Response(429, headers={"Retry-After": "60"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        report = verify_and_route_leads(
+            leads, repository=create_repository(tmp_path / "probe.sqlite3"), brief=US_BRIEF,
+            now=NOW, client=client, max_employer_requests=8, check_application_forms=True,
+            destination=tmp_path / "review.csv",
+        )
+    assert report["selected_for_review"] == 2
+    assert report["employer_requests_sent"] == len(calls) == 4  # 3 exact detail reads; one form GET
+    assert sorted(report["application_proofs"].values()) == [
+        "form_rate_limit_held", "form_rate_limited",
+    ]
+
+
+@pytest.mark.parametrize(("cap", "enabled", "expected_details", "expected_forms"), [
+    (15, True, 12, 3),
+    (15, False, 15, 0),
+    (1, True, 1, 0),
+    (2, True, 1, 1),
+])
+def test_disposable_form_audit_reserves_requests_under_detail_saturation(
+    tmp_path, cap, enabled, expected_details, expected_forms,
+):
+    leads = []
+    for i in range(16):
+        link = f"https://jobs.smartrecruiters.com/Board{i}/{744000151000 + i}-software-engineer"
+        record = _hcl_record(f"lead-{i}", link, "smartrecruiters", employer=f"Independent Employer {i}")
+        leads.append(extract_headcountlabs_lead(record, region="us", allowed_countries={"US"}, brief=US_BRIEF))
+
+    calls = []
+
+    def handler(request):
+        calls.append(str(request.url))
+        assert request.method == "GET"
+        if request.url.host == "api.smartrecruiters.com":
+            # The public detail route carries the exact board and numeric ID.
+            board, posting = request.url.path.split("/")[-3::2]
+            index = int(board.removeprefix("board"))
+            canonical = f"https://jobs.smartrecruiters.com/Board{index}/{posting}-software-engineer"
+            return httpx.Response(200, json={
+                "id": posting, "name": "Senior Software Engineer", "active": True,
+                "releasedDate": (NOW - timedelta(hours=8)).isoformat(),
+                "postingUrl": canonical, "applyUrl": canonical + "/apply",
+                "company": {"identifier": f"Board{index}", "name": f"Independent Employer {index}"},
+                "location": {"country": "us", "remote": True, "city": "Remote"},
+                "jobAd": {"sections": {"jobDescription": {"text": f"Remote US software engineer position {index}."}}},
+            })
+        assert request.url.host == "jobs.smartrecruiters.com"
+        return httpx.Response(
+            200, text='<form><input type="email"><input type="file" name="resume">'
+            '<button type="submit">Submit</button></form>',
+            headers={"Content-Type": "text/html"},
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        report = verify_and_route_leads(
+            leads, repository=create_repository(tmp_path / "saturated.sqlite3"), brief=US_BRIEF,
+            now=NOW, client=client, max_employer_requests=cap, check_application_forms=enabled,
+            destination=tmp_path / "review.csv",
+        )
+    assert report["employer_requests_sent"] == len(calls) == cap
+    assert len(set(calls)) == cap  # no hidden retries or duplicate probe
+    assert report["verified_at_employer"] == expected_details
+    assert report["selected_for_review"] == expected_details
+    assert report["deferred_counts"]["deferred_request_budget"] == 16 - expected_details
+    if enabled:
+        proofs = list(report["application_proofs"].values())
+        assert proofs.count("visible_application_controls") == expected_forms
+        assert proofs.count("budget_held") == expected_details - expected_forms
+    else:
+        assert "application_proofs" not in report
+
+
+@pytest.mark.parametrize("invalid", [[], ["US"], ["EU"], ["UK"], ["DE", "DE"], ["DE", " US"], ["de"], ["Japan"]])
+def test_dual_rehearsal_rejects_invalid_scope_before_request(invalid):
+    def no_network(_request):
+        pytest.fail("invalid scope cannot contact provider")
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(no_network)) as client,
+        pytest.raises(ValueError, match="explicit European ISO"),
+    ):
+        run_live_job_level_check(
+            api_key="jc_live_test", now=NOW, hcl_client=client, ats_client=client,
+            europe_rehearsal_countries=invalid,
+        )
+
+
+@pytest.mark.parametrize("scenario", [
+    "both", "bounded", "one_record", "us_throttle", "monthly_floor",
+    "provider_429", "provider_401", "provider_invalid", "provider_network",
+])
+def test_dual_rehearsal_uses_actual_discovery_shared_limits(tmp_path, monkeypatch, scenario):
+    from job_scout.headcountlabs import MONTHLY_RECORD_CAP
+
+    # Avoid wall-clock pacing only; real discovery, cap, cursor and Review code run.
+    monkeypatch.setattr("job_scout.headcountlabs.time.sleep", lambda _duration: None)
+    requested = []
+    employer_calls = []
+
+    def hcl_handler(request):
+        assert request.method == "GET"
+        if request.url.path == "/v1/usage/analytics":
+            headers = {"X-Data-Records-Limit": "100000", "X-Data-Records-Remaining": "10000"} if scenario == "monthly_floor" else {}
+            return httpx.Response(200, json={"data": []}, headers=headers)
+        scope = request.url.params["country"]
+        assert scope in {"US", "DE,GB,PL"}
+        if request.url.path == "/v1/jobs/count":
+            return httpx.Response(200, json={"count": 20})
+        assert request.url.path == "/v1/jobs"
+        if scope != "US" and scenario.startswith("provider_"):
+            if scenario == "provider_network":
+                raise httpx.ConnectError("synthetic transport failure", request=request)
+            http_status = {"provider_429": 429, "provider_401": 401, "provider_invalid": 400}[scenario]
+            return httpx.Response(http_status, json={"error": {"message": "synthetic failure"}})
+        limit = int(request.url.params["limit"])
+        requested.append((scope, limit))
+        assert sum(n for _, n in requested) <= 25
+        group = 1 if scope == "US" else 2
+        records = []
+        for i in range(limit):
+            posting = 744000151000 + group * 100 + i
+            link = f"https://jobs.smartrecruiters.com/G{group}Board{i}/{posting}-software-engineer"
+            records.append(_hcl_record(
+                f"lead-{group}-{i}", link, "smartrecruiters", employer=f"Employer {group}-{i}",
+                country="US" if group == 1 else "DE",
+            ))
+        return httpx.Response(200, json={
+            "data": records,
+            "next_cursor": "remaining-page" if scenario in {"bounded", "one_record"} else None,
+        }, headers={"X-Data-Records-Charged": str(limit)})
+
+    def ats_handler(request):
+        assert request.method == "GET"
+        employer_calls.append(str(request.url))
+        assert len(employer_calls) <= 15
+        if request.url.host == "api.smartrecruiters.com":
+            board, posting = request.url.path.split("/")[-3::2]
+            group = int(board[1])
+            index = int(board.split("board")[1])
+            canonical = f"https://jobs.smartrecruiters.com/G{group}Board{index}/{posting}-software-engineer"
+            return httpx.Response(200, json={
+                "id": posting, "name": "Senior Software Engineer", "active": True,
+                "releasedDate": (NOW - timedelta(hours=8)).isoformat(),
+                "postingUrl": canonical, "applyUrl": canonical + "/apply",
+                "company": {"identifier": f"G{group}Board{index}", "name": f"Employer {group}-{index}"},
+                "location": {"country": "us" if group == 1 else "de", "remote": True, "city": "Remote"},
+                "jobAd": {"sections": {"jobDescription": {"text": f"Remote software engineer role {group}-{index}"}}},
+            })
+        assert request.url.host == "jobs.smartrecruiters.com"
+        if scenario == "us_throttle":
+            return httpx.Response(429, headers={"Retry-After": "60"})
+        return httpx.Response(
+            200, text='<form><input type="email"><input type="file" name="resume">'
+            '<button type="submit">Submit</button></form>', headers={"Content-Type": "text/html"},
+        )
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(hcl_handler)) as hc,
+        httpx.Client(transport=httpx.MockTransport(ats_handler)) as ats,
+    ):
+        report = run_live_job_level_check(
+            api_key="jc_live_test", now=NOW, max_records=1 if scenario == "one_record" else 100,
+            max_employer_requests=30, hcl_client=hc, ats_client=ats, check_application_forms=True,
+            europe_rehearsal_countries=["DE", "PL", "GB"], output=tmp_path / "dual.json",
+        )
+    assert report["mode"] == "headcountlabs_dual_region_rehearsal"
+    assert report["production_writes"] is False
+    assert report["record_cap"] == (1 if scenario == "one_record" else 25)
+    assert report["employer_request_cap"] == 15
+    assert report["europe_rehearsal_countries"] == ["DE", "GB", "PL"]
+    assert report["monthly_record_cap"] == MONTHLY_RECORD_CAP
+    assert "jobs" not in report and "https://jobs.smartrecruiters.com" not in (tmp_path / "dual.json").read_text()
+    assert report["employer_requests_sent"] == len(employer_calls) <= 15
+    regions = report["regions"]
+    if scenario == "monthly_floor":
+        assert not requested and not employer_calls
+        assert report["status"] not in {"success", "bounded_complete"}
+        return
+    if scenario == "one_record":
+        assert report["status"] == "bounded_complete"
+        assert report["discovery_status"] == "partial"
+        assert requested == [("US", 1)]
+        assert regions["eu"]["search_stop_reason"] == "run_record_cap"
+        assert regions["eu"]["employer_requests_sent"] == 0
+        return
+    if scenario.startswith("provider_"):
+        assert report["status"] not in {"success", "bounded_complete"}
+        assert report["discovery_status"] == "partial"
+        assert regions["eu"]["search_status"] == "stopped"
+        assert regions["eu"]["search_stop_reason"] not in {None, "run_record_cap", "quota_or_run_record_cap"}
+        return
+    assert {scope for scope, _ in requested} == {"US", "DE,GB,PL"}
+    assert report["api_records_consumed"] == sum(n for _, n in requested) <= 25
+    assert regions["us"]["indexed_leads"] and regions["eu"]["indexed_leads"]
+    if scenario == "us_throttle":
+        assert report["status"] == "partial" and report["reason"] == "employer_verification_incomplete"
+        assert regions["us"]["application_proofs"]["form_rate_limited"] == 1
+        assert regions["eu"]["employer_requests_sent"] == 0
+    else:
+        if scenario == "bounded":
+            assert report["status"] == "bounded_complete"
+            assert report["discovery_status"] == "partial"
+            assert report["api_records_consumed"] == 24
+            assert all(regions[r]["search_stop_reason"] == "quota_or_run_record_cap" for r in ("us", "eu"))
+        else:
+            assert report["status"] == report["discovery_status"] == "success"
+        assert report["employer_requests_sent"] == 15
+        for region in ("us", "eu"):
+            r = regions[region]
+            assert r["eligible_review_count"] > 0
+            assert r["application_proofs"]["visible_application_controls"] > 0
+            assert all(p["source"] == "smartrecruiters" and p["posting_id"].isdigit()
+                       for p in r["application_proof_postings"])
+
+
+@pytest.mark.parametrize(("status", "expected_exit"), [
+    ("success", 0), ("bounded_complete", 0), ("partial", "Isolated dual-region Headcount check did not complete successfully."),
+])
+def test_dual_rehearsal_manual_summary_omits_private_posting_details(
+    tmp_path, monkeypatch, capsys, status, expected_exit,
+):
+    import json
+    import runpy
+    import sys
+
+    workflow = Path(".github/workflows/review-source-search.yml").read_text(encoding="utf-8")
+    assert 'headcountlabs_europe_rehearsal:' in workflow
+    assert 'default: ""' in workflow
+    assert 'headcountlabs_form_check:' in workflow
+    assert 'args+=(--europe-rehearsal-countries "$EUROPE_REHEARSAL")' in workflow
+    assert "NEON_DATABASE_URL" not in workflow and "GOOGLE_SERVICE_ACCOUNT_JSON" not in workflow
+    report = tmp_path / "proof.json"
+    report.write_text(json.dumps({
+        "mode": "headcountlabs_dual_region_rehearsal",
+        "status": status, "production_writes": False,
+        "regions": {"eu": {
+            "eligible_review_count": 1,
+            "application_proofs": {"visible_application_controls": 1},
+            "application_proof_postings": [{"source": "smartrecruiters", "posting_id": "PRIVATEPOSTINGID",
+                                            "status": "visible_application_controls"}],
+        }},
+        "jobs": [{"official_url": "https://not-printed.example/secret"}],
+    }), encoding="utf-8")
+    script = workflow.split('python - "$report" <<\'PY\' >> "$GITHUB_STEP_SUMMARY"\n', 1)[1].split("\n          PY", 1)[0]
+    summary = tmp_path / "summary.py"
+    summary.write_text("\n".join(line[10:] for line in script.splitlines()), encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["summary", str(report)])
+    with pytest.raises(SystemExit) as end:
+        runpy.run_path(str(summary))
+    assert end.value.code == expected_exit
+    output = capsys.readouterr().out
+    assert "visible_application_controls" in output
+    assert "PRIVATEPOSTINGID" not in output
+    assert "not-printed.example" not in output
+
+
+@pytest.mark.parametrize("patch", [
+    {"reason": "network_error"},
+    {"error": "provider failure"},
+    {"monthly_records_remaining_in_cap": 0},
+    {"regions": {"us": {"status": "partial", "stopped_reason": "unknown"}, "eu": {"status": "success"}}},
+    {"regions": {"us": {"status": "partial", "stopped_reason": "quota_or_run_record_cap",
+                        "records_consumed": 12, "countries_queried": ["US"]}}},
+    {"regions": {"us": {"status": "success", "countries_queried": ["US"]},
+                 "eu": {"status": "skipped", "reason": "run_record_cap"}}},
+])
+def test_dual_completion_never_promotes_unexplained_partial_or_quota_stop(patch):
+    from job_scout.headcountlabs_verify import _dual_discovery_status
+
+    raw = {
+        "status": "partial", "monthly_records_remaining_in_cap": 100, "records_consumed": 24,
+        "regions": {
+            "us": {"status": "partial", "stopped_reason": "quota_or_run_record_cap",
+                   "records_consumed": 12, "countries_queried": ["US"]},
+            "eu": {"status": "partial", "stopped_reason": "quota_or_run_record_cap",
+                   "records_consumed": 12, "countries_queried": ["DE"]},
+        },
+    }
+    assert _dual_discovery_status(raw, 25) == "bounded_complete"
+    assert _dual_discovery_status(raw | patch, 25) == "partial"
