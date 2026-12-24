@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
+import re
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 
+from job_scout.application_proof import _HIDDEN_STYLE, _INERT, _VOID
 from job_scout.deferred_review_store import PRIVATE_REVIEW_ERRORS, DeferredReviewStore
 from job_scout.domain.models import Job, MatchDecision, RemoteStatus
 from job_scout.exact_jobposting_page import _ExactPage
@@ -23,18 +30,68 @@ from job_scout.workable_private_review import _aware_utc, _region_scope
 
 TEAMTAILOR_PRIVATE_REVIEW_ALLOWED_BOARDS: frozenset[str] = frozenset()
 _MAX_BYTES = 2_000_000
+_PUBLICATION_TIMESTAMP = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2})",
+    re.ASCII,
+)
+
+
+@dataclass(frozen=True)
+class TeamtailorPublicationObservation:
+    """Transient exact employer observation; neither form acceptance nor a delivery proof."""
+
+    job: Job
+    published_at: datetime
+    modified_at: datetime | None
+    observed_at: datetime
+    application_url: str
+    page_sha256: str
+
+
+def _publication_timestamp(raw: object) -> datetime | None:
+    if not isinstance(raw, str) or not _PUBLICATION_TIMESTAMP.fullmatch(raw):
+        return None
+    try:
+        instant = datetime.fromisoformat(raw)
+        if not timedelta(hours=-12) <= instant.utcoffset() <= timedelta(hours=14):
+            return None
+        return instant.astimezone(UTC)
+    except (ValueError, OverflowError, TypeError):
+        return None
 
 
 class _TeamtailorPage(_ExactPage):
-    def __init__(self):
+    def __init__(self, *, capture_visibility=False):
         super().__init__()
         self.published = []
         self.modified = []
         self.canonical = []
+        self.has_base = False
+        self.capture_visibility = capture_visibility
+        self.visible_links: list[str] = []
+        self._visibility: list[tuple[str, bool]] = []
 
     def handle_starttag(self, tag, attrs):
         super().handle_starttag(tag, attrs)
         attr = dict(attrs)
+        if self.capture_visibility:
+            hidden = (
+                "hidden" in attr or "inert" in attr or "disabled" in attr
+                or (attr.get("aria-hidden") or "").lower() == "true"
+                or (attr.get("aria-disabled") or "").lower() == "true"
+                or _HIDDEN_STYLE.search(attr.get("style") or "") is not None
+                or tag in _INERT or tag in {"details", "dialog"} and "open" not in attr
+                or any(value for _, value in self._visibility)
+            )
+            if tag == "a" and not hidden and isinstance(attr.get("href"), str):
+                self.visible_links.append(attr["href"])
+            if tag not in _VOID:
+                if len(self._visibility) >= 256:
+                    raise ValueError("HTML nesting exceeded")
+                self._visibility.append((tag, hidden))
+        if tag == "base":
+            self.has_base = True
         if tag in {"meta", "link"} and len(attrs) != len(attr):
             raise ValueError("ambiguous Teamtailor metadata attributes")
         if tag == "meta" and attr.get("property") in {"article:published_time", "article:modified_time"}:
@@ -43,6 +100,13 @@ class _TeamtailorPage(_ExactPage):
             )
         if tag == "link" and attr.get("rel") == "canonical":
             self.canonical.append(attr.get("href"))
+
+    def handle_endtag(self, tag):
+        super().handle_endtag(tag)
+        for index in range(len(self._visibility)-1, -1, -1):
+            if self._visibility[index][0] == tag:
+                del self._visibility[index:]
+                break
 
 
 def approved_teamtailor_coordinates(url: object) -> tuple[str, str] | None:
@@ -104,7 +168,30 @@ def _allowed_countries(detail):
     return countries
 
 
-def _typed_observation(page, *, board, post, url, brief, now):
+def _observed_application_url(page, *, board, post, url):
+    # The documented Teamtailor form route must actually appear on this
+    # employer page. Never synthesize it or follow an external form link.
+    # Accept only the exact supplied absolute or root-relative path.
+    if page.has_base:
+        return None
+    expected = url + "/applications/new"
+    path = urlsplit(expected).path
+    observed = set()
+    for href in page.visible_links:
+        if href in (expected, path):
+            observed.add(expected)
+        elif href.startswith("/") and not href.startswith("//"):
+            route = f"https://{board}.teamtailor.com{href}"
+            if route.endswith("/applications/new") and exact_teamtailor_coordinates(route, allow_application=True):
+                observed.add(route)
+        elif href.endswith("/applications/new") and exact_teamtailor_coordinates(href, allow_application=True):
+            observed.add(href)
+    if observed != {expected} or exact_teamtailor_coordinates(expected, allow_application=True) != (board, post):
+        return None
+    return expected
+
+
+def _typed_observation(page, *, board, post, url, brief, now, capture_publication=None, page_sha256=None, for_publication=False):
     scope = _region_scope(brief)
     if scope is None or page.chunk is not None or len(page.jobs) != 1:
         return "unavailable", None
@@ -126,11 +213,12 @@ def _typed_observation(page, *, board, post, url, brief, now):
         or _aware_utc(page.published[0]) != advertised or len(page.modified) > 1
     ):
         return "unavailable", None
+    edited = None
     if page.modified:
         edited = _aware_utc(page.modified[0])
         if edited is None or not advertised <= edited <= now:
             return "unavailable", None
-    if now - advertised >= max_age:
+    if now - advertised > max_age or (now - advertised == max_age and not for_publication):
         return "held", None
     if detail.get("validThrough") is not None:
         deadline = _aware_utc(detail["validThrough"])
@@ -170,6 +258,46 @@ def _typed_observation(page, *, board, post, url, brief, now):
     )
     if match_job(job, brief).decision is not MatchDecision.STRONG_MATCH:
         return "held", None
+    if capture_publication is not None:
+        # Leave the normal encrypted Review behavior exactly as before.
+        # This optional in-process observation is available only when both
+        # publication timestamps are precise and the exact form anchor is
+        # present. Ordinary modified timestamps are metadata, not freshness.
+        published = _publication_timestamp(detail.get("datePosted"))
+        article = _publication_timestamp(page.published[0])
+        modified = _publication_timestamp(page.modified[0]) if page.modified else None
+        application = _observed_application_url(page, board=board, post=post, url=url)
+        if (
+            published == advertised == article
+            and (not page.modified or modified == edited)
+            and application is not None
+        ):
+            if page_sha256 is None:
+                return "unavailable", None
+            content_identity = hashlib.sha256(description_text.encode()).hexdigest()
+            fingerprint = hashlib.sha256(json.dumps([
+                title, description_text, sorted(observed), organization["name"],
+            ], separators=(",", ":")).encode()).hexdigest()
+            job = Job.model_validate({
+                **job.model_dump(mode="json"),
+                "id": str(uuid.uuid5(uuid.NAMESPACE_URL, f"teamtailor:{board}:{post}")),
+                "company": organization["name"].strip(), "apply_url": application,
+                "content_fingerprint": fingerprint,
+                "raw_metadata": {
+                    "review_only": True, "provider_posting_id": post, "board": board,
+                    "published_at": advertised.isoformat(), "article_published_at": article.isoformat(),
+                    "modified_at": modified.isoformat() if modified is not None else None,
+                    "organization": organization["name"].strip(), "content_identity": content_identity,
+                    "page_sha256": page_sha256, "directApply": True,
+                    "jobLocationType": "TELECOMMUTE", "applicant_countries": sorted(observed),
+                },
+            })
+            capture_publication(TeamtailorPublicationObservation(
+                job=job, published_at=advertised, modified_at=modified,
+                observed_at=now.astimezone(UTC), application_url=application, page_sha256=page_sha256,
+            ))
+    if now - advertised == max_age:
+        return "review", None
     return "review", TeamtailorReviewEvidence(
         board=board, provider_posting_id=post, canonical_url=url,
         title=_compact(title, 160), employer=f"Teamtailor account: {board}",
@@ -179,13 +307,21 @@ def _typed_observation(page, *, board, post, url, brief, now):
     )
 
 
-def observe_exact_teamtailor_review(*, posting_url, brief, now, client):
-    coordinates = approved_teamtailor_coordinates(posting_url)
+def observe_exact_teamtailor_review(
+    *, posting_url, brief, now, client,
+    capture_publication: Callable[[TeamtailorPublicationObservation], None] | None = None,
+    publication_boards: frozenset[str] | None = None,
+):
+    for_publication = publication_boards is not None
+    coordinates = exact_teamtailor_coordinates(posting_url) if for_publication else approved_teamtailor_coordinates(posting_url)
+    if for_publication and (capture_publication is None or coordinates is None or coordinates[0] not in publication_boards):
+        return "unavailable", None, 0
     if coordinates is None or now.utcoffset() is None or _region_scope(brief) is None:
         return "unavailable", None, 0
     board, post = coordinates
     try:
-        with client.stream("GET", posting_url, follow_redirects=False) as response:
+        with client.stream("GET", posting_url, follow_redirects=False,
+                           **({"headers": {"Accept-Encoding": "identity"}, "auth": None} if for_publication else {})) as response:
             if response.history or str(response.url) != posting_url:
                 return "unavailable", None, 1
             if response.status_code == 410:
@@ -196,15 +332,32 @@ def observe_exact_teamtailor_review(*, posting_url, brief, now, client):
                 "content-type", ""
             ).split(";")[0].strip().lower() != "text/html":
                 return "unavailable", None, 1
+            lengths = response.headers.get_list("content-length")
+            if for_publication and (
+                response.headers.get("content-encoding", "identity").strip().lower() != "identity"
+                or "content-range" in response.headers or lengths and (
+                    len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdecimal()
+                    or len(lengths[0]) > 8 or not 0 < int(lengths[0]) <= _MAX_BYTES
+                    or "transfer-encoding" in response.headers
+                )
+            ):
+                return "unavailable", None, 1
             body = bytearray()
             for chunk in response.iter_bytes():
                 body.extend(chunk)
                 if len(body) > _MAX_BYTES:
                     return "unavailable", None, 1
-            page = _TeamtailorPage()
+            if for_publication and (not body or lengths and len(body) != int(lengths[0])):
+                return "unavailable", None, 1
+            page = _TeamtailorPage(capture_visibility=capture_publication is not None)
             page.feed(body.decode("utf-8"))
             page.close()
-            status, evidence = _typed_observation(page, board=board, post=post, url=posting_url, brief=brief, now=now)
+            status, evidence = _typed_observation(
+                page, board=board, post=post, url=posting_url, brief=brief, now=now,
+                capture_publication=capture_publication,
+                page_sha256=hashlib.sha256(body).hexdigest() if capture_publication is not None else None,
+                for_publication=for_publication,
+            )
             return status, evidence, 1
     except httpx.HTTPError:
         return "retry", None, 1

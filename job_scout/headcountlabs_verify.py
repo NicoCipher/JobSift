@@ -941,16 +941,36 @@ def verify_and_route_leads(
     ashby_review_boards: frozenset[str] = frozenset(),
     accept_ashby_publication: bool = False,
     employer_publication_gem_boards: frozenset[str] = frozenset(),
+    employer_publication_teamtailor_boards: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Verify preserved leads individually and route only verified matches into Review."""
     if accept_ashby_publication and (ashby_review_state is None or not ashby_review_boards):
         raise ValueError("Ashby publication proof requires explicit scoped board authorization")
     employer_publication_proofs = {}
+    publication_scopes = {}
     if employer_publication_gem_boards:
-        from job_scout.gem_identity import _GEM_BOARD
+        from job_scout.gem_identity import _GEM_BOARD, exact_gem_coordinates
+        from job_scout.gem_publication import stage_gem_publication, verify_gem_publication
 
         if any(not _GEM_BOARD.fullmatch(board) for board in employer_publication_gem_boards):
             raise ValueError("Gem publication requires exact scoped board coordinates")
+        publication_scopes["gem"] = (
+            employer_publication_gem_boards, exact_gem_coordinates, verify_gem_publication, stage_gem_publication,
+        )
+    if employer_publication_teamtailor_boards:
+        from job_scout.teamtailor_identity import _BOARD, exact_teamtailor_coordinates
+        from job_scout.teamtailor_publication import (
+            stage_teamtailor_publication,
+            verify_teamtailor_publication,
+        )
+
+        if any(not _BOARD.fullmatch(board) for board in employer_publication_teamtailor_boards):
+            raise ValueError("Teamtailor publication requires exact scoped board coordinates")
+        publication_scopes["teamtailor"] = (
+            employer_publication_teamtailor_boards, exact_teamtailor_coordinates,
+            verify_teamtailor_publication, stage_teamtailor_publication,
+        )
+    if publication_scopes:
         DailyBatchStore(repository)
     aware_now = now.astimezone(UTC)
     target_client_id = client_id or brief.client_id
@@ -984,45 +1004,54 @@ def verify_and_route_leads(
         if ashby_review_state is not None else set()
     )
     ashby_rejected_index_ids = {lead.job_id for lead in leads if lead.rejection_reason}
-    gem_seen = set()
-    gem_throttled = False
-    gem_negatives = {
-        lead.provider_posting_id for lead in leads
-        if lead.source_platform == "gem" and lead.rejection_reason != "unsupported_source"
-        and lead.rejection_reason is not None
-    }
+    publication_seen = set()
+    publication_throttled = set()
+    publication_negatives = set()
+    negative_job_ids = set()
+    for candidate in leads:
+        provider = candidate.source_platform
+        if provider not in publication_scopes or candidate.rejection_reason in (None, "unsupported_source"):
+            continue
+        negative_job_ids.add((provider, candidate.job_id))
+        exact = publication_scopes[provider][1](candidate.private_review_url)
+        if provider == "gem":  # preserve the existing Gem index negative contract
+            publication_negatives.add((provider, candidate.provider_posting_id))
+        elif exact is not None and exact[1] == candidate.provider_posting_id:
+            publication_negatives.add((provider, exact))
     for lead in leads:
-        if employer_publication_gem_boards and lead.source_platform == "gem":
-            from job_scout.gem_identity import exact_gem_coordinates
-            from job_scout.gem_publication import stage_gem_publication, verify_gem_publication
-
-            coord = exact_gem_coordinates(lead.private_review_url)
+        if lead.source_platform in publication_scopes:
+            source = lead.source_platform
+            boards, exact_coordinates, verify_publication, stage_publication = publication_scopes[source]
+            coord = exact_coordinates(lead.private_review_url)
+            identity = (source, coord)
             job, proof = None, None
-            if coord and coord in gem_seen:
+            if coord and identity in publication_seen:
                 status, requests = "duplicate_publication", 0
-            elif lead.provider_posting_id in gem_negatives:
+            elif ((source, lead.job_id) in negative_job_ids
+                  or (source, lead.provider_posting_id if source == "gem" else coord) in publication_negatives):
                 status, requests = "known_index_contradiction", 0
-            elif gem_throttled or employer_requests >= detail_request_cap:
+            elif source in publication_throttled or employer_requests >= detail_request_cap:
                 status, requests = "deferred_request_budget_or_throttled", 0
             else:
-                status, requests, job, proof = verify_gem_publication(
+                status, requests, job, proof = verify_publication(
                     lead, brief, now=aware_now, client=client, repository=repository,
-                    authorized_boards=employer_publication_gem_boards,
+                    authorized_boards=boards,
                     remaining_requests=detail_request_cap-employer_requests,
                 )
             if requests and coord:
-                gem_seen.add(coord)
+                publication_seen.add(identity)
             employer_requests += requests
-            gem_throttled |= status in {"retry", "form_rate_limited"}
+            if status in {"retry", "form_rate_limited"}:
+                publication_throttled.add(source)
             if job is not None and proof is not None:
-                if stage_gem_publication(repository, job, brief, proof, now=aware_now):
+                if stage_publication(repository, job, brief, proof, now=aware_now):
                     match = match_job(job, brief)
                     matches_by_job_id[job.id] = match
                     verified_jobs.append(job)
                     employer_publication_proofs[job.id] = proof
                     results.append(LeadVerificationResult(
                         headcountlabs_job_id=lead.job_id, region=lead.region, employer=job.company,
-                        title=job.title, source="gem", provider_posting_id=job.source_job_id,
+                        title=job.title, source=source, provider_posting_id=job.source_job_id,
                         official_url=str(job.canonical_url), verification_status=status,
                         employer_requests=requests, freshness_status="fresh_72h",
                         match_decision=match.decision, review_disposition="candidate_for_review", job=job,
@@ -1031,9 +1060,9 @@ def verify_and_route_leads(
                 status = "known_edit_or_contradiction"
             results.append(LeadVerificationResult(
                 headcountlabs_job_id=lead.job_id, region=lead.region, employer=lead.employer_name,
-                title=lead.title, source="gem", provider_posting_id=lead.provider_posting_id,
+                title=lead.title, source=source, provider_posting_id=lead.provider_posting_id,
                 official_url=lead.private_review_url, verification_status=status,
-                employer_requests=requests, review_disposition="gem_" + status,
+                employer_requests=requests, review_disposition=source + "_" + status,
             ))
             continue
         if (
@@ -1187,7 +1216,7 @@ def verify_and_route_leads(
                 candidate_job_ids=candidate_ids,
                 evidence_sha256=evidence_digest,
                 ashby_publication_proofs=tuple(ashby_publication_proofs.values()) if accept_ashby_publication else None,
-                employer_publication_proofs=tuple(employer_publication_proofs.values()) if employer_publication_gem_boards else None,
+                employer_publication_proofs=tuple(employer_publication_proofs.values()) if publication_scopes else None,
             ),
         )
         batch_selected_ids = {item.representative_job_id for item in batch_result.items}

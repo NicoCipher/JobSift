@@ -285,11 +285,75 @@ def requires_workable_employer_proof(job: Job) -> bool:
     return job.source == "workable" and job.raw_metadata.get("employer_publication_required") is True
 
 
+class TeamtailorPublicationProof(BaseModel):
+    """Corroborated exact employer advertised publication and observed form."""
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    job_id: str = Field(min_length=1)
+    source: Literal["teamtailor"] = "teamtailor"
+    board: str = Field(min_length=1)
+    provider_posting_id: str = Field(min_length=1)
+    canonical_url: str = Field(min_length=1)
+    content_fingerprint: str = Field(min_length=1)
+    content_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
+    authority: Literal["teamtailor_corroborated_employer_advertised_at"] = "teamtailor_corroborated_employer_advertised_at"
+    published_at: AwareDatetime
+    modified_at: AwareDatetime | None = None
+    verified_at: AwareDatetime
+    application_url: str = Field(min_length=1)
+    observed_form_url: str = Field(min_length=1)
+    application_evidence: Literal["visible_application_controls"] = "visible_application_controls"
+    page_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    form_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def publication_order(self):
+        if self.published_at > self.verified_at or self.modified_at is not None and not (
+            self.published_at <= self.modified_at <= self.verified_at
+        ):
+            raise ValueError("invalid Teamtailor publication and edit order")
+        return self
+
+    @property
+    def publication_at(self):
+        return self.published_at
+
+    def matches(self, job: Job) -> bool:
+        from job_scout.application_proof import _exact
+        from job_scout.teamtailor_identity import exact_teamtailor_coordinates
+
+        raw = job.raw_metadata
+        try:
+            published = datetime.fromisoformat(raw["published_at"])
+            article = datetime.fromisoformat(raw["article_published_at"])
+            modified = datetime.fromisoformat(raw["modified_at"]) if raw["modified_at"] is not None else None
+        except (KeyError, TypeError, ValueError):
+            return False
+        return (
+            (self.job_id, self.source, self.board, self.provider_posting_id,
+             self.canonical_url, self.content_fingerprint, self.application_url)
+            == (job.id, job.source, job.source_board_id, job.source_job_id,
+                str(job.canonical_url), job.content_fingerprint, str(job.apply_url))
+            and job.apply_url is not None
+            and exact_teamtailor_coordinates(self.canonical_url) == (self.board, self.provider_posting_id)
+            and _exact(job, self.application_url) and _exact(job, self.observed_form_url)
+            and raw.get("board") == self.board and raw.get("provider_posting_id") == self.provider_posting_id
+            and raw.get("directApply") is True and raw.get("jobLocationType") == "TELECOMMUTE"
+            and job.remote_status.value == "remote"
+            and raw.get("applicant_countries") == sorted(job.eligible_countries)
+            and raw.get("organization") == job.company
+            and raw.get("content_identity") == self.content_identity
+            and raw.get("page_sha256") == self.page_sha256 and raw.get("form_sha256") == self.form_sha256
+            and published.utcoffset() is not None and article.utcoffset() is not None
+            and (modified is None or modified.utcoffset() is not None)
+            and published == article == job.posted_at == self.published_at and modified == self.modified_at
+        )
+
+
 # New provider authorities can be added as discriminated variants without
 # changing the legacy OriginalPublicationProof/AshbyPublicationProof wire.
-EmployerPublicationProof = Annotated[GemPublicationProof | WorkablePublicationProof, Field(discriminator="source")]
-EMPLOYER_PUBLICATION_PROOF_TYPES = (GemPublicationProof, WorkablePublicationProof)
-MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS = frozenset({"gem"})
+EmployerPublicationProof = Annotated[GemPublicationProof | WorkablePublicationProof | TeamtailorPublicationProof, Field(discriminator="source")]
+EMPLOYER_PUBLICATION_PROOF_TYPES = (GemPublicationProof, WorkablePublicationProof, TeamtailorPublicationProof)
+MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS = frozenset({"gem", "teamtailor"})
 
 
 def delivery_posting_freshness_disposition(

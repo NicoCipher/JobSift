@@ -118,3 +118,36 @@ observations and form responses are synthetic. The two actual earlier
 Headcount boardless examples remain held. Real employer account scope and
 permission, current exact form evidence, cross-process evidence transport,
 and release still require separate verification; no live setting changed.
+
+### Explicit Teamtailor employer-publication proof (unconfigured)
+
+Teamtailor adds a distinct discriminated authority to the same shared proof
+collection. Both precise employer-page `datePosted` and
+`article:published_time` must agree; `article:modified_time` is edit metadata,
+not a freshness substitute. Date-only, offsetless, stale, contradictory or
+expired ads remain held. A precise inclusive 72-hour boundary is allowed only
+for the explicitly scoped publication path; ordinary private Review behavior
+does not change.
+
+A bounded exact employer-page GET must bind the board, numeric posting ID,
+slug, hiring organization, explicit applicant countries, direct remote status,
+strong role match, and a visible exact same-slug `/applications/new` anchor.
+An absent, hidden, external or competing form anchor cannot be invented. The
+existing GET-only visible-form verifier must then observe controls on that
+same posting; the proof binds both page and form hashes. No form POST, alternate
+guessed routes or new board downloads are performed. The typed proof is
+mandatory for Teamtailor at shared preparation and final append; a legacy
+batch or unjournaled CSV path cannot deliver it without authority. Both
+eligible US and Europe fixtures use the normal regional brief and shared
+history/receipt behavior.
+
+Only previously observed exact posting conflicts or same-board exact-content
+copies can be held as known aliases: the public employer page exposes no
+durable parent requisition ID. Known same-ID date/content changes, closed
+rows, and prior selected/uncertain delivery receipts are checked again under
+the shared writer lock. No complete unknown parent lineage is inferred.
+The newly scoped in-process Headcount proof branch defaults to an empty board
+set. The existing ordinary encrypted Review route, scheduler and live
+registrations are unchanged, and the cross-process production handoff remains
+unconfigured. All positive examples are synthetic; the earlier actual archived
+Teamtailor ad had a stale original publication despite a recent modification.

@@ -941,6 +941,10 @@ class DailyBatchStore:
             from job_scout.gem_publication import gem_history_hold
 
             return gem_history_hold(c, job, batch_id=batch_id)
+        if job.source == "teamtailor":
+            from job_scout.teamtailor_publication import teamtailor_history_hold
+
+            return teamtailor_history_hold(c, job, batch_id=batch_id)
         if requires_workable_employer_proof(job):
             from job_scout.workable_publication import workable_history_hold
 

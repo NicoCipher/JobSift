@@ -329,3 +329,108 @@ def test_automatic_teamtailor_exact_negative_slug_id_and_throttle(registration, 
         assert result["duplicate_leads"] == 1
         assert run([peer], NOW + timedelta(minutes=5))["employer_requests_sent"] == 0
         assert calls == [URL, URL]
+
+
+@pytest.mark.parametrize("backend", ["sqlite"])
+@pytest.mark.parametrize("relative", [False, True])
+def test_exact_teamtailor_transient_publication_capture(registration, monkeypatch, relative):  # noqa: F811
+    """Synthetic positive: candidate observation, not form acceptance or real yield."""
+    repo, _, brief, _ = registration
+    allow(monkeypatch)
+    expected = URL + "/applications/new"
+    href = expected if not relative else f"/jobs/{POST}-software-engineer/applications/new"
+    calls, captured = [], []
+
+    def handler(request):
+        calls.append((request.method, str(request.url)))
+        return page(extra=f'<a href="{href}">Apply</a>')
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = teamtailor_private_review.observe_exact_teamtailor_review(
+            posting_url=URL, brief=brief, now=NOW, client=client,
+            capture_publication=captured.append,
+        )
+    assert result[0] == "review" and result[2] == 1
+    assert calls == [("GET", URL)]
+    assert len(captured) == 1
+    proof_candidate = captured[0]
+    assert proof_candidate.published_at == NOW - timedelta(hours=1)
+    assert proof_candidate.modified_at == proof_candidate.observed_at == NOW
+    assert proof_candidate.application_url == expected
+    assert proof_candidate.job.source_board_id == BOARD
+    assert proof_candidate.job.source_job_id == POST
+    assert proof_candidate.job.posted_at == proof_candidate.published_at
+    assert proof_candidate.job.raw_metadata["review_only"] is True
+    assert result[1].application_acceptance_verified is False
+    assert result[1].original_publication_verified is False
+    with repo.connect() as connection:
+        assert connection.execute("SELECT count(*) FROM jobs").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("backend", ["sqlite"])
+@pytest.mark.parametrize("extra", [
+    "",
+    '<a href="https://foreign.invalid/jobs/123456-software-engineer/applications/new">Apply</a>',
+    f'<a href="{URL.replace(BOARD, "other")}/applications/new">Apply</a>',
+    f'<a href="{URL.replace(POST, "99")}/applications/new">Apply</a>',
+    f'<a href="{URL}/applications/new?token=unknown">Apply</a>',
+    f'<a href="{URL}/applications%2fnew">Apply</a>',
+    f'<a href="{URL.replace("https://", "//")}/applications/new">Apply</a>',
+    f'<base href="https://foreign.invalid"><a href="/jobs/{POST}-software-engineer/applications/new">Apply</a>',
+])
+def test_teamtailor_missing_or_unsafe_application_anchor_stays_review_only(registration, monkeypatch, extra):  # noqa: F811
+    _, _, brief, _ = registration
+    allow(monkeypatch)
+    captured = []
+    with httpx.Client(transport=httpx.MockTransport(lambda _: page(extra=extra))) as client:
+        state, evidence, count = teamtailor_private_review.observe_exact_teamtailor_review(
+            posting_url=URL, brief=brief, now=NOW, client=client,
+            capture_publication=captured.append,
+        )
+    assert (state, count) == ("review", 1)
+    assert evidence.application_acceptance_verified is False
+    assert captured == []
+
+
+@pytest.mark.parametrize("backend", ["sqlite"])
+def test_teamtailor_archived_stale_publication_recent_edit_pattern_stays_held(registration, monkeypatch):  # noqa: F811
+    """Reproduce the archived old datePosted/new modified-time pattern with synthetic identity."""
+    _, _, brief, _ = registration
+    allow(monkeypatch)
+    old = (NOW - timedelta(days=15)).isoformat()
+    captured = []
+    with httpx.Client(transport=httpx.MockTransport(lambda _: page(
+        {**DETAIL, "datePosted": old}, published=old, modified=NOW.isoformat(),
+        extra=f'<a href="{URL}/applications/new">Apply</a>',
+    ))) as client:
+        state = teamtailor_private_review.observe_exact_teamtailor_review(
+            posting_url=URL, brief=brief, now=NOW, client=client,
+            capture_publication=captured.append,
+        )
+    assert state == ("held", None, 1)
+    assert captured == []
+
+
+@pytest.mark.parametrize("backend", ["sqlite"])
+@pytest.mark.parametrize("change", [
+    {"datePosted": (NOW - timedelta(hours=1)).strftime("%Y-%m-%d")},
+    {"datePosted": (NOW - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S")},
+    {"identifier": {"value": "87654"}},
+    {"applicantLocationRequirements": {"@type": "Country", "name": "Poland"}},
+    {"title": "Warehouse Assistant"},
+    {"validThrough": (NOW - timedelta(minutes=1)).isoformat()},
+])
+def test_teamtailor_transient_capture_cannot_bypass_existing_gates(registration, monkeypatch, change):  # noqa: F811
+    _, _, brief, _ = registration
+    allow(monkeypatch)
+    captured = []
+    detail = {**DETAIL, **change}
+    with httpx.Client(transport=httpx.MockTransport(lambda _: page(
+        detail, published=detail["datePosted"], extra=f'<a href="{URL}/applications/new">Apply</a>',
+    ))) as client:
+        status, evidence, requests = teamtailor_private_review.observe_exact_teamtailor_review(
+            posting_url=URL, brief=brief, now=NOW, client=client,
+            capture_publication=captured.append,
+        )
+    assert status in {"held", "unavailable"}
+    assert evidence is None and requests == 1 and captured == []
