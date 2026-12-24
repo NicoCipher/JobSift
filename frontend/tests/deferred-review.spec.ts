@@ -12,6 +12,7 @@ const workableLink = "https://apply.workable.com/flosum/j/WORKABLE001";
 const gemLink = "https://jobs.gem.com/gem-fixture/post_001";
 const pinpointLink = "https://fixture.pinpointhq.com/en/postings/01234567-89ab-4cde-8fab-0123456789ab";
 const teamtailorLink = "https://fixture.teamtailor.com/jobs/123456-software-engineer";
+const breezyLink = "https://fixture.breezy.hr/p/0a68003e12a0-software-engineer";
 const domain = "http://127.0.0.1:3000";
 const githubToken = "no-network-fixture";
 const key = Buffer.alloc(32, 31);
@@ -25,6 +26,7 @@ function fakeGitHub() {
   let exactGemLink: string | null = null;
   let exactPinpointLink: string | null = null;
   let exactTeamtailorLink: string | null = null;
+  let exactBreezyLink: string | null = null;
   return {
     get reads() { return reads; },
     get requestId() { return requestId; },
@@ -34,6 +36,7 @@ function fakeGitHub() {
     set gemUrl(value: string | null) { exactGemLink = value; },
     set pinpointUrl(value: string | null) { exactPinpointLink = value; },
     set teamtailorUrl(value: string | null) { exactTeamtailorLink = value; },
+    set breezyUrl(value: string | null) { exactBreezyLink = value; },
     fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
       reads++;
       const url = String(input);
@@ -70,6 +73,9 @@ function fakeGitHub() {
           }]), ...(exactTeamtailorLink === null ? [] : [{
             title: "Teamtailor Software Engineer", company: "Teamtailor account: fixture",
             application_link: exactTeamtailorLink, expires_at: new Date(Date.now() + 600_000).toISOString(),
+          }]), ...(exactBreezyLink === null ? [] : [{
+            title: "Breezy Software Engineer", company: "Breezy account: fixture",
+            application_link: exactBreezyLink, expires_at: new Date(Date.now() + 600_000).toISOString(),
           }])],
         };
         const nonce = Buffer.alloc(12, 8);
@@ -186,6 +192,21 @@ test("signed owner request reads only its explicitly matched deferred profile; w
       expect((await lookup()).status).toBe(502);
     }
     fake.teamtailorUrl = null;
+    fake.breezyUrl = breezyLink;
+    const withBreezy = await lookup();
+    expect(withBreezy.status).toBe(200);
+    expect((await withBreezy.json()).data.deferred.items.map((item: { application_link: string }) => item.application_link))
+      .toEqual([applicantLink, workableLink, breezyLink]);
+    for (const invalid of [
+      breezyLink.replace(".breezy.hr", ".breezy.hr.external.invalid"),
+      breezyLink + "?ref=fixture", breezyLink + "/apply", " " + breezyLink,
+      breezyLink + "/", breezyLink.replace("0a68003e12a0", "0a68003e1"),
+      breezyLink.replace("0a68003e12a0", "0A68003E12A0"),
+    ]) {
+      fake.breezyUrl = invalid;
+      expect((await lookup()).status).toBe(502);
+    }
+    fake.breezyUrl = null;
     expect(body.data.deferred.items[0].release_ready).toBeUndefined();
     expect(body.data.deferred.items[0].posted_at).toBeUndefined();
     fake.profile = other;

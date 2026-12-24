@@ -124,3 +124,23 @@ release-ready. An exact confirmed closure or other positive contradiction
 retracts its own provider/board/variant card, not an Ashby or Gem peer.
 Do not approve a live account or alter existing source registry with this
 implementation. No real candidate or production yield is asserted.
+
+### Breezy exact private Review (default off)
+
+Breezy's stable lowercase hexadecimal position code is distinct from its
+friendly URL slug. The default private account allowlist is empty. A
+separately approved account can use the existing scoped Headcount route or
+`review-breezy-exact` with the same explicit database, client, profile, and
+exact posting URL arguments. One bounded no-redirect HTTPS GET observes
+the canonical `/p/{code}[-slug]` page; no /json feed or board fallback.
+Require an unambiguous structured posting bound to the exact code or URL,
+strict remote applicant countries, usable title/description, a same-post
+`/apply` anchor, and a timezone-aware structured page date within the brief.
+Do not substitute the feed's activation date, index date, or date-only hint.
+[Breezy distinguishes posting lifecycle operations](https://help.breezy.hr/en/articles/5617327-changing-the-status-of-a-position);
+neither the date nor the anchor proves genuine parent publication or form
+acceptance. The existing encrypted uncertain card expires within six hours
+and an exact closure blocks every friendly slug of the same provider/board/code,
+not a peer provider. No account, source, workflow, production inventory,
+Sheet or shared Workable/Breezy live canary slot is activated. A fixture
+positive is not proof of a real fresh vacancy.

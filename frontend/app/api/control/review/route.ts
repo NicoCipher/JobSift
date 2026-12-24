@@ -205,7 +205,8 @@ function sanitizeDeferred(raw: unknown, profile: string) {
     const gem = applicationLink === item?.application_link && /^https:\/\/jobs\.gem\.com\/[A-Za-z0-9][A-Za-z0-9_-]{0,127}\/[A-Za-z0-9_-]{1,200}$/.test(applicationLink);
     const pinpoint = applicationLink === item?.application_link && /^https:\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.pinpointhq\.com\/en\/postings\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(applicationLink);
     const teamtailor = applicationLink === item?.application_link && /^https:\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.teamtailor\.com\/jobs\/[1-9][0-9]{0,19}-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(applicationLink);
-    if ((!ashby && !workable && !gem && !pinpoint && !teamtailor) || !Number.isFinite(expires)) return null;
+    const breezy = applicationLink === item?.application_link && /^https:\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.breezy\.hr\/p\/[a-f0-9]{10,32}(?:-[a-z0-9][a-z0-9-]{0,159})?$/.test(applicationLink);
+    if ((!ashby && !workable && !gem && !pinpoint && !teamtailor && !breezy) || !Number.isFinite(expires)) return null;
     if (expires > now) items.push({
       title: cleanString(item?.title, 160), company: cleanString(item?.company, 160),
       application_link: applicationLink, expires_at: new Date(expires).toISOString(),
