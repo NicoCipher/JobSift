@@ -18,7 +18,7 @@ from job_scout.storage.factory import create_repository
 from job_scout.storage.source_discovery import SourceDiscoveryStore
 
 
-@pytest.mark.parametrize("variant", ["same", "reorder", "changed", "expired", "retry"])
+@pytest.mark.parametrize("variant", ["same", "reorder", "changed", "expired", "retry", "watermark"])
 def test_active_direct_cap_and_ashby_review(tmp_path, monkeypatch, variant):
     import socket
 
@@ -96,7 +96,10 @@ def test_active_direct_cap_and_ashby_review(tmp_path, monkeypatch, variant):
                 page[-1] = dict(
                     page[-1], title={"state": "known", "value": "Senior Backend Software Engineer"}
                 )
-            return httpx.Response(200, json={"data": page, "next_cursor": None})
+            envelope = {"data": page, "next_cursor": None}
+            if variant == "watermark":
+                envelope["snapshot_watermark"] = f"catalog-v{phase}"
+            return httpx.Response(200, json=envelope)
         if r.url.host == "api.ashbyhq.com":
             b = r.url.path.rsplit("/", 1)[-1]
             return httpx.Response(200, json={"jobs": [_row(i, board=b) for i in range(1, 5)]})
@@ -180,7 +183,7 @@ def test_active_direct_cap_and_ashby_review(tmp_path, monkeypatch, variant):
         "ashby_review_employer_review": 12,
         "ashby_review_deferred_request_budget": 8,
     }
-    if variant in {"same", "reorder", "retry"}:
+    if variant in {"same", "reorder", "retry", "watermark"}:
         assert reports[0]["retry_required"] == (9 if variant == "retry" else 8)
         assert reports[1]["records_consumed"] == 60
         assert reports[1]["retry_required"] == 0
@@ -308,3 +311,56 @@ def test_resumable_handler_preserves_non_canary_provider_fence(tmp_path):
     assert result["deferred_provider"] == 2
     assert result.get("employer_requests_sent", 0) == 0
     assert result.get("persisted_jobs", 0) == 0
+
+
+def test_watermark_only_continuation_uses_current_next_cursor(tmp_path):
+    from job_scout.headcountlabs import _lead_resume_key
+
+    store = SourceDiscoveryStore(create_repository(tmp_path / "watermark.sqlite3"))
+    phase = 0
+    requested = []
+    handled = []
+
+    def record(i):
+        return _hcl_record(f"gh-{i}", f"https://job-boards.greenhouse.io/10alabs/jobs/{i}", "greenhouse")
+
+    def transport(request):
+        if request.url.path == "/v1/usage/analytics":
+            return httpx.Response(200, json={"data": []})
+        if request.url.path == "/v1/jobs/count":
+            return httpx.Response(200, json={"count": 6})
+        cursor = request.url.params.get("cursor")
+        requested.append((phase, cursor))
+        envelope = {"snapshot_watermark": f"catalog-v{phase}"}
+        if cursor is None:
+            return httpx.Response(200, json={**envelope, "data": [record(1), record(2)], "next_cursor": "continuation"})
+        if cursor == "continuation":
+            return httpx.Response(200, json={**envelope, "data": [record(3), record(4)], "next_cursor": "old" if phase == 0 else "fresh"})
+        assert cursor == "fresh"
+        return httpx.Response(200, json={**envelope, "data": [record(5), record(6)], "next_cursor": None})
+
+    def lead_handler(leads, brief, observed_at, pending):
+        handled.append((phase, [lead.job_id for lead in leads], pending))
+        if phase == 0 and leads[0].job_id == "gh-3":
+            return {"retry_required": 1, "_retry_lead_keys": [_lead_resume_key(leads[-1])]}
+        return {}
+
+    def run():
+        with httpx.Client(transport=httpx.MockTransport(transport)) as client:
+            return HeadcountLabsDiscovery(client, store, api_key="fixture-key", enabled=True, delay_seconds=0,
+                max_records_per_run=4, allow_unconfigured_europe=False, lead_handler=lead_handler,
+                resume_context="fixture")._discover_region(
+                region="us", countries=("US",), brief=US_BRIEF, base_target_identities=set(),
+                now=NOW+timedelta(minutes=phase), month_used=phase*4, remaining_run_records=4,
+                new_page_limit=2)[0]
+
+    assert run()["retry_required"] == 1
+    phase = 1
+    assert run()["retry_required"] == 0
+    assert requested[-2:] == [(1, "continuation"), (1, "fresh")]
+    assert handled[-2][0:2] == (1, ["gh-3", "gh-4"])
+    assert len(handled[-2][2]) == 1
+    assert handled[-1] == (1, ["gh-5", "gh-6"], None)
+    state = json.loads(store.get_cursor(discovery_source=HEADCOUNTLABS_DISCOVERY_SOURCE,
+        query_id="region:us")["crawl_id"])
+    assert state["complete"]

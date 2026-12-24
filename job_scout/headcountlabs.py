@@ -1428,12 +1428,12 @@ class HeadcountLabsDiscovery:
                 if self.resume_context:
                     from job_scout.review_evidence import _stable_brief_fingerprint
                     context = [self.resume_context, _stable_brief_fingerprint(brief) if brief else None]
-                    # Order-independent fingerprint includes every raw record,
-                    # multiplicity and provider snapshot (when supplied).
-                    page_hash = _digest_json([
-                        body.get("snapshot_watermark"),
-                        sorted(_digest_json(record) for record in page),
-                    ])
+                    # The catalog-wide snapshot watermark can change without
+                    # any change to this exact page. Bind all raw records and
+                    # multiplicity (plus the pinned request/scope above), not
+                    # unrelated catalog refreshes. The response's fresh next
+                    # cursor is used only after terminal processing.
+                    page_hash = _digest_json(sorted(_digest_json(record) for record in page))
                     known_keys = {_lead_resume_key(lead) for lead in leads}
                     pending_keys = None
                     if (page_progress and page_progress["page_hash"] == page_hash
