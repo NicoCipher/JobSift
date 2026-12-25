@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import tempfile
@@ -26,7 +27,7 @@ from urllib.parse import quote, urlsplit
 import httpx
 from pydantic import ValidationError
 
-from job_scout.application_proof import probe_application
+from job_scout.application_proof import ApplicationProof, probe_application
 from job_scout.ashby_board_review import (
     AshbyBoardReviewState,
     observe_ashby_board_review,
@@ -76,6 +77,13 @@ from job_scout.matching.matcher import match_job
 from job_scout.normalization.country_codes import country_name
 from job_scout.orchestration.daily_batch import prepare_daily_batch
 from job_scout.posting_freshness import AshbyPublicationProof
+from job_scout.private_link_report import (
+    PrivateLinkRow,
+    private_report_url_allowed,
+    private_report_workflow_context,
+    seal_private_link_report,
+    validate_private_report_recipient,
+)
 from job_scout.review_evidence import (
     PrivateReviewHandoff,
     ReviewEvidence,
@@ -872,6 +880,105 @@ def persist_admitted_verified_leads(
     }
 
 
+def _private_board(provider: str, value: str) -> str | None:
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,511}", value):
+        return None
+    return value.casefold() if provider in {"greenhouse", "smartrecruiters", "workable"} else value
+
+
+def _private_posting(provider: str, value: str | None) -> str | None:
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}", value):
+        return None
+    if provider == "greenhouse":
+        return str(int(value)) if value.isascii() and value.isdigit() and int(value) > 0 else None
+    if provider == "smartrecruiters":
+        return value if value.isascii() and value.isdigit() else None
+    if provider == "lever":
+        return value.casefold() if re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value) else None
+    if provider == "workable":
+        return value if _WORKABLE_CODE.fullmatch(value) else None
+    return value
+
+
+@dataclass(frozen=True)
+class _PrivateNegativeScope:
+    """Report-only suppression; uncertainty broadens the hold, never proof."""
+
+    provider: str | None
+    board: str | None = field(default=None, repr=False)
+    posting: str | None = field(default=None, repr=False)
+
+    def matches(self, candidate: _PrivateSelectedCandidate) -> bool:
+        return (self.provider is None or self.provider == candidate.provider and (
+            self.board is None or candidate.board is None or self.board == candidate.board and (
+                self.posting is None or candidate.posting is None or self.posting == candidate.posting
+            )
+        ))
+
+
+def _private_detail_negative(lead: HeadcountLabsLead, result: LeadVerificationResult) -> _PrivateNegativeScope:
+    # This observes a terminal outcome on the actual existing single-posting
+    # route, not a mirror's discovered URL or claim of closure. Recover the
+    # board from the exact same request-coordinate constructor.
+    provider = result.source if result.source in SINGLE_POSTING_PROVIDERS else None
+    if provider is None or lead.ats_candidate is None or lead.ats_candidate.get("source") != provider:
+        return _PrivateNegativeScope(provider)
+    try:
+        target = _source_target(lead)
+        board = _private_board(provider, target.board_id)
+    except (ValueError, TypeError, KeyError, AttributeError, AssertionError):
+        board = None
+    # Workday uses an external path rather than the requisition ID. A closed
+    # detail response has no authoritative jobReqId to bind other path aliases;
+    # conservatively hold this exact source board, not an index-supplied ID.
+    posting = None if provider == "workday" else _private_posting(provider, lead.provider_posting_id)
+    return _PrivateNegativeScope(provider, board, posting if board is not None else None)
+
+
+@dataclass(frozen=True)
+class _PrivateObservedForm:
+    # Bind positive visible controls to the exact selected vacancy/application
+    # pair actually probed, plus its observed final endpoint (possibly redirect).
+    canonical: str = field(repr=False)
+    apply: str | None = field(repr=False)
+    observed_url: str = field(repr=False)
+
+    @classmethod
+    def capture(cls, job: Job, proof: ApplicationProof) -> _PrivateObservedForm | None:
+        from job_scout.application_proof import _exact
+
+        if (proof.status != "visible_application_controls" or not proof.requests or not proof.form_url
+                or not _exact(job, proof.form_url) or not private_report_url_allowed(job.source, proof.form_url)):
+            return None
+        return cls(str(job.canonical_url), str(job.apply_url) if job.apply_url else None, proof.form_url)
+
+    def matches(self, candidate: _PrivateSelectedCandidate) -> bool:
+        return (candidate.canonical, candidate.apply) == (self.canonical, self.apply)
+
+
+@dataclass(frozen=True)
+class _PrivateSelectedCandidate:
+    # Internal only until ciphertext-ready; no public summary or raw job data.
+    job_id: str = field(repr=False)
+    provider: str
+    board: str | None = field(repr=False)
+    posting: str | None = field(repr=False)
+    canonical: str = field(repr=False)
+    apply: str | None = field(repr=False)
+    form_status: str | None = None
+    observed_form: _PrivateObservedForm | None = field(default=None, repr=False)
+
+    def row(self, region: str) -> PrivateLinkRow | None:
+        if self.form_status == "form_closed_signal":
+            return None
+        visible = (self.form_status == "visible_application_controls" and self.observed_form is not None
+                   and self.observed_form.matches(self))
+        url = self.observed_form.observed_url if visible else self.canonical
+        if not private_report_url_allowed(self.provider, url):
+            return None
+        return PrivateLinkRow(self.provider, region, url, "employer_verified" if visible else "review", visible)
+
+
 def verify_and_route_leads(
     leads: Sequence[HeadcountLabsLead],
     *,
@@ -891,6 +998,9 @@ def verify_and_route_leads(
     employer_publication_teamtailor_boards: frozenset[str] = frozenset(),
     employer_publication_recruitee_boards: frozenset[str] = frozenset(),
     recruitee_observation_clock: Callable[[], datetime] | None = None,
+    _capture_private_selected: Callable[[_PrivateSelectedCandidate], None] | None = None,
+    _capture_private_negative: Callable[[_PrivateNegativeScope], None] | None = None,
+    _capture_private_stale: Callable[[_PrivateNegativeScope], None] | None = None,
 ) -> dict[str, Any]:
     """Verify preserved leads individually and route only verified matches into Review."""
     if accept_ashby_publication and (ashby_review_state is None or not ashby_review_boards):
@@ -1123,6 +1233,19 @@ def verify_and_route_leads(
             )
         else:
             result = verify_single_posting(lead, client=client, now=aware_now)
+        if (_capture_private_negative is not None and result.verification_status == "closed_at_employer"
+                and result.employer_requests > 0):
+            _capture_private_negative(_private_detail_negative(lead, result))
+        if (_capture_private_stale is not None and result.job is not None and result.employer_requests > 0
+                and result.freshness_status == "stale_over_72h"):
+            # Only a later exact normalized employer publication can
+            # contradict an earlier selected fresh result. Unknown dates or
+            # region/matcher rejections are not authoritative staleness.
+            actual = result.job
+            _capture_private_stale(_PrivateNegativeScope(
+                actual.source, _private_board(actual.source, actual.source_board_id),
+                _private_posting(actual.source, actual.source_job_id),
+            ))
         if result.source == "workable" and result.verification_status == "rate_limited":
             workable_deferred = True
         employer_requests += result.employer_requests
@@ -1203,6 +1326,7 @@ def verify_and_route_leads(
     # enables this option or treats a form as verified delivery.
     application_proofs: dict[str, str] = {}
     application_proof_requests: dict[str, int] = {}
+    private_observed_forms: dict[str, _PrivateObservedForm] = {}
     if check_application_forms:
         halted = any(res.verification_status == "rate_limited" for res in finalized_results)
         for job in verified_jobs:
@@ -1216,12 +1340,35 @@ def verify_and_route_leads(
                 application_proofs[job.id] = "form_rate_limit_held"
                 application_proof_requests[job.id] = 0
                 continue
-            proof = probe_application(job, client, remaining_requests=max_employer_requests - employer_requests)
+            proof = probe_application(
+                job, client, remaining_requests=max_employer_requests - employer_requests,
+                **({"retain_observed_form_url": True} if _capture_private_selected is not None else {}),
+            )
+            if _capture_private_selected is not None and (observed := _PrivateObservedForm.capture(job, proof)) is not None:
+                private_observed_forms[job.id] = observed
             employer_requests += proof.requests
             application_proofs[job.id] = proof.status
             application_proof_requests[job.id] = proof.requests
             if proof.status == "form_rate_limited":
                 halted = True
+
+    if _capture_private_selected is not None:
+        # The last actual observation for each selected exact job must itself
+        # be fresh and strong. Never derive evidence from index-only hints,
+        # the public aggregate, or suppressed/unknown/closed observations.
+        latest = {res.job.id: res for res in finalized_results if res.job is not None}
+        for job_id in sorted(batch_selected_ids):
+            res = latest.get(job_id)
+            if (res is None or res.freshness_status != "fresh_72h" or res.match_decision != "strong_match"
+                    or res.review_disposition != "selected_for_review" or res.job is None):
+                continue
+            job = res.job
+            _capture_private_selected(_PrivateSelectedCandidate(
+                job.id, job.source, _private_board(job.source, job.source_board_id),
+                _private_posting(job.source, job.source_job_id), str(job.canonical_url),
+                str(job.apply_url) if job.apply_url else None, application_proofs.get(job.id),
+                private_observed_forms.get(job.id),
+            ))
 
     return {
         **({"application_proofs": application_proofs,
@@ -1343,6 +1490,7 @@ def _run_dual_region_rehearsal(
     max_records: int, max_employer_requests: int, check_application_forms: bool,
     ashby_review_boards: frozenset[str] = frozenset(),
     accept_ashby_publication: bool = False,
+    private_rows: list[PrivateLinkRow] | None = None,
 ) -> dict[str, Any]:
     """Collect through real regional discovery and reuse disposable Review routing."""
     leads: dict[str, list[HeadcountLabsLead]] = {"us": [], "eu": []}
@@ -1372,6 +1520,17 @@ def _run_dual_region_rehearsal(
     ashby_state = AshbyBoardReviewState() if ashby_review_boards else None
     unattempted_forms: list[tuple[str, Job]] = []
     attempted_form_ids: set[str] = set()
+    selected_private: dict[tuple[str, str], _PrivateSelectedCandidate] = {}
+    private_negatives: list[_PrivateNegativeScope] = []
+
+    def hold_later_stale(scope: _PrivateNegativeScope) -> None:
+        # The same-region latest observation already controls capture. Only
+        # retain a stale contradiction to previously captured regional rows,
+        # not a stale observation before any independent fresh selection.
+        if any(scope.matches(candidate) for candidate in selected_private.values()):
+            private_negatives.append(scope)
+
+    private_unknown_error = False
     for region, brief in (("us", us_brief), ("eu", eu_brief)):
         # The peer receives unused capacity; neither can exceed the total cap.
         cap = min(remaining, (employer_cap + 1) // 2) if region == "us" else remaining
@@ -1385,6 +1544,11 @@ def _run_dual_region_rehearsal(
             ashby_review_state=ashby_state if not halted else None,
             ashby_review_boards=ashby_review_boards,
             accept_ashby_publication=accept_ashby_publication and not halted,
+            _capture_private_selected=(
+                lambda candidate, region=region: selected_private.__setitem__((region, candidate.job_id), candidate)
+            ) if private_rows is not None else None,
+            _capture_private_negative=private_negatives.append if private_rows is not None else None,
+            _capture_private_stale=hold_later_stale if private_rows is not None else None,
         )
         remaining -= routing["employer_requests_sent"]
         if remaining < 0:
@@ -1404,6 +1568,11 @@ def _run_dual_region_rehearsal(
                 for disposition in proofs
             )
         )
+        if private_rows is not None:
+            private_unknown_error = private_unknown_error or any(
+                job["verification_status"] in {"network_error", "provider_error", "malformed_response"}
+                or job["verification_status"].startswith("form_http_") for job in routing["jobs"]
+            ) or any(label == "form_request_held" or label.startswith("form_http_") for label in proofs)
         # Exact identity mapping in the private/saved aggregate report contains
         # only supported provider IDs, no board names, job links or raw text.
         proof_postings = []
@@ -1469,7 +1638,8 @@ def _run_dual_region_rehearsal(
             # rewrite ambiguous posting identities or probe them again.
             if len(posting) != 1 or posting[0]["status"] != "budget_held":
                 continue
-            proof = probe_application(job, ats_client, remaining_requests=remaining)
+            proof = probe_application(job, ats_client, remaining_requests=remaining,
+                                      **({"retain_observed_form_url": True} if private_rows is not None else {}))
             remaining -= proof.requests
             if remaining < 0:
                 raise ValueError("Isolated employer request cap exceeded")
@@ -1482,6 +1652,12 @@ def _run_dual_region_rehearsal(
                 del counts["budget_held"]
             counts[proof.status] = counts.get(proof.status, 0) + 1
             posting[0]["status"] = proof.status
+            if private_rows is not None and (region, job.id) in selected_private:
+                key = (region, job.id)
+                selected_private[key] = replace(selected_private[key], form_status=proof.status,
+                                                observed_form=_PrivateObservedForm.capture(job, proof))
+            if private_rows is not None and (proof.status == "form_request_held" or proof.status.startswith("form_http_")):
+                private_unknown_error = True
             if proof.status in {"form_rate_limited", "form_request_held"} or proof.status.startswith("form_http_"):
                 verification_interrupted = True
                 break
@@ -1491,7 +1667,44 @@ def _run_dual_region_rehearsal(
     discovery_status = _dual_discovery_status(raw, record_cap)
     status = ("partial" if verification_interrupted and discovery_status in {"success", "bounded_complete"}
               else discovery_status)
+    private_report_status = None
+    if private_rows is not None:
+        # Controlled quota/throttle partials can preserve already selected
+        # exact fresh evidence without changing the failed aggregate status.
+        # Unknown/provider/transport/shape errors or no useful typed evidence
+        # remain withheld. No retry or extra request is introduced.
+        controlled_partial = status == "partial" and (
+            (verification_interrupted and discovery_status in {"success", "bounded_complete"})
+            or raw.get("reason") in {"rate_limited", "quota_exhausted", "daily_request_cap", "run_request_cap"}
+        )
+        if not private_unknown_error and (status in {"success", "bounded_complete"} or controlled_partial):
+            # Both detail and form negative observations apply across region
+            # and repeated records. Match employer request identities, not
+            # friendly slugs, raw index URLs or a positive-job-only result.
+            private_negatives.extend(_PrivateNegativeScope(candidate.provider, candidate.board, candidate.posting)
+                                     for candidate in selected_private.values()
+                                     if candidate.form_status == "form_closed_signal")
+            unique = {}
+            conflicts = set()
+            for (region, _job_id), candidate in selected_private.items():
+                if any(negative.matches(candidate) for negative in private_negatives):
+                    continue
+                row = candidate.row(region)
+                if row is None:
+                    continue
+                coordinate = (row.region, row.provider, row.url)
+                if coordinate in unique and unique[coordinate] != row:
+                    conflicts.add(coordinate)
+                unique.setdefault(coordinate, row)
+            private_rows.extend(value for coordinate, value in unique.items() if coordinate not in conflicts)
+        private_report_status = "sealed" if private_rows else "withheld"
+        # Default legacy aggregate unchanged. Private mode need not retain
+        # exact posting IDs even in its ephemeral count-only report.
+        for result in regions.values():
+            result.pop("application_proof_postings", None)
     return {
+        **({"private_report_status": private_report_status, "private_report_rows": len(private_rows)}
+           if private_rows is not None else {}),
         "mode": "headcountlabs_dual_region_rehearsal",
         "status": status,
         "discovery_status": raw["status"],
@@ -1523,11 +1736,29 @@ def run_live_job_level_check(
     europe_rehearsal_countries: Sequence[str] | None = None,
     ashby_review_boards: Sequence[str] = (),
     accept_ashby_publication: bool = False,
+    private_report_recipient: str | None = None,
+    private_report_output: Path | None = None,
+    private_report_run_id: int | None = None,
+    private_report_attempt: int | None = None,
 ) -> dict[str, Any]:
     """Bounded, free-tier live auth/count/job-level check into disposable SQLite Review.
 
     Never writes to Neon, Sheets, or any production destination.
     """
+    private_requested = any(value is not None for value in (
+        private_report_recipient, private_report_output, private_report_run_id, private_report_attempt,
+    ))
+    if private_requested:
+        if (private_report_recipient is None or private_report_output is None
+                or private_report_run_id is None or private_report_attempt is None
+                or europe_rehearsal_countries is None or ashby_review_boards or accept_ashby_publication
+                or not private_report_output.parent.is_dir()
+                or private_report_output.exists() or private_report_output.is_symlink()
+                or (output is not None and output.resolve() == private_report_output.resolve())):
+            raise ValueError("private link report rejected")
+        if (private_report_run_id, private_report_attempt) != private_report_workflow_context(os.environ):
+            raise ValueError("private link report rejected")
+        validate_private_report_recipient(private_report_recipient, run_id=private_report_run_id, attempt=private_report_attempt)
     current = (now or datetime.now(UTC)).astimezone(UTC)
     if (
         len(ashby_review_boards) > 3 or len(set(ashby_review_boards)) != len(ashby_review_boards)
@@ -1564,18 +1795,28 @@ def run_live_job_level_check(
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
-        repo = create_repository(tmp_dir / "disposable_review.sqlite3")
+        if private_requested:
+            # Never let an inherited deployment backend select Neon/Turso.
+            # Private preflight above rejects remote credentials before key/API.
+            from job_scout.storage.sqlite import SQLiteRepository
+
+            repo = SQLiteRepository(tmp_dir / "disposable_review.sqlite3")
+        else:
+            repo = create_repository(tmp_dir / "disposable_review.sqlite3")
         store = SourceDiscoveryStore(repo)
         own_hcl = hcl_client is None
         own_ats = ats_client is None
         client_hcl = hcl_client or httpx.Client(
-            timeout=httpx.Timeout(30.0), headers={"User-Agent": HEADCOUNTLABS_USER_AGENT}
+            timeout=httpx.Timeout(30.0), headers={"User-Agent": HEADCOUNTLABS_USER_AGENT},
+            **({"trust_env": False} if private_requested else {}),
         )
         client_ats = ats_client or httpx.Client(
-            timeout=httpx.Timeout(20.0), headers={"User-Agent": _USER_AGENT}
+            timeout=httpx.Timeout(20.0), headers={"User-Agent": _USER_AGENT},
+            **({"trust_env": False} if private_requested else {}),
         )
         try:
             if eu_brief is not None:
+                private_rows = [] if private_requested else None
                 report = _run_dual_region_rehearsal(
                     repository=repo, directory=tmp_dir, us_brief=us_brief, eu_brief=eu_brief,
                     hcl_client=client_hcl, ats_client=client_ats, api_key=key, now=current,
@@ -1583,10 +1824,29 @@ def run_live_job_level_check(
                     check_application_forms=check_application_forms,
                     ashby_review_boards=approved_ashby,
                     accept_ashby_publication=accept_ashby_publication,
+                    private_rows=private_rows,
                 )
+                encrypted = None
+                if private_rows:
+                    encrypted = seal_private_link_report(
+                        private_report_recipient, tuple(private_rows), run_id=private_report_run_id, attempt=private_report_attempt,
+                    )
                 if output is not None:
                     output.parent.mkdir(parents=True, exist_ok=True)
                     output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                if encrypted is not None:
+                    # Exclusive ciphertext-only local output. No temp plaintext
+                    # report, overwrite, or partial artifact on error.
+                    created = False
+                    try:
+                        descriptor = os.open(private_report_output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                        created = True
+                        with os.fdopen(descriptor, "wb") as stream:
+                            stream.write(encrypted)
+                    except OSError:
+                        if created:
+                            private_report_output.unlink(missing_ok=True)
+                        raise ValueError("private link report rejected") from None
                 return report
             discovery = HeadcountLabsDiscovery(
                 client_hcl,
@@ -1825,6 +2085,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     live.add_argument("--max-records", type=int, default=25)
     live.add_argument("--max-employer-requests", type=int, default=15)
     live.add_argument("--output", type=Path, default=None)
+    live.add_argument("--private-report-recipient", default=None, help="Optional per-run recipient public key for isolated dual rehearsal")
+    live.add_argument("--private-report-output", type=Path, default=None, help="Local ciphertext-only report output; requires recipient")
     live.add_argument("--europe-rehearsal-countries", metavar="DE,PL,GB", default=None,
                       help="Explicit European ISO codes for a bounded disposable dual-region rehearsal")
     live.add_argument("--accept-ashby-publication", action="store_true",
@@ -1896,16 +2158,34 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(json.dumps(report, sort_keys=True))
         return 0 if report["status"] != "unavailable" else 2
-    report = run_live_job_level_check(
-        max_records=args.max_records,
-        max_employer_requests=args.max_employer_requests,
-        output=args.output,
-        check_application_forms=args.check_application_forms,
-        ashby_review_boards=args.ashby_review_board,
-        accept_ashby_publication=args.accept_ashby_publication,
-        europe_rehearsal_countries=(args.europe_rehearsal_countries.split(",")
-                                    if args.europe_rehearsal_countries is not None else None),
-    )
+    private_requested = args.private_report_recipient is not None or args.private_report_output is not None
+    private_context = {}
+    if private_requested:
+        try:
+            run_id, attempt = private_report_workflow_context(os.environ)
+            private_context = {"private_report_recipient": args.private_report_recipient,
+                               "private_report_output": args.private_report_output,
+                               "private_report_run_id": run_id, "private_report_attempt": attempt}
+        except ValueError:
+            print("Private link report rejected.", file=sys.stderr)
+            return 2
+    try:
+        report = run_live_job_level_check(
+            max_records=args.max_records,
+            max_employer_requests=args.max_employer_requests,
+            output=args.output,
+            check_application_forms=args.check_application_forms,
+            ashby_review_boards=args.ashby_review_board,
+            accept_ashby_publication=args.accept_ashby_publication,
+            europe_rehearsal_countries=(args.europe_rehearsal_countries.split(",")
+                                        if args.europe_rehearsal_countries is not None else None),
+            **private_context,
+        )
+    except Exception:  # Private path never emits raw provider/local exceptions.
+        if not private_requested:
+            raise
+        print("Private link report rejected.", file=sys.stderr)
+        return 2
     print(json.dumps(report, sort_keys=True))
     return 0
 

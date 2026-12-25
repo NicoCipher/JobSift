@@ -27,6 +27,11 @@ on:
         required: false
         type: string
         default: ""
+      private_link_report_recipient:
+        description: Optional new recipient PUBLIC key for encrypted isolated dual verification only (never supply private key)
+        required: false
+        type: string
+        default: ""
       headcountlabs_form_check:
         description: Also check exact supported application controls within the same request cap
         required: false
@@ -74,6 +79,31 @@ jobs:
           python-version: "3.12"
       - name: Install JobSift without delivery extras
         run: python -m pip install -e .
+      - name: Validate isolated private link report input (no credentials or source requests)
+        if: ${{ inputs.private_link_report_recipient != '' }}
+        env:
+          PRIVATE_RECIPIENT: ${{ inputs.private_link_report_recipient }}
+          KNOWN_BOARD_REVIEW: ${{ inputs.known_board_review }}
+          BOARD_URLS: ${{ inputs.board_urls }}
+          USAGE_DIAGNOSTIC: ${{ inputs.headcountlabs_usage_diagnostic }}
+          HEADCOUNT_CHECK: ${{ inputs.headcountlabs_check }}
+          EUROPE_REHEARSAL: ${{ inputs.headcountlabs_europe_rehearsal }}
+          INDEX_CHECK: ${{ inputs.headcountlabs_optional_index_check }}
+          SCOPES: ${{ inputs.optional_publication_scopes }}
+          KREATIVE_FOUR: ${{ inputs.optional_publication_kreative_four }}
+          KREATIVE_IDENTITY: ${{ inputs.optional_publication_kreative_identity }}
+        run: |
+          set -euo pipefail
+          if [[ "$KNOWN_BOARD_REVIEW" != "false" || -n "$BOARD_URLS" || "$USAGE_DIAGNOSTIC" != "false" || "$HEADCOUNT_CHECK" != "true" || -z "$EUROPE_REHEARSAL" || "$INDEX_CHECK" != "false" || -n "$SCOPES" || "$KREATIVE_FOUR" != "false" || "$KREATIVE_IDENTITY" != "false" ]]; then
+            echo "Choose only the isolated dual verification for a private report." >&2
+            exit 2
+          fi
+          python - <<'PY' 2>/dev/null || { echo "Private link report rejected." >&2; exit 2; }
+          import os
+          from job_scout.private_link_report import private_report_workflow_context, validate_private_report_recipient
+          run, attempt = private_report_workflow_context(os.environ)
+          validate_private_report_recipient(os.environ["PRIVATE_RECIPIENT"], run_id=run, attempt=attempt)
+          PY
       - name: Validate exclusive usage diagnostic input (no credentials or requests)
         if: ${{ inputs.headcountlabs_usage_diagnostic == true }}
         env:
@@ -101,11 +131,13 @@ jobs:
           set -euo pipefail
           timeout --signal=TERM 20s python -m validation.headcount_usage_diagnostic >> "$GITHUB_STEP_SUMMARY"
       - name: Check Headcount Labs job-level auth and routing (no Neon/Sheets)
+        id: headcount_job_check
         if: ${{ inputs.headcountlabs_usage_diagnostic != true && inputs.headcountlabs_check == true && inputs.optional_publication_scopes == '' && inputs.headcountlabs_optional_index_check != true && inputs.optional_publication_kreative_four != true && inputs.optional_publication_kreative_identity != true }}
         env:
           HEADCOUNTLABS_API_KEY: ${{ secrets.HEADCOUNTLABS_API_KEY }}
           EUROPE_REHEARSAL: ${{ inputs.headcountlabs_europe_rehearsal }}
           FORM_CHECK: ${{ inputs.headcountlabs_form_check }}
+          PRIVATE_RECIPIENT: ${{ inputs.private_link_report_recipient }}
         run: |
           set -euo pipefail
           report="$(mktemp)"
@@ -117,13 +149,18 @@ jobs:
           if [[ "$FORM_CHECK" == "true" ]]; then
             args+=(--check-application-forms)
           fi
+          if [[ -n "$PRIVATE_RECIPIENT" ]]; then
+            args+=(--private-report-recipient "$PRIVATE_RECIPIENT" --private-report-output "$RUNNER_TEMP/jobsift-private-link-report.enc")
+          fi
           python -m job_scout.headcountlabs_verify verify-live "${args[@]}" \
             --max-records 25 \
             --max-employer-requests 15 \
             --output "$report" > /dev/null 2>/dev/null || { rc=$?; echo "Isolated Headcount diagnostic failed before summary." >&2; exit "$rc"; }
           python - "$report" <<'PY' >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || { rc=$?; echo "Isolated summary incomplete." >&2; exit "$rc"; }
           import json
+          import os
           import sys
+          from pathlib import Path
           from validation.public_review_summary import count, counts, label, labels, regional
 
           with open(sys.argv[1], encoding="utf-8") as handle:
@@ -141,6 +178,32 @@ jobs:
                   print(f"- {label(region).upper()} rehearsal: {regional(result)}")
               print(f"- Shared employer requests: {count(r.get('employer_requests_sent', 0))} / {count(r.get('employer_request_cap', 15))}")
               print("No production registration or delivery. Counts are per region, not delivered yield.")
+              if os.environ.get("PRIVATE_RECIPIENT"):
+                  private_status = r.get("private_report_status")
+                  if private_status == "sealed":
+                      from job_scout.private_link_report import (
+                          MAX_ENVELOPE_BYTES, MAX_ROWS, private_report_workflow_context, validate_private_report_envelope,
+                      )
+                      rows = r.get("private_report_rows")
+                      controlled_partial = r.get("status") == "partial" and r.get("reason") in {
+                          "employer_verification_incomplete", "rate_limited", "quota_exhausted", "daily_request_cap", "run_request_cap",
+                      }
+                      encrypted = Path(os.environ["RUNNER_TEMP"]) / "jobsift-private-link-report.enc"
+                      if (type(rows) is not int or not 1 <= rows <= MAX_ROWS
+                              or r.get("status") not in {"success", "bounded_complete"} and not controlled_partial
+                              or not encrypted.is_file() or encrypted.is_symlink()):
+                          raise SystemExit("Private link report rejected.")
+                      with encrypted.open("rb") as handle:
+                          envelope = handle.read(MAX_ENVELOPE_BYTES + 1)
+                      run, attempt = private_report_workflow_context(os.environ)
+                      validate_private_report_envelope(envelope, os.environ["PRIVATE_RECIPIENT"], run_id=run, attempt=attempt)
+                      print(f"- Private encrypted report: sealed; rows {rows}")
+                      # No private key or raw links: output readiness alone
+                      # after valid aggregate, before expected partial exit.
+                      with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                          output.write("private_report_ready=true\n")
+                  else:
+                      print("- Private encrypted report: withheld; rows 0")
               if r.get("status") not in {"success", "bounded_complete"}:
                   raise SystemExit("Isolated dual-region Headcount check did not complete successfully.")
               raise SystemExit(0)
@@ -163,6 +226,15 @@ jobs:
           if r.get("status") != "success":
               raise SystemExit("Isolated Headcount API check did not complete successfully.")
           PY
+      - name: Preserve private ciphertext only (one day; never a plaintext report)
+        if: ${{ !cancelled() && inputs.private_link_report_recipient != '' && steps.headcount_job_check.outputs.private_report_ready == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: jobsift-private-link-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/jobsift-private-link-report.enc
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
       - name: Check exact optional employer publication and application form (no Neon/Sheets)
         if: ${{ inputs.headcountlabs_usage_diagnostic != true && ((inputs.optional_publication_scopes != '' && inputs.headcountlabs_optional_index_check != true) || inputs.optional_publication_kreative_four == true) && inputs.optional_publication_kreative_identity != true }}
         env:

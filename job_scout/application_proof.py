@@ -265,7 +265,8 @@ class ApplicationProof:
     body_sha256: str | None = None
 
 
-def probe_application(job: Job, client: httpx.Client, *, remaining_requests: int) -> ApplicationProof:
+def probe_application(job: Job, client: httpx.Client, *, remaining_requests: int,
+                      retain_observed_form_url: bool = False) -> ApplicationProof:
     """At most one redirect to the same exact provider/tenant/job. Never POST."""
     if remaining_requests <= 0:
         return ApplicationProof("budget_held", 0)
@@ -328,6 +329,8 @@ def probe_application(job: Job, client: httpx.Client, *, remaining_requests: int
                 status = parser.status()
                 if job.source in {"ashby", "gem", "workable", "teamtailor", "pinpoint", "personio", "breezy"} and status == "visible_application_controls":
                     return ApplicationProof(status, calls, url, hashlib.sha256(raw).hexdigest())
+                if retain_observed_form_url and status == "visible_application_controls":
+                    return ApplicationProof(status, calls, url)
                 return ApplicationProof(status, calls)
             finally:
                 response.close()
