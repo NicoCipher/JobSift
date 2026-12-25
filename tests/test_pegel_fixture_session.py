@@ -253,3 +253,36 @@ def test_two_already_admitted_rate_limited_replies_never_shorten_fence(ledger):
     row=store.get_cursor(discovery_source="free-index:pegel",query_id="__cooldown__")
     assert json.loads(row["crawl_id"])["until"]==(NOW+timedelta(seconds=120)).isoformat()
     assert guard.diagnostics()["pegel_pending"]==2
+
+
+@pytest.mark.parametrize("unexpected",[False,True])
+def test_failed_fetch_observation_cannot_be_replaced_by_later_exact_response(ledger,unexpected):
+    store,_,guard,evidence=ledger
+    session=PegelFixtureSession(guard,evidence)
+    attempts=[]
+    def lose(request):
+        # Capture the actual admitted receipt/request, not a fabricated quota key.
+        permit,expected_url=session._inflight
+        assert request.url==expected_url and guard.diagnostics()["pegel_pending"]==2
+        attempts.append((permit,request))
+        if unexpected:
+            raise RuntimeError("synthetic unexpected transport failure")
+        raise httpx.ReadTimeout("synthetic lost response",request=request)
+    with httpx.Client(transport=httpx.MockTransport(lose),trust_env=False) as client:
+        def fetch():
+            return fetch_pegel(client,now=NOW,store=store,enabled=True,markets=("berlin",),
+                max_records=2,max_requests=1,fixture_session=session)
+        if unexpected:
+            with pytest.raises(RuntimeError,match="synthetic unexpected"):
+                fetch()
+        else:
+            result=fetch()
+            assert result.requests_made==1 and result.error=="network_error:ReadTimeout"
+        assert len(attempts)==1
+        permit,request=attempts[0]
+        later=httpx.Response(200,request=request,json=_payload(0,2))
+        assert not session.settle(permit,later)
+        assert not session.settle(permit,later)
+        assert fetch().requests_made==0
+    state=guard.diagnostics()
+    assert state["pegel_pending"]==2 and state["pegel_confirmed"]==0 and state["pegel_requests"]==1

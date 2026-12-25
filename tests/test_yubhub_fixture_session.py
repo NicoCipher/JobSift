@@ -204,3 +204,36 @@ def test_repeated_same_typed_page_in_one_session_no_second_request(tmp_path):
             max_records=2,max_requests=2,fixture_session=session)
     assert calls==["GET"] and result.requests_made==1
     assert guard.diagnostics()["yub_requests"]==1
+
+
+@pytest.mark.parametrize("unexpected",[False,True])
+def test_failed_fetch_observation_cannot_be_replaced_by_later_exact_response(tmp_path,unexpected):
+    guard,store,_,_,_=_seed_fixture(tmp_path,records=3,requests=3)
+    session=YubHubFixtureSession(guard,_evidence(US,EU))
+    attempts=[]
+    def lose(request):
+        permit,expected_url=session._inflight
+        assert request.url==expected_url and guard.diagnostics()["yub_pending"]==2
+        attempts.append((permit,request))
+        if unexpected:
+            raise RuntimeError("synthetic unexpected transport failure")
+        raise httpx.ReadTimeout("synthetic lost response",request=request)
+    with httpx.Client(transport=httpx.MockTransport(lose),trust_env=False) as client:
+        def fetch():
+            return fetch_yubhub(client,store=store,now=NOW,enabled=True,facets=(),
+                searches=(("us",dict(US.query)),("europe",dict(EU.query))),
+                max_requests=1,max_records=2,fixture_session=session)
+        if unexpected:
+            with pytest.raises(RuntimeError,match="synthetic unexpected"):
+                fetch()
+        else:
+            result=fetch()
+            assert result.requests_made==1 and result.error=="network_error:ReadTimeout"
+        assert len(attempts)==1
+        permit,request=attempts[0]
+        later=httpx.Response(200,request=request,json={"data":{"jobs":[]}})
+        assert not session.settle(permit,later)
+        assert not session.settle(permit,later)
+        assert fetch().requests_made==0
+    state=guard.diagnostics()
+    assert state["yub_pending"]==2 and state["yub_confirmed"]==0 and state["yub_requests"]==1

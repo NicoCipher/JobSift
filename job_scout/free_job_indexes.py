@@ -718,21 +718,28 @@ def _http_get_json(
         if permit is None:
             return None, 0, 0, False, False, "shared_authority_unavailable"
     try:
-        response = client.get(
-            url,
-            params=params,
-            headers=headers,
-            follow_redirects=False,
-            timeout=DEFAULT_REQUEST_TIMEOUT_SECONDS,
-        )
-    except httpx.RequestError as exc:
-        return None, 1, 0, False, False, f"network_error:{type(exc).__name__}"
+        try:
+            response = client.get(
+                url,
+                params=params,
+                headers=headers,
+                follow_redirects=False,
+                timeout=DEFAULT_REQUEST_TIMEOUT_SECONDS,
+            )
+        except httpx.RequestError as exc:
+            return None, 1, 0, False, False, f"network_error:{type(exc).__name__}"
 
-    body_bytes = len(response.content)
-    if permit is not None and not session.settle(permit, response):
-        if session.last_rate_limited:
-            return None, 1, body_bytes, False, True, "rate_limited_429"
-        return None, 1, body_bytes, False, False, "shared_response_held"
+        body_bytes = len(response.content)
+        if permit is not None and not session.settle(permit, response):
+            if session.last_rate_limited:
+                return None, 1, body_bytes, False, True, "rate_limited_429"
+            return None, 1, body_bytes, False, False, "shared_response_held"
+    finally:
+        # A reserved request has exactly one observation, including a lost
+        # or exceptional response. Consume only this still-pending receipt;
+        # a successful settlement has already consumed it.
+        if permit is not None:
+            session.hold_unknown(permit)
     if response.status_code == 304:
         if source == "jobseveryhour":
             _complete_fixture_jeh_attempt(store, cache_key, now=now, etag=etag)
