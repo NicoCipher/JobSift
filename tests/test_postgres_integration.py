@@ -8,6 +8,7 @@ import pytest
 from pydantic import ValidationError
 from test_daily_batch import CLIENT, finalize, history, posting, prepare, request, seed
 from test_discovery_renewal_budget_runtime import exercise_renewal_selector
+from test_health_candidate_read_limits import exercise_health_read_limits
 
 from job_scout.delivery_destinations import ClientSheetDestinationStore
 from job_scout.delivery_profiles import ClientDeliveryProfileStore, delivery_profile_control_id
@@ -1546,6 +1547,17 @@ def test_postgres_repeat_invalid_is_a_bounded_read_only_planner_hint(migration_d
 )
 def test_postgres_discovery_renewal_budget_is_identical_to_sqlite(migration_database):
     exercise_renewal_selector(SourceDiscoveryStore(PostgresRepository(migration_database)))
+
+
+@pytest.mark.skipif(
+    POSTGRES_URL != "postgresql://postgres:postgres@127.0.0.1:5432/postgres",
+    reason="requires the standard disposable PostgreSQL CI service",
+)
+def test_postgres_discovery_health_read_limits(migration_database, monkeypatch):
+    measurements = exercise_health_read_limits(
+        SourceDiscoveryStore(PostgresRepository(migration_database)), monkeypatch, size=30,
+    )
+    assert measurements["urgent_full"][0:2] == (90, 30)
 
 
 @pytest.mark.skipif(

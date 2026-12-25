@@ -581,6 +581,11 @@ class SourceDiscoveryStore:
                 "ORDER BY latest_health_checked_at,target_identity LIMIT ?",
                 (current, urgent_cutoff, limit),
             ).fetchall()
+            # Ordinary selection can never use more rows from the other
+            # queues than its remaining slots after urgent work. A verified
+            # renewal proof still needs the existing full lookahead.
+            remaining_after_urgent = max(0, limit - len(urgent))
+            unchecked_limit = limit if budget is not None else remaining_after_urgent
             unchecked = connection.execute(
                 select_columns
                 + due_clause
@@ -588,8 +593,10 @@ class SourceDiscoveryStore:
                 + reviewed_eligibility
                 + "ORDER BY first_discovered_at,target_identity LIMIT ?",
                 (current, REVIEWED_GREENHOUSE_DISCOVERY_SOURCE, reviewed_cutoff,
-                 *baseline_matches, limit),
-            ).fetchall()
+                 *baseline_matches, unchecked_limit),
+            ).fetchall() if unchecked_limit else []
+            reserved_unchecked = min(remaining_after_urgent, limit // 2, len(unchecked))
+            routine_limit = limit if budget is not None else remaining_after_urgent - reserved_unchecked
             routine = connection.execute(
                 select_columns
                 + due_clause
@@ -602,8 +609,8 @@ class SourceDiscoveryStore:
                 "ORDER BY "
                 "CASE WHEN admitted=1 OR admitted_at IS NOT NULL THEN 0 ELSE 1 END,"
                 "COALESCE(next_health_check_at,''),target_identity LIMIT ?",
-                (current, urgent_cutoff, limit),
-            ).fetchall()
+                (current, urgent_cutoff, routine_limit),
+            ).fetchall() if routine_limit else []
             if budget is not None:
                 previously_active = connection.execute(
                     "SELECT target_identity,latest_health_checked_at,"
