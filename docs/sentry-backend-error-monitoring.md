@@ -60,9 +60,21 @@ stalled send does not delay failure indefinitely or trigger a retry. The ASGI
 boundary never waits. Only an allowlisted operation category and its checked-in
 entrypoint's bounded relative stack lines are submitted.
 
-Hosted workflows still do not install this optional dependency or hold these
-approved configuration variables. Thus this code is **not enabled in production**
-and actual hosted operator server requests are not covered. Dependency installation,
-approved destination/credentials and a bounded real event test are separate gates.
-No frontend, scheduler, provider request, database, Sheet or hosted workflow
-change is made here.
+The existing daily Database Maintenance workflow supports optional monitoring
+only for its `Prune expired inventory` Python step. Its optional dependency is
+pinned in the `monitoring` extra and installed only on the exact upstream
+repository, main and first run attempt, with the owner-controlled repository
+variable `JOBSIFT_SENTRY_MAINTENANCE_ENABLED=true`. An optional installation
+failure leaves the retention command unmonitored; its existing command, schedule,
+retention settings, failure status and subsequent expiry step are unchanged.
+The reporting switch and separately verified DSN/digest are available only to
+that prune step after successful optional installation; empty or invalid values
+stay off. Repository secrets are not per-step access-control objects: their
+references are narrowly scoped here, but trusted future workflow changes could
+reference them. No secret or enabled setting is supplied by code.
+
+Other worker workflows, including paused sourcing, inventory collection/fan-in,
+manual delivery, matrix shards and the separate hosted operator, are not enabled
+or covered by this workflow configuration. A bounded real event proof and
+independently approved destination/credentials/activation remain separate gates.
+No source dispatch, schedule, database, Sheet or frontend behavior is changed.
