@@ -88,7 +88,11 @@ class PegelFixtureSession:
     """Pre-charge only exact permitted fixture pages, settle exact known reply."""
 
     def __init__(self, guard: SharedIndexQuota, evidence: TrustedPegelFixtureEvidence):
-        if (type(guard) is not SharedIndexQuota or type(evidence) is not TrustedPegelFixtureEvidence
+        from job_scout.storage.shared_quota_v2_fixture import FixtureSharedIndexQuotaV2
+        from job_scout.storage.shared_quota_v2_preview import ProposedSource
+
+        if (type(guard) not in (SharedIndexQuota, FixtureSharedIndexQuotaV2)
+                or type(evidence) is not TrustedPegelFixtureEvidence
                 or type(evidence.source) is not str or evidence.source != "pegel"
                 or type(evidence.scope) is not RunScope):
             raise ValueError("Pegel fixture authority unavailable")
@@ -110,6 +114,13 @@ class PegelFixtureSession:
             raise ValueError("Pegel fixture authority unavailable")
         # Local one-scheduled-slot cap <=40 is below documented 60/min/IP.
         # This is NOT a global egress-rate proof for other consumers.
+        self._v2 = type(guard) is FixtureSharedIndexQuotaV2
+        if self._v2 and (
+            slot != _utc(guard.authority.original_slot)
+            or not guard._authorized(ProposedSource.PEGEL, evidence.scope, evidence.floor,
+                                     evidence.egress_scope_sha256)
+        ):
+            raise ValueError("Pegel fixture authority unavailable")
         self.guard = guard
         self.evidence = evidence
         self.ordinal = evidence.next_ordinal
@@ -165,11 +176,20 @@ class PegelFixtureSession:
             try:
                 if self._cooldown_active():
                     return None
-                permit = self.guard.reserve(
-                    self.evidence.scope, ordinal=self.ordinal, source="pegel",
-                    max_records=params["pageSize"], floor=self.evidence.floor,
-                    require_bootstrapped=True,
-                )
+                if self._v2:
+                    from job_scout.storage.shared_quota_v2_preview import ProposedSource
+
+                    permit = self.guard.reserve(
+                        self.evidence.scope, ordinal=self.ordinal, source=ProposedSource.PEGEL,
+                        max_records=params["pageSize"], floor=self.evidence.floor,
+                        egress_scope_sha256=self.evidence.egress_scope_sha256,
+                    )
+                else:
+                    permit = self.guard.reserve(
+                        self.evidence.scope, ordinal=self.ordinal, source="pegel",
+                        max_records=params["pageSize"], floor=self.evidence.floor,
+                        require_bootstrapped=True,
+                    )
                 if permit is None or not self._within_slot() or self._cooldown_active():
                     return None
                 self.ordinal += 1
@@ -232,7 +252,13 @@ class PegelFixtureSession:
                     return False
                 # Known exact version-one over-return is charged even if its
                 # pagination metadata contradicts the returned record count.
-                settled = self.guard.settle(permit, actual_records=actual, floor=self.evidence.floor)
+                if self._v2:
+                    settled = self.guard.settle(
+                        permit, actual_records=actual, floor=self.evidence.floor,
+                        egress_scope_sha256=self.evidence.egress_scope_sha256,
+                    )
+                else:
+                    settled = self.guard.settle(permit, actual_records=actual, floor=self.evidence.floor)
                 self.last_confirmed_charge = actual
                 if not settled:
                     return False
