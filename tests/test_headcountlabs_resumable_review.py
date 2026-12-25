@@ -18,7 +18,7 @@ from job_scout.storage.factory import create_repository
 from job_scout.storage.source_discovery import SourceDiscoveryStore
 
 
-@pytest.mark.parametrize("variant", ["same", "reorder", "changed", "expired", "retry", "watermark"])
+@pytest.mark.parametrize("variant", ["same", "reorder", "changed", "expired", "retry", "watermark", "next_scheduled"])
 def test_active_direct_cap_and_ashby_review(tmp_path, monkeypatch, variant):
     import socket
 
@@ -128,7 +128,7 @@ def test_active_direct_cap_and_ashby_review(tmp_path, monkeypatch, variant):
     monkeypatch.setenv("HEADCOUNTLABS_API_KEY", "fixture-key")
     reports = []
     for phase in range(3):
-        n = NOW + timedelta(minutes=10 * phase + (370 if phase and variant == "expired" else 0))
+        n = NOW + timedelta(minutes=10 * phase + (610 if phase and variant == "expired" else 470 if phase and variant == "next_scheduled" else 0))
         reports.append(
             run_once(
                 database=db,
@@ -183,7 +183,7 @@ def test_active_direct_cap_and_ashby_review(tmp_path, monkeypatch, variant):
         "ashby_review_employer_review": 12,
         "ashby_review_deferred_request_budget": 8,
     }
-    if variant in {"same", "reorder", "retry", "watermark"}:
+    if variant in {"same", "reorder", "retry", "watermark", "next_scheduled"}:
         assert reports[0]["retry_required"] == (9 if variant == "retry" else 8)
         assert reports[1]["records_consumed"] == 60
         assert reports[1]["retry_required"] == 0
@@ -192,9 +192,12 @@ def test_active_direct_cap_and_ashby_review(tmp_path, monkeypatch, variant):
         assert reports[1]["persisted_jobs"] == (1 if variant == "retry" else 0)
         assert reports[2]["records_consumed"] == 0
         items = store.read(as_of=n)
-        assert len(items) == 20
+        # Earlier uncertain observations independently expire after six hours.
+        # The continuation marker must not extend them or fabricate renewal.
+        visible_boards = boards[-2:] if variant == "next_scheduled" else boards
+        assert len(items) == 4 * len(visible_boards)
         assert {(item.board, str(item.provider_posting_id)) for item in items} == {
-            (board, _pid(i)) for board in boards for i in range(1, 5)
+            (board, _pid(i)) for board in visible_boards for i in range(1, 5)
         }
         pages = {p: u for p, u in calls if "/v1/jobs?" in u}
         assert pages[0] == pages[1]  # identical pinned filters and limit
@@ -398,3 +401,77 @@ def test_paired_regional_next_slot_retries_only_pending_unchanged_leads(tmp_path
         assert observed[1] is not None and attempted[1]==["job-3"]
     else:
         assert observed[1] is None and attempted[1]==["job-1","job-2","job-3"]
+
+
+@pytest.mark.parametrize(("delay", "same_scope", "changed_page", "expected_details"), [
+    (timedelta(hours=8), True, False, [102]),
+    (timedelta(hours=10), True, False, [102]),
+    (timedelta(hours=10, seconds=1), True, False, [101, 102]),
+    (timedelta(hours=8), False, False, [101, 102]),
+    (timedelta(hours=8), True, True, [101, 102]),
+])
+def test_ordinary_scheduled_resume_retries_only_pending_exact_employer(tmp_path, delay, same_scope, changed_page, expected_details):
+    from job_scout.headcountlabs_verify import (
+        DirectVerificationRunState,
+        persist_admitted_verified_leads,
+    )
+
+    repository=create_repository(tmp_path/"ordinary.sqlite3")
+    store=SourceDiscoveryStore(repository)
+    phase=0
+    paths=[]
+    employers=[]
+    published=NOW-timedelta(hours=1)
+
+    def record(i):
+        return _hcl_record(f"gh-{i}",f"https://job-boards.greenhouse.io/fixture/jobs/{i}","greenhouse")
+
+    def transport(request):
+        assert request.method=="GET"
+        if request.url.host=="api.headcountlabs.com":
+            paths.append((phase,request.url.path))
+            if request.url.path=="/v1/usage/analytics":
+                return httpx.Response(200,json={"data":[]})
+            if request.url.path=="/v1/jobs/count":
+                return httpx.Response(200,json={"count":2})
+            assert request.url.path=="/v1/jobs" and request.url.params["limit"]=="2"
+            records=[record(101),record(102)]
+            if phase and changed_page:
+                records[1]=dict(records[1],title={"state":"known","value":"Senior Backend Software Engineer"})
+            return httpx.Response(200,json={"data":records,"next_cursor":None},
+                                  headers={"X-Data-Records-Charged":"2"})
+        assert request.url.host=="boards-api.greenhouse.io"
+        identity=int(request.url.path.rsplit("/",1)[-1])
+        employers.append((phase,identity))
+        if not phase and identity==102:
+            return httpx.Response(503)
+        return httpx.Response(200,json={"id":identity,"title":"Software Engineer",
+             "absolute_url":f"https://job-boards.greenhouse.io/fixture/jobs/{identity}",
+             "location":{"name":"Remote, United States"},"content":"<p>Remote US software engineer role.</p>",
+             "first_published":published.isoformat()})
+
+    def run(at, scope):
+        with httpx.Client(transport=httpx.MockTransport(transport)) as client:
+            direct=DirectVerificationRunState()
+            def handle(leads,brief,observed_at,pending):
+                return persist_admitted_verified_leads(
+                    leads,repository=repository,brief=brief,now=observed_at,client=client,
+                    approved_companies={"greenhouse:fixture":"Fixture"},direct_verification_state=direct,
+                    resume_pending=pending,track_retry_leads=True,
+                )
+            return HeadcountLabsDiscovery(client,store,api_key="fixture-key",enabled=True,
+                delay_seconds=0,max_records_per_run=2,allow_unconfigured_europe=False,
+                lead_handler=handle,resume_context=scope,us_brief=US_BRIEF).discover(
+                    base_target_identities={"greenhouse:fixture"},observed_at=at)
+
+    first=run(NOW,"a"*64)
+    assert first["records_consumed"]==2 and first["persisted_jobs"]==1 and first["retry_required"]==1
+    assert [identity for turn,identity in employers if turn==0]==[101,102]
+    phase=1
+    second=run(NOW+delay,"a"*64 if same_scope else "b"*64)
+    assert second["records_consumed"]==2 and second["retry_required"]==0
+    assert [identity for turn,identity in employers if turn==1]==expected_details
+    assert second["persisted_jobs"]==1
+    assert sum(path=="/v1/jobs" for _,path in paths)==2
+    with repository.connect() as connection:
+        assert connection.execute("SELECT count(*) FROM jobs").fetchone()[0]==2

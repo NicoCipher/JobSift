@@ -37,11 +37,15 @@ month boundaries, account/connection changes, and restore reconciliation are
 external obligations. The established 1 GB pilot reserve and its check remain
 unchanged; do not change them to the prospective 4.7 GB account ceiling.
 
-**Uncovered existing raw connection:** the manually dispatched
+**Inline diagnostic:** the manually dispatched
 `diagnose-neon-target.yml` contains inline Python and installs only psycopg,
-not JobSift. It still calls the raw driver. It must remain held and requires
-separate approved shared admission wiring before claiming all-consumer
-coverage. Source AST checks identify this explicit exception and every
+not JobSift. In an explicitly guarded or malformed mode, it now fails closed
+before dependency installation or the raw driver, without an adapter or
+fallback. Default-off preserves its existing categorical diagnostic. The
+workflow does not supply the guard flag from a trusted hosted configuration;
+no configuration was added. It must remain held under the owner's existing
+pause, and separately approved all-consumer admission wiring is required.
+Source AST checks identify this explicit raw driver exception and every
 currently known centralized Python call site; they are not a malicious-code
 sandbox. Other unregulated consumers outside this repository (direct access,
 old commits/retries, other projects, credentials or manual tools) are not

@@ -297,4 +297,4 @@ def test_raw_driver_source_inventory_and_explicit_inline_diagnostic_exception():
     assert sorted(site for _, site in seam) == sorted(SITES)
     inline = [path.name for path in (ROOT / ".github/workflows").glob("*.yml")
               if "psycopg.connect(" in path.read_text()]
-    assert inline == ["diagnose-neon-target.yml"]  # Deliberately held; no workflow edited.
+    assert inline == ["diagnose-neon-target.yml"]  # Separate guard-on early hold; no real adapter.
