@@ -15,9 +15,18 @@ jobs:
     steps:
       - name: Inspect connection and metadata health without exposing target identity
         run: |
+          # The inline diagnostic has no independently authorized operation adapter.
+          # An explicitly guarded or malformed mode cannot bypass preconnect admission.
+          if [ "${JOBSIFT_NEON_TRANSFER_GUARD+x}" = x ] && [ "$JOBSIFT_NEON_TRANSFER_GUARD" != false ]; then
+            printf '%s\n' 'Postgres transfer admission held' >&2
+            exit 1
+          fi
           python -m pip install --quiet 'psycopg[binary]>=3.2,<4'
           python - <<'PY'
           import os
+          if os.getenv("JOBSIFT_NEON_TRANSFER_GUARD") not in {None, "false"}:
+              raise SystemExit("Postgres transfer admission held")
+
           import psycopg
           from psycopg.rows import dict_row
 
