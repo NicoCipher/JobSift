@@ -186,6 +186,11 @@ def is_enabled(explicit: bool | None = None) -> bool:
     return os.environ.get("JOBSIFT_HEADCOUNTLABS_ENABLED", "").strip().lower() == "true"
 
 
+def shared_index_guard_requested() -> bool:
+    # Malformed opt-in values hold rather than silently using legacy routing.
+    return os.getenv("JOBSIFT_SHARED_INDEX_GUARD", "").strip().lower() not in {"", "false"}
+
+
 def resolve_api_key(explicit: str | None = None) -> str | None:
     """Return a validated API key without ever returning placeholders or logging it."""
     raw = explicit if explicit is not None else os.environ.get("HEADCOUNTLABS_API_KEY", "")
@@ -847,6 +852,7 @@ class HeadcountLabsDiscovery:
         publication_cursor_scope: str | None = None,
         clock: Callable[[], datetime] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
+        shared_index_session: Any | None = None,
     ) -> None:
         if monthly_record_cap < 1 or monthly_record_cap > free_allowance:
             raise ValueError("monthly_record_cap must be between 1 and free_allowance")
@@ -884,6 +890,15 @@ class HeadcountLabsDiscovery:
         self._records_consumed = 0
         self._last_request_monotonic: float | None = None
         self._daily_requests_exhausted = False
+        self._shared_index_session = shared_index_session
+        self._shared_index_required = shared_index_guard_requested() or shared_index_session is not None
+        if shared_index_session is not None:
+            from job_scout.shared_index_session import SharedIndexSession
+
+            if not isinstance(shared_index_session, SharedIndexSession) or not shared_index_session.validates(
+                self._api_key, store, max_records_per_run, max_requests_per_run, client,
+            ):
+                raise ValueError("shared index authority missing or mismatched")
 
     def _headers(self) -> dict[str, str]:
         assert self._api_key is not None
@@ -1018,11 +1033,21 @@ class HeadcountLabsDiscovery:
                 "run_request_cap",
                 "Headcount Labs per-run request cap reached",
             )
+        if self._shared_index_required and self._shared_index_session is None:
+            raise HeadcountLabsStopError("shared_quota_held", "Shared quota trusted run authority unavailable")
         self._throttle()
+        permit = None
+        if self._shared_index_session is not None:
+            permit = self._shared_index_session.reserve(path, params)
+            if permit is None:
+                raise HeadcountLabsStopError("shared_quota_held", "Shared quota reservation unavailable")
         self._requests_sent += 1
         url = f"{HEADCOUNTLABS_API_BASE}{path}"
         try:
-            response = self.client.get(url, params=params, headers=self._headers())
+            response = self.client.get(
+                url, params=params, headers=self._headers(),
+                **({"follow_redirects": False} if permit is not None else {}),
+            )
         except httpx.RequestError as exc:
             raise HeadcountLabsStopError(
                 "network_error",
@@ -1124,12 +1149,22 @@ class HeadcountLabsDiscovery:
                 code=error_code,
             )
 
+        guarded_charge = None
+        if permit is not None:
+            settled = self._shared_index_session.settle(permit, response, path)
+            guarded_charge = self._shared_index_session.last_confirmed_charge
+            if not settled:
+                if guarded_charge is not None:
+                    self._records_consumed += guarded_charge
+                raise HeadcountLabsStopError("shared_quota_held", "Shared quota response proof unavailable")
         updated_used = known_used
         if expect_records:
             charged = _safe_int_header(response.headers, "X-Data-Records-Charged")
             if charged is None:
                 items = body.get("data")
                 charged = len(items) if isinstance(items, list) else 0
+            if guarded_charge is not None:
+                charged = max(charged, guarded_charge)
             self._records_consumed += charged
             updated_used = max(updated_used + charged, known_used)
 
@@ -1154,6 +1189,8 @@ class HeadcountLabsDiscovery:
             elif header_limit <= self.monthly_record_cap:
                 updated_used = max(updated_used, implied_used)
 
+        if permit is not None:
+            updated_used = max(updated_used, self._shared_index_session.floor.records)
         self._persist_month_usage(now, updated_used)
         return body, updated_used
 
@@ -1666,6 +1703,9 @@ class HeadcountLabsDiscovery:
                 "reason": "missing_api_key",
             }
 
+        if self._shared_index_required and self._shared_index_session is None:
+            return {**base_report, "status": "stopped", "reason": "shared_quota_held"}
+
         cooldown = self._get_cooldown_until(now)
         if cooldown is not None:
             return {
@@ -1686,6 +1726,7 @@ class HeadcountLabsDiscovery:
                 "error": str(exc),
                 "http_status": exc.http_status,
                 "requests_sent": self._requests_sent,
+                **({"records_consumed": self._records_consumed} if self._shared_index_session is not None else {}),
                 "retry_after_seconds": exc.retry_after_seconds,
             }
 

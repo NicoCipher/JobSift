@@ -11,12 +11,16 @@ import tempfile
 from pathlib import Path
 
 from job_scout import source_discovery
-from job_scout.headcountlabs import is_enabled, resolve_api_key
+from job_scout.headcountlabs import is_enabled, resolve_api_key, shared_index_guard_requested
 from job_scout.operator_transport import transport_key
 from job_scout.publication_grant_policy import load_publication_grant, scheduled_slot_policy
 
 
 def run() -> None:
+    if shared_index_guard_requested():
+        # Current workflow cannot authenticate original scheduled creation/slot,
+        # account reconciliation or response period. No fallback or grant claim.
+        raise ValueError("shared quota trusted scheduled authority unavailable")
     # Both modes require pinned private authority; a workflow boolean alone
     # is not authority. Scheduled mode uses the ordinary existing cron and
     # charges exactly one durable slot reservation before any requests.
