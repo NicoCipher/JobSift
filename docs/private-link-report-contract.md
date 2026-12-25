@@ -73,8 +73,10 @@ by this module and remain separately gated.
 The existing disposable `verify-live` dual-region route can now explicitly
 accept a recipient public key and local ciphertext output path, with exact
 first-attempt manual-main context from the runner environment. The CLI options
-are `--private-report-recipient` and `--private-report-output`; both required
-together and explicit Europe rehearsal scope required. This initially local-only
+are `--private-report-recipient=<public-key>` and `--private-report-output`;
+both required together and explicit Europe rehearsal scope required. Pass the
+recipient in equals form because a canonical base64url key may begin with
+`-`; never remove those key bytes or rewrite the encoding. This initially local-only
 runtime is exercised only with synthetic transports; the subsequent explicitly
 approved workflow-code wiring below is not published or activated.
 The runtime validates key exchange and context before provider credentials;

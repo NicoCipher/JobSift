@@ -1,6 +1,7 @@
 """Synthetic local workflow-code tests only; never dispatch/upload an artifact."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import runpy
@@ -10,6 +11,7 @@ from pathlib import Path
 from textwrap import dedent
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
 from job_scout import private_link_report as crypto
 
@@ -150,3 +152,38 @@ def test_workflow_code_only_fixed_ciphertext_one_day_no_scope_expansion():
     assert "retention-days: 1" in step and "if-no-files-found: error" in step
     assert "--max-records 25" in WORKFLOW and "--max-employer-requests 15" in WORKFLOW
     assert "NEON_DATABASE_URL" not in WORKFLOW and "GOOGLE_SERVICE_ACCOUNT_JSON" not in WORKFLOW
+
+def test_hosted_recipient_argument_preserves_leading_hyphen(tmp_path):
+    key = X25519PrivateKey.from_private_bytes(hashlib.sha256(b"synthetic-hyphen-key-6").digest())
+    recipient = crypto.recipient_public_key(key)
+    assert recipient.startswith("-")
+    step = WORKFLOW.split("      - name: Check Headcount Labs job-level auth", 1)[1]
+    script = dedent(step.split("        run: |\n", 1)[1].split("      - name:", 1)[0])
+    script = script.split('python - "$report"', 1)[0]
+    # Execute only the real shell's argument construction with a harmless
+    # local substitute. Check the exact token without printing any argument.
+    fake = tmp_path / "python"
+    fake.write_text("""#!/bin/bash
+found=0
+for arg in "$@"; do
+    if [[ "$arg" == "--private-report-recipient=$PRIVATE_RECIPIENT" ]]; then
+        found=$((found + 1))
+    elif [[ "$arg" == "--private-report-recipient" || "$arg" == "$PRIVATE_RECIPIENT" ]]; then
+        exit 9
+    fi
+done
+[[ "$found" == 1 ]] || exit 9
+exit 7
+""")
+    fake.chmod(0o700)
+    env = {
+        "PATH": str(tmp_path) + os.pathsep + "/usr/bin:/bin",
+        "TMPDIR": str(tmp_path), "RUNNER_TEMP": str(tmp_path),
+        "EUROPE_REHEARSAL": "DE", "FORM_CHECK": "true",
+        "PRIVATE_RECIPIENT": recipient,
+    }
+    outcome = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, check=False, timeout=10)
+    assert outcome.returncode == 7
+    assert outcome.stdout == ""
+    assert outcome.stderr.strip() == "Isolated Headcount diagnostic failed before summary."
+    assert recipient not in outcome.stdout + outcome.stderr

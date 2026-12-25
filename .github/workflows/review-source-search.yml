@@ -150,7 +150,7 @@ jobs:
             args+=(--check-application-forms)
           fi
           if [[ -n "$PRIVATE_RECIPIENT" ]]; then
-            args+=(--private-report-recipient "$PRIVATE_RECIPIENT" --private-report-output "$RUNNER_TEMP/jobsift-private-link-report.enc")
+            args+=("--private-report-recipient=$PRIVATE_RECIPIENT" --private-report-output "$RUNNER_TEMP/jobsift-private-link-report.enc")
           fi
           python -m job_scout.headcountlabs_verify verify-live "${args[@]}" \
             --max-records 25 \
