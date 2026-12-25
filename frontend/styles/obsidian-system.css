@@ -237,7 +237,7 @@ html[data-jobsift-operator="true"] .topbar {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  background: color-mix(in srgb, var(--canvas) 88%, transparent);
+  background: color-mix(in srgb, var(--canvas) 95%, transparent);
   backdrop-filter: blur(18px);
   -webkit-backdrop-filter: blur(18px);
   border-bottom: 1px solid var(--border);
@@ -2291,6 +2291,499 @@ html[data-jobsift-operator="true"] .review-batch,
 html[data-jobsift-operator="true"] .client-card {
   max-width: 100%;
   overflow-wrap: break-word;
+}
+
+/* ---------- Pass 1 Design Critique Refinements ---------- */
+
+/* Compact Search header so Hero + Pipeline + CTA + 3 Metrics fit above 844px fold */
+html[data-jobsift-operator="true"] .js-page-head-compact {
+  margin-bottom: -4px;
+}
+
+html[data-jobsift-operator="true"] .js-page-head-compact h1 {
+  font-size: 1.5rem;
+  line-height: 1.15;
+}
+
+html[data-jobsift-operator="true"] .operator-driving-home {
+  gap: 14px;
+  padding: 18px;
+}
+
+html[data-jobsift-operator="true"] .operator-hero-emblem {
+  width: 22px;
+  height: 22px;
+  flex: 0 0 22px;
+  border-radius: 6px;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: currentColor;
+}
+
+html[data-jobsift-operator="true"] .hero-state-badge {
+  gap: 6px;
+  padding: 4px 10px 4px 7px;
+  font-size: 0.6875rem;
+}
+
+html[data-jobsift-operator="true"] .js-hero-updated {
+  font-family: var(--mono);
+  font-size: 0.6875rem;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+html[data-jobsift-operator="true"] .js-hero-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* Primary action + compact refresh side-by-side on mobile */
+html[data-jobsift-operator="true"] .operator-driving-actions {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  gap: 8px;
+}
+
+html[data-jobsift-operator="true"] .operator-driving-actions > :first-child {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+  min-height: 48px;
+}
+
+html[data-jobsift-operator="true"] .operator-driving-actions > .js-refresh-btn {
+  flex: 0 0 48px;
+  width: 48px;
+  min-width: 48px;
+  min-height: 48px;
+  padding: 0;
+}
+
+html[data-jobsift-operator="true"] .operator-driving-actions .js-refresh-label {
+  display: none;
+}
+
+@media (min-width: 768px) {
+  html[data-jobsift-operator="true"] .operator-driving-actions > :first-child {
+    flex: 0 0 auto;
+    min-width: 210px;
+  }
+
+  html[data-jobsift-operator="true"] .operator-driving-actions > .js-refresh-btn {
+    flex: 0 0 auto;
+    width: auto;
+    padding: 0 16px;
+  }
+
+  html[data-jobsift-operator="true"] .operator-driving-actions .js-refresh-label {
+    display: inline;
+  }
+}
+
+/* Tighten Hero 3-up metric strip */
+html[data-jobsift-operator="true"] .operator-driving-metrics > div {
+  padding: 10px 11px;
+  gap: 2px;
+}
+
+html[data-jobsift-operator="true"] .operator-driving-metrics dd {
+  font-size: 1.25rem;
+  line-height: 1.2;
+}
+
+html[data-jobsift-operator="true"] .js-metric-denom {
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+/* Flatten Russian-doll nesting in Your next steps (Daily Brief hairline rhythm) */
+html[data-jobsift-operator="true"] .operator-attention {
+  padding: 14px 0 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+  gap: 12px;
+}
+
+html[data-jobsift-operator="true"] .operator-attention > div > h3 {
+  font-size: 1.0625rem;
+  margin: 4px 0 4px;
+}
+
+html[data-jobsift-operator="true"] .operator-attention > div > p {
+  font-size: 0.875rem;
+  color: var(--muted);
+}
+
+html[data-jobsift-operator="true"] .operator-batch-card {
+  padding: 14px 0 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+  gap: 12px;
+}
+
+html[data-jobsift-operator="true"] .operator-review-list {
+  gap: 0;
+  border-top: 1px solid var(--border);
+}
+
+html[data-jobsift-operator="true"] .operator-review-item {
+  padding: 12px 0;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+html[data-jobsift-operator="true"] .operator-review-item > div {
+  min-width: 0;
+}
+
+html[data-jobsift-operator="true"] .operator-review-item .operator-external-link {
+  flex-shrink: 0;
+  min-height: 40px;
+  padding: 0 12px;
+  font-size: 0.75rem;
+}
+
+/* Clean hairline disclosure inside Budget card */
+html[data-jobsift-operator="true"] .js-budget-list {
+  margin-top: 12px;
+}
+
+html[data-jobsift-operator="true"] .js-hairline-disclosure {
+  margin-top: 10px;
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+}
+
+html[data-jobsift-operator="true"] .js-hairline-disclosure > summary {
+  padding: 10px 0 4px;
+  min-height: 40px;
+  color: var(--secondary);
+  font-size: 0.8125rem;
+}
+
+html[data-jobsift-operator="true"] .js-hairline-disclosure > summary:hover {
+  background: transparent;
+  color: var(--text);
+}
+
+html[data-jobsift-operator="true"] .js-hairline-disclosure-body {
+  padding: 6px 0 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+html[data-jobsift-operator="true"] .js-gap-list {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 0.75rem;
+  color: var(--muted);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  line-height: 1.45;
+}
+
+/* Crisp two-line Sources summary + semantic dots */
+html[data-jobsift-operator="true"] .js-summary-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+html[data-jobsift-operator="true"] .js-summary-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-family: var(--font-display);
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+html[data-jobsift-operator="true"] .js-summary-meta {
+  font-family: var(--mono);
+  font-size: 0.6875rem;
+  font-weight: 500;
+  color: var(--muted);
+  padding-left: 23px;
+}
+
+html[data-jobsift-operator="true"] .js-source-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted);
+  flex-shrink: 0;
+  opacity: 0.7;
+}
+
+html[data-jobsift-operator="true"] .js-source-dot[data-tone="amber"] {
+  background: var(--amber);
+  opacity: 1;
+}
+
+html[data-jobsift-operator="true"] .js-source-dot[data-tone="crimson"] {
+  background: var(--crimson);
+  opacity: 1;
+}
+
+/* Review refinements: non-clipping 3-up tabs, compact cards, aligned headers */
+html[data-jobsift-operator="true"] .js-review-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+html[data-jobsift-operator="true"] .js-review-topbar .js-refresh-btn {
+  flex-shrink: 0;
+  min-height: 44px;
+  padding: 0 12px;
+  font-size: 0.8125rem;
+}
+
+html[data-jobsift-operator="true"] .js-tab-strip-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  overflow: visible;
+}
+
+html[data-jobsift-operator="true"] .js-tab-strip-3 .js-tab-btn {
+  padding: 6px 4px;
+  text-align: center;
+  font-size: 0.75rem;
+}
+
+html[data-jobsift-operator="true"] .review-job-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+html[data-jobsift-operator="true"] .review-job-title-block {
+  min-width: 0;
+}
+
+html[data-jobsift-operator="true"] .review-job-title-block h4 {
+  font-size: 0.96875rem;
+  font-weight: 650;
+  color: var(--text);
+  line-height: 1.3;
+}
+
+html[data-jobsift-operator="true"] .review-job-head .status {
+  flex-shrink: 0;
+}
+
+html[data-jobsift-operator="true"] .review-evidence {
+  margin-top: 0;
+}
+
+html[data-jobsift-operator="true"] .review-job-actions-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+html[data-jobsift-operator="true"] .review-job-actions-grid > .js-toggle-remove,
+html[data-jobsift-operator="true"] .review-job-actions-grid > .js-toggle-keep {
+  grid-column: 1 / -1;
+}
+
+@media (min-width: 640px) {
+  html[data-jobsift-operator="true"] .review-job-actions-grid {
+    grid-template-columns: auto auto auto;
+    justify-content: start;
+  }
+
+  html[data-jobsift-operator="true"] .review-job-actions-grid > .js-toggle-remove,
+  html[data-jobsift-operator="true"] .review-job-actions-grid > .js-toggle-keep {
+    grid-column: auto;
+  }
+}
+
+html[data-jobsift-operator="true"] .review-warning ul {
+  margin: 0 0 6px;
+  padding-left: 16px;
+}
+
+html[data-jobsift-operator="true"] .review-warning ul:last-child {
+  margin-bottom: 0;
+}
+
+html[data-jobsift-operator="true"] .review-warning p {
+  font-size: 0.8125rem;
+  color: var(--secondary);
+  margin: 0;
+}
+
+/* Sheets toolbar & semantic avatar tinting */
+html[data-jobsift-operator="true"] .js-sheets-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 4px;
+}
+
+html[data-jobsift-operator="true"] .js-sheets-toolbar h2 {
+  font-size: 1rem;
+  font-weight: 700;
+  margin: 0;
+}
+
+html[data-jobsift-operator="true"] .js-add-sheet-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 42px;
+  padding: 0 14px;
+  border-radius: var(--r-md);
+  background: var(--emerald);
+  border: 1px solid var(--emerald);
+  color: var(--on-emerald);
+  font-family: var(--font-display);
+  font-size: 0.8125rem;
+  font-weight: 700;
+  text-decoration: none;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+html[data-jobsift-operator="true"] .client-avatar[data-tone="emerald"] {
+  background: var(--emerald-soft);
+  border-color: var(--emerald-border);
+  color: var(--emerald-bright);
+}
+
+html[data-jobsift-operator="true"] .client-avatar[data-tone="cyan"] {
+  background: var(--cyan-soft);
+  border-color: var(--cyan-border);
+  color: var(--cyan);
+}
+
+html[data-jobsift-operator="true"] .client-avatar[data-tone="amber"] {
+  background: var(--amber-soft);
+  border-color: var(--amber-border);
+  color: var(--warning);
+}
+
+html[data-jobsift-operator="true"] .js-sheets-manual {
+  margin-top: 4px;
+}
+
+/* Refined Light theme hero surface (less boxy green border) */
+html[data-jobsift-operator="true"][data-theme="light"] .operator-driving-home[data-urgency="attention"] {
+  border-color: #cbd5e1;
+  background: linear-gradient(180deg, #ecfdf5 0%, #ffffff 104px);
+}
+
+html[data-jobsift-operator="true"][data-theme="light"] .operator-driving-home[data-urgency="caution"] {
+  border-color: #fcd34d;
+  background: linear-gradient(180deg, #fffbeb 0%, #ffffff 104px);
+}
+
+/* Balanced sign-out footer bar */
+html[data-jobsift-operator="true"] .owner-signout-row {
+  align-items: center;
+  justify-content: space-between;
+}
+
+/* ---------- Pass 2 Design Critique Refinements ---------- */
+
+/* Raise dock opacity so scrolled labels never bleed behind tab text */
+html[data-jobsift-operator="true"] .mobile-dock {
+  background: color-mix(in srgb, var(--elevated) 96%, transparent);
+}
+
+/* Keep ACTIVE / PAUSED status badge pinned right beside client name on 390px mobile */
+html[data-jobsift-operator="true"] .client-card-head {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+html[data-jobsift-operator="true"] .client-card-title {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* Align desktop Sheets card bottoms cleanly */
+html[data-jobsift-operator="true"] .client-card {
+  height: 100%;
+}
+
+html[data-jobsift-operator="true"] .client-card > .client-actions {
+  margin-top: auto;
+}
+
+/* Keep batch actions crisp and unwrapped on 390px mobile */
+html[data-jobsift-operator="true"] .operator-decision-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+html[data-jobsift-operator="true"] .operator-decision-actions > button:not(.secondary-action) {
+  grid-column: 1 / -1;
+  order: -1;
+}
+
+html[data-jobsift-operator="true"] .operator-decision-actions > * {
+  white-space: nowrap;
+  font-size: 0.875rem;
+  min-height: 46px;
+}
+
+@media (min-width: 768px) {
+  html[data-jobsift-operator="true"] .operator-decision-actions {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+
+  html[data-jobsift-operator="true"] .operator-decision-actions > button:not(.secondary-action) {
+    order: 0;
+    flex: 0 0 auto;
+  }
+
+  html[data-jobsift-operator="true"] .operator-decision-actions > * {
+    flex: 0 0 auto;
+    min-width: 120px;
+  }
+}
+
+/* Quiet borderless review toolbar (removes redundant nested box) */
+html[data-jobsift-operator="true"] .review-toolbar {
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  padding: 2px 0;
+  box-shadow: none;
 }
 
 /* ---------- Reduced motion ---------- */

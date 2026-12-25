@@ -16,7 +16,7 @@ test("production operator opens Operations and hides obsolete demo routes", asyn
   await expect(page).toHaveURL(/\/operations\/?$/);
   await expect(page.locator(".operator-driving-home")).toBeVisible();
   await expect(page.locator(".brand-symbol svg")).toHaveCount(1);
-  await expect(page.locator(".page-title-symbol svg")).toHaveCount(1);
+  await expect(page.getByRole("heading", { name: "Search", level: 1 })).toBeVisible();
   await expect(page.locator(".operator-hero-emblem svg")).toHaveCount(1);
   await expect(page.locator(".operator-driving-metrics svg")).toHaveCount(3);
 
@@ -460,5 +460,5 @@ test("a signed-in owner can reach Review when Home has counts but no private pre
   await expect(page.getByRole("link", { name: "Open job" })).toHaveCount(0);
   await page.getByRole("link", { name: "Open full Review" }).click();
   await expect(page).toHaveURL(/\/review\/?$/);
-  await expect(page.getByRole("heading", { name: "Review jobs" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Review", level: 1 })).toBeVisible();
 });

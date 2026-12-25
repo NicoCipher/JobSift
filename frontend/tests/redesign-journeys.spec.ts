@@ -299,12 +299,12 @@ test("Review separates verified-ready from held jobs and supports copying links"
 
   await page.goto("/review");
   await page.getByRole("button", { name: "Load jobs to review" }).click();
-  await expect(page.getByText("Verified ready (1)")).toBeVisible();
-  await expect(page.getByText("Held / Needs review (1)")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Ready (1)" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Held (1)" })).toBeVisible();
   await expect(page.getByText("38 remaining in today's allowance")).toBeVisible();
   await expect(page.getByRole("button", { name: "Copy link" }).first()).toBeVisible();
 
-  await page.getByRole("button", { name: "Held / Needs review (1)" }).click();
+  await page.getByRole("button", { name: "Held (1)" }).click();
   await expect(page.getByText("Platform Engineer")).toBeVisible();
   await expect(page.getByText("Senior Backend Engineer")).toBeHidden();
 });

@@ -56,6 +56,7 @@ export default async function RootLayout({
           {children}
           {signedIn && (
             <form method="post" action="/api/owner/logout" className="owner-signout-row">
+              <span className="metadata">Private owner session</span>
               <button type="submit" className="owner-signout-btn">Sign out</button>
             </form>
           )}

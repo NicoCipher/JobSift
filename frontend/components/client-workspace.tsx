@@ -711,43 +711,28 @@ export function ClientWorkspace({
     return (
       <div className="operator-workspace">
         {confirmationDialog}
-        <section className="section-block client-page-head">
-          <div>
-            <h2><UiIcon name="database" size={20} /> Connected Sheets ({configured.length})</h2>
-            <p>
-              See confirmed deliveries, pending reviews, and verified Google Sheet readiness for each client.
-            </p>
-          </div>
-          <div className="client-page-actions">
-            <Link href="/clients/new" className="secondary-link"><UiIcon name="plus" size={17} /> Add a client</Link>
-            <details className="client-extra-tools">
-              <summary>Manual sourcing</summary>
-              <p className="metadata">Only use this when needed. A sourcing run may consume Neon and GitHub Actions allowance.</p>
-              <button
-                type="button"
-                disabled={busy || !status?.control_ready || !stateVerified}
-                onClick={() => void findJobs()}
-              >
-                {busy ? "Starting…" : "Find jobs now"}
-              </button>
-            </details>
-          </div>
-        </section>
-
         <dl className="operator-driving-metrics" aria-label="Sheets summary">
           <div>
-            <dt><UiIcon name="send" size={13} /> Sent today</dt>
-            <dd>{totalSent === null ? "—" : totalSent.toLocaleString()}{totalQuota !== null ? <span style={{ fontSize: "0.875rem", color: "var(--muted)" }}>/{totalQuota.toLocaleString()}</span> : null}</dd>
+            <dt><UiIcon name="send" size={12} /> Sent today</dt>
+            <dd>{totalSent === null ? "—" : totalSent.toLocaleString()}{totalQuota !== null ? <span className="js-metric-denom">/{totalQuota.toLocaleString()}</span> : null}</dd>
           </div>
           <div>
-            <dt><UiIcon name="clock" size={13} /> Review queue</dt>
+            <dt><UiIcon name="clock" size={12} /> To review</dt>
             <dd>{count(totalWaiting)}</dd>
           </div>
           <div>
-            <dt><UiIcon name="bolt" size={13} /> Auto mode</dt>
+            <dt><UiIcon name="bolt" size={12} /> Auto mode</dt>
             <dd>{count(autoCount)}</dd>
           </div>
         </dl>
+
+        <div className="js-sheets-toolbar">
+          <h2>Connected Sheets ({configured.length})</h2>
+          <Link href="/clients/new" className="js-add-sheet-btn">
+            <UiIcon name="plus" size={16} />
+            <span>Add a client</span>
+          </Link>
+        </div>
 
         {status && !status.control_ready ? (
           <div className="notice" role="status">
@@ -782,6 +767,12 @@ export function ClientWorkspace({
                 state.daily_quota > 0
                   ? Math.min(100, Math.round((state.delivered_today / state.daily_quota) * 100))
                   : null;
+              const avatarTone =
+                !stateVerified || state?.profile_status === "paused" || state?.sheet_status !== "ready"
+                  ? "amber"
+                  : waiting !== null && waiting > 0
+                    ? "cyan"
+                    : "emerald";
               return (
                 <article
                   className="client-card"
@@ -790,8 +781,8 @@ export function ClientWorkspace({
                 >
                   <div className="client-card-head">
                     <div className="client-card-title">
-                      <span className="client-avatar">{initialsFor(config.client_name)}</span>
-                      <div>
+                      <span className="client-avatar" data-tone={avatarTone}>{initialsFor(config.client_name)}</span>
+                      <div style={{ minWidth: 0 }}>
                         <h3>{config.client_name}</h3>
                         <p>{config.destination_name}</p>
                       </div>
@@ -925,6 +916,21 @@ export function ClientWorkspace({
             </div>
           )}
         </section>
+
+        <details className="client-extra-tools js-sheets-manual">
+          <summary>Manual sourcing</summary>
+          <div className="js-details-body" style={{ paddingTop: 12 }}>
+            <p className="metadata">Only use this when needed. A sourcing run may consume Neon and GitHub Actions allowance.</p>
+            <button
+              type="button"
+              className="secondary-action"
+              disabled={busy || !status?.control_ready || !stateVerified}
+              onClick={() => void findJobs()}
+            >
+              {busy ? "Starting…" : "Find jobs now"}
+            </button>
+          </div>
+        </details>
       </div>
     );
   }
@@ -932,17 +938,15 @@ export function ClientWorkspace({
   return (
     <div className="operator-workspace">
       {confirmationDialog}
-      <section className="section-block client-page-head">
-        <div>
-          <h2><UiIcon name="review" size={23}/> Review jobs</h2>
-          <p>
-            Check the jobs waiting for your approval before anything is sent to a client&apos;s Google Sheet.
-          </p>
-        </div>
-        <button type="button" disabled={busy} onClick={() => void loadStatus()}>
-          <UiIcon name="refresh" size={17}/> Refresh
+      <div className="js-review-topbar">
+        <p className="metadata">
+          Check waiting jobs before anything writes to a client&apos;s Google Sheet.
+        </p>
+        <button type="button" className="secondary-action js-refresh-btn" disabled={busy} onClick={() => void loadStatus()}>
+          <UiIcon name="refresh" size={16} />
+          <span>Refresh</span>
         </button>
-      </section>
+      </div>
 
       <OperatorFeedback error={statusError} message={message} messageTone={messageTone} onRetry={() => void loadStatus()} />
         <OperatorTraceNotice trace={latestSnapshot?.control_trace} existingMessage={message} />
@@ -1043,7 +1047,7 @@ export function ClientWorkspace({
                           : null;
                       return (
                         <>
-                          <div className="js-tab-strip" role="group" aria-label="Filter review jobs">
+                          <div className="js-tab-strip js-tab-strip-3" role="group" aria-label="Filter review jobs">
                             <button
                               type="button"
                               className="js-tab-btn"
@@ -1058,7 +1062,7 @@ export function ClientWorkspace({
                               aria-pressed={reviewFilter === "ready"}
                               onClick={() => setReviewFilter("ready")}
                             >
-                              Verified ready ({readyCount})
+                              Ready ({readyCount})
                             </button>
                             <button
                               type="button"
@@ -1066,7 +1070,7 @@ export function ClientWorkspace({
                               aria-pressed={reviewFilter === "held"}
                               onClick={() => setReviewFilter("held")}
                             >
-                              Held / Needs review ({heldCount})
+                              Held ({heldCount})
                             </button>
                           </div>
 
@@ -1094,57 +1098,27 @@ export function ClientWorkspace({
                             {visibleItems.length ? visibleItems.map((item) => {
                               const isRemoved = removedOrdinals.includes(item.ordinal);
                               const isCopied = item.application_link !== null && copiedUrl === item.application_link;
+                              const hasHoldInfo = item.review_reasons.length > 0 || item.warnings.length > 0;
                               return (
                                 <article
                                   className={`review-job${isRemoved ? " removed" : ""}`}
                                   key={item.ordinal}
                                 >
-                                  <div className="review-job-main">
-                                    <div style={{ minWidth: 0 }}>
-                                      <div className="review-job-title">
-                                        <h4>{item.title || "Untitled job"}</h4>
-                                        <span className={`status ${item.decision}`}>
-                                          {humanDecision(item.decision)}
-                                        </span>
-                                      </div>
+                                  <div className="review-job-head">
+                                    <div className="review-job-title-block">
+                                      <h4>{item.title || "Untitled job"}</h4>
                                       <p className="review-company">{item.company || "Unknown company"}</p>
-                                      <div className="review-evidence">
-                                        <span>{postingAge(item)}</span>
-                                        <span>{item.source || "Unknown source"}</span>
-                                        <span>{item.remote_status === "remote" ? "Remote" : item.remote_status === "hybrid" ? "Hybrid" : item.remote_status === "onsite" ? "On-site" : "Work mode unclear"}</span>
-                                        {item.location ? <span>{item.location}</span> : null}
-                                      </div>
                                     </div>
-                                    <div className="review-job-actions">
-                                      {item.application_link ? (
-                                        <>
-                                          <ExternalLink href={item.application_link}>Open job</ExternalLink>
-                                          <button
-                                            type="button"
-                                            className="secondary-action"
-                                            onClick={() => void copyJobLink(item.application_link!)}
-                                          >
-                                            <UiIcon name={isCopied ? "check" : "copy"} size={15} />
-                                            <span>{isCopied ? "Copied" : "Copy link"}</span>
-                                          </button>
-                                        </>
-                                      ) : null}
-                                      <button
-                                        type="button"
-                                        className={isRemoved ? "" : "secondary-action"}
-                                        aria-pressed={isRemoved}
-                                        onClick={() =>
-                                          setRemoved((current) => {
-                                            const values = new Set(current[batchId] ?? []);
-                                            if (values.has(item.ordinal)) values.delete(item.ordinal);
-                                            else values.add(item.ordinal);
-                                            return { ...current, [batchId]: [...values].sort((a, b) => a - b) };
-                                          })
-                                        }
-                                      >
-                                        {isRemoved ? "Keep" : "Remove"}
-                                      </button>
-                                    </div>
+                                    <span className={`status ${item.decision}`}>
+                                      {humanDecision(item.decision)}
+                                    </span>
+                                  </div>
+
+                                  <div className="review-evidence">
+                                    <span>{postingAge(item)}</span>
+                                    <span>{item.source || "Unknown source"}</span>
+                                    <span>{item.remote_status === "remote" ? "Remote" : item.remote_status === "hybrid" ? "Hybrid" : item.remote_status === "onsite" ? "On-site" : "Work mode unclear"}</span>
+                                    {item.location ? <span>{item.location}</span> : null}
                                   </div>
 
                                   {item.matched_reasons.length ? (
@@ -1157,24 +1131,54 @@ export function ClientWorkspace({
                                       </ul>
                                     </div>
                                   ) : null}
-                                  {item.review_reasons.length ? (
-                                    <div className="review-warning">
-                                      <strong>Needs attention — held from auto-delivery</strong>
-                                      <ul>
-                                        {item.review_reasons.map((reason) => (
-                                          <li key={reason}>{reasonText(reason)}</li>
-                                        ))}
-                                      </ul>
-                                    </div>
-                                  ) : null}
-                                  {item.warnings.length ? (
+
+                                  {hasHoldInfo ? (
                                     <div className="review-warning" role="status">
+                                      <strong>Held from auto-delivery</strong>
+                                      {item.review_reasons.length ? (
+                                        <ul>
+                                          {item.review_reasons.map((reason) => (
+                                            <li key={reason}>{reasonText(reason)}</li>
+                                          ))}
+                                        </ul>
+                                      ) : null}
                                       {item.warnings.map((warning) => (
                                         <p key={warning}>{warning}</p>
                                       ))}
                                     </div>
                                   ) : null}
-                                  {isRemoved ? <div className="review-removed-label">Will not be sent</div> : null}
+
+                                  <div className="review-job-actions-grid">
+                                    {item.application_link ? (
+                                      <>
+                                        <ExternalLink href={item.application_link}>Open job</ExternalLink>
+                                        <button
+                                          type="button"
+                                          className="secondary-action"
+                                          onClick={() => void copyJobLink(item.application_link!)}
+                                        >
+                                          <UiIcon name={isCopied ? "check" : "copy"} size={15} />
+                                          <span>{isCopied ? "Copied" : "Copy link"}</span>
+                                        </button>
+                                      </>
+                                    ) : null}
+                                    <button
+                                      type="button"
+                                      className={isRemoved ? "js-toggle-keep" : "secondary-action js-toggle-remove"}
+                                      aria-pressed={isRemoved}
+                                      onClick={() =>
+                                        setRemoved((current) => {
+                                          const values = new Set(current[batchId] ?? []);
+                                          if (values.has(item.ordinal)) values.delete(item.ordinal);
+                                          else values.add(item.ordinal);
+                                          return { ...current, [batchId]: [...values].sort((a, b) => a - b) };
+                                        })
+                                      }
+                                    >
+                                      {isRemoved ? "Keep" : "Remove"}
+                                    </button>
+                                  </div>
+                                  {isRemoved ? <div className="review-removed-label">Excluded — will not be sent</div> : null}
                                 </article>
                               );
                             }) : (

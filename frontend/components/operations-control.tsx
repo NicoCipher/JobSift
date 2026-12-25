@@ -861,39 +861,33 @@ export function OperationsControl({
         aria-labelledby="driving-home-title"
       >
         <div className="operator-hero-heading">
-          <div className="js-hero-meta">
-            <span className="operator-hero-emblem">
-              <UiIcon name={nextStep.tone === "caution" ? "alert" : nextStep.tone === "attention" ? "bolt" : activeRun ? "activity" : "sparkles"} size={20} />
-            </span>
-            <p className="operator-eyebrow">
-              {activeRun
-                ? `${activeRunKind?.toUpperCase()} IN PROGRESS`
-                : nextStep.tone === "caution"
-                  ? "NEEDS A CHECK"
-                  : nextStep.tone === "attention"
-                    ? "NEEDS YOUR ATTENTION"
-                    : "TODAY AT A GLANCE"}
-            </p>
-          </div>
           <span className="hero-state-badge">
+            <span className="operator-hero-emblem" aria-hidden="true">
+              <UiIcon name={nextStep.tone === "caution" ? "alert" : nextStep.tone === "attention" ? "bolt" : activeRun ? "activity" : "sparkles"} size={14} />
+            </span>
             {activeRun ? (
               <span className="js-pulse-dot" aria-hidden="true" />
-            ) : (
-              <UiIcon name={nextStep.tone === "caution" ? "alert" : "shield"} size={13} />
-            )}
-            {activeRun
-              ? activeRun.status === "queued"
-                ? "Queued"
-                : "Running"
-              : nextStep.tone === "caution"
-                ? "Action needed"
-                : nextStep.tone === "attention"
-                  ? "Your decision"
-                  : "Status overview"}
+            ) : null}
+            <span>
+              {activeRun
+                ? `${activeRunKind} · ${activeRun.status === "queued" ? "Queued" : "Running"}`
+                : nextStep.tone === "caution"
+                  ? "Action needed"
+                  : nextStep.tone === "attention"
+                    ? "Your decision"
+                    : "Status overview"}
+            </span>
+          </span>
+          <span className="js-hero-updated">
+            {verifiedSnapshot && latestSnapshot?.observed_at && !Number.isNaN(Date.parse(latestSnapshot.observed_at))
+              ? `Updated ${new Date(latestSnapshot.observed_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
+              : "Unverified"}
           </span>
         </div>
-        <h2 id="driving-home-title" aria-live="polite">{nextStep.title}</h2>
-        <p className="operator-driving-description">{nextStep.detail}</p>
+        <div className="js-hero-copy">
+          <h2 id="driving-home-title" aria-live="polite">{nextStep.title}</h2>
+          <p className="operator-driving-description">{nextStep.detail}</p>
+        </div>
         {activeRun ? (
           <div className="operator-notice" data-tone="info" role="status">
             <span className="operator-notice-icon"><UiIcon name="clock" size={18} /></span>
@@ -902,7 +896,7 @@ export function OperationsControl({
                 {activeRunKind} run #{activeRun.run_number} is {activeRun.status.replaceAll("_", " ")}
               </strong>
               <p className="operator-notice-detail">
-                Started {new Date(activeRun.created_at).toLocaleString()}. ETA is not reported. Avoid starting a duplicate run while this finishes.
+                Started {new Date(activeRun.created_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}. ETA is not reported — avoid starting a duplicate run while this finishes.
               </p>
             </div>
           </div>
@@ -942,22 +936,23 @@ export function OperationsControl({
             <a className="operator-main-link" href={nextStep.href}>{nextStep.label} <UiIcon name="arrow-right" size={17} /></a>
           ) : null}
           {nextStep.action !== "refresh" ? (
-            <button type="button" className="secondary-action" disabled={busy} onClick={() => void loadStatus()}>
-              <UiIcon name="refresh" size={17} /> Refresh status
+            <button
+              type="button"
+              className="secondary-action js-refresh-btn"
+              disabled={busy}
+              aria-label="Refresh status"
+              onClick={() => void loadStatus()}
+            >
+              <UiIcon name="refresh" size={16} />
+              <span className="js-refresh-label">Refresh status</span>
             </button>
           ) : null}
         </div>
         <dl className="operator-driving-metrics" aria-label="Verified client summary">
-          <div><dt><UiIcon name="database" size={13} /> Delivery setups</dt><dd>{countLabel(reportedClients)}</dd></div>
-          <div><dt><UiIcon name="send" size={13} /> Jobs sent today</dt><dd>{countLabel(sentToday)}</dd></div>
-          <div><dt><UiIcon name="review" size={13} /> Reviews to handle</dt><dd>{countLabel(batchesNeedingAttention)}</dd></div>
+          <div><dt><UiIcon name="database" size={12} /> Setups</dt><dd>{countLabel(reportedClients)}</dd></div>
+          <div><dt><UiIcon name="send" size={12} /> Sent today</dt><dd>{countLabel(sentToday)}</dd></div>
+          <div><dt><UiIcon name="review" size={12} /> To review</dt><dd>{countLabel(batchesNeedingAttention)}</dd></div>
         </dl>
-        <p className="metadata">
-          {verifiedSnapshot && latestSnapshot?.observed_at && !Number.isNaN(Date.parse(latestSnapshot.observed_at))
-            ? `Last verified update: ${new Date(latestSnapshot.observed_at).toLocaleString()}.`
-            : "Last verified update: not available."}
-          {" "}A dash means JobSift cannot confirm that figure.
-        </p>
         <OperatorFeedback error={statusError} message={message} messageTone={messageTone} onRetry={() => void loadStatus()} />
         <OperatorTraceNotice trace={latestSnapshot?.control_trace} existingMessage={message} />
       </section>

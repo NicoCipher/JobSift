@@ -34,11 +34,18 @@ export function PipelineStrip({ stages }: { stages: PipelineStage[] }) {
   );
 }
 
+function sourceDotTone(readiness: SourceEntry["readiness"]): StageTone {
+  if (readiness === "guarded_ramp" || readiness === "pending_authority") return "amber";
+  if (readiness === "unresolved") return "crimson";
+  return "neutral";
+}
+
 function SourceTile({ entry }: { entry: SourceEntry }) {
   return (
     <div className="js-source-tile" data-state={entry.readiness} title={entry.detail}>
       <div className="js-source-tile-top">
         <span className="js-source-name">{entry.name}</span>
+        <span className="js-source-dot" data-tone={sourceDotTone(entry.readiness)} aria-hidden="true" />
       </div>
       <span className="js-source-state">{entry.statusLabel}</span>
     </div>
@@ -52,17 +59,23 @@ export function SourceCoveragePanel({
 }) {
   const coreAts = ATS_PROVIDERS.filter((item) => item.group === "ats_core");
   const optionalAts = ATS_PROVIDERS.filter((item) => item.group === "ats_optional");
+  const gatedCount =
+    DISCOVERY_INDEXES.filter((e) => e.readiness === "offline_gated" || e.readiness === "unresolved").length +
+    optionalAts.length;
   return (
     <details className="js-source-disclosure">
       <summary>
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-          <UiIcon name="globe" size={16} />
-          <span>Sources &amp; readiness (4 indexes · 12 ATSs)</span>
+        <span className="js-summary-stack">
+          <span className="js-summary-title">
+            <UiIcon name="globe" size={16} />
+            <span>Sources &amp; readiness</span>
+          </span>
+          <span className="js-summary-meta">4 indexes · 12 ATSs · {gatedCount} offline/gated</span>
         </span>
       </summary>
       <div className="js-details-body">
         <p className="metadata" style={{ paddingTop: 12 }}>
-          Sourcing workflow state:{" "}
+          Sourcing workflow:{" "}
           <strong>
             {inventoryState === "active"
               ? "Schedule enabled"
@@ -70,7 +83,7 @@ export function SourceCoveragePanel({
                 ? "Unknown"
                 : inventoryState.replaceAll("_", " ")}
           </strong>
-          . Per-provider live status and cooldown reset times are not reported by the current status endpoint, so unverified providers are never marked active. A low-yield run does not mean a provider is broken.
+          . Per-provider status and cooldown recovery times are not yet reported individually. A low-yield run does not mean a provider is broken.
         </p>
 
         <p className="js-source-group-label">Discovery indexes ({DISCOVERY_INDEXES.length})</p>
@@ -125,7 +138,14 @@ export function BudgetGuardrailsPanel({
             <span> / {dailyTarget === null ? "—" : dailyTarget.toLocaleString()}</span>
           </div>
         </div>
-        <div className="js-track" role="progressbar" aria-valuemin={0} aria-valuemax={dailyTarget ?? 100} aria-valuenow={deliveredToday ?? 0} aria-label="Daily delivered links">
+        <div
+          className="js-track"
+          role="progressbar"
+          aria-valuemin={0}
+          aria-valuemax={dailyTarget ?? 100}
+          aria-valuenow={deliveredToday ?? 0}
+          aria-label="Daily delivered links"
+        >
           <div
             className="js-fill"
             data-tone={ratio !== null && ratio >= 90 ? "amber" : "emerald"}
@@ -134,16 +154,16 @@ export function BudgetGuardrailsPanel({
         </div>
         <p className="metadata">
           {ratio === null
-            ? "Verified delivery total is not available yet. A dash means unknown, not zero."
+            ? "Verified delivery total unavailable. A dash means unknown, not zero."
             : `${ratio}% of combined daily allowance confirmed delivered.`}
         </p>
       </div>
 
-      <ul className="js-list" style={{ marginTop: 12 }}>
+      <ul className="js-list js-budget-list">
         <li className="js-row">
           <div className="js-row-main">
             <span className="js-row-title">Per-Sheet allowance</span>
-            <span className="js-row-sub">Isolated per client; checked before every write</span>
+            <span className="js-row-sub">Isolated per client; verified before write</span>
           </div>
           <span className="js-pill" data-tone="emerald">
             <span className="js-pill-dot" aria-hidden="true" />
@@ -154,7 +174,7 @@ export function BudgetGuardrailsPanel({
           <div className="js-row-main">
             <span className="js-row-title">Monthly Neon transfer</span>
             <span className="js-row-sub">
-              Target ceiling {NEON_MONTHLY_CEILING_GB} GB · live usage not enforced by this UI
+              {NEON_MONTHLY_CEILING_GB} GB ceiling · not live-measured here
             </span>
           </div>
           <span className="js-pill">
@@ -165,7 +185,7 @@ export function BudgetGuardrailsPanel({
         <li className="js-row">
           <div className="js-row-main">
             <span className="js-row-title">External provider limits</span>
-            <span className="js-row-sub">Shared index query &amp; record balances</span>
+            <span className="js-row-sub">Shared index query &amp; record quotas</span>
           </div>
           <span className="js-pill">
             <span className="js-pill-dot" aria-hidden="true" />
@@ -174,20 +194,20 @@ export function BudgetGuardrailsPanel({
         </li>
       </ul>
 
-      <p className="metadata" style={{ marginTop: 12 }}>
-        Repeated searches reuse shared inventory and delivery history instead of re-crawling per client.
+      <p className="metadata" style={{ marginTop: 10 }}>
+        Repeated searches reuse shared inventory and delivery history rather than re-crawling per client.
         {observedAt && !Number.isNaN(Date.parse(observedAt))
           ? ` Last report: ${new Date(observedAt).toLocaleString()}.`
           : ""}
       </p>
 
-      <details style={{ marginTop: 12, borderRadius: "var(--r-md)" }}>
+      <details className="js-hairline-disclosure">
         <summary>Backend telemetry gaps</summary>
-        <div className="js-details-body" style={{ paddingTop: 10 }}>
+        <div className="js-hairline-disclosure-body">
           <p className="metadata">
-            This frontend shows honest unknown/gated states until the backend exposes:
+            Honest unknown/gated states stay visible until the backend exposes:
           </p>
-          <ul style={{ margin: 0, paddingLeft: 18, fontSize: "0.75rem", color: "var(--muted)", display: "flex", flexDirection: "column", gap: 4 }}>
+          <ul className="js-gap-list">
             {REQUIRED_BACKEND_CONTRACTS.map((item) => (
               <li key={item}>{item}</li>
             ))}
