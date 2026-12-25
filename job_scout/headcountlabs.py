@@ -28,6 +28,7 @@ import httpx
 from job_scout.breezy_identity import breezy_canonical_url, exact_breezy_coordinates
 from job_scout.europe_brief_policy import EUROPE_REGION_COUNTRIES, explicit_europe_countries
 from job_scout.gem_identity import exact_gem_coordinates
+from job_scout.normalization.core import normalize_title
 from job_scout.personio_identity import exact_personio_coordinates, personio_page_url
 from job_scout.pinpoint_identity import exact_pinpoint_coordinates, pinpoint_url
 from job_scout.recruitee_identity import (
@@ -343,7 +344,15 @@ def _record_matches_title(title: str, brief: SearchBrief | None) -> bool:
         return False
     lowered = title.casefold()
     if brief is not None and brief.target_roles:
-        role_hits = any(role.casefold() in lowered for role in brief.target_roles if role.strip())
+        # Preserve the existing broad discovery hints, but never prefilter a
+        # configured role which the authoritative title matcher would admit.
+        normalized = normalize_title(title)
+        role_hits = any(
+            role.casefold() in lowered or bool(
+                (normalized_role := normalize_title(role)) and normalized_role in normalized
+            )
+            for role in brief.target_roles if role.strip()
+        )
         if not role_hits:
             # Accept core software-engineering stems so narrower title variants still flow
             # to authoritative ATS matching.
