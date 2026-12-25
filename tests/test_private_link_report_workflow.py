@@ -54,7 +54,7 @@ def test_local_exact_preflight_script_without_credentials_or_requests(changes, e
 def actual_summary(tmp_path, monkeypatch, report):
     path = tmp_path / "aggregate.json"
     path.write_text(json.dumps(report), encoding="utf-8")
-    script = WORKFLOW.split('python - "$report" <<\'PY\' >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || { rc=$?; echo "Isolated summary incomplete." >&2; exit "$rc"; }\n', 1)[1].split("\n          PY", 1)[0]
+    script = WORKFLOW.split('python - "$report" <<\'PY\' >> "$GITHUB_STEP_SUMMARY"', 1)[1].split("\n", 1)[1].split("\n          PY", 1)[0]
     summary = tmp_path / "summary.py"
     summary.write_text("\n".join(line[10:] for line in script.splitlines()), encoding="utf-8")
     monkeypatch.setattr(sys, "argv", ["summary", str(path)])
@@ -84,7 +84,7 @@ def ciphertext(key, run=RUN):
 
 
 @pytest.mark.parametrize("status,reason,exit_code", [("success", None, 0), ("bounded_complete", None, 0),
-    ("partial", "employer_verification_incomplete", "Isolated dual-region Headcount check did not complete successfully.")])
+    ("partial", "employer_verification_incomplete", 3)])
 def test_fake_workflow_summary_only_readies_structural_ciphertext_and_keeps_partial_failure(tmp_path, monkeypatch, capsys, status, reason, exit_code):
     key = crypto.generate_recipient_key()
     encrypted, outputs = setup_summary(tmp_path, monkeypatch, key)
@@ -187,3 +187,84 @@ exit 7
     assert outcome.stdout == ""
     assert outcome.stderr.strip() == "Isolated Headcount diagnostic failed before summary."
     assert recipient not in outcome.stdout + outcome.stderr
+
+
+def observed_malformed_peer_aggregate():
+    return {
+        "mode": "headcountlabs_dual_region_rehearsal", "status": "partial",
+        "reason": "employer_verification_incomplete", "discovery_status": "partial",
+        "production_writes": False, "private_report_status": "withheld", "private_report_rows": 0,
+        "api_requests_sent": 5, "api_records_consumed": 24, "monthly_records_used": 229,
+        "monthly_record_cap": 90000, "employer_requests_sent": 7, "employer_request_cap": 15,
+        "europe_rehearsal_countries": ["DE", "GB", "PL"],
+        "regions": {
+            "us": {"indexed_leads": 12, "employer_requests_sent": 4, "verified_at_employer": 4,
+                   "eligible_review_count": 1, "search_status": "partial", "search_stop_reason": "quota_or_run_record_cap",
+                   "deferred_counts": {"deferred_no_single_posting_api": 2},
+                   "dispositions": {"deferred_no_single_posting_api": 2, "rejected_brief": 2,
+                                    "rejected_role_miss": 3, "rejected_stale": 1, "rejected_unsupported_source": 3,
+                                    "selected_for_review": 1}, "application_proofs": {"exact_form_route_unproven": 1}},
+            "eu": {"indexed_leads": 12, "employer_requests_sent": 3, "verified_at_employer": 2,
+                   "eligible_review_count": 0, "search_status": "partial", "search_stop_reason": "quota_or_run_record_cap",
+                   "deferred_counts": {"deferred_no_single_posting_api": 5},
+                   "dispositions": {"deferred_no_single_posting_api": 5, "failed_malformed_response": 1,
+                                    "rejected_role_miss": 1, "rejected_stale": 2, "rejected_unsupported_source": 3},
+                   "application_proofs": {}},
+        },
+    }
+
+
+@pytest.mark.parametrize("scenario", ["observed_malformed_peer", "controlled_partial", "malformed_summary", "success"])
+def test_actual_hosted_shell_distinguishes_complete_partial_summary_from_parser_failure(tmp_path, scenario):
+    # No source CLI or calls: exact workflow shell uses a local producer stub,
+    # then executes its genuine summary Python and exit handling.
+    step = WORKFLOW.split("      - name: Check Headcount Labs job-level auth", 1)[1]
+    script = dedent(step.split("        run: |\n", 1)[1].split("      - name:", 1)[0])
+    key = X25519PrivateKey.from_private_bytes(bytes(range(32)))
+    recipient = crypto.recipient_public_key(key)
+    raw = tmp_path / "synthetic-aggregate.json"
+    output = tmp_path / "output"
+    summary = tmp_path / "summary"
+    if scenario == "malformed_summary":
+        raw.write_text("synthetic-PRIVATE-RAW-NOT-JSON")
+    elif scenario == "observed_malformed_peer":
+        raw.write_text(json.dumps(observed_malformed_peer_aggregate()))
+    else:
+        status = "partial" if scenario == "controlled_partial" else "success"
+        raw.write_text(json.dumps(aggregate(status, reason="employer_verification_incomplete" if status=="partial" else None)))
+        (tmp_path/"jobsift-private-link-report.enc").write_bytes(ciphertext(key))
+    fake = tmp_path / "python"
+    fake.write_text("""#!/bin/bash
+if [[ "$1" == "-m" && "$2" == "job_scout.headcountlabs_verify" ]]; then
+  while (($#)); do
+    if [[ "$1" == "--output" ]]; then cp "$SYNTHETIC_REPORT" "$2"; exit $?; fi
+    shift
+  done
+  exit 9
+fi
+exec "$REAL_PYTHON" "$@"
+""")
+    fake.chmod(0o700)
+    env = {"PATH": str(tmp_path)+os.pathsep+"/usr/bin:/bin", "PYTHONPATH": os.getcwd(),
+           "REAL_PYTHON": sys.executable, "SYNTHETIC_REPORT": str(raw), "TMPDIR": str(tmp_path),
+           "RUNNER_TEMP": str(tmp_path), "GITHUB_STEP_SUMMARY": str(summary), "GITHUB_OUTPUT": str(output),
+           "EUROPE_REHEARSAL": "DE,PL,GB", "FORM_CHECK": "true", "PRIVATE_RECIPIENT": recipient, **CONTEXT}
+    result = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, check=False, timeout=10)
+    assert result.returncode == (0 if scenario=="success" else 1)
+    assert result.stdout == "" and recipient not in result.stderr and SYNTHETIC_LINK not in result.stderr
+    if scenario == "malformed_summary":
+        assert result.stderr.strip() == "Isolated summary incomplete."
+        assert not output.exists()
+    elif scenario == "success":
+        assert result.stderr == "" and output.read_text() == "private_report_ready=true\n"
+    else:
+        assert result.stderr.strip() == "Isolated Headcount diagnostic incomplete; aggregate summary available."
+        if scenario=="observed_malformed_peer":
+            assert not output.exists()
+            text=summary.read_text()
+            assert "Private encrypted report: withheld; rows 0" in text
+            assert "'failed_malformed_response': 1" in text and "API records consumed: 24" in text
+            assert "Shared employer requests: 7 / 15" in text and "Production writes: False" in text
+        else:
+            assert output.read_text() == "private_report_ready=true\n"
+    assert SYNTHETIC_LINK not in summary.read_text() and "synthetic-PRIVATE-RAW-NOT-JSON" not in summary.read_text()

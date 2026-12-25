@@ -1252,7 +1252,7 @@ def test_dual_rehearsal_uses_actual_discovery_shared_limits(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize(("status", "expected_exit"), [
-    ("success", 0), ("bounded_complete", 0), ("partial", "Isolated dual-region Headcount check did not complete successfully."),
+    ("success", 0), ("bounded_complete", 0), ("partial", 3),
 ])
 def test_dual_rehearsal_manual_summary_omits_private_posting_details(
     tmp_path, monkeypatch, capsys, status, expected_exit,
@@ -1280,7 +1280,7 @@ def test_dual_rehearsal_manual_summary_omits_private_posting_details(
         }},
         "jobs": [{"official_url": "https://not-printed.example/secret"}],
     }), encoding="utf-8")
-    script = workflow.split('python - "$report" <<\'PY\' >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || { rc=$?; echo "Isolated summary incomplete." >&2; exit "$rc"; }\n', 1)[1].split("\n          PY", 1)[0]
+    script = workflow.split('python - "$report" <<\'PY\' >> "$GITHUB_STEP_SUMMARY"', 1)[1].split("\n", 1)[1].split("\n          PY", 1)[0]
     summary = tmp_path / "summary.py"
     summary.write_text("\n".join(line[10:] for line in script.splitlines()), encoding="utf-8")
     monkeypatch.setattr(sys, "argv", ["summary", str(report)])
@@ -1539,7 +1539,7 @@ def test_single_region_public_summary_never_emits_candidate_or_provider_detail(t
     import sys
 
     workflow = Path(".github/workflows/review-source-search.yml").read_text()
-    script = workflow.split('python - "$report" <<\'PY\' >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || { rc=$?; echo "Isolated summary incomplete." >&2; exit "$rc"; }\n', 1)[1].split("\n          PY", 1)[0]
+    script = workflow.split('python - "$report" <<\'PY\' >> "$GITHUB_STEP_SUMMARY"', 1)[1].split("\n", 1)[1].split("\n          PY", 1)[0]
     summary = tmp_path / "summary.py"
     summary.write_text("\n".join(line[10:] for line in script.splitlines()))
     report = tmp_path / "report.json"
@@ -1558,8 +1558,9 @@ def test_single_region_public_summary_never_emits_candidate_or_provider_detail(t
     if status == "success":
         runpy.run_path(str(summary))
     else:
-        with pytest.raises(SystemExit, match="Isolated Headcount API check did not complete successfully"):
+        with pytest.raises(SystemExit) as end:
             runpy.run_path(str(summary))
+        assert end.value.code == 3
     captured = capsys.readouterr()
     assert "PRIVATE-" not in captured.out + captured.err and "fixture.invalid" not in captured.out + captured.err
     assert "Eligible Review rows (disposable SQLite): 1" in captured.out

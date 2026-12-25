@@ -297,7 +297,7 @@ class DailyBatchStore:
         job_ids,
         destination=None,
         match_scope_id: str | None = None,
-        *, include_pair_holds: bool = True,
+        *, include_pair_holds: bool = True, include_history: bool = True,
     ):
         """Load candidate evidence in bounded batches instead of N+1 reads."""
         ordered_ids = sorted(job_ids)
@@ -334,11 +334,10 @@ class DailyBatchStore:
             )
 
         group_ids = [rows_by_job[job_id]["group_id"] for job_id in ordered_ids]
-        historical_groups = self._historical_groups(
-            c,
-            group_ids,
-            client_id,
-            destination,
+        historical_groups = (
+            self._historical_groups(c, group_ids, client_id, destination)
+            if include_history
+            else set()
         )
         candidates = []
         for job_id in ordered_ids:
@@ -393,6 +392,10 @@ class DailyBatchStore:
                     job_ids,
                     match_scope_id=match_scope_id,
                     include_pair_holds=False,
+                    # Posting/match digests exclude history/observation state.
+                    # Preparation and final pre-append re-read it authoritatively
+                    # under the writer lock; do not transfer it twice.
+                    include_history=False,
                 )
             )
 

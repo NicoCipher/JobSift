@@ -156,7 +156,7 @@ jobs:
             --max-records 25 \
             --max-employer-requests 15 \
             --output "$report" > /dev/null 2>/dev/null || { rc=$?; echo "Isolated Headcount diagnostic failed before summary." >&2; exit "$rc"; }
-          python - "$report" <<'PY' >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || { rc=$?; echo "Isolated summary incomplete." >&2; exit "$rc"; }
+          python - "$report" <<'PY' >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || { rc=$?; if [ "$rc" -eq 3 ]; then echo "Isolated Headcount diagnostic incomplete; aggregate summary available." >&2; exit 1; fi; echo "Isolated summary incomplete." >&2; exit "$rc"; }
           import json
           import os
           import sys
@@ -205,7 +205,7 @@ jobs:
                   else:
                       print("- Private encrypted report: withheld; rows 0")
               if r.get("status") not in {"success", "bounded_complete"}:
-                  raise SystemExit("Isolated dual-region Headcount check did not complete successfully.")
+                  raise SystemExit(3)
               raise SystemExit(0)
           print(f"- Role-first free count (US remote software, all sources): {counts(r.get('provider_counts_us_remote_software', {}))}")
           print(f"- Employer single-posting requests sent: {count(r.get('employer_requests_sent', 0))}")
@@ -224,7 +224,7 @@ jobs:
               print(f"- Stop reason: {label(r.get('stop_reason') or r.get('reason'))} (HTTP {count(r.get('stop_http_status') or r.get('http_status'))})")
           print("No Neon, Sheets, production admission, or live delivery writes.")
           if r.get("status") != "success":
-              raise SystemExit("Isolated Headcount API check did not complete successfully.")
+              raise SystemExit(3)
           PY
       - name: Preserve private ciphertext only (one day; never a plaintext report)
         if: ${{ !cancelled() && inputs.private_link_report_recipient != '' && steps.headcount_job_check.outputs.private_report_ready == 'true' }}
