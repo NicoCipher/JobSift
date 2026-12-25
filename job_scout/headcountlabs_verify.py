@@ -348,8 +348,16 @@ _DirectRequestKey = tuple[str, str, str, str]
 
 
 @dataclass(frozen=True)
+class _CoreDirectResult:
+    job: Job | None
+    verification_status: str
+    employer_requests: int
+    error: str | None
+
+
+@dataclass(frozen=True)
 class _DirectObservation:
-    result: LeadVerificationResult
+    result: LeadVerificationResult | _CoreDirectResult
     observed_at: datetime
 
 
@@ -368,6 +376,225 @@ class DirectVerificationRunState:
     checked_briefs: set[tuple[_DirectRequestKey, str]] = field(default_factory=set)
     throttled_sources: set[str] = field(default_factory=set)
     accepted_identities: set[tuple[str, str, str]] = field(default_factory=set)
+
+
+def _route_admitted_core(
+    *, source, identity, candidate, provider_posting_id, external_path, approved_companies,
+    direct, legacy_direct_seen, remaining_requests, counts, retry_lead_keys, lead_key,
+    brief, brief_fingerprint, now, jobs, observe, origin_metadata=None,
+):
+    """One shared exact core observation/cache/matcher path; caller owns authorization."""
+    if identity not in approved_companies:
+        counts["deferred_unadmitted"] += 1
+        return
+    posting = provider_posting_id or external_path
+    if not posting:
+        counts["deferred_missing_posting_id"] += 1
+        return
+    key = (source, identity, posting)
+    # Workday detail requests are keyed by external path, not the
+    # advertised requisition number, which may repeat or be omitted.
+    request_posting = external_path if source == "workday" else provider_posting_id
+    if not request_posting:
+        counts["deferred_missing_posting_id"] += 1
+        return
+    request_key = (
+        source, identity, request_posting,
+        json.dumps(candidate["coordinates"], sort_keys=True, separators=(",", ":")),
+    )
+    scoped_key = (request_key, brief_fingerprint)
+    observation = direct.observations.get(request_key)
+    if observation is None:
+        if source in direct.throttled_sources or request_key in direct.retry_required:
+            counts["retry_required"] += 1
+            retry_lead_keys.add(lead_key)
+            return
+        if request_key in direct.attempted or (
+            legacy_direct_seen is not None and key in legacy_direct_seen
+        ):
+            counts["duplicate_leads"] += 1
+            return
+        if remaining_requests is not None and remaining_requests - counts["employer_requests_sent"] <= 0:
+            counts["retry_required"] += 1
+            retry_lead_keys.add(lead_key)
+            return
+        direct.attempted.add(request_key)
+        if legacy_direct_seen is not None:
+            legacy_direct_seen.add(key)
+        result = observe(approved_companies[identity])
+        counts["employer_requests_sent"] += result.employer_requests
+        if result.job is not None or result.verification_status == "closed_at_employer":
+            observation = _DirectObservation(result=result, observed_at=now)
+            direct.observations[request_key] = observation
+    else:
+        result = observation.result
+    if scoped_key in direct.checked_briefs:
+        counts["duplicate_leads"] += 1
+        return
+    direct.checked_briefs.add(scoped_key)
+    if result.job is None:
+        counts["deferred_or_closed"] += 1
+        if result.verification_status in {"network_error", "rate_limited", "deferred_local_hold"} or (
+            result.verification_status == "provider_error" and
+            (result.error or "").startswith("HTTP 5")
+        ):
+            counts["retry_required"] += 1
+            retry_lead_keys.add(lead_key)
+            direct.retry_required.add(request_key)
+        if result.verification_status == "rate_limited":
+            direct.throttled_sources.add(source)
+        return
+    # Cached employer facts may cross a freshness boundary between
+    # regions/pages; neither a second lookup nor index timestamps can
+    # manufacture a new observation time.
+    if _freshness_status(result.job, now=now) != "fresh_72h":
+        counts["rejected_freshness"] += 1
+        return
+    job = result.job
+    if match_job(job, brief).decision != "strong_match":
+        counts["rejected_brief"] += 1
+        return
+    job_identity = (job.source, job.source_board_id, job.source_job_id)
+    if job_identity in direct.accepted_identities:
+        counts["duplicate_leads"] += 1
+        return
+    # The shared inventory receives the official observation only once,
+    # even if multiple client briefs accept it.
+    assert observation is not None
+    direct.accepted_identities.add(job_identity)
+    counts["verified_jobs"] += 1
+    job = job.model_copy(update={
+        "discovered_at": observation.observed_at,
+        "last_seen_at": observation.observed_at,
+    })
+    if origin_metadata is not None:
+        key_name, evidence = origin_metadata
+        job = job.model_copy(update={"raw_metadata": {**(job.raw_metadata or {}), key_name: evidence}})
+    jobs[job_identity] = job
+
+
+def _commit_admitted_core_jobs(repository, jobs, counts):
+    """Use the sole existing monotonic inventory writer for all index origins."""
+    persisted = 0
+    if jobs:
+        # Use exactly the shared PostgreSQL/SQLite writer lock. Only inspect
+        # timestamps for matching identities, never download stored descriptions.
+        predicates = " OR ".join("(source=? AND source_board_id=? AND source_job_id=?)" for _ in jobs)
+        parameters = tuple(value for identity in jobs for value in identity)
+        with repository.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            rows = connection.execute(
+                "SELECT source,source_board_id,source_job_id,last_seen_at,last_verified_at "
+                "FROM jobs WHERE " + predicates, parameters,
+            ).fetchall()
+            for row in rows:
+                identity = (row["source"], row["source_board_id"], row["source_job_id"])
+                try:
+                    # A later board observation or closure outranks this earlier
+                    # direct observation. Equal-time verification is held too.
+                    later = max(
+                        datetime.fromisoformat(row["last_seen_at"]),
+                        datetime.fromisoformat(row["last_verified_at"]),
+                    )
+                    if later >= jobs[identity].last_seen_at:
+                        jobs.pop(identity, None)
+                        counts["held_newer_observation"] += 1
+                except (ValueError, TypeError):
+                    jobs.pop(identity, None)
+                    counts["held_newer_observation"] += 1
+            if jobs:
+                repository._upsert_jobs_in_connection(
+                    connection, jobs.values(), datetime.now(UTC).isoformat(),
+                )
+                persisted = len(jobs)
+    return persisted
+
+
+def persist_admitted_free_index_core_leads(
+    leads, *, repository, brief, now, client, approved_companies,
+    direct_verification_state, remaining_requests, expected_source, enabled=False,
+):
+    """Local source-neutral four-core rehearsal; no production caller or issuer.
+
+    Caller supplies the already scoped admitted board snapshot, prior source
+    reservation and remaining shared employer allowance. No source index
+    request, optional ATS proof, or separate delivery path is created here.
+    """
+    from job_scout.free_job_indexes import FreeIndexLead, _classify_official_url, _fixture_client
+    from job_scout.storage.shared_index_quota import MAX_RUN_REQUESTS
+    from job_scout.storage.sqlite import SQLiteRepository
+    from job_scout.workable_private_review import _region_scope
+
+    if (enabled is not True or type(expected_source) is not str or expected_source not in {"yubhub", "pegel"}
+            or type(repository) is not SQLiteRepository or repository.remote_url
+            or not _fixture_client(client) or client.is_closed or client.follow_redirects
+            or type(direct_verification_state) is not DirectVerificationRunState
+            or type(remaining_requests) is not int or not 0 <= remaining_requests <= MAX_RUN_REQUESTS
+            or type(approved_companies) is not dict
+            or any(type(k) is not str or type(v) is not str or not v.strip()
+                   for k, v in approved_companies.items())
+            or type(now) is not datetime or now.utcoffset() is None
+            or type(brief) is not SearchBrief
+            or type(leads) not in (list, tuple)
+            or any(type(lead) is not FreeIndexLead for lead in leads)):
+        return {"verified_jobs": 0, "employer_requests_sent": 0, "persisted_jobs": 0,
+                "authority_held": 1}
+    scope = _region_scope(brief)
+    if scope is None or (scope[0] == "eu" and not approved_europe_brief(brief)):
+        return {"verified_jobs": 0, "employer_requests_sent": 0, "persisted_jobs": 0,
+                "authority_held": 1}
+    region = "us" if scope[0] == "us" else "europe"
+    counts: Counter[str] = Counter()
+    retry_keys: set[str] = set()
+    jobs: dict[tuple[str, str, str], Job] = {}
+    for lead in leads:
+        # Response cookies or any other changed client boundary must not
+        # reach a later synthetic employer request, even on the same host.
+        if not _fixture_client(client) or client.is_closed or client.follow_redirects:
+            counts["authority_held"] += 1
+            break
+        if (lead.origin_source != expected_source or lead.region != region
+                or lead.status != "ready_for_verification"
+                or type(lead.record_id) is not str or not lead.record_id or lead.record_id == "missing"
+                or type(lead.discovery_evidence) is not dict
+                or lead.discovery_evidence.get("index_source") != expected_source
+                or lead.discovery_evidence.get("authoritative_publication_date") is not False):
+            counts["source_evidence_held"] += 1
+            continue
+        url, candidate, posting, external, status = _classify_official_url(lead.official_url)
+        if (status != "ready_for_verification" or candidate is None or url != lead.official_url
+                or candidate != lead.ats_candidate or posting != lead.provider_posting_id
+                or external != lead.external_path or candidate["source"] not in CORE_DETAIL_PROVIDERS):
+            counts["source_evidence_held"] += 1
+            continue
+        evidence = {**lead.discovery_evidence, "index_record_id": lead.record_id}
+        # The source identity remains distinct from the exact ATS coordinate.
+        origin = DiscoveryOrigin(expected_source, lead.record_id, evidence)
+
+        def observe(employer, candidate=candidate, posting=posting, external=external, origin=origin):
+            observed = observe_exact_core_posting(
+                ExactPostingRequest(candidate, employer, posting, external),
+                origin=origin, client=client, now=now,
+            )
+            job = observed.job
+            if job is not None:
+                job = job.model_copy(update={"raw_metadata": {
+                    **(job.raw_metadata or {}), "free_index_discovery": observed.origin.evidence,
+                }})
+            return _CoreDirectResult(job, observed.status, observed.employer_requests, observed.error)
+
+        _route_admitted_core(
+            source=candidate["source"], identity=candidate["target_identity"], candidate=candidate,
+            provider_posting_id=posting, external_path=external, approved_companies=approved_companies,
+            direct=direct_verification_state, legacy_direct_seen=None, remaining_requests=remaining_requests,
+            counts=counts, retry_lead_keys=retry_keys,
+            lead_key=json.dumps((expected_source, lead.record_id, region), separators=(",", ":")),
+            brief=brief, brief_fingerprint=_stable_brief_fingerprint(brief), now=now, jobs=jobs,
+            observe=observe, origin_metadata=("free_index_discovery", evidence),
+        )
+    persisted = _commit_admitted_core_jobs(repository, jobs, counts)
+    return {**dict(counts), "verified_jobs": counts["verified_jobs"],
+            "employer_requests_sent": counts["employer_requests_sent"], "persisted_jobs": persisted}
 
 
 def persist_admitted_verified_leads(
@@ -740,95 +967,17 @@ def persist_admitted_verified_leads(
                     if len(pending_review) < 60:
                         pending_review.setdefault(review_key, review)
             continue
-        if identity not in approved_companies:
-            counts["deferred_unadmitted"] += 1
-            continue
-        posting = lead.provider_posting_id or lead.external_path
-        if not posting:
-            counts["deferred_missing_posting_id"] += 1
-            continue
-        key = (source, identity, posting)
-        # Workday detail requests are keyed by external path, not the
-        # advertised requisition number, which may repeat or be omitted.
-        request_posting = lead.external_path if source == "workday" else lead.provider_posting_id
-        if not request_posting:
-            counts["deferred_missing_posting_id"] += 1
-            continue
-        request_key = (
-            source, identity, request_posting,
-            json.dumps(candidate["coordinates"], sort_keys=True, separators=(",", ":")),
+        _route_admitted_core(
+            source=source, identity=identity, candidate=candidate,
+            provider_posting_id=lead.provider_posting_id, external_path=lead.external_path,
+            approved_companies=approved_companies, direct=direct, legacy_direct_seen=legacy_direct_seen,
+            remaining_requests=ashby_remaining_requests if teamtailor_preparation is not None else None,
+            counts=counts, retry_lead_keys=retry_lead_keys, lead_key=lead_key,
+            brief=brief, brief_fingerprint=brief_fingerprint, now=now, jobs=jobs,
+            observe=lambda employer, lead=lead: verify_single_posting(
+                replace(lead, employer_name=employer or lead.employer_name), client=client, now=now,
+            ),
         )
-        scoped_key = (request_key, brief_fingerprint)
-        observation = direct.observations.get(request_key)
-        if observation is None:
-            if source in direct.throttled_sources or request_key in direct.retry_required:
-                counts["retry_required"] += 1
-                retry_lead_keys.add(lead_key)
-                continue
-            if request_key in direct.attempted or (
-                legacy_direct_seen is not None and key in legacy_direct_seen
-            ):
-                counts["duplicate_leads"] += 1
-                continue
-            if teamtailor_preparation is not None and (
-                ashby_remaining_requests - counts["employer_requests_sent"] <= 0
-            ):
-                counts["retry_required"] += 1
-                retry_lead_keys.add(lead_key)
-                continue
-            direct.attempted.add(request_key)
-            if legacy_direct_seen is not None:
-                legacy_direct_seen.add(key)
-            result = verify_single_posting(
-                replace(lead, employer_name=approved_companies[identity] or lead.employer_name),
-                client=client, now=now,
-            )
-            counts["employer_requests_sent"] += result.employer_requests
-            if result.job is not None or result.verification_status == "closed_at_employer":
-                observation = _DirectObservation(result=result, observed_at=now)
-                direct.observations[request_key] = observation
-        else:
-            result = observation.result
-        if scoped_key in direct.checked_briefs:
-            counts["duplicate_leads"] += 1
-            continue
-        direct.checked_briefs.add(scoped_key)
-        if result.job is None:
-            counts["deferred_or_closed"] += 1
-            if result.verification_status in {"network_error", "rate_limited", "deferred_local_hold"} or (
-                result.verification_status == "provider_error" and
-                (result.error or "").startswith("HTTP 5")
-            ):
-                counts["retry_required"] += 1
-                retry_lead_keys.add(lead_key)
-                direct.retry_required.add(request_key)
-            if result.verification_status == "rate_limited":
-                direct.throttled_sources.add(source)
-            continue
-        # Cached employer facts may cross a freshness boundary between
-        # regions/pages; neither a second lookup nor index timestamps can
-        # manufacture a new observation time.
-        if _freshness_status(result.job, now=now) != "fresh_72h":
-            counts["rejected_freshness"] += 1
-            continue
-        job = result.job
-        if match_job(job, brief).decision != "strong_match":
-            counts["rejected_brief"] += 1
-            continue
-        job_identity = (job.source, job.source_board_id, job.source_job_id)
-        if job_identity in direct.accepted_identities:
-            counts["duplicate_leads"] += 1
-            continue
-        # The shared inventory receives the official observation only once,
-        # even if multiple client briefs accept it.
-        assert observation is not None
-        direct.accepted_identities.add(job_identity)
-        counts["verified_jobs"] += 1
-        job = job.model_copy(update={
-            "discovered_at": observation.observed_at,
-            "last_seen_at": observation.observed_at,
-        })
-        jobs[job_identity] = job
 
     handoff_items = {key: value for key, value in pending_review.items() if value.provider == "ashby"}
     if private_review_handoff is not None and handoff_items:
@@ -867,38 +1016,7 @@ def persist_admitted_verified_leads(
                 retry_lead_keys.update(_lead_resume_key(lead) for lead in leads)
                 counts["retry_required"] += 1
 
-    persisted = 0
-    if jobs:
-        # Use exactly the shared PostgreSQL/SQLite writer lock. Only inspect
-        # timestamps for matching identities, never download stored descriptions.
-        predicates = " OR ".join("(source=? AND source_board_id=? AND source_job_id=?)" for _ in jobs)
-        parameters = tuple(value for identity in jobs for value in identity)
-        with repository.connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            rows = connection.execute(
-                "SELECT source,source_board_id,source_job_id,last_seen_at,last_verified_at "
-                "FROM jobs WHERE " + predicates, parameters,
-            ).fetchall()
-            for row in rows:
-                identity = (row["source"], row["source_board_id"], row["source_job_id"])
-                try:
-                    # A later board observation or closure outranks this earlier
-                    # direct observation. Equal-time verification is held too.
-                    later = max(
-                        datetime.fromisoformat(row["last_seen_at"]),
-                        datetime.fromisoformat(row["last_verified_at"]),
-                    )
-                    if later >= jobs[identity].last_seen_at:
-                        jobs.pop(identity, None)
-                        counts["held_newer_observation"] += 1
-                except (ValueError, TypeError):
-                    jobs.pop(identity, None)
-                    counts["held_newer_observation"] += 1
-            if jobs:
-                repository._upsert_jobs_in_connection(
-                    connection, jobs.values(), datetime.now(UTC).isoformat(),
-                )
-                persisted = len(jobs)
+    persisted = _commit_admitted_core_jobs(repository, jobs, counts)
     return {
         **dict(counts),
         "verified_jobs": counts["verified_jobs"],
