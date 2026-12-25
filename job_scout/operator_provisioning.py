@@ -510,6 +510,14 @@ def process_request(
     payload_sha = provisioning_payload_sha256(payload)
     if existing is None:
         requests.create(request_id=request_id, operation=operation, payload=payload)
+    elif existing.operation != operation:
+        # A stable request ID belongs to one operation, not just to a payload.
+        # Never claim/relabel a prior result, or run a different operation
+        # under an existing queued or failed request.
+        raise ProvisioningFailure(
+            "This request belongs to a different operation. Start a new request.",
+            code="REQUEST_OPERATION_CONFLICT",
+        )
     elif existing.request_sha256 != payload_sha:
         raise ValueError("provisioning request payload changed")
     current = requests.claim(request_id)

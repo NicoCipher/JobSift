@@ -469,11 +469,19 @@ class TeamtailorDiscoveryPreparation:
                     self.board_throttled_providers.add(provider)
                     continue
                 remaining = budget - used_total
-                if remaining < minimum(provider) or not self.active(brief):
+                required = minimum(provider)
+                # The same invocation may have captured this exact Workable
+                # board during indexed verification. Its fresh widget costs
+                # zero additional requests, leaving three for detail/page/form.
+                # Keep cold group packing and later reservations unchanged.
+                cached = self.workable_widgets.get(board) if provider == "workable" else None
+                if cached is not None and timedelta(0) <= self.clock() - cached[0] <= timedelta(hours=6):
+                    required = 3
+                if remaining < required or not self.active(brief):
                     continue
                 later = sum(minimum(p) for p, _ in group[i + 1:]
                             if p not in held_providers and p not in self.board_throttled_providers)
-                allocation = remaining - later if remaining >= minimum(provider) + later else remaining
+                allocation = remaining - later if remaining >= required + later else remaining
                 used, verified = self._collect_one_board(
                     brief, client=client, provider=provider, board=board, collector=collectors[provider],
                     budget=allocation, visit=visit, excluded=excluded, resume_keys=resume_keys,

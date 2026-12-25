@@ -1403,6 +1403,26 @@ class HeadcountLabsDiscovery:
             # A newly authorized profile must not inherit a completed
             # watermark from a search that could not prepare its vacancies.
             expected_scope["publication_scope"] = self.publication_cursor_scope
+        # The provider's has_application_url filter excludes postings for
+        # which the index has only the exact official listing URL. Existing
+        # extraction and employer verification can independently prove either
+        # URL. Keep a legacy unfinished search's exact query and page hash;
+        # only a terminal old scope can transition to a new capped recent
+        # search (without inheriting its incomplete coverage watermark).
+        legacy_scope = expected_scope
+        expected_scope = {**legacy_scope, "url_filter": "exact_url_local_v1"}
+        legacy_application_url = (
+            state.get("mode") == "filtered-list-v1"
+            and state.get("scope") == legacy_scope
+            and not (
+                state.get("complete") is True
+                and type(state.get("chunk")) is int and state["chunk"] == len(chunks)
+                and state.get("cursor") is None and state.get("page_limit") is None
+                and state.get("page_progress") is None
+            )
+        )
+        if legacy_application_url:
+            expected_scope = legacy_scope
         if state.get("mode") == "filtered-list-v1" and state.get("scope") == expected_scope:
             try:
                 if state.get("complete"):
@@ -1518,7 +1538,7 @@ class HeadcountLabsDiscovery:
                 "work_arrangement": "remote",
                 "currentness": "current",
                 "stale": "false",
-                "has_application_url": "true",
+                **({"has_application_url": "true"} if legacy_application_url else {}),
                 "title_advanced": expected_scope["title"],
                 "posted_since": (started - timedelta(hours=84)).strftime("%Y-%m-%dT%H:%M:%SZ"),
             }

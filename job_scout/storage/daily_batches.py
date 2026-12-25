@@ -166,6 +166,15 @@ def posting_evidence(job: Job, match: JobMatch) -> str:
     return digest([payload, match_payload])
 
 
+@dataclass(frozen=True)
+class _FrozenRowsWitness:
+    batch_id: str
+    generation_id: str | None
+    identity: tuple[tuple[int, str, str, str, str], ...]
+    raw_rows: tuple[str, ...]
+    fingerprints: tuple[tuple[int, str, str, str, str, str], ...]
+
+
 class DailyBatchStore:
     def __init__(self, repository: SQLiteRepository, *, initialize: bool = True):
         self.repository = repository
@@ -718,10 +727,61 @@ class DailyBatchStore:
 
     @staticmethod
     def _frozen_rows(
-        c, result: DailyBatchResult | ReviewPreviewResult
+        c, result: DailyBatchResult | ReviewPreviewResult, *,
+        capture: list[_FrozenRowsWitness] | None = None,
+        cached: _FrozenRowsWitness | None = None,
     ) -> list[dict[str, str]]:
         if isinstance(result, ReviewPreviewResult):
             return [result.request.row.export()]
+        if getattr(c, "is_postgres", False) and (capture is not None or cached is not None):
+            identity = tuple(
+                (item.ordinal, item.delivery_group_id, item.representative_job_id,
+                 item.evidence_sha256, item.matcher_version)
+                for item in result.items
+            )
+            # The two finalizer phases hold independent transactions. Ask
+            # Postgres to re-read the exact ordered row metadata and SHA-256
+            # of the persisted raw JSON before reusing immutable local bytes.
+            if cached is not None:
+                if (
+                    cached.batch_id != result.batch_id
+                    or cached.generation_id != result.generation_id
+                    or cached.identity != identity
+                    or len(cached.raw_rows) != result.selected_count
+                ):
+                    raise RetryableDestinationConflict("frozen export rows changed; reconcile before retry")
+                projected = c.execute(
+                    "SELECT ordinal,delivery_group_id,representative_job_id,evidence_sha256,"
+                    "matcher_version,encode(sha256(convert_to(export_row_json,'UTF8')),'hex') AS row_sha256 "
+                    "FROM daily_batch_items WHERE batch_id=? ORDER BY ordinal",
+                    (result.batch_id,),
+                ).fetchall()
+                if tuple(tuple(row) for row in projected) == cached.fingerprints:
+                    # Reparse raw bytes; the earlier planner received separate
+                    # dictionaries and must not mutate the cached witness.
+                    return [json.loads(raw) for raw in cached.raw_rows]
+                # Never append a different raw image under the first phase's
+                # journal. Keep the exact existing journal for reconciliation.
+                raise RetryableDestinationConflict("frozen export rows changed; reconcile before retry")
+            if capture is not None:
+                observed = c.execute(
+                    "SELECT ordinal,delivery_group_id,representative_job_id,evidence_sha256,"
+                    "matcher_version,export_row_json FROM daily_batch_items WHERE batch_id=? ORDER BY ordinal",
+                    (result.batch_id,),
+                ).fetchall()
+                raw_rows = tuple(row[5] for row in observed)
+                if len(raw_rows) != result.selected_count:
+                    raise BatchConflict("batch items do not match the selected count")
+                if tuple(tuple(row)[:5] for row in observed) != identity:
+                    raise RetryableDestinationConflict("frozen export rows changed; reconcile before retry")
+                capture.append(_FrozenRowsWitness(
+                    result.batch_id, result.generation_id, identity, raw_rows,
+                    tuple((*item, hashlib.sha256(raw.encode("utf-8")).hexdigest())
+                          for item, raw in zip(identity, raw_rows)),
+                ))
+                return [json.loads(raw) for raw in raw_rows]
+        # Recovery in another invocation (or SQLite): use the original
+        # authoritative full read and existing journal rules.
         rows = [
             json.loads(row[0])
             for row in c.execute(
@@ -1250,6 +1310,7 @@ class DailyBatchStore:
         pinned_binding = None
         paired = None
         pre_send_refusal = None
+        frozen_rows_witness: list[_FrozenRowsWitness] = []
 
         def restore_before_send(c, refusal):
             try:
@@ -1298,7 +1359,7 @@ class DailyBatchStore:
                 if journal is None:
                     check_peer(c, result)
                     verify_selected(c, result)
-                    rows = self._frozen_rows(c, result)
+                    rows = self._frozen_rows(c, result, capture=frozen_rows_witness)
                     if not preview and not self._providers_allowed(result, rows):
                         # There is no external append journal; the existing
                         # stale-unpublished path may safely prepare a new batch.
@@ -1368,7 +1429,9 @@ class DailyBatchStore:
                     ):
                         raise RetryableDestinationConflict("exact existing append is not proved")
                 current = inspect()
-                rows = self._frozen_rows(c, result)
+                rows = self._frozen_rows(
+                    c, result, cached=frozen_rows_witness[0] if frozen_rows_witness else None,
+                )
                 provider_paused = not preview and not self._providers_allowed(result, rows)
                 require_original_proof = not preview and result.request.uses_bound_publication_proof
                 selected_jobs = ()
