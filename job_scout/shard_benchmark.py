@@ -356,6 +356,7 @@ def main() -> None:
     collect.add_argument("--benchmark-plan", required=True, type=Path)
     collect.add_argument("--shard-id", required=True)
     collect.add_argument("--output", required=True, type=Path)
+    collect.add_argument("--public-summary-file", type=Path)
 
     fan_in = commands.add_parser("fan-in")
     fan_in.add_argument("--registry", required=True, type=Path)
@@ -403,7 +404,12 @@ def main() -> None:
                 ),
             )
             _write_json(args.output, artifact)
-            print(json.dumps(artifact.model_dump(mode="json"), sort_keys=True))
+            if args.public_summary_file is not None:
+                from job_scout.public_log_summary import shard_projection, write_sidecar
+
+                write_sidecar(args.public_summary_file, shard_projection(artifact))
+            else:
+                print(json.dumps(artifact.model_dump(mode="json"), sort_keys=True))
             return
 
         artifact_paths = sorted(args.artifacts_dir.glob("*.json"))
