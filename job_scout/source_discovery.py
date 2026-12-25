@@ -992,18 +992,50 @@ def run_once(
                         # before any request, however, may use the separately
                         # reserved board budget. Bind the recovery to the same
                         # pending lead key so a prepared receipt clears its cursor.
+                        def soft_index_prefilter(lead):
+                            # A mirror's role/region/mode/staleness hint is not
+                            # independent employer proof. Do not treat a known
+                            # negative or contradictory observation that way.
+                            evidence = lead.source_posting_evidence
+                            check = evidence.get("latest_application_check")
+                            return (
+                                lead.rejection_reason in {"wrong_region", "role_miss", "wrong_work_mode", "stale_index_record"}
+                                and bool(lead.job_id)
+                                and evidence.get("posting_status") == "listed"
+                                and evidence.get("known_index_contradiction") in (None, False)
+                                and (check is None or isinstance(check, dict)
+                                     and check.get("result") in ("available", "unknown", "unchecked"))
+                            )
+
+                        hard_index_identities = {
+                            (lead.source_platform, lead.job_id) for lead in leads
+                            if not soft_index_prefilter(lead)
+                        }
                         indexed_keys = {}
+                        soft_coordinates = set()
+                        hard_coordinates = set()
                         for lead in leads:
                             parser = coordinate_parsers.get(lead.source_platform)
                             if parser is not None and (coordinates := parser(lead.private_review_url)):
-                                indexed_keys.setdefault((lead.source_platform, *coordinates), set()).add(_lead_resume_key(lead))
+                                coordinate = (lead.source_platform, *coordinates)
+                                indexed_keys.setdefault(coordinate, set()).add(_lead_resume_key(lead))
+                                if (soft_index_prefilter(lead)
+                                        and (lead.source_platform, lead.job_id) not in hard_index_identities):
+                                    soft_coordinates.add(coordinate)
+                                else:
+                                    hard_coordinates.add(coordinate)
                         retry_keys = set(result.get("_retry_lead_keys", ()))
                         resume_keys = {
                             coordinate: next(iter(keys)) for coordinate, keys in indexed_keys.items()
                             if len(keys) == 1 and keys <= retry_keys
                             and coordinate not in teamtailor_preparation.attempted_coordinates
                         }
-                        indexed_coordinates = set(indexed_keys) - set(resume_keys)
+                        # Only unattempted coordinates with exclusively soft
+                        # mirror hints may fall through to the independently
+                        # authorized board route. Keep all resume keys intact.
+                        soft_board_fallback = (soft_coordinates - hard_coordinates
+                                               - teamtailor_preparation.attempted_coordinates)
+                        indexed_coordinates = set(indexed_keys) - set(resume_keys) - soft_board_fallback
                         if getattr(teamtailor_preparation, "board_budget", 0):
                             board_checks, board_verified = teamtailor_preparation.collect_board(
                                 brief, client=client,
