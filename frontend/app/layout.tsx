@@ -1,6 +1,8 @@
 import type { Metadata } from "next";
+import { cookies } from "next/headers";
 import { Shell } from "@/components/shell";
 import { api, liveMode, operatorMode } from "@/lib/api/client";
+import { OWNER_COOKIE, ownerAuthConfigured, ownerAuthRequired, validOwnerSessionCookie } from "@/lib/owner-auth";
 import "@/styles/global.css";
 import "@/styles/visual-refresh.css";
 import "@/styles/operator-polish.css";
@@ -22,7 +24,12 @@ export default async function RootLayout({
 }: {
   children: React.ReactNode;
 }) {
-  const shellContext = operatorMode
+  // The unauthenticated sign-in route is intentionally allowed by the proxy.
+  // In explicit local-service mode it must not render or serialize any private
+  // service context until the same owner cookie required by the BFF is valid.
+  const shellContext = operatorMode || (liveMode && ownerAuthRequired() && (
+    !ownerAuthConfigured() || !validOwnerSessionCookie((await cookies()).get(OWNER_COOKIE)?.value)
+  ))
     ? null
     : await (async () => {
         const session = await api.getSession();

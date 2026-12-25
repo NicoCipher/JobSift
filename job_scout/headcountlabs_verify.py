@@ -50,10 +50,13 @@ from job_scout.europe_brief_policy import (
 )
 from job_scout.exact_core_posting import (
     CORE_DETAIL_PROVIDERS,
+    MAX_AGE_HOURS,
+    DiscoveryOrigin,
     ExactPostingRequest,
-    fetch_exact_core_posting,
+    observe_exact_core_posting,
     source_target,
 )
+from job_scout.exact_core_posting import freshness_status as _freshness_status
 from job_scout.headcountlabs import (
     EUROPE_REGION_COUNTRIES,
     HEADCOUNTLABS_ATTRIBUTION,
@@ -87,7 +90,6 @@ from job_scout.storage.source_discovery import SourceDiscoveryStore
 
 SINGLE_POSTING_PROVIDERS = frozenset({"greenhouse", "smartrecruiters", "workday", "workable", "lever"})
 DEFERRED_NO_SINGLE_POSTING_PROVIDERS = frozenset({"ashby"})
-MAX_AGE_HOURS = 72
 _USER_AGENT = "JobSift-HeadcountLabsVerify/1.0 (+https://github.com/NicoCipher/JobSift)"
 
 
@@ -129,17 +131,6 @@ class LeadVerificationResult:
             "review_disposition": self.review_disposition,
             "error": self.error,
         }
-
-
-def _freshness_status(job: Job, *, now: datetime, max_age_hours: int = MAX_AGE_HOURS) -> str:
-    if job.posted_at is None or job.posted_at.tzinfo is None:
-        return "unknown_posting_age"
-    age = now.astimezone(UTC) - job.posted_at.astimezone(UTC)
-    if age < timedelta(0):
-        return "future_timestamp"
-    if age > timedelta(hours=max_age_hours):
-        return "stale_over_72h"
-    return "fresh_72h"
 
 
 def _exact_posting_request(lead: HeadcountLabsLead) -> ExactPostingRequest:
@@ -286,13 +277,18 @@ def verify_single_posting(
             discovery_evidence=evidence,
         )
 
-    target = _source_target(lead)
     if source in CORE_DETAIL_PROVIDERS:
-        job, status, reqs, err = fetch_exact_core_posting(
-            _exact_posting_request(lead), target, client,
+        observed = observe_exact_core_posting(
+            _exact_posting_request(lead),
+            origin=DiscoveryOrigin("headcountlabs", lead.job_id, evidence),
+            client=client, now=now,
         )
+        job, status, reqs, err = observed.job, observed.status, observed.employer_requests, observed.error
+        evidence = observed.origin.evidence
+        freshness = observed.freshness_status
     else:
-        job, status, reqs, err = _verify_workable(lead, target, client, now)
+        job, status, reqs, err = _verify_workable(lead, _source_target(lead), client, now)
+        freshness = _freshness_status(job, now=now) if job is not None else None
 
     if job is not None:
         # Preserve non-authoritative discovery provenance separately from official ATS facts.
@@ -309,7 +305,7 @@ def verify_single_posting(
             official_url=job.canonical_url,
             verification_status=status,
             employer_requests=reqs,
-            freshness_status=_freshness_status(job, now=now),
+            freshness_status=freshness,
             error=err,
             job=job,
             discovery_evidence=evidence,

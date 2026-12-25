@@ -1,13 +1,14 @@
 """Source-neutral employer detail transport for already resolved exact postings.
 
-This seam contains no discovery source ID, index publication date, attribution,
-admission, Review, persistence or delivery policy. Its only caller remains the
+Employer facts stay separate from non-authoritative discovery origin.
+This seam contains no index freshness, admission, Review, persistence or delivery policy. Its only caller remains the
 existing Headcount verifier, which retains every existing gate and receipt field.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import quote, urlsplit
 
@@ -35,6 +36,7 @@ class ExactPostingRequest:
     external_path: str | None
 
 
+MAX_AGE_HOURS = 72
 CORE_DETAIL_PROVIDERS = frozenset({"greenhouse", "lever", "smartrecruiters", "workday"})
 
 
@@ -232,3 +234,62 @@ def fetch_exact_core_posting(
     if source == "workday":
         return _verify_workday(lead, target, client)
     raise ValueError(f"unsupported exact core ATS source: {source}")
+
+
+@dataclass(frozen=True)
+class DiscoveryOrigin:
+    """Caller-validated identity and non-authoritative source evidence.
+
+    This data is never used to choose the employer request or override its
+    publication date, eligibility, application status or normalized identity.
+    It is returned separately, not copied to job metadata by the core.
+    """
+
+    source: str
+    record_id: str
+    evidence: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ExactCoreObservation:
+    """Exact employer detail observation, not a delivery/admission decision."""
+
+    origin: DiscoveryOrigin
+    job: Job | None
+    status: str
+    employer_requests: int
+    error: str | None
+    freshness_status: str | None
+
+
+def freshness_status(job: Job, *, now: datetime, max_age_hours: int = MAX_AGE_HOURS) -> str:
+    if job.posted_at is None or job.posted_at.tzinfo is None:
+        return "unknown_posting_age"
+    age = now.astimezone(UTC) - job.posted_at.astimezone(UTC)
+    if age < timedelta(0):
+        return "future_timestamp"
+    if age > timedelta(hours=max_age_hours):
+        return "stale_over_72h"
+    return "fresh_72h"
+
+
+def observe_exact_core_posting(
+    request: ExactPostingRequest,
+    *,
+    origin: DiscoveryOrigin,
+    client: httpx.Client,
+    now: datetime,
+) -> ExactCoreObservation:
+    """Bind an exact employer request and observation to separate provenance.
+
+    Existing source policy must authorize the coordinates and reserve the
+    request before calling this function. Target is derived only from those
+    coordinates, not supplied by the discovery evidence.
+    """
+    job, status, attempts, error = fetch_exact_core_posting(
+        request, source_target(request), client,
+    )
+    return ExactCoreObservation(
+        origin=origin, job=job, status=status, employer_requests=attempts,
+        error=error, freshness_status=freshness_status(job, now=now) if job is not None else None,
+    )
