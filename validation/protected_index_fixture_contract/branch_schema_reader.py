@@ -49,7 +49,7 @@ def schema_plan(operation: str) -> SchemaPlan:
         raise ValueError("source shape authority held")
     if operation == "pegel_schema":
         return SchemaPlan(operation, PEGEL_ENDPOINT, tuple((k, str(v)) for k, v in PEGEL_PARAMS.items()), 12)
-    return SchemaPlan(operation, YUB_ENDPOINT, tuple((k, str(v)) for k,v in {**YUB_QUERY,"perPage":1}.items()), 1)
+    return SchemaPlan(operation, YUB_ENDPOINT, tuple((k, str(v)) for k,v in {**YUB_QUERY,"perPage":10}.items()), 10)
 
 
 def _canonical(value) -> bytes:

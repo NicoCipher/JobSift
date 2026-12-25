@@ -148,7 +148,7 @@ fi
 
 
 @pytest.mark.parametrize("status,attempts,known,raw,rc",[
-    ("empty_schema_observation",1,True,0,0),("record_overrun",1,True,2,3),
+    ("empty_schema_observation",1,True,0,0),("record_overrun",1,True,11,3),
     ("index_response_held",1,False,0,3),("authority_held",0,True,0,2),
 ])
 def test_coherent_empty_overrun_and_held_statuses_preserved(status,attempts,known,raw,rc):
@@ -157,3 +157,38 @@ def test_coherent_empty_overrun_and_held_statuses_preserved(status,attempts,know
     report=_report(plan,"held" if status=="authority_held" else "direct_shape_only",status,
         attempts=attempts,known=known,raw=raw)
     assert validate_summary("yubhub_schema",json.dumps(report).encode(),rc)==report
+
+
+@pytest.mark.parametrize("operation,query_name,cap,counts",[
+    ("yubhub_schema","perPage",10,(0,1,10,11)),
+    ("pegel_schema","pageSize",12,(0,1,12,13)),
+])
+def test_fixed_source_caps_raw_accounting_and_summary(operation,query_name,cap,counts):
+    plan=schema_plan(operation)
+    assert plan.records==cap and plan.url.params[query_name]==str(cap)
+    for count in counts:
+        calls=[]
+        def handler(req):
+            calls.append(req)
+            assert req.url==plan.url and req.method=="GET"
+            rows=[{"id":"CANARY","source_url":"https://private.invalid"}]*count
+            if operation=="yubhub_schema":
+                return httpx.Response(200,json={"data":{"jobs":rows}})
+            return httpx.Response(200,json={"data":rows,"publicationEligibilityVersion":1,
+                "pagination":{"page":1,"pageSize":cap,"totalCount":count,"totalPages":int(count>0)}})
+        report=run_fixture(operation,httpx.MockTransport(handler))
+        assert len(calls)==report["index_requests"]==1
+        assert report["employer_requests"]==0 and report["record_cap"]==cap
+        assert report["raw_records"]==count and report["raw_count_confirmed"] is True
+        expected="record_overrun" if count>cap else ("partial_schema_observed" if count else "empty_schema_observation")
+        assert report["status"]==expected
+        if count>cap:
+            assert report["partial_shape_counts"]=={}
+        else:
+            assert report["partial_shape_counts"].get("object",0)==count
+        report["mode"]="direct_shape_only"
+        rc=3 if count>cap else 0
+        assert validate_summary(operation,json.dumps(report).encode(),rc)==report
+        assert "CANARY" not in json.dumps(report) and "private.invalid" not in json.dumps(report)
+        with pytest.raises(ValueError):
+            validate_summary(operation,json.dumps({**report,"record_cap":cap+1}).encode(),rc)
