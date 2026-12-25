@@ -1375,6 +1375,7 @@ def _run_dual_region_rehearsal(
     for region, brief in (("us", us_brief), ("eu", eu_brief)):
         # The peer receives unused capacity; neither can exceed the total cap.
         cap = min(remaining, (employer_cap + 1) // 2) if region == "us" else remaining
+        prior_region_rate_limited = halted
         routing = verify_and_route_leads(
             leads[region], repository=repository, brief=brief, now=now,
             client=ats_client, max_employer_requests=0 if halted else cap,
@@ -1423,7 +1424,16 @@ def _run_dual_region_rehearsal(
                         # A redirect that consumed a GET is not retried.
                         if status == "budget_held" and routing["application_proof_requests"].get(job_id) == 0:
                             unattempted_forms.append((region, Job.model_validate_json(row["payload_json"])))
+        # A shared halt can leave unused budget; report that cause rather than
+        # implying the peer exhausted its employer-request allocation. This
+        # is diagnostic only: the zero-cap routing and global halt are unchanged.
+        if prior_region_rate_limited:
+            for count_key in ("deferred_counts", "dispositions"):
+                counts = routing[count_key]
+                if "deferred_request_budget" in counts:
+                    counts["deferred_prior_region_rate_limit"] = counts.pop("deferred_request_budget")
         regions[region] = {
+            **({"verification_stop_reason": "prior_region_rate_limit"} if prior_region_rate_limited else {}),
             "search_status": raw.get("regions", {}).get(region, {}).get("status", "not_reached"),
             "search_stop_reason": (raw.get("regions", {}).get(region, {}).get("stopped_reason")
                                    or raw.get("regions", {}).get(region, {}).get("reason")),

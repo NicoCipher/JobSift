@@ -120,60 +120,45 @@ jobs:
           python -m job_scout.headcountlabs_verify verify-live "${args[@]}" \
             --max-records 25 \
             --max-employer-requests 15 \
-            --output "$report" > /dev/null
-          python - "$report" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+            --output "$report" > /dev/null 2>/dev/null || { rc=$?; echo "Isolated Headcount diagnostic failed before summary." >&2; exit "$rc"; }
+          python - "$report" <<'PY' >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || { rc=$?; echo "Isolated summary incomplete." >&2; exit "$rc"; }
           import json
           import sys
+          from validation.public_review_summary import count, counts, label, labels, regional
 
           with open(sys.argv[1], encoding="utf-8") as handle:
               r = json.load(handle)
-          print(f"### Headcount Labs isolated job-level check: {r.get('status')}")
-          print(f"- Production writes: {r.get('production_writes')}")
-          print(f"- API requests sent: {r.get('api_requests_sent', 0)}")
-          print(f"- API records consumed: {r.get('api_records_consumed', 0)}")
-          print(f"- Monthly records used / cap: {r.get('monthly_records_used', 'unknown')} / {r.get('monthly_record_cap', 90000)}")
+          print("Data discovered via Headcount Labs (ODbL 1.0)")
+          print(f"### Headcount Labs isolated job-level check: {label(r.get('status'))}")
+          print(f"- Production writes: {r.get('production_writes') if type(r.get('production_writes')) is bool else 'unconfirmed'}")
+          print(f"- API requests sent: {count(r.get('api_requests_sent', 0))}")
+          print(f"- API records consumed: {count(r.get('api_records_consumed', 0))}")
+          print(f"- Monthly records used / cap: {count(r.get('monthly_records_used')) if type(r.get('monthly_records_used')) is int else 'unknown'} / {count(r.get('monthly_record_cap', 90000))}")
           if r.get("mode") == "headcountlabs_dual_region_rehearsal":
-              print(f"- Raw discovery status: {r.get('discovery_status')}")
-              print(f"- Explicit Europe rehearsal countries: {r.get('europe_rehearsal_countries', [])}")
+              print(f"- Raw discovery status: {label(r.get('discovery_status'))}")
+              print(f"- Explicit Europe rehearsal countries: {labels(r.get('europe_rehearsal_countries', []))}")
               for region, result in r.get("regions", {}).items():
-                  # Aggregate only. Exact posting IDs are retained separately in the
-                  # disposable report but are intentionally not printed in this summary.
-                  result = {k: v for k, v in result.items() if k != "application_proof_postings"}
-                  print(f"- {region.upper()} rehearsal: {result}")
-              print(f"- Shared employer requests: {r.get('employer_requests_sent', 0)} / {r.get('employer_request_cap', 15)}")
+                  print(f"- {label(region).upper()} rehearsal: {regional(result)}")
+              print(f"- Shared employer requests: {count(r.get('employer_requests_sent', 0))} / {count(r.get('employer_request_cap', 15))}")
               print("No production registration or delivery. Counts are per region, not delivered yield.")
               if r.get("status") not in {"success", "bounded_complete"}:
                   raise SystemExit("Isolated dual-region Headcount check did not complete successfully.")
               raise SystemExit(0)
-          print(f"- Role-first free count (US remote software, all sources): {r.get('provider_counts_us_remote_software', {})}")
-          print(f"- Employer single-posting requests sent: {r.get('employer_requests_sent', 0)}")
-          print(f"- Raw indexed leads: {r.get('raw_indexed_leads', 0)}")
-          print(f"- Verified at employer: {r.get('verified_at_employer', 0)}")
-          print(f"- Eligible Review rows (disposable SQLite): {r.get('eligible_review_count', 0)}")
-          print(f"- Repeat control selected: {r.get('repeat_control_selected', 0)}")
-          print(f"- Deferred counts: {r.get('deferred_counts', {})}")
-          print(f"- Dispositions: {r.get('dispositions', {})}")
-          print(f"- Negative controls: {r.get('negative_controls', {})}")
+          print(f"- Role-first free count (US remote software, all sources): {counts(r.get('provider_counts_us_remote_software', {}))}")
+          print(f"- Employer single-posting requests sent: {count(r.get('employer_requests_sent', 0))}")
+          print(f"- Raw indexed leads: {count(r.get('raw_indexed_leads', 0))}")
+          print(f"- Verified at employer: {count(r.get('verified_at_employer', 0))}")
+          print(f"- Eligible Review rows (disposable SQLite): {count(r.get('eligible_review_count', 0))}")
+          print(f"- Repeat control selected: {count(r.get('repeat_control_selected', 0))}")
+          print(f"- Deferred counts: {counts(r.get('deferred_counts', {}))}")
+          print(f"- Dispositions: {counts(r.get('dispositions', {}))}")
+          controls = r.get("negative_controls", {})
+          print(f"- Negative controls: selected {count(controls.get('selected_for_review'))}, dispositions {counts(controls.get('dispositions'))}")
           if "application_proofs" in r:
               from collections import Counter
-              print(f"- Optional form evidence: {dict(Counter(r['application_proofs'].values()))}")
+              print(f"- Optional form evidence: {counts(dict(Counter(label(value) for value in r['application_proofs'].values())))}")
           if r.get("stop_reason") or r.get("reason"):
-              print(f"- Stop reason: {r.get('stop_reason') or r.get('reason')} (HTTP {r.get('stop_http_status') or r.get('http_status')})")
-          if r.get("stop_detail"):
-              print(f"- Provider response: {r['stop_detail']}")
-          jobs = r.get("jobs") or []
-          if jobs:
-              print("")
-              print("| Source | Posting ID | Employer | Title | Verification | Freshness | Match | Review |")
-              print("|---|---|---|---|---|---|---|---|")
-              for j in jobs:
-                  print(
-                      f"| {j.get('source')} | {j.get('provider_posting_id') or '-'} | "
-                      f"{j.get('employer')} | {j.get('title')} | "
-                      f"{j.get('verification_status')} | {j.get('freshness_status') or '-'} | "
-                      f"{j.get('match_decision') or '-'} | {j.get('review_disposition') or '-'} |"
-                  )
-          print("")
+              print(f"- Stop reason: {label(r.get('stop_reason') or r.get('reason'))} (HTTP {count(r.get('stop_http_status') or r.get('http_status'))})")
           print("No Neon, Sheets, production admission, or live delivery writes.")
           if r.get("status") != "success":
               raise SystemExit("Isolated Headcount API check did not complete successfully.")
@@ -208,39 +193,35 @@ jobs:
           # GitHub uses a single-line workflow input; semicolons preserve scope boundaries.
           done <<< "${SCOPES//;/$'\n'}"
           if [[ "${KREATIVE_FOUR:-false}" == "true" ]]; then args+=(--kreative-four); fi
-          python -m validation.optional_publication_evidence "${args[@]}" > "$report"
-          python - "$report" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          python -m validation.optional_publication_evidence "${args[@]}" > "$report" 2>/dev/null || { rc=$?; echo "Isolated employer diagnostic failed before summary." >&2; exit "$rc"; }
+          python - "$report" <<'PY' >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || { rc=$?; echo "Isolated summary incomplete." >&2; exit "$rc"; }
           import html
           import json
           import sys
+          from validation.public_review_summary import count, counts, label, labels, http_codes
           with open(sys.argv[1], encoding="utf-8") as f:
               report = json.load(f)
           print("### Disposable optional employer publication evidence")
-          print(f"Verified candidates: {report['verified_candidates']}; employer GETs: {report['external_requests']} / {report['request_cap']}")
+          print(f"Verified candidates: {count(report['verified_candidates'])}; employer GETs: {count(report['external_requests'])} / {count(report['request_cap'])}")
           if "attempted_candidates" in report:
-              print(f"Matching hints: {report['matching_hints']}; exact candidates attempted: {report['attempted_candidates']}; not attempted: {report['unattempted_hints']}")
-              print(f"Attempt outcomes: {report['verified_candidates']} verified; {report['definitely_ineligible']} definitely ineligible; {report['evidence_held']} held for evidence.")
+              print(f"Matching hints: {count(report['matching_hints'])}; exact candidates attempted: {count(report['attempted_candidates'])}; not attempted: {count(report['unattempted_hints'])}")
+              print(f"Attempt outcomes: {count(report['verified_candidates'])} verified; {count(report['definitely_ineligible'])} definitely ineligible; {count(report['evidence_held'])} held for evidence.")
           for row in report["boards"]:
-              name = html.escape(row["provider"] + " / " + row["board"] + " / " + row["country"])
-              status = html.escape(row["status"])
-              print(f"- {name}: {status}; {row['matching_hints']} matching hints; {row['requests']} GETs")
+              name = label(row["provider"]) + " / " + label(row["country"])
+              status = label(row["status"])
+              print(f"- {name}: {status}; {count(row['matching_hints'])} matching hints; {count(row['requests'])} GETs")
               if "attempted_candidates" in row:
-                  print(f"  - Attempted: {row['attempted_candidates']}; not attempted: {row['unattempted_hints']}; definitely ineligible: {row['definitely_ineligible']}; held for evidence: {row['evidence_held']}")
+                  print(f"  - Attempted: {count(row['attempted_candidates'])}; not attempted: {count(row['unattempted_hints'])}; definitely ineligible: {count(row['definitely_ineligible'])}; held for evidence: {count(row['evidence_held'])}")
               if "first_failure_counts" in row:
-                  print(f"  - Minimum newly attempted vs run #13 (exact IDs from prior run were not retained): {row['minimum_new_attempts_vs_run_13']}")
-                  for reason, count in sorted(row["first_failure_counts"].items()):
-                      print(f"  - First gate: {html.escape(reason)} ({int(count)})")
+                  print(f"  - Minimum newly attempted vs run #13 (exact IDs from prior run were not retained): {count(row['minimum_new_attempts_vs_run_13'])}")
+                  for reason, number in counts(row["first_failure_counts"]).items():
+                      print(f"  - First gate: {label(reason)} ({int(number)})")
               elif row.get("first_failure"):
-                  print(f"  - First gate: {html.escape(row['first_failure'])}")
+                  print(f"  - First gate: {label(row['first_failure'])}")
               if row.get("http_statuses") or row.get("request_holds"):
-                  codes = ", ".join(str(int(code)) for code in row.get("http_statuses", [])) or "none"
-                  holds = ", ".join(html.escape(reason) for reason in row.get("request_holds", [])) or "none"
+                  codes = ", ".join(str(int(code)) for code in http_codes(row.get("http_statuses", []))) or "none"
+                  holds = ", ".join(label(reason) for reason in labels(row.get("request_holds", []))) or "none"
                   print(f"  - HTTP statuses: {codes}; local holds: {holds}")
-              verified = row.get("verified_links", [row] if row["verified"] else [])
-              for candidate in verified:
-                  title = html.escape(" ".join(candidate["title"].split()))
-                  link = html.escape(candidate["link"])
-                  print(f"  - <code>{title}</code>: <{link}>")
           print("No production admission, real history checks, database/Sheets writes, application submissions, or delivery. Valid candidates are not confirmed new Sheet links.")
           PY
       - name: Search public sources and show only aggregate evidence
@@ -264,27 +245,28 @@ jobs:
               echo "Choose known-board review or supply board links, not both." >&2
               exit 2
             fi
-            python -m validation.no_neon_discovery.known_board_review > "$report"
+            python -m validation.no_neon_discovery.known_board_review > "$report" 2>/dev/null || { rc=$?; echo "Isolated board diagnostic failed before summary." >&2; exit "$rc"; }
           elif [[ -z "$KNOWN_BOARD_REVIEW" || "$KNOWN_BOARD_REVIEW" == "false" ]]; then
-            python -m validation.no_neon_discovery.search "${args[@]}" > "$report"
+            python -m validation.no_neon_discovery.search "${args[@]}" > "$report" 2>/dev/null || { rc=$?; echo "Isolated source diagnostic failed before summary." >&2; exit "$rc"; }
           else
             exit 2
           fi
-          python - "$report" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          python - "$report" <<'PY' >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || { rc=$?; echo "Isolated summary incomplete." >&2; exit "$rc"; }
           import json
           import sys
+          from validation.public_review_summary import count, counts, label
 
           with open(sys.argv[1], encoding="utf-8") as handle:
               report = json.load(handle)
           if report["mode"] == "isolated_known_board_review":
               print("### Known-board review (no discovery or delivery)")
-              print(f"Requests: {report['requests']}; ambiguous aliases held: "
-                    f"{report['held_ambiguous_board_count']}.")
-              print("| Board | Result | Requests | Verified observations |")
-              print("|---|---|---:|---:|")
+              print(f"Requests: {count(report['requests'])}; ambiguous aliases held: "
+                    f"{count(report['held_ambiguous_board_count'])}.")
+              print("| Result | Requests | Verified observations |")
+              print("|---|---:|---:|")
               for row in report["boards"]:
-                  print(f"| {row['board']} | {row['status']} | "
-                        f"{row['requests']} | {row['verified_observed']} |")
+                  print(f"| {label(row['status'])} | "
+                        f"{count(row['requests'])} | {count(row['verified_observed'])} |")
               print("No production admission, delivery, or data upload.")
               raise SystemExit(0)
           if report["mode"] == "supplemental_board_review":
@@ -292,32 +274,32 @@ jobs:
               verified = sum(row["status"] == "success" and row.get("normalized", 0) > 0 for row in rows)
               print("### Supplemental board verification (no admission)")
               print(f"Candidates: {len(rows)}. Boards with listings: {verified}.")
-              print(f"Provider requests: {sum(row.get('requests', 0) for row in rows)}.")
+              print(f"Provider requests: {sum(count(row.get('requests', 0)) for row in rows)}.")
               for row in rows:
-                  print(f"- {row['status']}: {row.get('normalized', 0)} observed listings; "
+                  print(f"- {label(row['status'])}: {count(row.get('normalized', 0))} observed listings; "
                         f"{len(row.get('review_only', []))} held for review.")
               raise SystemExit(0)
           companies = report["companies"]
           discovery = companies.get("report", {}).get("discovery", {})
           health = companies.get("report", {}).get("health", {})
           print("### No-Neon source search (not delivery)")
-          print(f"Company discovery: {discovery.get('status', companies.get('status', 'unknown'))}.")
+          print(f"Company discovery: {label(discovery.get('status', companies.get('status', 'unknown')))}.")
           checked = "unconfirmed" if health.get("checked_known") is False else health.get("checked", 0)
-          print(f"Company boards checked: {checked}.")
+          print(f"Company boards checked: {count(checked) if type(checked) is int else 'unconfirmed'}.")
           if discovery.get("deadline_seconds"):
-              print(f"Company discovery deadline: {discovery['deadline_seconds']} seconds.")
+              print(f"Company discovery deadline: {count(discovery['deadline_seconds'])} seconds.")
           print()
           print("| Provider | Status | Requests | Normalized | Review rows |")
           print("|---|---|---:|---:|---:|")
           for source, result in report["providers"].items():
-              print(f"| {source} | {result['status']} | {result.get('requests', '—')} | "
-                    f"{result.get('normalized', '—')} | {len(result.get('review_only', []))} |")
+              print(f"| {label(source)} | {label(result['status'])} | {count(result.get('requests'))} | "
+                    f"{count(result.get('normalized')) if type(result.get('normalized')) is int else '—'} | {len(result.get('review_only', []))} |")
           print()
           for source, result in report["providers"].items():
               gaps = result.get("review_gap_counts", {})
               if gaps:
-                  print(f"- {source} review gaps: " + ", ".join(
-                      f"{name}={count}" for name, count in sorted(gaps.items()) if count
+                  print(f"- {label(source)} review gaps: " + ", ".join(
+                      f"{name}={number}" for name, number in counts(gaps).items() if number
                   ))
           print("No production admission, client delivery, delivery-history check, or uploads.")
           PY
@@ -339,35 +321,32 @@ jobs:
           fi
           report="$(mktemp)"
           trap 'rm -f "$report"' EXIT
-          python -m validation.indexed_optional_evidence --targeted > "$report"
-          python - "$report" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          python -m validation.indexed_optional_evidence --targeted > "$report" 2>/dev/null || { rc=$?; echo "Isolated indexed diagnostic failed before summary." >&2; exit "$rc"; }
+          python - "$report" <<'PY' >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || { rc=$?; echo "Isolated summary incomplete." >&2; exit "$rc"; }
           import html
           import json
           import sys
+          from validation.public_review_summary import count, counts, label, labels, http_codes
           with open(sys.argv[1], encoding="utf-8") as f:
               report = json.load(f)
           print("### Disposable indexed optional provider evidence")
-          print(f"Status: {html.escape(report['status'])}; verified candidates: {report['verified_candidates']}; free records: {report['api_records_consumed']}/{report['record_cap']}; employer GETs: {report['external_requests']}/{report['request_cap']}; index requests: {report['api_requests_sent']}/14")
-          print(html.escape(report["attribution"]))
+          print(f"Status: {label(report['status'])}; verified candidates: {count(report['verified_candidates'])}; free records: {count(report['api_records_consumed'])}/{count(report['record_cap'])}; employer GETs: {count(report['external_requests'])}/{count(report['request_cap'])}; index requests: {count(report['api_requests_sent'])}/14")
+          print("Data discovered via Headcount Labs (ODbL 1.0)")
           for query in report.get("targeted_queries", []):
-              print(f"- Targeted {html.escape(query['region'] + ' / ' + query['provider'])}: {int(query['returned'])} returned, {int(query['mapped'])} mapped; further results: {bool(query['continuation'])}")
+              print(f"- Targeted {label(query['region']) + ' / ' + label(query['provider'])}: {int(count(query['returned']))} returned, {int(count(query['mapped']))} mapped; further results: {bool(query['continuation'])}")
               if query.get("coordinate_rejections"):
-                  reasons = ", ".join(f"{html.escape(reason)}={int(count)}" for reason, count in sorted(query["coordinate_rejections"].items()))
+                  reasons = ", ".join(f"{label(reason)}={int(number)}" for reason, number in counts(query["coordinate_rejections"]).items())
                   print(f"  - Coordinate rejections: {reasons}")
-          for region, counts in report["indexed_counts"].items():
-              print(f"- {region.upper()} indexed source counts: " + ", ".join(f"{html.escape(provider)}={int(count)}" for provider, count in counts.items()))
+          for region, source_counts in report["indexed_counts"].items():
+              print(f"- {label(region).upper()} indexed source counts: " + ", ".join(f"{provider}={number}" for provider, number in counts(source_counts).items()))
           for row in report["providers"]:
-              name = html.escape(row["region"] + " / " + row["provider"])
-              status = html.escape(row["status"])
-              print(f"- {name}: {status}; {row['indexed']} indexed, {row['exact_hints']} exact hints; {row['requests']} GETs")
+              name = label(row["region"]) + " / " + label(row["provider"])
+              status = label(row["status"])
+              print(f"- {name}: {status}; {count(row['indexed'])} indexed, {count(row['exact_hints'])} exact hints; {count(row['requests'])} GETs")
               if row.get("http_statuses") or row.get("request_holds"):
-                  codes = ", ".join(str(int(code)) for code in row["http_statuses"]) or "none"
-                  holds = ", ".join(html.escape(reason) for reason in row["request_holds"]) or "none"
+                  codes = ", ".join(str(int(code)) for code in http_codes(row.get("http_statuses", []))) or "none"
+                  holds = ", ".join(label(reason) for reason in labels(row.get("request_holds", []))) or "none"
                   print(f"  - HTTP statuses: {codes}; local holds: {holds}")
-              if row["verified"]:
-                  title = html.escape(" ".join(row["title"].split()))
-                  link = html.escape(row["link"])
-                  print(f"  - <code>{title}</code>: <{link}>")
           print("No production admission, real history checks, database/Sheets writes, application submissions, or delivery. Valid candidates are not confirmed new Sheet links.")
           if report["status"] not in {"success", "bounded_complete"}:
               raise SystemExit("Disposable indexed discovery stopped or was incomplete.")
@@ -390,4 +369,4 @@ jobs:
             echo "Choose only one isolated validation mode." >&2
             exit 2
           fi
-          python -m validation.breezy_identity_structure --fixed-kreative-identity >> "$GITHUB_STEP_SUMMARY"
+          python -m validation.breezy_identity_structure --fixed-kreative-identity >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || { rc=$?; echo "Isolated identity diagnostic incomplete." >&2; exit "$rc"; }

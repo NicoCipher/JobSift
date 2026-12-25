@@ -146,13 +146,13 @@ def test_mixed_workflow_inputs_rejected_before_any_probe():
     assert b"Choose only one isolated validation mode" in result.stderr
 
 
-def test_optional_summary_only_exposes_proven_public_links(tmp_path,monkeypatch,capsys):
+def test_optional_summary_omits_all_candidate_details(tmp_path,monkeypatch,capsys):
     import json
     import runpy
     import sys
     text=Path(".github/workflows/review-source-search.yml").read_text()
     step=text.split("- name: Check exact optional employer publication",1)[1].split("- name: Search public sources",1)[0]
-    script=step.split('python - "$report" <<\'PY\' >> "$GITHUB_STEP_SUMMARY"\n',1)[1].split("\n          PY",1)[0]
+    script=step.split('python - "$report" <<\'PY\' >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || { rc=$?; echo "Isolated summary incomplete." >&2; exit "$rc"; }\n',1)[1].split("\n          PY",1)[0]
     summary=tmp_path/"summary.py"
     summary.write_text("\n".join(line[10:] for line in script.splitlines()))
     report=tmp_path/"report.json"
@@ -169,7 +169,8 @@ def test_optional_summary_only_exposes_proven_public_links(tmp_path,monkeypatch,
     monkeypatch.setattr(sys,"argv",["summary",str(report)])
     runpy.run_path(str(summary))
     out=capsys.readouterr().out
-    assert "<code>&lt;unsafe&gt;" in out and "https://jobs.gem.com/fixture/post_001" in out
+    assert "unsafe" not in out and "https://jobs.gem.com/fixture/post_001" not in out
+    assert "fixture" not in out
     assert "unproven.example" not in out and "PRIVATE-UNPROVEN" not in out
     assert "exact candidates attempted: 2; not attempted: 3" in out
     assert "Attempt outcomes: 1 verified; 0 definitely ineligible; 1 held for evidence." in out
@@ -450,14 +451,14 @@ def test_workflow_explicit_kreative_mode_has_no_fallback(tmp_path,scope,index,he
         assert not capture.exists()
 
 
-def test_kreative_summary_shows_multiple_verified_links_only(tmp_path,monkeypatch,capsys):
+def test_kreative_summary_only_aggregate_verified_counts(tmp_path,monkeypatch,capsys):
     import json
     import runpy
     import sys
 
     text=Path(".github/workflows/review-source-search.yml").read_text()
     step=text.split("- name: Check exact optional employer publication",1)[1].split("- name: Search public sources",1)[0]
-    script=step.split('python - "$report" <<\'PY\' >> "$GITHUB_STEP_SUMMARY"\n',1)[1].split("\n          PY",1)[0]
+    script=step.split('python - "$report" <<\'PY\' >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || { rc=$?; echo "Isolated summary incomplete." >&2; exit "$rc"; }\n',1)[1].split("\n          PY",1)[0]
     summary=tmp_path/"summary.py"
     summary.write_text("\n".join(line[10:] for line in script.splitlines()))
     report=tmp_path/"report.json"
@@ -475,6 +476,7 @@ def test_kreative_summary_shows_multiple_verified_links_only(tmp_path,monkeypatc
     out=capsys.readouterr().out
     assert "2 verified; 1 definitely ineligible; 1 held for evidence" in out
     assert "Minimum newly attempted vs run #13 (exact IDs from prior run were not retained): 3" in out
-    assert "First verified role" in out and "Second verified role" in out
+    assert "First verified role" not in out and "Second verified role" not in out
+    assert "kreative-technologies-llc" not in out
     assert "publication_time_unproven (1)" in out and "stale_publication (1)" in out
     assert "unproven.invalid" not in out and "PRIVATE-HELD" not in out

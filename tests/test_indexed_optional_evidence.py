@@ -167,7 +167,8 @@ def test_indexed_mode_is_exclusive_no_probe_on_conflicted_inputs():
         assert result.returncode==2 and b"Choose only one isolated validation mode" in result.stderr
 
 
-def test_indexed_summary_omits_unproven_links(tmp_path,monkeypatch,capsys):
+@pytest.mark.parametrize("status", ["success", "partial", "stopped"])
+def test_indexed_summary_omits_all_candidate_details(tmp_path,monkeypatch,capsys,status):
     import json
     import runpy
     import sys
@@ -175,17 +176,21 @@ def test_indexed_summary_omits_unproven_links(tmp_path,monkeypatch,capsys):
 
     workflow=Path(".github/workflows/review-source-search.yml").read_text()
     step=workflow.split("- name: Check indexed optional employer evidence",1)[1]
-    script=step.split('python - "$report" <<\'PY\' >> "$GITHUB_STEP_SUMMARY"\n',1)[1].split("\n          PY",1)[0]
+    script=step.split('python - "$report" <<\'PY\' >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || { rc=$?; echo "Isolated summary incomplete." >&2; exit "$rc"; }\n',1)[1].split("\n          PY",1)[0]
     summary=tmp_path/"summary.py"
     summary.write_text("\n".join(line[10:] for line in script.splitlines()))
     report=tmp_path/"report.json"
-    report.write_text(json.dumps({"status":"success","verified_candidates":1,"api_records_consumed":5,"record_cap":100,"api_requests_sent":2,"external_requests":2,"request_cap":30,"attribution":"Headcount Labs","indexed_counts":{"us":{"pinpoint":2}},"targeted_queries":[{"region":"eu","provider":"teamtailor","returned":1,"mapped":1,"continuation":False,"coordinate_rejections":{"unsupported_host_or_path":1}}],"providers":[
+    report.write_text(json.dumps({"status":status,"verified_candidates":1,"api_records_consumed":5,"record_cap":100,"api_requests_sent":2,"external_requests":2,"request_cap":30,"attribution":"Headcount Labs","indexed_counts":{"us":{"pinpoint":2}},"targeted_queries":[{"region":"eu","provider":"teamtailor","returned":1,"mapped":1,"continuation":False,"coordinate_rejections":{"unsupported_host_or_path":1}}],"providers":[
         {"region":"us","provider":"pinpoint","indexed":2,"exact_hints":2,"status":"employer_publication_verified","requests":2,"verified":True,"title":"<unsafe>","link":"https://public.example/valid"},
         {"region":"eu","provider":"teamtailor","indexed":1,"exact_hints":1,"status":"held","requests":0,"verified":False,"title":"private","link":"https://unproven.example/never"}]}))
     monkeypatch.setattr(sys,"argv",["summary",str(report)])
-    runpy.run_path(str(summary))
+    if status == "success":
+        runpy.run_path(str(summary))
+    else:
+        with pytest.raises(SystemExit, match="Disposable indexed discovery stopped or was incomplete"):
+            runpy.run_path(str(summary))
     output=capsys.readouterr().out
-    assert "&lt;unsafe&gt;" in output and "https://public.example/valid" in output
+    assert "unsafe" not in output and "https://public.example/valid" not in output
     assert "unproven.example" not in output and "private" not in output
     assert "Coordinate rejections: unsupported_host_or_path=1" in output
 
