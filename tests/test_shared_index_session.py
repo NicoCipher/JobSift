@@ -197,8 +197,11 @@ def test_exact_response_query_and_permit_binding(fixture):
     assert not opened.settle(receipt, mismatch, "/v1/usage/analytics")
     assert not opened.settle(replace(receipt, token=str(uuid4())), exact, "/v1/usage/analytics")
     assert guard.diagnostics()["pending_attempts"] == 1
-    assert opened.settle(receipt, exact, "/v1/usage/analytics")
+    # Neither a wrong receipt nor a later matching reply may replace the
+    # first unusable observation. Preserve the pending bootstrap.
     assert not opened.settle(receipt, exact, "/v1/usage/analytics")
+    assert guard.diagnostics()["pending_attempts"] == 1
+    assert opened.reserve("/v1/jobs/count", {}) is None
 
 
 def test_http_429_preserves_cooldown_and_bootstrap_charge(fixture):
@@ -261,3 +264,79 @@ def test_zero_record_endpoint_confirmed_overrun_report(fixture):
                        handler=lambda _: httpx.Response(200, json={"data": [{"returned_records": 100}]}))
     assert report["records_consumed"] == 1 and report["requests_sent"] == 1
     assert guard.diagnostics()["halted"] and guard.diagnostics()["hcl_confirmed"] == 1
+
+
+@pytest.mark.parametrize("scenario", ["wrong_query", "wrong_receipt", "wrong_status", "unknown_proof"])
+def test_first_bad_record_observation_retains_maximum(fixture, scenario):
+    _, guard, _ = fixture
+    def proof(response, _permit):
+        if response.request.url.path == "/v1/usage/analytics":
+            return VerifiedUsageResponse(floor(), 0)
+        if scenario == "unknown_proof":
+            return None
+        return VerifiedUsageResponse(floor(), 1)
+    opened = session(guard, proof=proof, unknown=True)
+    bootstrap = opened.reserve("/v1/usage/analytics", {})
+    auth = {"Authorization": f"Bearer {KEY}"}
+    initial = httpx.Response(200, json={"data":[{"returned_records":100}]},
+        request=httpx.Request("GET", "https://api.headcountlabs.com/v1/usage/analytics", headers=auth))
+    assert bootstrap and opened.settle(bootstrap, initial, "/v1/usage/analytics")
+    receipt = opened.reserve("/v1/jobs", {"limit":1})
+    assert receipt
+    exact = httpx.Response(200, json={"data":[{}]}, request=httpx.Request("GET",
+        "https://api.headcountlabs.com/v1/jobs?limit=1",headers=auth))
+    bad = httpx.Response(429 if scenario == "wrong_status" else 200, json={"data":[{}]},
+        request=httpx.Request("GET", "https://api.headcountlabs.com/v1/jobs?limit=" +
+            ("2" if scenario == "wrong_query" else "1"), headers=auth))
+    assert not opened.settle(replace(receipt,token=str(uuid4())) if scenario == "wrong_receipt" else receipt,
+                             bad, "/v1/jobs")
+    assert not opened.settle(receipt,exact,"/v1/jobs")
+    state=guard.diagnostics()
+    assert state["hcl_pending"]==1 and state["hcl_confirmed"]==0 and state["pending_attempts"]==1
+    assert opened._inflight is None
+    assert opened.reserve("/v1/jobs", {"limit":1}) is None
+
+
+@pytest.mark.parametrize("scenario", ["lost", "http429", "http403", "json", "shape"])
+def test_guarded_discovery_consumes_unknown_record_reply(fixture, scenario):
+    store,guard,_=fixture
+    def proof(response, _permit):
+        return VerifiedUsageResponse(floor(), int(response.request.url.path=="/v1/jobs"))
+    opened=session(guard,proof=proof,unknown=True)
+    saved=[]
+    def handler(request):
+        if request.url.path=="/v1/usage/analytics":
+            return httpx.Response(200,json={"data":[{"returned_records":100}]})
+        if request.url.path=="/v1/jobs/count":
+            return httpx.Response(200,json={"count":1})
+        assert request.url.path=="/v1/jobs"
+        saved.append((opened._inflight[0],request))
+        if scenario=="lost":
+            raise httpx.ReadTimeout("synthetic",request=request)
+        if scenario=="http429":
+            return httpx.Response(429,headers={"Retry-After":"60"},json={"error":{"code":"rate_limited"}})
+        if scenario=="http403":
+            return httpx.Response(403,json={"error":{"code":"insufficient_scope"}})
+        if scenario=="json":
+            return httpx.Response(200,content=b"not-json")
+        return httpx.Response(200,json=[])
+    report=discovery(store,guard,session=opened,handler=handler)
+    assert len(saved)==1 and report["requests_sent"]==3
+    assert opened._inflight is None
+    permit,request=saved[0]
+    corrected=httpx.Response(200,json={"data":[{}]},request=request)
+    assert not opened.settle(permit,corrected,"/v1/jobs")
+    state=guard.diagnostics()
+    assert state["hcl_pending"]==1 and state["hcl_confirmed"]==0 and state["pending_attempts"]==1
+
+
+def test_exact_first_observation_settles_once_and_keeps_normal_session_progress(fixture):
+    _, guard, _ = fixture
+    opened = session(guard,proof=lambda *_: VerifiedUsageResponse(floor(),0),unknown=True)
+    permit = opened.reserve("/v1/usage/analytics",{})
+    exact = httpx.Response(200,json={"data":[{"returned_records":100}]},request=httpx.Request(
+        "GET","https://api.headcountlabs.com/v1/usage/analytics",headers={"Authorization":f"Bearer {KEY}"}))
+    assert permit and opened.settle(permit,exact,"/v1/usage/analytics")
+    assert not opened.settle(permit,exact,"/v1/usage/analytics")
+    assert guard.diagnostics()["pending_attempts"]==0
+    assert opened.reserve("/v1/jobs/count",{}) is not None

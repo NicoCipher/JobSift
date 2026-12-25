@@ -11,6 +11,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from threading import Lock
 from uuid import UUID
 
 import httpx
@@ -78,6 +79,7 @@ class SharedIndexSession:
         self.ordinal = 0
         self._held = False
         self._inflight: tuple[Reservation, httpx.URL] | None = None
+        self._observation_lock = Lock()
         self.last_confirmed_charge: int | None = None
 
     def validates(self, key: str, store, records: int, requests: int, client: httpx.Client) -> bool:
@@ -124,11 +126,24 @@ class SharedIndexSession:
         self._inflight = (permit, httpx.URL(f"https://api.headcountlabs.com{path}", params=params))
         return permit
 
+    def hold_unknown(self, permit: Reservation) -> None:
+        """Consume an unusable reply opportunity without releasing its pending debit."""
+        with self._observation_lock:
+            if self._inflight is not None and self._inflight[0] == permit:
+                self._inflight = None
+
     def settle(self, permit: Reservation, response: httpx.Response, path: str) -> bool:
-        if response.status_code != 200 or response.history or self._inflight is None:
-            return False
-        try:
+        with self._observation_lock:
+            if self._inflight is None:
+                return False
             expected_permit, expected_url = self._inflight
+            # The first observation owns this reservation, even on mismatch or
+            # unknown accounting. A later replacement cannot release the debit.
+            self._inflight = None
+        try:
+            if (type(response) is not httpx.Response or type(permit) is not Reservation
+                    or response.status_code != 200 or response.history):
+                return False
             authorization = response.request.headers.get("Authorization", "")
             if (not authorization.startswith("Bearer ") or hashlib.sha256(authorization[7:].encode()).hexdigest()
                     != self.evidence.account_key_sha256):
@@ -179,7 +194,6 @@ class SharedIndexSession:
                 return False
             self.floor = proof.floor
             self._held = False
-            self._inflight = None
             return True
         except (TypeError, ValueError, RuntimeError):
             return False
