@@ -6,15 +6,17 @@ Farro (https://api.farro.im/v1/jobs) is keyless, OpenAPI 3.1, zero-log private, 
 
 However, Farro explicitly licenses ``/v1/stats`` under CC BY 4.0 and ``/v1/labor`` as public
 domain, while **not** explicitly stating commercial redistribution rights for ``/v1/jobs``.
-Accordingly, this adapter is kept isolated, default-off, and **hard-blocked** unless the caller
-supplies ``terms_cleared=True`` after obtaining explicit terms clearance.
+Accordingly, live fetching is hard-blocked. Caller flags cannot establish independently
+verified commercial terms or an actual shared reservation. The private fixture-only
+rehearsal below accepts isolated mock transport and in-memory fixture cursor state only;
+it does not authorize a source, employer request, or delivery.
 """
 
 from __future__ import annotations
 
-import os
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -29,6 +31,7 @@ from job_scout.free_job_indexes import (
     _classify_official_url,
     _cooldown_active,
     _feed_cache_key,
+    _fixture_client,
     _parse_retry_after,
     _read_json_cursor,
     _set_cooldown,
@@ -71,15 +74,9 @@ FARRO_SPEC = FreeIndexSpec(
 
 
 def is_farro_enabled(*, explicit: bool | None = None, terms_cleared: bool = False) -> bool:
-    """Hard-block live Farro calls unless explicit terms clearance is confirmed."""
-    if not terms_cleared:
-        return False
-    if explicit is not None:
-        return bool(explicit)
-    return (
-        os.getenv("JOBSIFT_FREE_INDEXES_ENABLED", "").strip().casefold() in {"1", "true", "yes", "on"}
-        and os.getenv(FARRO_SPEC.env_flag, "").strip().casefold() in {"1", "true", "yes", "on"}
-    )
+    """No live eligibility until independently proven terms and shared admission exist."""
+    del explicit, terms_cleared  # Neither caller booleans nor environment flags are proof.
+    return False
 
 
 def normalize_farro_row(
@@ -148,21 +145,65 @@ def fetch_farro(
     terms_cleared: bool = False,
     candidate_extractor: Callable[[str], dict[str, Any] | None] = candidate_from_url,
 ) -> SourceFetchOutcome:
-    """Fetch Farro ``/v1/jobs`` with ETag/304 caching and persisted 429 cooldown.
+    """Live entrypoint remains unavailable, without reading/writing cursor state.
 
-    Refuses to issue any HTTP request unless ``terms_cleared=True`` is explicitly passed.
+    Even literal ``True`` cannot replace independent commercial clearance and
+    the existing shared pre-request reservation/admission requirements.
     """
-    if not terms_cleared:
+    return SourceFetchOutcome(
+        source="farro", enabled=False, skipped_reason="terms_clearance_required"
+    )
+
+
+class _FarroFixtureCursor:
+    """In-memory implementation of only the existing cursor helper interface.
+
+    This stub is not a new runtime repository, and cannot hold or write a real
+    SourceDiscoveryStore. It exists for consecutive synthetic ETag/cooldown
+    calls without any database access.
+    """
+
+    def __init__(self):
+        self._rows = {}
+
+    def get_cursor(self, *, discovery_source, query_id):
+        return self._rows.get((discovery_source, query_id))
+
+    def set_cursor(self, *, discovery_source, query_id, crawl_id, page, pages, updated_at):
+        self._rows[(discovery_source, query_id)] = {
+            "crawl_id": crawl_id,
+            "page": page,
+            "pages": pages,
+            "updated_at": updated_at,
+        }
+
+
+def _rehearse_farro(
+    client: httpx.Client,
+    *,
+    store: _FarroFixtureCursor | None = None,
+    now: datetime,
+    max_requests: int = 6,
+    max_records: int = MAX_RUN_RECORDS,
+    queries: Sequence[tuple[str, str]] = FARRO_DEFAULT_QUERIES,
+    posted_within_days: int = 3,
+    candidate_extractor: Callable[[str], dict[str, Any] | None] = candidate_from_url,
+) -> SourceFetchOutcome:
+    """Fixture-only ETag/pagination/cooldown rehearsal; no live adapter exists.
+
+    A test constructs an exact MockTransport and private in-memory stub; no
+    real HTTP transport, proxy, mounted transport, auth, hooks or database
+    cursor is accepted. The test harness must also deny sockets.
+    """
+    if not (
+        _fixture_client(client)
+        and not client.follow_redirects
+        and not client.is_closed
+        and candidate_extractor is candidate_from_url
+        and (store is None or type(store) is _FarroFixtureCursor)
+    ):
         return SourceFetchOutcome(
-            source="farro",
-            enabled=False,
-            skipped_reason="terms_clearance_required",
-        )
-    if not is_farro_enabled(explicit=enabled, terms_cleared=True):
-        return SourceFetchOutcome(
-            source="farro",
-            enabled=False,
-            skipped_reason="disabled_by_default",
+            source="farro", enabled=False, skipped_reason="synthetic_rehearsal_required"
         )
     if _cooldown_active(store, "farro", now):
         return SourceFetchOutcome(source="farro", enabled=True, skipped_reason="cooldown_active")
@@ -178,12 +219,12 @@ def fetch_farro(
 
     for region, country_code in queries:
         cursor: str | None = None
-        while requests_made < max_requests and len(leads) < max_records:
+        while requests_made < max_requests and raw_rows < max_records:
             params: dict[str, Any] = {
                 "region": country_code,
                 "workplace": "remote",
                 "posted_within": max(1, min(posted_within_days, 90)),
-                "limit": min(100, max(1, max_records - len(leads))),
+                "limit": min(100, max(1, max_records - raw_rows)),
             }
             if cursor:
                 params["cursor"] = cursor
@@ -195,6 +236,22 @@ def fetch_farro(
             if isinstance(etag, str) and etag.strip():
                 headers["If-None-Match"] = etag.strip()
 
+            # A prior response can mutate HTTPX cookies. Recheck before each
+            # page, preserving already-counted results but making no further GET.
+            if not _fixture_client(client) or client.follow_redirects or client.is_closed:
+                last_error = "synthetic_rehearsal_required"
+                return SourceFetchOutcome(
+                    source="farro",
+                    enabled=True,
+                    requests_made=requests_made,
+                    bytes_transferred=bytes_transferred,
+                    not_modified_hits=not_modified,
+                    raw_rows=raw_rows,
+                    leads=tuple(leads),
+                    error=last_error,
+                    cooldown_applied=cooldown_applied,
+                    status_counts=dict(sorted(statuses.items())),
+                )
             try:
                 response = client.get(
                     url,
@@ -258,19 +315,24 @@ def fetch_farro(
                 now=now,
             )
 
-            for item in jobs:
+            remaining = max(0, max_records - raw_rows)
+            raw_rows += len(jobs)  # Every received row counts, even malformed or filtered.
+            for item in jobs[:remaining]:
                 if not isinstance(item, Mapping):
+                    statuses["malformed_row"] += 1
                     continue
-                raw_rows += 1
                 if not _software_title_hint(str(item.get("title") or "")):
                     statuses["filtered_non_software"] += 1
                     continue
-                if len(leads) >= max_records:
-                    break
                 lead = normalize_farro_row(
                     item, region=region, candidate_extractor=candidate_extractor
                 )
-                leads.append(lead)
+                leads.append(
+                    replace(
+                        lead,
+                        discovery_evidence={**lead.discovery_evidence, "synthetic_rehearsal": True},
+                    )
+                )
                 statuses[lead.status] += 1
 
             next_cursor = payload.get("next_cursor") if isinstance(payload, Mapping) else None

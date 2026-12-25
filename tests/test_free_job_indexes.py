@@ -53,6 +53,7 @@ def _us_brief() -> SearchBrief:
         client_id="us_test_client",
         brief_version="operator-style-sourcing-brief-v1",
         target_roles=("Backend Engineer", "Software Engineer", "Full Stack Engineer"),
+        preferred_terms=("engineering",),
         target_market=TargetMarketRule(
             intent=RuleIntent.MUST,
             countries=("United States",),
@@ -77,6 +78,7 @@ def _eu_brief() -> SearchBrief:
         client_id=EUROPE_CLIENT_ID,
         brief_version="operator-style-sourcing-brief-v1",
         target_roles=("Backend Engineer", "Software Engineer", "Full Stack Engineer"),
+        preferred_terms=("engineering",),
         target_market=TargetMarketRule(
             intent=RuleIntent.MUST,
             countries=("Germany", "Poland", "Estonia", "France", "Netherlands"),
@@ -146,7 +148,7 @@ def test_yubhub_429_cooldown_persists_across_runs_and_ignores_index_date(tmp_pat
         calls.append(str(request.url))
         return httpx.Response(429, headers={"Retry-After": "1800"}, json={"error": "rate_limited"})
 
-    client = httpx.Client(transport=httpx.MockTransport(handler))
+    client = httpx.Client(trust_env=False, transport=httpx.MockTransport(handler))
     first = fetch_yubhub(client, store=store, now=NOW, enabled=True)
     assert first.cooldown_applied is True
     assert first.requests_made == 1
@@ -160,7 +162,7 @@ def test_yubhub_429_cooldown_persists_across_runs_and_ignores_index_date(tmp_pat
 
     # No-Retry-After 429 falls back to documented 10-minute default cooldown.
     store2 = _store(tmp_path / "b")
-    no_header_client = httpx.Client(transport=httpx.MockTransport(lambda _r: httpx.Response(429)))
+    no_header_client = httpx.Client(trust_env=False, transport=httpx.MockTransport(lambda _r: httpx.Response(429)))
     third = fetch_yubhub(no_header_client, store=store2, now=NOW, enabled=True)
     assert third.cooldown_applied is True
     fourth = fetch_yubhub(no_header_client, store=store2, now=NOW + timedelta(minutes=9), enabled=True)
@@ -212,7 +214,7 @@ def test_jeh_hourly_feed_fence_and_intermediary_url_hold(tmp_path: Path) -> None
             },
         )
 
-    client = httpx.Client(transport=httpx.MockTransport(handler))
+    client = httpx.Client(trust_env=False, transport=httpx.MockTransport(handler))
     feed = (("us", f"{JEH_BASE}/api/v1/remote.json"),)
     first = fetch_jobseveryhour(client, store=store, now=NOW, feeds=feed, enabled=True)
     assert first.requests_made == 1
@@ -235,7 +237,7 @@ def test_jeh_hourly_feed_fence_and_intermediary_url_hold(tmp_path: Path) -> None
         seen_etags.append(request.headers.get("If-None-Match"))
         return httpx.Response(304)
 
-    client_304 = httpx.Client(transport=httpx.MockTransport(handler_304))
+    client_304 = httpx.Client(trust_env=False, transport=httpx.MockTransport(handler_304))
     third = fetch_jobseveryhour(client_304, store=store, now=NOW + timedelta(minutes=61), feeds=feed, enabled=True)
     assert third.requests_made == 1
     assert third.not_modified_hits == 1
@@ -255,7 +257,7 @@ def test_jeh_hourly_feed_fence_and_intermediary_url_hold(tmp_path: Path) -> None
         },
         region="us",
         feed_url=feed[0][1],
-        employer_url_resolver=lambda jid: "https://job-boards.greenhouse.io/acme/jobs/777" if jid == "abc123" else None,
+        employer_url_resolver={"abc123": "https://job-boards.greenhouse.io/acme/jobs/777"},
     )
     assert resolved.status == "ready_for_verification"
     assert resolved.provider_posting_id == "777"
@@ -299,7 +301,7 @@ def test_pegel_skips_unpublished_404_markets_and_rejects_expired(tmp_path: Path)
             },
         )
 
-    client = httpx.Client(transport=httpx.MockTransport(handler))
+    client = httpx.Client(trust_env=False, transport=httpx.MockTransport(handler))
     outcome = fetch_pegel(client, store=store, now=NOW, enabled=True)
     client.close()
     assert outcome.error is None
@@ -433,8 +435,8 @@ def test_fault_isolation_dedupe_privacy_and_disposable_delivery_batch(tmp_path: 
         return httpx.Response(404)
 
     report = run_free_index_pipeline(
-        index_client=httpx.Client(transport=httpx.MockTransport(index_handler)),
-        employer_client=httpx.Client(transport=httpx.MockTransport(employer_handler)),
+        index_client=httpx.Client(trust_env=False, transport=httpx.MockTransport(index_handler)),
+        employer_client=httpx.Client(trust_env=False, transport=httpx.MockTransport(employer_handler)),
         store=store,
         now=NOW,
         us_brief=_us_brief(),
@@ -442,8 +444,8 @@ def test_fault_isolation_dedupe_privacy_and_disposable_delivery_batch(tmp_path: 
         enabled_sources={"yubhub": True, "pegel": True, "jobseveryhour": True},
     )
 
-    assert report.duplicates_suppressed == 1
-    assert report.verified_eligible == 2
+    assert report.duplicates_suppressed == 0  # retain distinct region qualification
+    assert report.fixture_strong_match == 2
     assert len([u for u in employer_calls if u.endswith("/acme/jobs/101")]) == 1
     assert report.rejection_counts["stale_over_72h"] == 1
     assert report.rejection_counts["closed_at_employer"] == 1
@@ -460,13 +462,13 @@ def test_fault_isolation_dedupe_privacy_and_disposable_delivery_batch(tmp_path: 
     assert "/jobs/101" not in summary_json
     assert "/jobs/201" not in summary_json
     assert "11111111-2222-3333-4444-555555555555" not in summary_json
-    assert sanitize_error_token("err https://secret.example/foo?tok=1") == "err_https:__secret.example_foo_tok_1"
+    assert sanitize_error_token("err https://secret.example/foo?tok=1") == "redacted_error"
 
     # End-to-end disposable delivery batch check (US verified job lands once; replay adds 0).
     from job_scout.orchestration.daily_batch import finalize_daily_batch, prepare_daily_batch
     from job_scout.sourcing_plan import evaluate_recent_inventory
 
-    us_jobs = [o.job for o in report.verification_outcomes if o.verification_status == "verified_eligible" and o.region == "us" and o.job is not None]
+    us_jobs = [o.job for o in report.verification_outcomes if o.verification_status == "fixture_strong_match" and o.region == "us" and o.job is not None]
     assert len(us_jobs) == 1
     repo = store.repository
     repo.upsert_jobs(us_jobs)
@@ -682,17 +684,17 @@ def test_scale_synthetic_yield_per_request_benchmark(tmp_path: Path) -> None:
     total_emp_bytes = 0
     total_verified = 0
     per_source_stats: dict[str, dict[str, int]] = {
-        "yubhub": {"raw": 0, "idx_reqs": 0, "emp_reqs": 0, "verified": 0},
-        "pegel": {"raw": 0, "idx_reqs": 0, "emp_reqs": 0, "verified": 0},
-        "jobseveryhour": {"raw": 0, "idx_reqs": 0, "emp_reqs": 0, "verified": 0},
+        "yubhub": {"raw": 0, "idx_reqs": 0, "emp_reqs": 0, "fixture_strong_match": 0},
+        "pegel": {"raw": 0, "idx_reqs": 0, "emp_reqs": 0, "fixture_strong_match": 0},
+        "jobseveryhour": {"raw": 0, "idx_reqs": 0, "emp_reqs": 0, "fixture_strong_match": 0},
     }
 
     def run_slot(idx_handler: Any, emp_handler: Any, enabled: dict[str, bool], store: SourceDiscoveryStore) -> None:
         nonlocal total_raw, total_unique, total_dupes, total_prior_dupes
         nonlocal total_idx_reqs, total_emp_reqs, total_idx_bytes, total_emp_bytes, total_verified
         report = run_free_index_pipeline(
-            index_client=httpx.Client(transport=httpx.MockTransport(idx_handler)),
-            employer_client=httpx.Client(transport=httpx.MockTransport(emp_handler)),
+            index_client=httpx.Client(trust_env=False, transport=httpx.MockTransport(idx_handler)),
+            employer_client=httpx.Client(trust_env=False, transport=httpx.MockTransport(emp_handler)),
             store=store,
             now=NOW,
             us_brief=us_brief,
@@ -702,7 +704,7 @@ def test_scale_synthetic_yield_per_request_benchmark(tmp_path: Path) -> None:
             max_index_requests=40,
             max_index_records=100,
             max_employer_requests=100,
-            jeh_employer_url_resolver=jeh_resolved.get,
+            jeh_employer_url_resolver=jeh_resolved,
             jeh_max_resolutions=30,
         )
         total_raw += report.total_raw_rows
@@ -713,13 +715,13 @@ def test_scale_synthetic_yield_per_request_benchmark(tmp_path: Path) -> None:
         total_emp_reqs += report.employer_requests
         total_idx_bytes += report.index_bytes
         total_emp_bytes += report.employer_bytes
-        total_verified += report.verified_eligible
+        total_verified += report.fixture_strong_match
         for src, data in report.by_source.items():
             if data["enabled"]:
                 per_source_stats[src]["raw"] += data["raw_rows"]
                 per_source_stats[src]["idx_reqs"] += data["index_requests"]
                 per_source_stats[src]["emp_reqs"] += data["employer_requests"]
-                per_source_stats[src]["verified"] += data["verified_eligible"]
+                per_source_stats[src]["fixture_strong_match"] += data["fixture_strong_match"]
         for outcome in report.source_outcomes:
             for lead in outcome.leads:
                 all_seen.add(lead.canonical_dedupe_key())
@@ -733,7 +735,7 @@ def test_scale_synthetic_yield_per_request_benchmark(tmp_path: Path) -> None:
         region = "europe" if idx >= 4 else "us"
         s = _store(tmp_path / f"yh_{idx}")
         yh_outcome = fetch_yubhub(
-            httpx.Client(transport=httpx.MockTransport(lambda _r, p=page: httpx.Response(200, json={"jobs": p}))),
+            httpx.Client(trust_env=False, transport=httpx.MockTransport(lambda _r, p=page: httpx.Response(200, json={"jobs": p}))),
             store=s,
             now=NOW,
             max_requests=1,
@@ -747,7 +749,7 @@ def test_scale_synthetic_yield_per_request_benchmark(tmp_path: Path) -> None:
 
         ver = verify_free_index_leads(
             uniq,
-            client=httpx.Client(transport=httpx.MockTransport(emp_handler)),
+            client=httpx.Client(trust_env=False, transport=httpx.MockTransport(emp_handler)),
             now=NOW,
             us_brief=us_brief,
             europe_brief=eu_brief,
@@ -761,19 +763,19 @@ def test_scale_synthetic_yield_per_request_benchmark(tmp_path: Path) -> None:
         total_idx_bytes += yh_outcome.bytes_transferred
         total_emp_reqs += sum(v.employer_requests for v in ver)
         total_emp_bytes += sum(v.bytes_transferred for v in ver)
-        v_ok = sum(1 for v in ver if v.verification_status == "verified_eligible")
+        v_ok = sum(1 for v in ver if v.verification_status == "fixture_strong_match")
         total_verified += v_ok
         per_source_stats["yubhub"]["raw"] += yh_outcome.raw_rows
         per_source_stats["yubhub"]["idx_reqs"] += yh_outcome.requests_made
         per_source_stats["yubhub"]["emp_reqs"] += sum(v.employer_requests for v in ver)
-        per_source_stats["yubhub"]["verified"] += v_ok
+        per_source_stats["yubhub"]["fixture_strong_match"] += v_ok
         for lead in yh_outcome.leads:
             all_seen.add(lead.canonical_dedupe_key())
 
     for idx, page in enumerate(pg_pages):
         s = _store(tmp_path / f"pg_{idx}")
         pg_outcome = fetch_pegel(
-            httpx.Client(transport=httpx.MockTransport(lambda _r, p=page: httpx.Response(200, json={"data": p}))),
+            httpx.Client(trust_env=False, transport=httpx.MockTransport(lambda _r, p=page: httpx.Response(200, json={"data": p}))),
             store=s,
             now=NOW,
             max_requests=1,
@@ -786,7 +788,7 @@ def test_scale_synthetic_yield_per_request_benchmark(tmp_path: Path) -> None:
 
         ver = verify_free_index_leads(
             uniq,
-            client=httpx.Client(transport=httpx.MockTransport(emp_handler)),
+            client=httpx.Client(trust_env=False, transport=httpx.MockTransport(emp_handler)),
             now=NOW,
             us_brief=us_brief,
             europe_brief=eu_brief,
@@ -800,25 +802,25 @@ def test_scale_synthetic_yield_per_request_benchmark(tmp_path: Path) -> None:
         total_idx_bytes += pg_outcome.bytes_transferred
         total_emp_reqs += sum(v.employer_requests for v in ver)
         total_emp_bytes += sum(v.bytes_transferred for v in ver)
-        v_ok = sum(1 for v in ver if v.verification_status == "verified_eligible")
+        v_ok = sum(1 for v in ver if v.verification_status == "fixture_strong_match")
         total_verified += v_ok
         per_source_stats["pegel"]["raw"] += pg_outcome.raw_rows
         per_source_stats["pegel"]["idx_reqs"] += pg_outcome.requests_made
         per_source_stats["pegel"]["emp_reqs"] += sum(v.employer_requests for v in ver)
-        per_source_stats["pegel"]["verified"] += v_ok
+        per_source_stats["pegel"]["fixture_strong_match"] += v_ok
         for lead in pg_outcome.leads:
             all_seen.add(lead.canonical_dedupe_key())
 
     for idx, page in enumerate(jeh_pages):
         s = _store(tmp_path / f"jeh_{idx}")
         jeh_outcome = fetch_jobseveryhour(
-            httpx.Client(transport=httpx.MockTransport(lambda _r, p=page: httpx.Response(200, json={"jobs": p}))),
+            httpx.Client(trust_env=False, transport=httpx.MockTransport(lambda _r, p=page: httpx.Response(200, json={"jobs": p}))),
             store=s,
             now=NOW,
             max_requests=1,
             max_records=100,
             feeds=(("us", f"{JEH_BASE}/api/v1/skills/bench-{idx}.json"),),
-            employer_url_resolver=jeh_resolved.get,
+            employer_url_resolver=jeh_resolved,
             max_resolutions=30,
             enabled=True,
         )
@@ -827,7 +829,7 @@ def test_scale_synthetic_yield_per_request_benchmark(tmp_path: Path) -> None:
 
         ver = verify_free_index_leads(
             uniq,
-            client=httpx.Client(transport=httpx.MockTransport(emp_handler)),
+            client=httpx.Client(trust_env=False, transport=httpx.MockTransport(emp_handler)),
             now=NOW,
             us_brief=us_brief,
             europe_brief=eu_brief,
@@ -841,12 +843,12 @@ def test_scale_synthetic_yield_per_request_benchmark(tmp_path: Path) -> None:
         total_idx_bytes += jeh_outcome.bytes_transferred
         total_emp_reqs += sum(v.employer_requests for v in ver)
         total_emp_bytes += sum(v.bytes_transferred for v in ver)
-        v_ok = sum(1 for v in ver if v.verification_status == "verified_eligible")
+        v_ok = sum(1 for v in ver if v.verification_status == "fixture_strong_match")
         total_verified += v_ok
         per_source_stats["jobseveryhour"]["raw"] += jeh_outcome.raw_rows
         per_source_stats["jobseveryhour"]["idx_reqs"] += jeh_outcome.requests_made
         per_source_stats["jobseveryhour"]["emp_reqs"] += sum(v.employer_requests for v in ver)
-        per_source_stats["jobseveryhour"]["verified"] += v_ok
+        per_source_stats["jobseveryhour"]["fixture_strong_match"] += v_ok
         for lead in jeh_outcome.leads:
             all_seen.add(lead.canonical_dedupe_key())
 
@@ -872,14 +874,14 @@ def test_scale_synthetic_yield_per_request_benchmark(tmp_path: Path) -> None:
                 "total_requests": total_reqs,
                 "index_bytes": total_idx_bytes,
                 "employer_bytes": total_emp_bytes,
-                "verified_eligible": total_verified,
-                "unique_eligible_yield_per_request": round(yield_per_req, 4),
-                "unique_eligible_yield_per_index_request": round(yield_per_idx_req, 4),
+                "fixture_strong_match": total_verified,
+                "fixture_strong_match_yield_per_request": round(yield_per_req, 4),
+                "fixture_strong_match_yield_per_index_request": round(yield_per_idx_req, 4),
                 "per_source": {
                     k: {
                         **v,
-                        "yield_per_total_req": round(v["verified"] / max(1, v["idx_reqs"] + v["emp_reqs"]), 4),
-                        "yield_per_index_req": round(v["verified"] / max(1, v["idx_reqs"]), 4),
+                        "yield_per_total_req": round(v["fixture_strong_match"] / max(1, v["idx_reqs"] + v["emp_reqs"]), 4),
+                        "yield_per_index_req": round(v["fixture_strong_match"] / max(1, v["idx_reqs"]), 4),
                     }
                     for k, v in per_source_stats.items()
                 },
@@ -889,3 +891,177 @@ def test_scale_synthetic_yield_per_request_benchmark(tmp_path: Path) -> None:
     )
     # Silence unused import warning for re if needed
     assert re.match(r"^\d{4}-", FRESH_ISO)
+
+
+def test_live_transport_and_nonliteral_flags_never_authorize(tmp_path, monkeypatch):
+    from job_scout.free_job_indexes import verify_free_index_leads
+
+    monkeypatch.setenv("JOBSIFT_FREE_INDEXES_ENABLED", "true")
+    for spec in FREE_INDEX_SPECS.values():
+        monkeypatch.setenv(spec.env_flag, "true")
+    assert not is_index_enabled("yubhub", explicit="false")
+    assert not is_index_enabled("yubhub", explicit=1)
+    def forbidden(*args, **kwargs):
+        pytest.fail("unexpected transport call")
+    with httpx.Client(trust_env=False) as real:
+        monkeypatch.setattr(real, "get", forbidden)
+        for fetch in (fetch_yubhub, fetch_jobseveryhour, fetch_pegel):
+            result = fetch(real, store=_store(tmp_path), now=NOW, enabled=True)
+            assert result.requests_made == 0
+            assert result.skipped_reason == "shared_authority_unavailable"
+        with pytest.raises(ValueError, match="shared employer authority"):
+            verify_free_index_leads([], client=real, now=NOW)
+        with (httpx.Client(trust_env=False, transport=httpx.MockTransport(forbidden)) as mock,
+              pytest.raises(ValueError, match="shared index and employer authority")):
+            run_free_index_pipeline(index_client=mock, employer_client=real, now=NOW,
+                                    enabled_sources={"yubhub": True})
+    with httpx.Client(trust_env=False, transport=httpx.MockTransport(forbidden),
+                      mounts={"https://api.yubhub.co": httpx.HTTPTransport()}) as mixed:
+        result = fetch_yubhub(mixed, enabled=True, now=NOW)
+        assert result.requests_made == 0
+
+
+def test_jeh_failed_or_concurrent_reservation_holds_before_send(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    store = _store(tmp_path)
+    feed = (("us", f"{JEH_BASE}/api/v1/remote.json"),)
+    started, finish = Event(), Event()
+    calls = []
+    def handler(request):
+        calls.append(request.method)
+        started.set()
+        assert finish.wait(5)
+        return httpx.Response(500)
+    with httpx.Client(trust_env=False, transport=httpx.MockTransport(handler)) as mock:
+        denied = fetch_jobseveryhour(mock, now=NOW, enabled=True, feeds=feed)
+        assert denied.requests_made == 0 and denied.skipped_reason == "feed_reservation_unavailable"
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(fetch_jobseveryhour, mock, store=store, now=NOW, enabled=True, feeds=feed)
+            assert started.wait(5)
+            try:
+                second = fetch_jobseveryhour(mock, store=store, now=NOW, enabled=True, feeds=feed)
+                assert second.requests_made == 0 and second.skipped_reason == "feed_interval_active"
+            finally:
+                finish.set()
+            assert first.result().requests_made == 1
+        denied_after_failure = fetch_jobseveryhour(mock, store=store, now=NOW+timedelta(minutes=59),
+                                                   enabled=True, feeds=feed)
+        assert denied_after_failure.requests_made == 0
+        assert calls == ["GET"]
+        # Corrupt fixture clock is held, not interpreted as an absent cursor.
+        with store.repository.connect() as connection:
+            connection.execute("UPDATE source_discovery_cursors SET crawl_id='malformed'")
+        failed = fetch_jobseveryhour(mock, store=store, now=NOW+timedelta(hours=2),
+                                    enabled=True, feeds=feed)
+        assert failed.requests_made == 0 and failed.error == "feed_reservation_unavailable"
+
+
+def test_raw_rows_include_unprocessed_and_malformed_and_region_origins_are_distinct(tmp_path):
+    from dataclasses import replace
+
+    from job_scout.free_job_indexes import verify_free_index_leads
+
+    row = {"id":"same-id", "title":"Software Engineer", "company":"Fixture",
+           "location":"Remote, United States",
+           "source_url":"https://job-boards.greenhouse.io/fixture/jobs/123"}
+    calls = []
+    def index_handler(request):
+        calls.append(request.method)
+        return httpx.Response(200, json={"jobs":[None, row, row, row, row]})
+    with httpx.Client(trust_env=False, transport=httpx.MockTransport(index_handler)) as mock:
+        fetched = fetch_yubhub(mock, enabled=True, now=NOW, max_records=2)
+        assert fetched.raw_rows == 5 and len(fetched.leads) == 1
+        assert calls == ["GET"]
+        report = run_free_index_pipeline(index_client=mock, employer_client=mock,
+            now=NOW, enabled_sources={"yubhub":True,"pegel":True,"jobseveryhour":True},
+            max_index_records=2, max_employer_requests=0)
+        assert report.index_requests == 1 and report.total_raw_rows == 5
+    a = fetched.leads[0]
+    b = replace(a, region="europe", origin_source="pegel")
+    c = replace(a, ats_candidate=None, official_url=None)
+    d = replace(c, origin_source="jobseveryhour")
+    unique, dupe, prior = deduplicate_leads([a,b,c,d])
+    assert len(unique) == 4 and dupe == prior == 0
+    employer_calls = []
+    def employer(request):
+        employer_calls.append(request.method)
+        return httpx.Response(200,json=_gh_detail(123,"Software Engineer","Remote, United States",
+                              FRESH_ISO, board="fixture",first_published=FRESH_ISO))
+    with httpx.Client(trust_env=False, transport=httpx.MockTransport(employer)) as mock:
+        results = verify_free_index_leads([a,b], client=mock, now=NOW,
+                     us_brief=_us_brief().model_copy(update={"preferred_terms":()}),
+                     europe_brief=_eu_brief(), max_employer_requests=1)
+        assert len(employer_calls) == 1
+        assert results[0].verification_status == "brief_possible_match"
+        assert results[1].verification_status == "brief_reject"
+        assert results[1].origin_source == "pegel" and results[1].employer_requests == 0
+
+
+def test_mock_client_hooks_auth_and_arbitrary_resolvers_held_before_execution(tmp_path):
+    from job_scout.free_job_indexes import verify_free_index_leads
+
+    calls = []
+    def forbidden(*args, **kwargs):
+        calls.append("unexpected")
+        pytest.fail("callback invoked")
+    class UnexpectedAuth(httpx.Auth):
+        def auth_flow(self, request):
+            forbidden()
+            yield request
+
+    store = _store(tmp_path)
+    for kwargs in ({"trust_env": True}, {"trust_env": False, "auth": UnexpectedAuth()},
+                   {"trust_env": False, "event_hooks": {"request": [forbidden]}},
+                   {"trust_env": False, "event_hooks": {"response": [forbidden]}},
+                   {"trust_env": False, "cookies": {"fixture":"unexpected"}},
+                   {"trust_env": False, "headers": {"aUtHoRiZaTiOn":"synthetic"}},
+                   {"trust_env": False, "headers": {"CoOkIe":"synthetic"}},
+                   {"trust_env": False, "headers": {"Proxy-Authorization":"synthetic"}},
+                   {"trust_env": False, "headers": {"X-API-Key":"synthetic"}},
+                   {"trust_env": False, "headers": {"User-Agent":"synthetic"}},
+                   {"trust_env": False, "params": {"token":"synthetic"}}):
+        with httpx.Client(transport=httpx.MockTransport(forbidden), **kwargs) as mock:
+            assert fetch_yubhub(mock, now=NOW, store=store, enabled=True).requests_made == 0
+            with pytest.raises(ValueError, match="shared employer authority"):
+                verify_free_index_leads([], client=mock, now=NOW)
+    with httpx.Client(transport=httpx.MockTransport(forbidden), trust_env=False) as mock:
+        assert fetch_jobseveryhour(mock, now=NOW, store=store, enabled=True,
+                                  employer_url_resolver=forbidden).requests_made == 0
+        assert fetch_pegel(mock, now=NOW, store=store, enabled=True,
+                           candidate_extractor=forbidden).requests_made == 0
+        with pytest.raises(ValueError, match="fixture callbacks"):
+            run_free_index_pipeline(index_client=mock, employer_client=mock,
+                                    now=NOW, candidate_extractor=forbidden)
+        with pytest.raises(ValueError, match="fixture resolver requires"):
+            normalize_jeh_row({"id":"fixture"}, region="us", feed_url=JEH_BASE,
+                              employer_url_resolver=forbidden)
+        with pytest.raises(ValueError, match="fixture extractor"):
+            normalize_yubhub_row({"id":"fixture","source_url":"https://job-boards.greenhouse.io/mock/jobs/1"},
+                                region="us",feed_url=YUBHUB_API_BASE,candidate_extractor=forbidden)
+    assert not calls
+
+
+
+def test_conflicting_employer_labels_hold_without_cross_region_authority_guess():
+    from dataclasses import replace
+
+    from job_scout.free_job_indexes import verify_free_index_leads
+
+    a = normalize_yubhub_row({"id":"a", "title":"Software Engineer", "company":"First",
+                             "location":"Remote, United States",
+                             "source_url":"https://job-boards.greenhouse.io/fixture/jobs/321"},
+                            region="us",feed_url=YUBHUB_API_BASE)
+    b = replace(a, region="europe", origin_source="pegel", employer="Conflicting")
+    c = replace(b, region="us")
+    unique, _, _ = deduplicate_leads([a,b,c])
+    assert len(unique) == 2
+    assert {lead.status for lead in unique} == {"deferred_conflicting_employer_hint"}
+    def forbidden(*args):
+        pytest.fail("ambiguous employer hint reached mock employer transport")
+    with httpx.Client(transport=httpx.MockTransport(forbidden), trust_env=False) as mock:
+        outcomes = verify_free_index_leads([a,b], client=mock, now=NOW,
+                                           us_brief=_us_brief(), europe_brief=_eu_brief())
+    assert {item.verification_status for item in outcomes} == {"deferred_conflicting_employer_hint"}
+    assert sum(item.employer_requests for item in outcomes) == 0
