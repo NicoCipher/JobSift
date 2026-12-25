@@ -349,6 +349,7 @@ def main() -> None:
     plan.add_argument("--limit", action="append", required=True, default=[])
     plan.add_argument("--shards", action="append", required=True, default=[])
     plan.add_argument("--workday-detail-concurrency", type=int, default=1)
+    plan.add_argument("--public-summary-file", type=Path)
 
     collect = commands.add_parser("collect")
     collect.add_argument("--registry", required=True, type=Path)
@@ -365,6 +366,7 @@ def main() -> None:
     fan_in.add_argument("--database", required=True, type=Path)
     fan_in.add_argument("--output", required=True, type=Path)
     fan_in.add_argument("--brief", type=Path)
+    fan_in.add_argument("--public-summary-file", type=Path)
 
     args = parser.parse_args()
     try:
@@ -380,7 +382,12 @@ def main() -> None:
             _write_json(args.output_dir / "manifest.json", manifest)
             _write_json(args.output_dir / "matrix.json", benchmark.matrix)
             _write_json(args.output_dir / "plan.json", benchmark)
-            print(json.dumps(benchmark.model_dump(mode="json"), sort_keys=True))
+            if args.public_summary_file is not None:
+                from job_scout.public_log_summary import plan_projection, write_sidecar
+
+                write_sidecar(args.public_summary_file, plan_projection(benchmark))
+            else:
+                print(json.dumps(benchmark.model_dump(mode="json"), sort_keys=True))
             return
 
         registry = load_production_registry(args.registry)
@@ -429,9 +436,14 @@ def main() -> None:
             brief_path=args.brief,
         )
         _write_json(args.output, report)
-        print(json.dumps(report.model_dump(mode="json"), sort_keys=True))
+        if args.public_summary_file is not None:
+            from job_scout.public_log_summary import benchmark_fan_in_projection, write_sidecar
+
+            write_sidecar(args.public_summary_file, benchmark_fan_in_projection(report))
+        else:
+            print(json.dumps(report.model_dump(mode="json"), sort_keys=True))
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
-        parser.error(f"benchmark failed: {exc}")
+        parser.error("benchmark failed" if args.public_summary_file is not None else f"benchmark failed: {exc}")
 
 
 if __name__ == "__main__":

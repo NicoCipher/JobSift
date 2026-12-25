@@ -1,13 +1,13 @@
 # Public workflow log redaction — not artifact confidentiality
 
-This isolated code-only change limits the public stdout/stderr of four existing
+This isolated code-only change limits the public stdout/stderr of six existing
 hosted operations: inventory planning, inventory collection, bounded benchmark
-collection, and Live JobSift. It does **not** change provider requests, registry,
+planning, collection and fan-in, and Live JobSift. It does **not** change provider requests, registry,
 plan/shard/manifest bytes, fan-in, delivery, durable state, credentials, or
 workflow scheduling/permissions. Existing local CLI output remains unchanged
 unless the optional public-summary sidecar is explicitly requested.
 
-Inventory/shard CLI operations compute aggregate-only sidecars from counters
+Inventory, shard and benchmark fan-in CLI operations compute aggregate-only sidecars from counters
 already in memory rather than reading the full output JSON a second time.
 The hosted step writes that tiny sidecar into a fresh private temporary
 directory outside **every uploaded artifact**, suppresses all raw child
@@ -15,6 +15,10 @@ stdout/stderr, and prints only a second strict allowlist of fixed provider
 counter names, numeric counts and the child outcome. Missing/malformed summary
 means `summary=unavailable`, not fabricated zero or failed collection.
 Sidecar writes are exclusive and cannot overwrite an existing machine file.
+Benchmark fan-in projection omits run, registry and client identifiers, hashes,
+exact timestamps and raw errors; only numeric metrics and a fixed status enum
+are published. Benchmark plans/matrix, persisted database and report files are
+unchanged.
 The Live JobSift step preserves its existing raw `/tmp/jobsift-run-result.json`
 bytes for the established manual export verifier, replacing `tee` with private
 file redirection. A bounded read emits only selected/quota/funnel counts and

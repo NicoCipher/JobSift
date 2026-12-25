@@ -128,13 +128,19 @@ jobs:
             --shards "lever=$LEVER_SHARDS"
             --workday-detail-concurrency "$WORKDAY_DETAIL_CONCURRENCY"
           )
-          if python -c 'import json,sys; d=json.load(open(sys.argv[1])); raise SystemExit(0 if d.get("target_counts_by_source", {}).get("smartrecruiters", 0) else 1)' config/source_registries/production_active_v1.json; then
+          if python -c 'import json,sys; d=json.load(open(sys.argv[1])); raise SystemExit(0 if d.get("target_counts_by_source", {}).get("smartrecruiters", 0) else 1)' config/source_registries/production_active_v1.json >/dev/null 2>&1; then
             PLAN_ARGS+=(
               --limit "smartrecruiters=$SMARTRECRUITERS_TARGETS"
               --shards "smartrecruiters=$SMARTRECRUITERS_SHARDS"
             )
           fi
-          python -m job_scout.shard_benchmark plan "${PLAN_ARGS[@]}"
+          public_summary_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$public_summary_dir"' EXIT
+          status=0
+          python -m job_scout.shard_benchmark plan "${PLAN_ARGS[@]}" \
+            --public-summary-file "$public_summary_dir/summary.json" >/dev/null 2>&1 || status=$?
+          python -m job_scout.public_log_summary benchmark_plan "$public_summary_dir/summary.json" "$status" 2>/dev/null || true
+          exit "$status"
 
       - name: Export worker matrix
         id: matrix
@@ -232,13 +238,19 @@ jobs:
       - name: Validate, persist locally, and evaluate
         run: |
           mkdir -p benchmark-result
+          public_summary_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$public_summary_dir"' EXIT
+          status=0
           python -m job_scout.shard_benchmark fan-in \
             --registry benchmark-plan/registry.json \
             --manifest benchmark-plan/manifest.json \
             --artifacts-dir shard-artifacts \
             --database benchmark-result/jobs.sqlite3 \
             --brief config/search_briefs/taiwo_software_remote_us_v1.json \
-            --output benchmark-result/report.json
+            --output benchmark-result/report.json \
+            --public-summary-file "$public_summary_dir/summary.json" >/dev/null 2>&1 || status=$?
+          python -m job_scout.public_log_summary benchmark_fan_in "$public_summary_dir/summary.json" "$status" 2>/dev/null || true
+          exit "$status"
 
       - name: Publish benchmark evidence
         if: ${{ always() }}

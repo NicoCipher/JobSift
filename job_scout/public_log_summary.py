@@ -31,9 +31,18 @@ _LIVE_ACTIONS = frozenset({
     "manual_export_unavailable", "manual_export_failed", "release_failed", "resumed_release", "release_blocked_quota",
 })
 _BATCH_STATUSES = frozenset({"prepared", "delivered", "failed", "discarded"})
+_BENCHMARK_FAN_IN_COUNTS = (
+    *_SHARD_COUNTS, "normalized_job_records", "unique_normalized_jobs",
+    "duplicate_job_records_suppressed", "inventory_memberships",
+    "active_inventory_jobs", "distinct_matched_employers", "distinct_matched_delivery_groups",
+    "total_evaluated", "semantic_matches_before_freshness", "freshness_eligible_matches",
+    "matcher_non_matches", "stale_posting_suppressions", "unknown_age_suppressions",
+    "invalid_time_suppressions", "local_authorization_holds",
+)
+_FAN_IN_STATUSES = frozenset({"success", "partial", "failure"})
 _MAX_SIDECAR_BYTES = 4096
 _MAX_LIVE_RESULT_BYTES = 1_048_576  # Presentation only, never limits the original artifact.
-_FORMS = frozenset({"inventory_plan", "inventory_shard", "benchmark_shard", "live_runner"})
+_FORMS = frozenset({"inventory_plan", "inventory_shard", "benchmark_plan", "benchmark_shard", "benchmark_fan_in", "live_runner"})
 
 
 def _count(value):
@@ -63,6 +72,26 @@ def shard_projection(artifact) -> dict:
     """Only typed counter attributes, not targets/jobs/errors/telemetry."""
     metrics = getattr(artifact, "metrics", None)
     return _counts({name: getattr(metrics, name, None) for name in _SHARD_COUNTS}, _SHARD_COUNTS)
+
+
+def benchmark_fan_in_projection(report) -> dict:
+    """Only numeric benchmark metrics and fixed fan-in status from existing report."""
+    fan_in = getattr(report, "fan_in", None)
+    metrics = getattr(fan_in, "metrics", None)
+    evaluation = getattr(report, "evaluation", None)
+    values = {}
+    for model in (report, fan_in, metrics, evaluation):
+        values.update({name: getattr(model, name) for name in _BENCHMARK_FAN_IN_COUNTS if hasattr(model, name)})
+    values["fan_in_status"] = getattr(fan_in, "status", None)
+    return _benchmark_fan_in_counts(values)
+
+
+def _benchmark_fan_in_counts(value):
+    result = _counts(value, _BENCHMARK_FAN_IN_COUNTS)
+    status = value.get("fan_in_status")
+    if isinstance(status, str) and status in _FAN_IN_STATUSES:
+        result["fan_in_status"] = status
+    return result
 
 
 def write_sidecar(path: Path | None, payload: dict) -> None:
@@ -109,7 +138,7 @@ def public_summary(kind: str, path: Path, child_status: int) -> dict:
         value = json.loads(raw)
         if not isinstance(value, dict):
             raise TypeError
-        if kind == "inventory_plan":
+        if kind in {"inventory_plan", "benchmark_plan"}:
             totals = _counts(value, _PLAN_COUNTS)
             if set(totals) != set(_PLAN_COUNTS):
                 raise ValueError
@@ -118,6 +147,8 @@ def public_summary(kind: str, path: Path, child_status: int) -> dict:
                        "shard_counts_by_source": _provider_counts(value.get("shard_counts_by_source"))}
         elif kind in {"inventory_shard", "benchmark_shard"}:
             summary = _counts(value, _SHARD_COUNTS)
+        elif kind == "benchmark_fan_in":
+            summary = _benchmark_fan_in_counts(value)
         else:
             summary = _live_projection(value)
         if not summary:
