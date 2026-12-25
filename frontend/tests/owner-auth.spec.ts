@@ -29,10 +29,14 @@ test("owner-only API rejects unauthenticated commands and accepts a signed sessi
   await page.getByRole("button", { name: "Unlock JobSift" }).click();
   await expect(page).toHaveURL(/\/operations/);
   const response = await page.request.post("/api/control/dispatch", {
+    headers: { Origin: new URL(page.url()).origin },
     data: { command: "invalid-command" },
   });
   // Authorized requests reach existing input validation rather than GitHub.
   expect(response.status()).toBe(400);
+  await page.getByRole("button", { name: "Sign out", exact: true }).click();
+  await expect(page).toHaveURL(/\/owner-login/);
+  expect((await page.request.get("/api/control/status")).status()).toBe(401);
 });
 
 test("owner login checks real request Host and Origin without trusting a reconstructed URL", () => {

@@ -33,7 +33,7 @@ for (const outcome of ["lost_reply", "upstream_failure", "rejected", "accepted"]
     };
     try {
       const response = await dispatchControl(new NextRequest("http://localhost:3000/api/control/dispatch", {
-        method: "POST", headers: { "Content-Type": "application/json" },
+        method: "POST", headers: { host: "localhost:3000", origin: "http://localhost:3000", "Content-Type": "application/json" },
         body: JSON.stringify(outcome === "accepted" ? inventoryCommand : {
           ...inventoryCommand, control_request_id: "11111111-1111-4111-8111-111111111111",
         }),
@@ -74,7 +74,7 @@ test("dispatch route rejects malformed caller correlation before any upstream ca
   globalThis.fetch = async () => { calls++; throw new Error("must not dispatch"); };
   try {
     const response = await dispatchControl(new NextRequest("http://localhost:3000/api/control/dispatch", {
-      method: "POST", headers: { "Content-Type": "application/json" },
+      method: "POST", headers: { host: "localhost:3000", origin: "http://localhost:3000", "Content-Type": "application/json" },
       body: JSON.stringify({ ...inventoryCommand, control_request_id: "not-a-uuid" }),
     }));
     expect(response.status).toBe(400);

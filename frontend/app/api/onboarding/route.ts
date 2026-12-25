@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { ownerApiGuard } from "../../../lib/owner-auth";
+import { ownerApiGuard, validOwnerLoginOrigin } from "../../../lib/owner-auth";
 import { onboardingCountryCodes } from "../../../lib/onboarding-countries";
 import {
   decryptProvisioningPayload,
@@ -44,12 +44,6 @@ function token() {
 
 function provisioningKey() {
   return process.env.JOBSIFT_PROVISIONING_KEY?.trim() ?? "";
-}
-
-function sameOrigin(request: NextRequest) {
-  const origin = request.headers.get("origin");
-  const site = request.headers.get("sec-fetch-site");
-  return (!origin || origin === request.nextUrl.origin) && (!site || site === "same-origin");
 }
 
 function response(data: unknown, status = 200, traceId?: string) {
@@ -392,7 +386,7 @@ export async function POST(request: NextRequest) {
     ownerDenied.headers.set("X-JobSift-Trace-Id", controlRequestId);
     return ownerDenied;
   }
-  if (!sameOrigin(request)) {
+  if (!validOwnerLoginOrigin(request)) {
     return fail(
       "FORBIDDEN",
       "Cross-origin onboarding requests are not allowed.",

@@ -369,6 +369,7 @@ test("onboarding launch failures include a trace ID and exact GitHub stage", asy
       method: "POST",
       headers: {
         "Content-Type": "application/json",
+        Host: "localhost:3000",
         Origin: "http://localhost:3000",
         "sec-fetch-site": "same-origin",
       },
@@ -472,6 +473,7 @@ test("signed health launch and terminal result never change GitHub settings", as
       method: "POST",
       headers: {
         "Content-Type": "application/json",
+        Host: "localhost:3000",
         Origin: "http://localhost:3000",
         "sec-fetch-site": "same-origin",
         ...(ownerCookie ? { Cookie: ownerCookie } : {}),

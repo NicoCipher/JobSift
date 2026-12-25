@@ -2,7 +2,7 @@
 
 ## Owner-only access (public GitHub repository)
 
-**Configure BOTH owner secrets before deploying this owner-auth change.**
+**Configure the two owner credentials, profile signing secret and login firewall rule before rollout.**
 Keep Vercel Authentication enabled for all deployment targets. Vercel shareable
 links and automation bypasses are not owner identity checks.
 
@@ -21,6 +21,10 @@ environment that serves the operator app):
   RAW key in your password manager, NEVER in Git, Vercel public env, or logs.
 - `JOBSIFT_OWNER_SESSION_SECRET`: a second independently generated random
   32-byte base64url secret, different from the login key.
+- `JOBSIFT_OPERATOR_CAPABILITY_SECRET` (new): a separate random 32-byte
+  base64url key for five-minute profile capabilities. Generate independently
+  for each environment. Never use a NEXT_PUBLIC_ prefix or reuse a GitHub,
+  session or provisioning credential.
 
 To generate values locally in a **private terminal** (do not copy output to
 an issue, PR, or chat), run:
@@ -29,8 +33,42 @@ an issue, PR, or chat), run:
 node -e "const c=require('node:crypto'); const k=c.randomBytes(32).toString('base64url'); console.log('PRIVATE_LOGIN_KEY='+k); console.log('JOBSIFT_OWNER_ACCESS_KEY_SHA256='+c.createHash('sha256').update(k).digest('hex')); console.log('JOBSIFT_OWNER_SESSION_SECRET='+c.randomBytes(32).toString('base64url'))"
 ```
 
-Paste only the digest and the session secret into Vercel **server-only**
-environment settings. After deployment, Vercel Authentication prompts for
+For an existing installation keep the current login digest and session secret.
+Generate just the new capability secret in a private terminal:
+
+```sh
+node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))"
+```
+
+Save the digest and both signing secrets in Vercel **server-only**
+environment settings. Redeploy each target and reload open operator pages.
+Old profile signatures stop working. A missing or invalid capability key
+disables dynamic profile authorization. The static allowlist still works.
+No new GitHub Actions secret is needed.
+
+### Login protection and session recovery
+
+In Vercel Firewall add a rate limit for POST requests to the exact path
+`/api/owner/session`. Limit each source IP to 10 requests per 60 seconds,
+block excess requests for one minute and apply to all operator deployments.
+Verify coverage in Firewall events. The application also caps all sign-in
+attempts together at 10 per minute per warm server instance, including
+successful attempts. This counter resets on cold starts and is independent
+across instances. Excess requests return 429 with Retry-After.
+
+Filter Vercel runtime logs for `owner_login_failed` and configure a log
+alert for repeated failures (five in a minute is a starting threshold).
+Check firewall blocks separately. Application events contain a reason code
+only. Keep request bodies, cookies and credentials out of log drains.
+
+Smoke-test on a protected preview. Sign in, refresh the profile list, then
+use **Sign out** below the page content. Confirm that opening /operations
+requires sign-in again. POST callers must send an Origin matching Host.
+Sign out clears this browser's cookie only. For suspected theft, replace
+JOBSIFT_OWNER_SESSION_SECRET and redeploy all affected targets, restrict
+access to older deployments and rotate the owner key if exposed.
+
+After deployment, Vercel Authentication prompts for
 Vercel sign-in and JobSift then prompts for the private login key. Remove any
 old Vercel shareable/bypass links that are not required. Rotating the session
 secret invalidates existing app sessions immediately; rotating the owner key

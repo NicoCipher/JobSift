@@ -4,7 +4,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { readSealedReview, validReviewKey } from "../../../../lib/review-transport";
 import { validBatchId, validGenerationId } from "../../../../lib/control-validation";
 import { deferredReviewEnabled, deferredReviewTicketProfile, issueDeferredReviewTicket } from "../../../../lib/deferred-review";
-import { verifyOperatorCapability } from "../../../../lib/operator-capability";
+import { verifyOperatorCapability, operatorCapabilityKey } from "../../../../lib/operator-capability";
 import { configuredOperatorProfilesRaw, isOperatorProfileAllowed } from "../../../../lib/operator-profiles";
 
 export const dynamic = "force-dynamic";
@@ -61,12 +61,6 @@ function githubToken() {
 
 function reviewKey() {
   return process.env.JOBSIFT_PROVISIONING_KEY?.trim() ?? "";
-}
-
-function sameOrigin(request: NextRequest): boolean {
-  const origin = request.headers.get("origin");
-  const site = request.headers.get("sec-fetch-site");
-  return (!origin || origin === request.nextUrl.origin) && (!site || site === "same-origin");
 }
 
 function noStore(data: unknown, status = 200) {
@@ -236,35 +230,31 @@ async function github(path: string, init?: RequestInit) {
 export async function POST(request: NextRequest) {
   const ownerDenied = ownerApiGuard(request);
   if (ownerDenied) return ownerDenied;
-  const legacyOrigin = sameOrigin(request);
-  const deferredOrigin = validOwnerLoginOrigin(request);
   const denyOrigin = () => noStore(
     { error: { code: "FORBIDDEN", message: "Cross-origin review requests are not allowed." } },
     403,
   );
-  if (!legacyOrigin && !deferredOrigin) return denyOrigin();
+  if (!validOwnerLoginOrigin(request)) return denyOrigin();
   const configured = githubToken() && validReviewKey(reviewKey());
-  // Preserve the established batch route's origin and error ordering.
-  if (legacyOrigin && !configured) return unavailable();
+  if (!configured) return unavailable();
   if (!request.headers.get("content-type")?.startsWith("application/json")) {
-    return legacyOrigin ? invalid("Expected a JSON review request.") : denyOrigin();
+    return invalid("Expected a JSON review request.");
   }
 
   let body: Record<string, unknown>;
   try {
     const value = await request.json();
     if (!value || typeof value !== "object" || Array.isArray(value)) {
-      return legacyOrigin ? invalid("Invalid JSON review request.") : denyOrigin();
+      return invalid("Invalid JSON review request.");
     }
     body = value as Record<string, unknown>;
   } catch {
-    return legacyOrigin ? invalid("Invalid JSON review request.") : denyOrigin();
+    return invalid("Invalid JSON review request.");
   }
 
   const kind = body.evidence_kind ?? "batch";
-  if (!(kind === "deferred" ? deferredOrigin : legacyOrigin)) return denyOrigin();
   if (kind !== "batch" && kind !== "deferred") return invalid("Unknown Review evidence kind.");
-  if (kind === "deferred" && (!configured || !deferredReviewEnabled() || !isOwner(request))) return unavailable();
+  if (kind === "deferred" && (!deferredReviewEnabled() || !isOwner(request))) return unavailable();
 
   const profileId = cleanString(body.profile_id, 64).toLowerCase();
   const batchId = cleanString(body.batch_id, 160);
@@ -274,7 +264,7 @@ export async function POST(request: NextRequest) {
   }
   if (
     !isOperatorProfileAllowed(configuredOperatorProfilesRaw(), profileId) &&
-    !verifyOperatorCapability(githubToken(), profileId, profileCapability)
+    !verifyOperatorCapability(operatorCapabilityKey(), profileId, profileCapability)
   ) {
     return noStore(
       { error: { code: "FORBIDDEN", message: "This client is not in the operator catalogue." } },

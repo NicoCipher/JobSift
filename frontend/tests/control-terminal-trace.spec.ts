@@ -101,7 +101,7 @@ for (const scenario of [
     try {
       const signed = { cookie: OWNER_COOKIE + "=" + issueOwnerSession(secret) };
       const start = await dispatch(new NextRequest("http://localhost:3000/api/control/dispatch", {
-        method: "POST", headers: { ...signed, "Content-Type": "application/json" },
+        method: "POST", headers: { host: "localhost:3000", origin: "http://localhost:3000", ...signed, "Content-Type": "application/json" },
         body: JSON.stringify(isDelivery ? {
           command: "client-control", operation: "list", control_request_id: id,
         } : {

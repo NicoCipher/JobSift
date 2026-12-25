@@ -25,7 +25,7 @@ test("onboarding route accepts both country shapes without truncation or broaden
   async function launch(scope: Record<string, unknown>) {
     return POST(new NextRequest("http://localhost:3000/api/onboarding", {
       method: "POST",
-      headers: { "content-type": "application/json", origin: "http://localhost:3000" },
+      headers: { host: "localhost:3000", "content-type": "application/json", origin: "http://localhost:3000" },
       body: JSON.stringify({
         operation: "create_client",
         payload: {
