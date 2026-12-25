@@ -11,7 +11,7 @@ from urllib.parse import urljoin
 
 import httpx
 
-from job_scout.breezy_identity import exact_breezy_coordinates
+from job_scout.breezy_identity import breezy_structured_identity_matches, exact_breezy_coordinates
 from job_scout.collectors.breezy import _applicant_countries
 from job_scout.deferred_review_store import PRIVATE_REVIEW_ERRORS, DeferredReviewStore
 from job_scout.domain.models import Job, MatchDecision, RemoteStatus
@@ -36,10 +36,13 @@ class _BreezyPage(_ExactPage):
     def __init__(self):
         super().__init__()
         self.canonical: list[str | None] = []
+        self.has_base = False
 
     def handle_starttag(self, tag, attrs):
         super().handle_starttag(tag, attrs)
         attr = dict(attrs)
+        if tag == "base":
+            self.has_base = True
         if tag == "link":
             if len(attr) != len(attrs):
                 raise ValueError("ambiguous Breezy link attributes")
@@ -124,13 +127,8 @@ def _typed_observation(page, *, board, post, url, brief, now, capture_publicatio
     # Unlike the board reader, this exact observer has no list row to
     # corroborate the title. Require a structured ID or canonical posting
     # URL and reject all contradictory identity/slug signals.
-    if (
-        (identifier is not None and (
-            not isinstance(identifier, dict) or identifier.get("value") != post
-        ))
-        or (structured_url is not None and structured_url != url)
-        or (identifier is None and structured_url is None)
-        or page.canonical not in ([], [url])
+    if not breezy_structured_identity_matches(
+        identifier, structured_url, page.canonical, url=url, has_base=page.has_base,
     ):
         return fail("unavailable", "posting_identity_unproven")
     if not any(

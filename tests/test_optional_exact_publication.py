@@ -41,7 +41,10 @@ BREEZY_APPLY=BREEZY_URL+"/apply"
 
 @pytest.mark.parametrize("board_only",[False,True])
 @pytest.mark.parametrize("provider,scenario",[("personio","good"),("personio","cutoff"),("personio","stale"),("personio","date_conflict"),("personio","wrong_form"),("personio","closed"),
-    ("breezy","good"),("breezy","gzip_negotiated"),("breezy","gzip_ignored"),("breezy","cutoff"),("breezy","undated"),("breezy","stale"),("breezy","hidden_form"),("breezy","closed"),("breezy","canonical_conflict"),("breezy","canonical_match")])
+    ("breezy","good"),("breezy","gzip_negotiated"),("breezy","gzip_ignored"),("breezy","cutoff"),("breezy","undated"),("breezy","stale"),("breezy","hidden_form"),("breezy","closed"),("breezy","canonical_conflict"),("breezy","canonical_match"),
+    *[("breezy",scenario) for scenario in ("tracked","tracked_stale","tracked_closed","tracked_hidden",
+        "tracked_no_identifier","tracked_wrong_identifier","tracked_no_canonical","tracked_canonical_conflict","tracked_unknown_query",
+        "tracked_duplicate","tracked_encoded","tracked_relative","tracked_foreign","tracked_base")]])
 def test_discovery_scoped_provider_exact_proof(repo,monkeypatch,tmp_path,provider,scenario,board_only,eu=False):  # noqa: F811
     brief,sheet,dest,grant=mixed_setup(repo,monkeypatch,tmp_path,cap=7 if board_only else 4,eu=eu)
     country = "DE" if eu and provider=="personio" else "PL" if eu else "US"
@@ -88,7 +91,20 @@ def test_discovery_scoped_provider_exact_proof(repo,monkeypatch,tmp_path,provide
             if scenario=="stale":detail["datePosted"]=(NOW-timedelta(hours=73)).isoformat()
             if scenario=="cutoff":detail["datePosted"]=(NOW-timedelta(hours=72)).isoformat()
             if scenario=="undated":detail.pop("datePosted")
+            if scenario.startswith("tracked"):
+                detail["url"] = url + "?source=jobfair"
+                if scenario=="tracked_stale":detail["datePosted"]=(NOW-timedelta(hours=73)).isoformat()
+                if scenario=="tracked_no_identifier":detail.pop("identifier",None)
+                if scenario=="tracked_wrong_identifier":detail["identifier"]={"value":"ffffffffffff"}
+                if scenario=="tracked_unknown_query":detail["url"]=url+"?other=jobfair"
+                if scenario=="tracked_duplicate":detail["url"]=url+"?source=jobfair&source=other"
+                if scenario=="tracked_encoded":detail["url"]=url+"?source=%6aobfair"
+                if scenario=="tracked_relative":detail["url"]=url.split(".hr",1)[1]+"?source=jobfair"
+                if scenario=="tracked_foreign":detail["url"]=url.replace(BREEZY_BOARD,"foreign-fixture")+"?source=jobfair"
             response=breezy_page(detail,link=apply)
+            if scenario.startswith("tracked") and scenario!="tracked_no_canonical":
+                canonical=url+"-contradiction" if scenario=="tracked_canonical_conflict" else url
+                response=httpx.Response(200,text=response.text+f'<link rel="canonical" href="{canonical}">'+('<base href="https://foreign.example/">' if scenario=="tracked_base" else ''),headers={"content-type":"text/html"})
             if scenario in {"canonical_conflict","canonical_match"}:
                 canonical = url if scenario=="canonical_match" else url+"-contradiction"
                 response=httpx.Response(200,text=response.text+f'<link rel="CANONICAL alternate" href="{canonical}">',headers={"content-type":"text/html"})
@@ -96,10 +112,10 @@ def test_discovery_scoped_provider_exact_proof(repo,monkeypatch,tmp_path,provide
                 return httpx.Response(200,content=gzip.compress(response.content),headers={"content-type":"text/html","content-encoding":"gzip"})
             return response
         if str(req.url)==apply:
-            if scenario=="closed":return httpx.Response(410)
+            if scenario in {"closed","tracked_closed"}:return httpx.Response(410)
             markup=FORM
             if scenario=="wrong_form":markup=FORM.replace('method="post"','action="/job/99999/apply?language=en" method="post"')
-            if scenario=="hidden_form":markup='<div hidden>'+FORM+'</div>'
+            if scenario in {"hidden_form","tracked_hidden"}:markup='<div hidden>'+FORM+'</div>'
             return httpx.Response(200,text=markup,headers={"content-type":"text/html"})
         assert req.url.host=="api.headcountlabs.com"
         if req.url.path=="/v1/usage/analytics":return httpx.Response(200,json={"data":[]})
@@ -114,9 +130,11 @@ def test_discovery_scoped_provider_exact_proof(repo,monkeypatch,tmp_path,provide
         output=tmp_path/"report.json",max_health_checks=28 if board_only else 16,enable_headcountlabs=True,now=NOW,
         headcountlabs_factory=runner,discovery_factory=lambda *_a,**_k:type("NoCC",(),{"discover":lambda self,**_: {}})(),
         deferred_review_binding=(grant.client_id,grant.profile_id,KEY),publication_preparation_grant=grant)
-    expected=1 if scenario in {"good","cutoff","gzip_negotiated","german_remote","canonical_match"} else 0
+    expected=1 if scenario in {"good","cutoff","gzip_negotiated","german_remote","canonical_match","tracked"} else 0
     assert result["headcountlabs"][f"{provider}_publication_prepared"]==expected, calls
     assert sheet.append_calls==0
+    if provider=="breezy" and scenario.startswith("tracked"):
+        assert not any("?source=" in exact for exact in calls)
     if expected:
         assert [x for x in calls if url.split('/')[2] in x]==([feed] if board_only else [])+[url,apply]
         independent=SQLiteRepository(repo.path,initialized_only=True) if not repo.remote_url else repo
@@ -126,6 +144,8 @@ def test_discovery_scoped_provider_exact_proof(repo,monkeypatch,tmp_path,provide
         assert sheet.append_calls==1
     else:
         assert DailyBatchStore(repo).recover_unresolved(brief.client_id,dest.logical_uri) is None
+        if scenario.startswith("tracked"):
+            assert (apply in calls)==(scenario in {"tracked_closed","tracked_hidden"})
         if scenario in {"stale","date_conflict","undated","gzip_ignored","canonical_conflict","german_negative","german_hybrid","german_question"}:assert apply not in calls
 
 

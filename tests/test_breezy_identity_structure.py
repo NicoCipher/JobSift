@@ -30,12 +30,19 @@ def markup(detail, canonical=""):
     ({"identifier":{"value":123},"url":URL},"","value_missing_or_non_string","exact","absent",False),
     ({"identifier":{"value":"PRIVATE_ID"},"url":URL},"","different_value","exact","absent",False),
     ({"identifier":{"value":POST},"url":URL+"-alternate"},"","exact","same_coordinate_different_url","absent",False),
-    ({"identifier":{"value":POST},"url":"https://other.example/private"},"","exact","unrecognized","absent",False),
+    ({"identifier":{"value":POST},"url":"https://other.example/private"},"","exact","foreign_origin","absent",False),
     ({"identifier":{"value":POST},"url":123},"","exact","non_string","absent",False),
     ({"identifier":{"value":POST},"url":URL.replace(POST,"aaaaaaaaaaaa")},"","exact","different_coordinate","absent",False),
     ({"identifier":{"value":POST}},f'<link rel="CANONICAL alternate" href="{URL}-alternate">',"exact","absent","same_coordinate_different_url",False),
     ({"identifier":{"value":POST}},'<link rel="canonical">',"exact","absent","missing_href",False),
     ({"identifier":{"value":POST}},f'<link rel="canonical" href="{URL}">'*2,"exact","absent","multiple",False),
+    ({"identifier":{"value":POST},"url":URL+"?source=jobfair"}, f'<link rel="canonical" href="{URL}">',"exact","documented_tracking_url","exact",True),
+    ({"url":URL+"?source=jobfair"},f'<link rel="canonical" href="{URL}">',"absent","documented_tracking_url","exact",False),
+    ({"identifier":{"value":POST},"url":URL+"?source=jobfair"},"","exact","documented_tracking_url","absent",False),
+    ({"identifier":{"value":POST},"url":URL+"?source=jobfair"},f'<link rel="canonical" href="{URL}?source=jobfair">',"exact","documented_tracking_url","documented_tracking_url",False),
+    ({"identifier":{"value":POST},"url":URL+"?source=jobfair&source=two"},f'<link rel="canonical" href="{URL}">',"exact","same_host_unsupported_url","exact",False),
+    ({"identifier":{"value":POST},"url":URL+"?source=%6aobfair"},f'<link rel="canonical" href="{URL}">',"exact","same_host_unsupported_url","exact",False),
+    ({"identifier":{"value":POST},"url":URL.split(".hr",1)[1]},f'<link rel="canonical" href="{URL}">',"exact","relative_url","exact",False),
 ])
 def test_fixed_structural_only(monkeypatch,detail,canonical,identifier,structured_url,canonical_kind,passes):
     monkeypatch.setattr(evidence,"load_us_brief",lambda:US_BRIEF)
@@ -52,7 +59,7 @@ def test_fixed_structural_only(monkeypatch,detail,canonical,identifier,structure
     assert calls==[("GET",URL)]
     assert report=={"mode":"breezy_identity_structure","request_cap":1,"production_writes":False,
                     "external_requests":1,"status":"structure_observed","structure":{
-        "structured_job_count":"one","structured_job_complete":True,
+        "structured_job_count":"one","structured_job_complete":True,"document_has_base":False,
         "canonical":canonical_kind,"identifier":identifier,"structured_url":structured_url,
         "identity_gate_passes":passes}}
     assert all(secret not in json.dumps(report) for secret in (URL,POST,"PRIVATE","secret=","<script"))
@@ -146,3 +153,46 @@ def test_structure_mode_never_evaluates_publication_or_touches_storage(monkeypat
     report=evidence.run_identity_structure(client_factory=lambda **kw:httpx.Client(transport=httpx.MockTransport(respond),**kw))
     assert calls==[URL] and report["structure"]["identity_gate_passes"] is True
     assert "verified" not in report and report["production_writes"] is False
+
+
+@pytest.mark.parametrize("suffix",[
+    "?source=", "?source=job fair", "?source=job+fair", "?source=%61",
+    "?source=one&source=two", "?source=one&other=two", "?source=one#fragment",
+    "?SOURCE=jobfair", "?source=jobfair\n", "?source=é", "?source="+"x"*65,
+    "?source=jobfair/", "?source=jobfair?", "/?source=jobfair",
+])
+def test_only_one_bounded_literal_documented_source_token(suffix):
+    from job_scout.breezy_identity import is_documented_breezy_tracking_url
+    assert not is_documented_breezy_tracking_url(URL+suffix,URL)
+
+
+@pytest.mark.parametrize("other",[
+    URL.replace("https://","http://"), URL.replace(".hr/",".hr:443/"),
+    URL.replace("https://","https://owner@"), URL.replace("kreative-technologies-llc","foreign"),
+    URL.replace(POST,"a"*12), URL+"-alternate", URL.split(".hr",1)[1], "//"+URL.split("//",1)[1],
+])
+def test_tracked_url_must_be_literal_same_absolute_route(other):
+    from job_scout.breezy_identity import is_documented_breezy_tracking_url
+    assert not is_documented_breezy_tracking_url(other+"?source=jobfair",URL)
+
+
+def test_tracked_base_is_not_admitted():
+    page=_BreezyVisibilityPage()
+    page.feed(markup({"identifier":{"value":POST},"url":URL+"?source=jobfair"},
+                     f'<link rel="canonical" href="{URL}"><base href="https://foreign.example/">'))
+    page.close()
+    report=evidence.describe_structure(page,URL)
+    assert report["document_has_base"] is True
+    assert report["structured_url"]=="documented_tracking_url"
+    assert not report["identity_gate_passes"]
+
+
+def test_documented_tracking_gate_requires_exact_independent_identifier_and_canonical():
+    from job_scout.breezy_identity import breezy_structured_identity_matches
+    tracked=URL+"?source="+"a"*64
+    assert breezy_structured_identity_matches({"value":POST},tracked,[URL],url=URL)
+    for identifier,canonical in [
+        (None,[URL]),({"value":"aaaaaaaaaaaa"},[URL]),({"value":POST},[]),
+        ({"value":POST},[URL+"-other"]),({"value":POST},[URL,URL]),({"value":POST},[tracked]),
+    ]:
+        assert not breezy_structured_identity_matches(identifier,tracked,canonical,url=URL)
