@@ -275,3 +275,13 @@ The provider's separate form remains unproven (disabled initial submit,
 required inputs and CAPTCHA); no automatic verified release is enabled.
 The captured real Personio example is stale. The same shared Review
 authorization, expiry and separate uncertain-link policy remain in force.
+
+
+### Optional-provider fixture coverage
+
+Synthetic tests exercise the shared verification and prepared-receipt path
+for otherwise unconfigured employer boards. The fixtures use fictional
+accounts, local disposable data and mock responses only. Existing default-deny
+behavior is unchanged; there is no live source activation or delivery.
+A production equivalent requires separate trusted approval and independent
+source, freshness and application evidence.

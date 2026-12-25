@@ -67,7 +67,8 @@ class PublicationPreparationGrant:
 
 
 class TeamtailorDiscoveryPreparation:
-    def __init__(self, repository, grant, private_store, *, database, clock, observation_clock=None):
+    def __init__(self, repository, grant, private_store, *, database, clock, observation_clock=None,
+                 private_board_fixture=None):
         if type(grant) not in (TeamtailorPreparationGrant, PinpointPreparationGrant, PublicationPreparationGrant):
             raise ValueError("invalid Teamtailor preparation grant")
         config = grant.config
@@ -165,6 +166,7 @@ class TeamtailorDiscoveryPreparation:
         else:
             scopes = (("teamtailor" if type(grant) is TeamtailorPreparationGrant else "pinpoint", grant.boards),)
         self.providers = {}
+        missing_private = set()
         for scope in scopes:
             if type(scope) is not tuple or len(scope) != 2:
                 raise ValueError("invalid provider preparation scope")
@@ -172,7 +174,6 @@ class TeamtailorDiscoveryPreparation:
             if (
                 not isinstance(provider, str) or provider in self.providers or provider not in adapters
                 or type(boards) is not frozenset or not 1 <= len(boards) <= 3
-                or (provider not in {"recruitee", "ashby"} and not boards <= adapters[provider][0])
                 or (provider == "recruitee" and not all(
                     isinstance(board, str) and _BOARD.fullmatch(board) for board in boards
                 ))
@@ -182,7 +183,22 @@ class TeamtailorDiscoveryPreparation:
                 ))
             ):
                 raise ValueError("provider boards lack existing scoped Review authorization")
+            if provider not in {"recruitee", "ashby"}:
+                absent = boards - adapters[provider][0]
+                if absent:
+                    missing_private.update((provider, board) for board in absent)
             self.providers[provider] = boards
+        self._private_fixture = private_board_fixture
+        self._private_coordinates = frozenset()
+        self._private_fixture_holds = set()
+        if private_board_fixture is not None:
+            from job_scout.private_board_fixture_authority import validate_private_board_fixture
+
+            self._private_coordinates = validate_private_board_fixture(
+                private_board_fixture, grant, repository, now=now, missing=missing_private,
+            )
+        elif missing_private:
+            raise ValueError("provider boards lack existing scoped Review authorization")
         self.adapters = {provider: adapters[provider][1:] for provider in self.providers}
         self.prepared_counts = Counter()
         self.repository, self.grant, self.store, self.clock = repository, grant, private_store, clock
@@ -212,6 +228,18 @@ class TeamtailorDiscoveryPreparation:
         board_providers = {"teamtailor", "pinpoint", "recruitee", "personio", "breezy"} | ({"gem"} if region and region[0] == "us" else set())
         if grant.max_requests>=8:
             board_providers.add("workable")
+        if private_board_fixture is not None:
+            # A separately injected disposable witness never replaces the
+            # registered brief/profile or the existing durable grant claim.
+            if region is None or region[0] != private_board_fixture.region or not self.active(self.registration.brief):
+                raise ValueError("private board fixture authority unavailable")
+            from job_scout.storage.source_discovery import SourceDiscoveryStore
+
+            if not SourceDiscoveryStore(repository).claim_publication_grant(
+                grant_id=grant.reservation_id, policy_sha256=grant.reservation_sha256,
+                expires_at=grant.expires_at, max_requests=grant.max_requests, now=now,
+            ):
+                raise ValueError("private board fixture authority unavailable")
         self.board_providers=board_providers
         self.board_budget = (
             max(4 if "workable" in self.providers and "workable" in board_providers else 3, grant.max_requests // 2) if type(grant) is PublicationPreparationGrant
@@ -277,12 +305,40 @@ class TeamtailorDiscoveryPreparation:
         except (*PRIVATE_REVIEW_ERRORS, BatchConflict, RuntimeError):
             return False
 
+    @property
+    def private_fixture_active(self):
+        return self._private_fixture is not None
+
+    def fixture_transport_allowed(self, client, *, internal_hooks=False):
+        if not self.private_fixture_active:
+            return True
+        from job_scout.private_board_fixture_authority import fixture_client_allowed
+
+        return fixture_client_allowed(client, internal_hooks=internal_hooks)
+
+    def private_coordinates(self, provider, url, *, brief, client):
+        if (not self.private_fixture_active or provider not in self.adapters
+                or not self.fixture_transport_allowed(client) or not self.active(brief)):
+            return None
+        parser = self.adapters[provider][0]
+        coordinates = parser(url) if parser is not None else None
+        if coordinates is None or (provider, coordinates[0]) not in self._private_coordinates:
+            return None
+        return coordinates
+
+    def hold_private_fixture_coordinate(self, provider, url, *, brief, client):
+        coordinates = self.private_coordinates(provider, url, brief=brief, client=client)
+        if coordinates is not None:
+            self._private_fixture_holds.add((provider, *coordinates))
+
     def includes(self, provider, board):
         return board in self.providers.get(provider, frozenset())
 
     def verify(self, lead, brief, *, now, client, remaining_requests, lead_key,
                ashby_state=None, ashby_employer=None):
         provider = lead.source_platform
+        if not self.fixture_transport_allowed(client):
+            return "identity_unproven", None, 0, False
         if provider not in self.adapters or (provider == "gem" and lead.region != "us"):
             return "identity_unproven", None, 0, False
         coordinate_parser, approved_coordinates, verifier, stager = self.adapters[provider]
@@ -294,9 +350,13 @@ class TeamtailorDiscoveryPreparation:
             if type(ashby_state) is not AshbyBoardReviewState or not isinstance(ashby_employer, str) or not ashby_employer.strip():
                 return "identity_unproven", None, 0, False
         else:
-            coordinates = approved_coordinates(lead.private_review_url)
+            coordinates = approved_coordinates(lead.private_review_url) or self.private_coordinates(
+                provider, lead.private_review_url, brief=brief, client=client,
+            )
         if coordinates is None or not self.includes(provider, coordinates[0]):
             return "identity_unproven", None, 0, False
+        if (provider, *coordinates) in self._private_fixture_holds:
+            return "held", None, 0, False
         reserve = self.board_budget if not self.board_attempted else 0
         cap = min(remaining_requests, self.grant.max_requests - self.spent - reserve)
         # An already captured Ashby board requires at most one new exact
@@ -316,6 +376,7 @@ class TeamtailorDiscoveryPreparation:
             nonlocal actual
             if (
                 blocked or actual >= cap
+                or not self.fixture_transport_allowed(client, internal_hooks=True)
                 or not self.started_at <= self.clock() < self.grant.expires_at
                 or (actual > 0 and not self.active(brief))
                 or request.method != "GET"
@@ -411,7 +472,8 @@ class TeamtailorDiscoveryPreparation:
         from job_scout.workable_private_review import _region_scope
         from job_scout.workable_scoped_publication import collect_workable_board
 
-        if not self.board_budget or self.board_attempted or not self.active(brief):
+        if (not self.board_budget or self.board_attempted or not self.active(brief)
+                or not self.fixture_transport_allowed(client)):
             return 0, 0
         self.board_attempted = True
         budget = min(self.board_budget, remaining_requests, self.grant.max_requests - self.spent)
@@ -497,7 +559,8 @@ class TeamtailorDiscoveryPreparation:
 
         def fence(request):
             nonlocal used
-            if (used or not self.active(brief) or request.method != "GET"
+            if (used or not self.active(brief) or not self.fixture_transport_allowed(client, internal_hooks=True)
+                    or request.method != "GET"
                     or str(request.url) != url or "authorization" in request.headers or "cookie" in request.headers):
                 raise httpx.RequestError("scoped board request held", request=request)
             used += 1
