@@ -166,6 +166,13 @@ function reasonText(reason: string) {
   return normalized ? normalized.charAt(0).toUpperCase() + normalized.slice(1) : "";
 }
 
+function initialsFor(name: string) {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (!parts.length) return "JS";
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+}
+
 export function ClientWorkspace({
   profiles,
   surface,
@@ -184,6 +191,21 @@ export function ClientWorkspace({
   const [awaitingFreshState, setAwaitingFreshState] = useState(false);
   const [reviews, setReviews] = useState<Record<string, ReviewLoad>>({});
   const [removed, setRemoved] = useState<Record<string, number[]>>({});
+  const [reviewFilter, setReviewFilter] = useState<"all" | "ready" | "held">("all");
+  const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
+
+  async function copyJobLink(url: string) {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedUrl(url);
+      window.setTimeout(() => {
+        setCopiedUrl((current) => (current === url ? null : current));
+      }, 1800);
+    } catch {
+      setMessageTone("warning");
+      setMessage("Could not copy automatically. Use Open job to copy the official URL from your browser.");
+    }
+  }
   const pendingControlRequestId = useRef<string | null>(null);
   const uncertainRequestId = useRef<string | null>(null);
   const uncorrelatedHold = useRef(false);
@@ -660,18 +682,44 @@ export function ClientWorkspace({
   }
 
   if (surface === "clients") {
+    const totalSent =
+      stateVerified &&
+      configured.length > 0 &&
+      configured.every(({ state }) => typeof state?.delivered_today === "number")
+        ? configured.reduce((sum, { state }) => sum + (state?.delivered_today ?? 0), 0)
+        : null;
+    const totalQuota =
+      stateVerified &&
+      configured.length > 0 &&
+      configured.every(({ state }) => typeof state?.daily_quota === "number")
+        ? configured.reduce((sum, { state }) => sum + (state?.daily_quota ?? 0), 0)
+        : null;
+    const totalWaiting =
+      stateVerified &&
+      configured.length > 0 &&
+      configured.every(({ state }) => !state?.batch_id || typeof state.selected_count === "number")
+        ? configured.reduce(
+            (sum, { state }) =>
+              sum + (state?.batch_id && state.delivery_mode === "review" ? state.selected_count ?? 0 : 0),
+            0,
+          )
+        : null;
+    const autoCount = stateVerified
+      ? configured.filter(({ state }) => state?.delivery_mode === "auto").length
+      : null;
+
     return (
       <div className="operator-workspace">
         {confirmationDialog}
         <section className="section-block client-page-head">
           <div>
-            <h2><UiIcon name="users" size={23}/> Clients</h2>
+            <h2><UiIcon name="database" size={20} /> Connected Sheets ({configured.length})</h2>
             <p>
-              See what&apos;s been sent, what needs review, and whether each Google Sheet is connected.
+              See confirmed deliveries, pending reviews, and verified Google Sheet readiness for each client.
             </p>
           </div>
           <div className="client-page-actions">
-            <Link href="/clients/new" className="secondary-link"><UiIcon name="users" size={18} /> Add a client</Link>
+            <Link href="/clients/new" className="secondary-link"><UiIcon name="plus" size={17} /> Add a client</Link>
             <details className="client-extra-tools">
               <summary>Manual sourcing</summary>
               <p className="metadata">Only use this when needed. A sourcing run may consume Neon and GitHub Actions allowance.</p>
@@ -686,9 +734,24 @@ export function ClientWorkspace({
           </div>
         </section>
 
+        <dl className="operator-driving-metrics" aria-label="Sheets summary">
+          <div>
+            <dt><UiIcon name="send" size={13} /> Sent today</dt>
+            <dd>{totalSent === null ? "—" : totalSent.toLocaleString()}{totalQuota !== null ? <span style={{ fontSize: "0.875rem", color: "var(--muted)" }}>/{totalQuota.toLocaleString()}</span> : null}</dd>
+          </div>
+          <div>
+            <dt><UiIcon name="clock" size={13} /> Review queue</dt>
+            <dd>{count(totalWaiting)}</dd>
+          </div>
+          <div>
+            <dt><UiIcon name="bolt" size={13} /> Auto mode</dt>
+            <dd>{count(autoCount)}</dd>
+          </div>
+        </dl>
+
         {status && !status.control_ready ? (
           <div className="notice" role="status">
-            Client controls are unavailable. Return Home to check what&apos;s happening before making changes.
+            Client controls are unavailable. Return to Search to check what&apos;s happening before making changes.
           </div>
         ) : null}
         <OperatorFeedback error={statusError} message={message} messageTone={messageTone} onRetry={() => void loadStatus()} />
@@ -712,6 +775,13 @@ export function ClientWorkspace({
               const lastResult =
                 funnel?.overall?.confirmed_matches_0_24h ??
                 funnel?.overall?.other_rules_survived_0_24h;
+              const quotaRatio =
+                stateVerified &&
+                typeof state?.delivered_today === "number" &&
+                typeof state?.daily_quota === "number" &&
+                state.daily_quota > 0
+                  ? Math.min(100, Math.round((state.delivered_today / state.daily_quota) * 100))
+                  : null;
               return (
                 <article
                   className="client-card"
@@ -720,7 +790,7 @@ export function ClientWorkspace({
                 >
                   <div className="client-card-head">
                     <div className="client-card-title">
-                      <span className="client-avatar"><UiIcon name="briefcase" size={24} /></span>
+                      <span className="client-avatar">{initialsFor(config.client_name)}</span>
                       <div>
                         <h3>{config.client_name}</h3>
                         <p>{config.destination_name}</p>
@@ -737,10 +807,22 @@ export function ClientWorkspace({
                     </span>
                   </div>
 
+                  {quotaRatio !== null ? (
+                    <div className="js-meter-block" style={{ gap: 6 }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", fontFamily: "var(--mono)", fontSize: "0.75rem", color: "var(--muted)" }}>
+                        <span>{state?.delivery_mode === "auto" ? "Auto delivery" : "Review first"}</span>
+                        <span>{count(state?.delivered_today)} / {count(state?.daily_quota)} daily cap</span>
+                      </div>
+                      <div className="js-track">
+                        <div className="js-fill" data-tone={state?.profile_status === "paused" ? "amber" : quotaRatio >= 90 ? "amber" : "emerald"} style={{ width: `${quotaRatio}%` }} />
+                      </div>
+                    </div>
+                  ) : null}
+
                   <div className="client-facts">
-                    <div><span><UiIcon name="send" size={15} /> Jobs sent today</span><strong>{count(stateVerified ? state?.delivered_today : null)}</strong></div>
-                    <div><span><UiIcon name="clock" size={15} /> Waiting for you</span><strong>{count(waiting)}</strong></div>
-                    <div><span><UiIcon name="sheet" size={15} /> Google Sheet</span><strong>{!stateVerified ? "Not verified" : state?.sheet_status === "ready" ? "Connected" : state?.sheet_status === "disabled" ? "Needs attention" : "Unknown"}</strong></div>
+                    <div><span><UiIcon name="send" size={14} /> Jobs sent today</span><strong>{count(stateVerified ? state?.delivered_today : null)}</strong></div>
+                    <div><span><UiIcon name="clock" size={14} /> Waiting for you</span><strong>{count(waiting)}</strong></div>
+                    <div><span><UiIcon name="sheet" size={14} /> Google Sheet</span><strong>{!stateVerified ? "Not verified" : state?.sheet_status === "ready" ? "Connected" : state?.sheet_status === "disabled" ? "Needs attention" : "Unknown"}</strong></div>
                   </div>
                   <details className="client-card-details">
                     <summary>Delivery details</summary>
@@ -945,143 +1027,213 @@ export function ClientWorkspace({
                       <div><span>Freshness limit</span><strong>{review.freshness_limit_hours ? `${review.freshness_limit_hours}h` : "Not set"}</strong></div>
                     </div>
 
-                    <div className="review-toolbar">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setRemoved((current) => ({
-                            ...current,
-                            [batchId]: review.items
-                              .filter((item) => !item.release_ready)
-                              .map((item) => item.ordinal),
-                          }))
-                        }
-                      >
-                        Approve all eligible
-                      </button>
-                      <span>
-                        Every kept job is re-checked again immediately before Sheet delivery.
-                      </span>
-                    </div>
+                    {(() => {
+                      const readyCount = review.items.filter((item) => item.release_ready).length;
+                      const heldCount = review.items.length - readyCount;
+                      const visibleItems = review.items.filter((item) =>
+                        reviewFilter === "ready"
+                          ? item.release_ready
+                          : reviewFilter === "held"
+                            ? !item.release_ready
+                            : true,
+                      );
+                      const remainingAllowance =
+                        typeof state.daily_quota === "number" && typeof state.delivered_today === "number"
+                          ? Math.max(0, state.daily_quota - state.delivered_today)
+                          : null;
+                      return (
+                        <>
+                          <div className="js-tab-strip" role="group" aria-label="Filter review jobs">
+                            <button
+                              type="button"
+                              className="js-tab-btn"
+                              aria-pressed={reviewFilter === "all"}
+                              onClick={() => setReviewFilter("all")}
+                            >
+                              All ({review.items.length})
+                            </button>
+                            <button
+                              type="button"
+                              className="js-tab-btn"
+                              aria-pressed={reviewFilter === "ready"}
+                              onClick={() => setReviewFilter("ready")}
+                            >
+                              Verified ready ({readyCount})
+                            </button>
+                            <button
+                              type="button"
+                              className="js-tab-btn"
+                              aria-pressed={reviewFilter === "held"}
+                              onClick={() => setReviewFilter("held")}
+                            >
+                              Held / Needs review ({heldCount})
+                            </button>
+                          </div>
 
-                    <div className="review-list">
-                      {review.items.map((item) => {
-                        const isRemoved = removedOrdinals.includes(item.ordinal);
-                        return (
-                          <article
-                            className={`review-job${isRemoved ? " removed" : ""}`}
-                            key={item.ordinal}
-                          >
-                            <div className="review-job-main">
-                              <div>
-                                <div className="review-job-title">
-                                  <h4>{item.title || "Untitled job"}</h4>
-                                  <span className={`status ${item.decision}`}>
-                                    {humanDecision(item.decision)}
-                                  </span>
-                                </div>
-                                <p className="review-company">{item.company || "Unknown company"}</p>
-                                <div className="review-evidence">
-                                  <span>{postingAge(item)}</span>
-                                  <span>{item.source || "Unknown source"}</span>
-                                  <span>{item.remote_status === "remote" ? "Remote" : item.remote_status === "hybrid" ? "Hybrid" : item.remote_status === "onsite" ? "On-site" : "Work mode unclear"}</span>
-                                  {item.location ? <span>{item.location}</span> : null}
-                                </div>
-                              </div>
-                              <div className="review-job-actions">
-                                {item.application_link ? (
-                                  <ExternalLink href={item.application_link}>Open job</ExternalLink>
-                                ) : null}
-                                <button
-                                  type="button"
-                                  aria-pressed={isRemoved}
-                                  onClick={() =>
-                                    setRemoved((current) => {
-                                      const values = new Set(current[batchId] ?? []);
-                                      if (values.has(item.ordinal)) values.delete(item.ordinal);
-                                      else values.add(item.ordinal);
-                                      return { ...current, [batchId]: [...values].sort((a, b) => a - b) };
-                                    })
-                                  }
+                          <div className="review-toolbar">
+                            <button
+                              type="button"
+                              className="secondary-action"
+                              onClick={() =>
+                                setRemoved((current) => ({
+                                  ...current,
+                                  [batchId]: review.items
+                                    .filter((item) => !item.release_ready)
+                                    .map((item) => item.ordinal),
+                                }))
+                              }
+                            >
+                              Approve all eligible
+                            </button>
+                            <span>
+                              Every kept job is re-checked again immediately before Sheet delivery.
+                            </span>
+                          </div>
+
+                          <div className="review-list">
+                            {visibleItems.length ? visibleItems.map((item) => {
+                              const isRemoved = removedOrdinals.includes(item.ordinal);
+                              const isCopied = item.application_link !== null && copiedUrl === item.application_link;
+                              return (
+                                <article
+                                  className={`review-job${isRemoved ? " removed" : ""}`}
+                                  key={item.ordinal}
                                 >
-                                  {isRemoved ? "Keep" : "Remove"}
-                                </button>
-                              </div>
+                                  <div className="review-job-main">
+                                    <div style={{ minWidth: 0 }}>
+                                      <div className="review-job-title">
+                                        <h4>{item.title || "Untitled job"}</h4>
+                                        <span className={`status ${item.decision}`}>
+                                          {humanDecision(item.decision)}
+                                        </span>
+                                      </div>
+                                      <p className="review-company">{item.company || "Unknown company"}</p>
+                                      <div className="review-evidence">
+                                        <span>{postingAge(item)}</span>
+                                        <span>{item.source || "Unknown source"}</span>
+                                        <span>{item.remote_status === "remote" ? "Remote" : item.remote_status === "hybrid" ? "Hybrid" : item.remote_status === "onsite" ? "On-site" : "Work mode unclear"}</span>
+                                        {item.location ? <span>{item.location}</span> : null}
+                                      </div>
+                                    </div>
+                                    <div className="review-job-actions">
+                                      {item.application_link ? (
+                                        <>
+                                          <ExternalLink href={item.application_link}>Open job</ExternalLink>
+                                          <button
+                                            type="button"
+                                            className="secondary-action"
+                                            onClick={() => void copyJobLink(item.application_link!)}
+                                          >
+                                            <UiIcon name={isCopied ? "check" : "copy"} size={15} />
+                                            <span>{isCopied ? "Copied" : "Copy link"}</span>
+                                          </button>
+                                        </>
+                                      ) : null}
+                                      <button
+                                        type="button"
+                                        className={isRemoved ? "" : "secondary-action"}
+                                        aria-pressed={isRemoved}
+                                        onClick={() =>
+                                          setRemoved((current) => {
+                                            const values = new Set(current[batchId] ?? []);
+                                            if (values.has(item.ordinal)) values.delete(item.ordinal);
+                                            else values.add(item.ordinal);
+                                            return { ...current, [batchId]: [...values].sort((a, b) => a - b) };
+                                          })
+                                        }
+                                      >
+                                        {isRemoved ? "Keep" : "Remove"}
+                                      </button>
+                                    </div>
+                                  </div>
+
+                                  {item.matched_reasons.length ? (
+                                    <div className="review-why">
+                                      <strong>Why it matched</strong>
+                                      <ul>
+                                        {item.matched_reasons.map((reason) => (
+                                          <li key={reason}>{reasonText(reason)}</li>
+                                        ))}
+                                      </ul>
+                                    </div>
+                                  ) : null}
+                                  {item.review_reasons.length ? (
+                                    <div className="review-warning">
+                                      <strong>Needs attention — held from auto-delivery</strong>
+                                      <ul>
+                                        {item.review_reasons.map((reason) => (
+                                          <li key={reason}>{reasonText(reason)}</li>
+                                        ))}
+                                      </ul>
+                                    </div>
+                                  ) : null}
+                                  {item.warnings.length ? (
+                                    <div className="review-warning" role="status">
+                                      {item.warnings.map((warning) => (
+                                        <p key={warning}>{warning}</p>
+                                      ))}
+                                    </div>
+                                  ) : null}
+                                  {isRemoved ? <div className="review-removed-label">Will not be sent</div> : null}
+                                </article>
+                              );
+                            }) : (
+                              <p className="metadata">No jobs in this filter view.</p>
+                            )}
+                          </div>
+
+                          <div className="review-send">
+                            <div style={{ display: "flex", flexDirection: "column", gap: 2, width: "100%", marginBottom: 4 }}>
+                              <span className="operator-eyebrow">AUTHORIZED DESTINATION</span>
+                              <p className="metadata">
+                                <strong>{config.destination_name}</strong>
+                                {remainingAllowance !== null
+                                  ? ` · ${remainingAllowance.toLocaleString()} remaining in today's allowance`
+                                  : " · Remaining allowance unknown"}
+                              </p>
                             </div>
-
-                            {item.matched_reasons.length ? (
-                              <div className="review-why">
-                                <strong>Why it matched</strong>
-                                <ul>
-                                  {item.matched_reasons.map((reason) => (
-                                    <li key={reason}>{reasonText(reason)}</li>
-                                  ))}
-                                </ul>
+                            {keptUnsafe ? (
+                              <div className="notice" style={{ width: "100%" }}>
+                                At least one kept job is no longer safe to release. Remove the warned
+                                job before sending.
                               </div>
                             ) : null}
-                            {item.review_reasons.length ? (
-                              <div className="review-warning">
-                                <strong>Needs attention</strong>
-                                <ul>
-                                  {item.review_reasons.map((reason) => (
-                                    <li key={reason}>{reasonText(reason)}</li>
-                                  ))}
-                                </ul>
+                            {state.profile_status !== "active" ? (
+                              <div className="notice" style={{ width: "100%" }}>
+                                This client is paused. Resume the client before sending reviewed jobs.
+                              </div>
+                            ) : state.sheet_status !== "ready" ? (
+                              <div className="notice" style={{ width: "100%" }}>
+                                The client Sheet is not ready. Fix the Sheet connection before sending.
                               </div>
                             ) : null}
-                            {item.warnings.length ? (
-                              <div className="review-warning" role="status">
-                                {item.warnings.map((warning) => (
-                                  <p key={warning}>{warning}</p>
-                                ))}
-                              </div>
-                            ) : null}
-                            {isRemoved ? <div className="review-removed-label">Will not be sent</div> : null}
-                          </article>
-                        );
-                      })}
-                    </div>
-
-                    <div className="review-send">
-                      {keptUnsafe ? (
-                        <div className="notice">
-                          At least one kept job is no longer safe to release. Remove the warned
-                          job before sending.
-                        </div>
-                      ) : null}
-                      {state.profile_status !== "active" ? (
-                        <div className="notice">
-                          This client is paused. Resume the client before sending reviewed jobs.
-                        </div>
-                      ) : state.sheet_status !== "ready" ? (
-                        <div className="notice">
-                          The client Sheet is not ready. Fix the Sheet connection before sending.
-                        </div>
-                      ) : null}
-                      <button
-                        type="button"
-                        disabled={
-                          busy ||
-                          !stateVerified ||
-                          state.recovery_required ||
-                          !keptCount ||
-                          keptUnsafe ||
-                          state.profile_status !== "active" ||
-                          state.sheet_status !== "ready"
-                        }
-                        onClick={() => void sendSelection(config, state, review)}
-                      >
-                        Send {keptCount.toLocaleString()} job{keptCount === 1 ? "" : "s"} to {config.client_name}&apos;s Sheet
-                      </button>
-                      <button
-                        type="button"
-                        className="secondary-action"
-                        disabled={busy || !stateVerified || state.recovery_required}
-                        onClick={() => void discardBatch(config, state)}
-                      >
-                        Discard all
-                      </button>
-                    </div>
+                            <button
+                              type="button"
+                              disabled={
+                                busy ||
+                                !stateVerified ||
+                                state.recovery_required ||
+                                !keptCount ||
+                                keptUnsafe ||
+                                state.profile_status !== "active" ||
+                                state.sheet_status !== "ready"
+                              }
+                              onClick={() => void sendSelection(config, state, review)}
+                            >
+                              Send {keptCount.toLocaleString()} job{keptCount === 1 ? "" : "s"} to {config.client_name}&apos;s Sheet
+                            </button>
+                            <button
+                              type="button"
+                              className="secondary-action"
+                              disabled={busy || !stateVerified || state.recovery_required}
+                              onClick={() => void discardBatch(config, state)}
+                            >
+                              Discard all
+                            </button>
+                          </div>
+                        </>
+                      );
+                    })()}
                   </>
                 ) : null}
               </section>
@@ -1092,9 +1244,35 @@ export function ClientWorkspace({
         <section className="empty">
           <h3>{stateVerified ? "Nothing needs your approval right now" : "JobSift cannot confirm review status yet"}</h3>
           <p>{stateVerified ? "When jobs are ready for your review, they'll appear here." : "The client update is incomplete. Check status again before taking action."}</p>
-          <Link href="/operations">Back to Home</Link>
+          <Link href="/operations" className="secondary-link">Back to Search</Link>
         </section>
       )}
+
+      {stateVerified && configured.some(({ state }) => Boolean(state?.client_funnel)) ? (
+        <details>
+          <summary>Already delivered, rejected &amp; duplicates (reported counts)</summary>
+          <div className="js-details-body" style={{ paddingTop: 12 }}>
+            <p className="metadata">
+              Individual past-delivery and rejected rows are not returned by the current review endpoint. These are the latest authoritative summary counts per client.
+            </p>
+            {configured.map(({ config, state }) => {
+              const funnel = state?.client_funnel;
+              if (!funnel) return null;
+              return (
+                <div key={config.profile_id} style={{ paddingTop: 8, borderTop: "1px solid var(--border)" }}>
+                  <h4 style={{ fontSize: "0.875rem", marginBottom: 8 }}>{config.client_name}</h4>
+                  <div className="operator-mini-grid">
+                    <span>Previously delivered <strong>{count(funnel.delivery.previously_delivered_groups)}</strong></span>
+                    <span>Duplicates collapsed <strong>{count(funnel.delivery.duplicate_postings_collapsed)}</strong></span>
+                    <span>History suppressed <strong>{count(funnel.delivery.historically_suppressed_groups)}</strong></span>
+                    <span>Rejected (retained) <strong>{count(funnel.overall.retained_rejected)}</strong></span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </details>
+      ) : null}
     </div>
   );
 }

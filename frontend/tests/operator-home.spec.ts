@@ -23,16 +23,19 @@ test("production operator opens Operations and hides obsolete demo routes", asyn
   await expect(page.locator("#manual-controls")).not.toHaveAttribute("open", "");
   await expect(page.locator(".operations-primary-action")).toBeHidden();
   const nav = page.getByRole("navigation", { name: "Primary navigation" });
-  await expect(nav.getByRole("link", { name: "Home" })).toHaveAttribute(
+  await expect(nav.getByRole("link", { name: "Search" })).toHaveAttribute(
     "aria-current",
     "page",
   );
   await expect(nav.locator("a")).toHaveText([
-    "Home",
-    "Clients",
+    "Search",
     "Review",
-    "Settings",
+    "Sheets",
   ]);
+  await expect(page.getByRole("link", { name: "Settings" }).first()).toHaveAttribute(
+    "href",
+    "/settings",
+  );
   await expect(page.getByRole("link", { name: "JobSift" })).toHaveAttribute(
     "href",
     "/operations",
@@ -244,8 +247,8 @@ test("private owner navigation stays usable at 360px", async ({ page }) => {
   await page.getByRole("button", { name: "Unlock JobSift" }).click();
   await expect(page).toHaveURL(/\/operations\/?$/);
   await expect(page.locator(".mobile-dock")).toBeVisible();
-  await expect(page.locator(".mobile-dock a")).toHaveCount(4);
-  await expect(page.locator(".mobile-dock a[aria-current=page]")).toContainText("Home");
+  await expect(page.locator(".mobile-dock a")).toHaveCount(3);
+  await expect(page.locator(".mobile-dock a[aria-current=page]")).toContainText("Search");
   await expect(page.locator(".workspace-navigation")).toBeHidden();
   const width = await page.evaluate(() => document.documentElement.scrollWidth);
   expect(width).toBeLessThanOrEqual(360);

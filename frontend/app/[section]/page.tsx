@@ -22,8 +22,8 @@ function deliveryProfileControlId(clientId: string, destinationId: string) {
 
 const titles: Record<string, string> = {
   dashboard: "Dashboard",
-  clients: "Clients",
-  operations: "Operations",
+  clients: "Sheets",
+  operations: "Search",
   review: "Review",
   briefs: "Search Briefs",
   runs: "Runs",
@@ -408,24 +408,24 @@ export default async function SectionPage({
         <div className="page-title-wrap">
           <span className="page-title-symbol">
             <UiIcon
-              name={section === "operations" ? "home" : section === "clients" ? "users" : section === "review" ? "review" : "settings"}
-              size={28}
+              name={section === "operations" ? "radar" : section === "clients" ? "database" : section === "review" ? "review" : "settings"}
+              size={22}
             />
           </span>
           <div>
             <p className="page-eyebrow">
-              {operatorMode ? "YOUR WORKSPACE" : "JOBSIFT"}
+              {operatorMode ? "JOBSIFT · DISCOVER → VERIFY → DELIVER" : "JOBSIFT"}
             </p>
-            <h1>{operatorMode && section === "operations" ? "Your JobSift" : titles[section]}</h1>
+            <h1>{operatorMode && section === "operations" ? "Search" : titles[section]}</h1>
             <p className="scope-line">
               {operatorMode
                 ? section === "operations"
-                  ? "Your progress, your priorities, one clear next step."
+                  ? "Fresh remote roles verified on official employer pages before delivery."
                   : section === "clients"
-                    ? "Keep every client delivery on track."
+                    ? "Manage authorized Google Sheets, daily allowances, and delivery modes."
                     : section === "review"
-                      ? "Review with confidence, then choose what to send."
-                      : "Make JobSift feel right for you."
+                      ? "Evidence and exceptions workspace — uncertain jobs never bypass checks."
+                      : "Theme, density, and browser preferences."
                 : section === "operations"
                   ? "Production workflows · explicit operator commands"
                   : liveMode

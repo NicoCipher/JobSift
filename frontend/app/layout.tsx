@@ -1,17 +1,22 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { cookies } from "next/headers";
 import { Shell } from "@/components/shell";
 import { api, liveMode, operatorMode } from "@/lib/api/client";
 import { OWNER_COOKIE, ownerAuthConfigured, ownerAuthRequired, validOwnerSessionCookie } from "@/lib/owner-auth";
 import "@/styles/global.css";
-import "@/styles/visual-refresh.css";
-import "@/styles/operator-polish.css";
+import "@/styles/obsidian-system.css";
 
 export const dynamic = "force-dynamic";
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
+  viewportFit: "cover",
+  themeColor: operatorMode ? "#0B0E14" : "#f7f8fa",
+};
 export const metadata: Metadata = {
-  title: { default: "JobSift · Operator workbench", template: "%s · JobSift" },
+  title: { default: "JobSift · Search, Verify & Deliver", template: "%s · JobSift" },
   description: operatorMode
-    ? "JobSift production operator workspace for client sourcing and delivery controls."
+    ? "JobSift private operator workspace for remote software engineering job sourcing, verification and Sheet delivery."
     : liveMode
       ? "Read-only JobSift operator frontend for registered local service evidence."
       : "Read-only JobSift operator frontend using visibly fictional development evidence.",
@@ -40,6 +45,7 @@ export default async function RootLayout({
   return (
     <html lang="en" data-jobsift-operator={operatorMode ? "true" : "false"} suppressHydrationWarning>
       <head>
+        <meta name="color-scheme" content={operatorMode ? "dark light" : "light dark"} />
         <script dangerouslySetInnerHTML={{ __html: preferenceScript }} />
       </head>
       <body>
@@ -49,8 +55,8 @@ export default async function RootLayout({
         >
           {children}
           {signedIn && (
-            <form method="post" action="/api/owner/logout">
-              <button type="submit" style={{ minHeight: 44 }}>Sign out</button>
+            <form method="post" action="/api/owner/logout" className="owner-signout-row">
+              <button type="submit" className="owner-signout-btn">Sign out</button>
             </form>
           )}
         </Shell>
