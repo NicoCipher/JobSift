@@ -669,6 +669,7 @@ def _http_get_json(
     default_cooldown_seconds: int,
     min_feed_interval_seconds: int = 0,
     honor_feed_interval: bool = False,
+    pegel_fixture_session=None,
 ) -> tuple[Any | None, int, int, bool, bool, str | None]:
     """Perform one guarded GET with cursor-backed ETag, hourly fence, and 429 cooldown."""
     if not _fixture_client(client):
@@ -694,6 +695,15 @@ def _http_get_json(
     if isinstance(etag, str) and etag.strip():
         headers["If-None-Match"] = etag.strip()
 
+    permit = None
+    if pegel_fixture_session is not None:
+        from job_scout.pegel_fixture_session import PegelFixtureSession
+
+        if source != "pegel" or type(pegel_fixture_session) is not PegelFixtureSession:
+            return None, 0, 0, False, False, "shared_authority_unavailable"
+        permit = pegel_fixture_session.reserve(client, store, url, params)
+        if permit is None:
+            return None, 0, 0, False, False, "shared_authority_unavailable"
     try:
         response = client.get(
             url,
@@ -706,6 +716,10 @@ def _http_get_json(
         return None, 1, 0, False, False, f"network_error:{type(exc).__name__}"
 
     body_bytes = len(response.content)
+    if permit is not None and not pegel_fixture_session.settle(permit, response):
+        if pegel_fixture_session.last_rate_limited:
+            return None, 1, body_bytes, False, True, "rate_limited_429"
+        return None, 1, body_bytes, False, False, "shared_response_held"
     if response.status_code == 304:
         if source == "jobseveryhour":
             _complete_fixture_jeh_attempt(store, cache_key, now=now, etag=etag)
@@ -1205,6 +1219,7 @@ def fetch_pegel(
     posted_within: str = "7d",
     enabled: bool | None = None,
     candidate_extractor: Callable[[str], dict[str, Any] | None] = candidate_from_url,
+    fixture_session=None,
 ) -> SourceFetchOutcome:
     """Fetch Pegel CC0 public job facts across European city markets."""
     spec = FREE_INDEX_SPECS["pegel"]
@@ -1244,6 +1259,7 @@ def fetch_pegel(
             source="pegel",
             now=now,
             default_cooldown_seconds=spec.default_cooldown_seconds,
+            pegel_fixture_session=fixture_session,
         )
         requests_made += reqs
         bytes_transferred += nbytes
@@ -1259,6 +1275,10 @@ def fetch_pegel(
             continue
         if err:
             last_error = err
+            if err in {"shared_authority_unavailable", "shared_response_held"}:
+                if err == "shared_response_held" and fixture_session.last_confirmed_charge is not None:
+                    raw_rows += fixture_session.last_confirmed_charge
+                break
             continue
         jobs = payload.get("data") if isinstance(payload, Mapping) else None
         if not isinstance(jobs, list):
