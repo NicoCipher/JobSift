@@ -1450,7 +1450,7 @@ def _retained_workday_invalidation_identities(
     )
 
 
-def main() -> None:
+def main(*, guarded_schedule_authority=None) -> None:
     parser = argparse.ArgumentParser(prog="python -m job_scout.inventory_refresh")
     commands = parser.add_subparsers(dest="command", required=True)
 
@@ -1579,6 +1579,8 @@ def main() -> None:
 
     args = parser.parse_args()
     try:
+        if guarded_schedule_authority is not None and args.command != "schedule-prepare":
+            raise RuntimeError("schedule transfer admission held")
         if args.command == "schedule-recover":
             args.database.parent.mkdir(parents=True, exist_ok=True)
             repository = create_repository(args.database)
@@ -1596,16 +1598,40 @@ def main() -> None:
             # belongs to the existing inventory/delivery consumers, not this
             # preflight. Keep PostgreSQL schema/trigger validation and preserve
             # fresh SQLite initialization for local use.
-            repository = (
-                create_repository(args.database, initialized_only=True)
-                if selected_backend() == "postgres" else create_repository(args.database)
-            )
+            backend = selected_backend()
+            guard_mode = os.getenv("JOBSIFT_NEON_TRANSFER_GUARD")
             try:
-                payload = prepare_scheduled_cohort(
-                    repository=repository,
-                    max_lag_hours=args.max_lag_hours,
-                    check_auto_proof_receipts=args.check_auto_proof_receipts,
-                )
+                if guarded_schedule_authority is not None or (
+                    backend == "postgres" and guard_mode not in {None, "false"}
+                ):
+                    from job_scout.neon_guarded_schedule import guarded_schedule_cli_prepare
+                    from job_scout.storage.factory import postgres_database_url
+
+                    if backend != "postgres":
+                        raise RuntimeError("schedule transfer admission held")
+                    try:
+                        target_url = postgres_database_url()
+                    except ValueError:
+                        raise RuntimeError("schedule transfer admission held") from None
+                    payload = guarded_schedule_cli_prepare(
+                        launcher=guarded_schedule_authority,
+                        database_url=target_url,
+                        max_lag_hours=args.max_lag_hours,
+                        check_auto_proof_receipts=args.check_auto_proof_receipts,
+                        repository_factory=lambda _: create_repository(
+                            args.database, initialized_only=True,
+                        ),
+                    )
+                else:
+                    repository = (
+                        create_repository(args.database, initialized_only=True)
+                        if backend == "postgres" else create_repository(args.database)
+                    )
+                    payload = prepare_scheduled_cohort(
+                        repository=repository,
+                        max_lag_hours=args.max_lag_hours,
+                        check_auto_proof_receipts=args.check_auto_proof_receipts,
+                    )
             except ScheduleRecoveryBlocked as exc:
                 _write_json(args.recovery_output, {
                     "recovered": False,
