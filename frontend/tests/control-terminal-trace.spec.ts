@@ -17,6 +17,8 @@ for (const scenario of [
 ] as const) {
   test(`exact owner dispatch terminal trace: ${scenario}`, async () => {
     const previousFetch = globalThis.fetch;
+    const oldNow = Date.now;
+    Date.now = () => Date.parse("2026-12-24T13:00:00Z");
     const keys = ["JOBSIFT_GITHUB_TOKEN", "JOBSIFT_REQUIRE_OWNER_AUTH",
       "JOBSIFT_OWNER_SESSION_SECRET", "JOBSIFT_OWNER_ACCESS_KEY_SHA256",
       "JOBSIFT_OPERATOR_PROFILES"] as const;
@@ -38,7 +40,7 @@ for (const scenario of [
     let reads = 0;
     let logs = 0;
     let opaqueSent = "";
-    const attempt = scenario === "missing_attempt" ? undefined : 2;
+    const attempt = scenario === "missing_attempt" ? undefined : 1;
     const title = scenario === "backup_title" ? "JobSift backup timer " + id
       : scenario === "unrelated_title" ? prefix + other
       : scenario === "malformed_title" ? prefix + "private-malformed-title"
@@ -52,7 +54,7 @@ for (const scenario of [
       html_url: root + requestRunId, head_sha: "a".repeat(40),
     };
     const completed = (name: string, conclusion: string) => ({ name, status: "completed", conclusion });
-    const jobs = isDelivery ? [{
+    const jobRows = isDelivery ? [{
       id: 981000, ...completed("control", "failure"),
       steps: [
         completed("Validate persistent runtime", scenario === "worker_setup_failed" ? "failure" : "success"),
@@ -64,6 +66,7 @@ for (const scenario of [
       ...(scenario === "plan_failed_missing_persist" ? [] : [completed("persist-and-deliver", "skipped")]),
       completed("operator-snapshot", "skipped"),
     ];
+    const jobs = jobRows.map((job, i) => ({ ...job, id: 981000 + i, run_id: requestRunId, run_attempt: attempt }));
     globalThis.fetch = async (input, init) => {
       const url = String(input);
       if (url.endsWith("/dispatches")) {
@@ -79,11 +82,15 @@ for (const scenario of [
         workflow_runs: url.includes("/" + workflow + "/")
           ? scenario === "duplicate_title" ? [run, { ...run, id: requestRunId + 100 }] : [run] : [],
       });
+      if (url.includes("/runs?event=")) {
+        const rows = url.includes("/" + workflow + "/") && scenario !== "foreign_branch" ? [run] : [];
+        return Response.json({ total_count: rows.length, workflow_runs: rows });
+      }
       if (url.includes("/actions/workflows/")) return Response.json({ name: "Fixture", state: "disabled_manually" });
       if (url.includes("/jobs?per_page=100")) {
         reads++;
-        if (attempt) expect(url).toContain("/attempts/2/jobs?");
-        return Response.json({ jobs });
+        if (attempt) expect(url).toContain("/attempts/1/jobs?");
+        return Response.json({ jobs, total_count: jobs.length });
       }
       if (url.endsWith("/logs")) {
         logs++;
@@ -123,8 +130,8 @@ for (const scenario of [
         expect(noEffectControlResult(trace, id)).toBeNull();
       } else {
         expect(trace).toMatchObject({
-          control_request_id: id, run_id: requestRunId, run_attempt: 2,
-          url: root + requestRunId + "/attempts/2",
+          control_request_id: id, run_id: requestRunId, run_attempt: 1,
+          url: root + requestRunId + "/attempts/1",
         });
         const expected = {
           plan_failed: ["INVENTORY_PLAN_FAILED", "inventory_plan", true],
@@ -154,6 +161,7 @@ for (const scenario of [
       else expect(reads).toBe(0);
     } finally {
       globalThis.fetch = previousFetch;
+      Date.now = oldNow;
       keys.forEach((key, i) => {
         if (old[i] === undefined) delete process.env[key];
         else process.env[key] = old[i];

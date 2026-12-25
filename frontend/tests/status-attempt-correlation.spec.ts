@@ -5,6 +5,8 @@ import { issueOwnerSession, OWNER_COOKIE } from "../lib/owner-auth";
 
 test("owner control status uses the exact rerun attempt, not cached evidence from a prior attempt", async () => {
   const oldFetch = globalThis.fetch;
+  const oldNow = Date.now;
+  Date.now = () => Date.parse("2026-12-24T12:00:00Z");
   const names = ["JOBSIFT_GITHUB_TOKEN", "JOBSIFT_REQUIRE_OWNER_AUTH",
     "JOBSIFT_OWNER_SESSION_SECRET", "JOBSIFT_OWNER_ACCESS_KEY_SHA256"] as const;
   const old = names.map((name) => process.env[name]);
@@ -25,13 +27,15 @@ test("owner control status uses the exact rerun attempt, not cached evidence fro
   globalThis.fetch = async (input) => {
     const url = String(input);
     paths.push(url);
-    if (url.includes("/runs?per_page=8")) {
-      return Response.json({ workflow_runs: url.includes("/refresh-live-inventory.yml/") ? [{
+    if (url.includes("/runs?per_page=8") || url.includes("/runs?event=")) {
+      const rows = url.includes("/refresh-live-inventory.yml/") ? [{
         id: runId, ...(includeAttempt ? { run_attempt: attempt } : {}), run_number: 10, event: "workflow_dispatch",
+        head_branch: "main", display_title: "JobSift inventory control · " + requestId,
         status: "completed", conclusion: attempt === 3 ? "failure" : "success",
         created_at: "2026-12-24T09:00:00Z", updated_at: updated(),
         html_url: base + runId, head_sha: "a".repeat(40),
-      }] : [] });
+      }] : [];
+      return Response.json({ workflow_runs: rows, total_count: rows.length });
     }
     if (url.includes("/actions/workflows/")) return Response.json({ name: "Fixture", state: "active" });
     // Old and attempt-specific routes are both supplied to reproduce the original failure.
@@ -111,6 +115,7 @@ test("owner control status uses the exact rerun attempt, not cached evidence fro
 
   } finally {
     globalThis.fetch = oldFetch;
+    Date.now = oldNow;
     names.forEach((name, i) => {
       if (old[i] === undefined) delete process.env[name];
       else process.env[name] = old[i];

@@ -39,6 +39,8 @@ type GithubWorkflow = {
 
 type GithubJob = {
   id: number;
+  run_id?: number;
+  run_attempt?: number;
   name: string;
   status: string;
   conclusion: string | null;
@@ -167,19 +169,23 @@ async function workflowStatus(workflow: string, token: string) {
     name: definition.name,
     state: definition.state,
     url: definition.html_url,
-    runs: runs.workflow_runs.map((run) => ({
-      id: run.id,
-      run_attempt: validRunAttempt(run.run_attempt),
-      title_control_request_id: titleControlRequestId(workflow, run),
-      run_number: run.run_number,
-      event: run.event,
-      status: run.status,
-      conclusion: run.conclusion,
-      created_at: run.created_at,
-      updated_at: run.updated_at,
-      url: run.html_url,
-      head_sha: run.head_sha,
-    })),
+    runs: runs.workflow_runs.map((run) => workflowRun(workflow, run)),
+  };
+}
+
+function workflowRun(workflow: string, run: GithubRun): WorkflowRun {
+  return {
+    id: run.id,
+    run_attempt: validRunAttempt(run.run_attempt),
+    title_control_request_id: titleControlRequestId(workflow, run),
+    run_number: run.run_number,
+    event: run.event,
+    status: run.status,
+    conclusion: run.conclusion,
+    created_at: run.created_at,
+    updated_at: run.updated_at,
+    url: run.html_url,
+    head_sha: run.head_sha,
   };
 }
 
@@ -425,6 +431,83 @@ type SnapshotCandidate = {
   jobName: "operator-snapshot" | "control" | "configure" | "provision";
 };
 
+// The ordinary recent-run display remains eight entries. An explicit UUID can
+// require an older exact command; inspect only bounded workflow-dispatch/main
+// metadata, not unrelated worker logs. A UUID alone contains no trustworthy
+// dispatch time. Search the last fourteen server-clock days, requiring a full
+// catalogue for that explicit window. Uniqueness is scoped to that window,
+// not lifetime history; older requests or incomplete results remain uncertain.
+const CONTROL_HISTORY_LIMIT = 32;
+const CONTROL_HISTORY_DAYS = 14;
+
+function githubUtcTime(value: unknown): number | null {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(value)) return null;
+  const timestamp = Date.parse(value);
+  if (!Number.isFinite(timestamp)) return null;
+  const canonical = new Date(timestamp).toISOString();
+  return value === canonical || value === canonical.replace(".000Z", "Z") ? timestamp : null;
+}
+type ControlTraceLookup = "recent" | "bounded_match" | "bounded_not_found"
+  | "bounded_window_exhausted" | "ambiguous" | "metadata_unavailable";
+
+async function lookupOlderControlRequest(
+  requestedId: string, token: string,
+): Promise<{ status: ControlTraceLookup; matches: SnapshotCandidate[] }> {
+  const scopes = [
+    { workflow: workflows.inventory, kind: "inventory" as const, jobName: "operator-snapshot" as const },
+    { workflow: workflows.delivery, kind: "delivery" as const, jobName: "control" as const },
+  ];
+  try {
+    const windowEnd = Math.floor(Date.now() / 1000) * 1000;
+    const windowStart = windowEnd - CONTROL_HISTORY_DAYS * 24 * 60 * 60 * 1000;
+    const seconds = (timestamp: number) => new Date(timestamp).toISOString().replace(".000Z", "Z");
+    const created = encodeURIComponent(`${seconds(windowStart)}..${seconds(windowEnd)}`);
+    const pages = await Promise.all(scopes.map(async (scope) => ({
+      scope,
+      page: await github<{ total_count: number; workflow_runs: GithubRun[] }>(
+        `/repos/${owner}/${repo}/actions/workflows/${encodeURIComponent(scope.workflow)}/runs?event=workflow_dispatch&branch=main&per_page=${CONTROL_HISTORY_LIMIT}&created=${created}`,
+        token,
+      ),
+    })));
+    const matches: SnapshotCandidate[] = [];
+    let incomplete = false;
+    const seenRunIds = new Set<number>();
+    for (const { scope, page } of pages) {
+      if (!Array.isArray(page.workflow_runs) || page.workflow_runs.length > CONTROL_HISTORY_LIMIT
+          || !Number.isSafeInteger(page.total_count) || page.total_count < page.workflow_runs.length) {
+        return { status: "metadata_unavailable", matches: [] };
+      }
+      incomplete ||= page.total_count !== page.workflow_runs.length;
+      for (const run of page.workflow_runs) {
+        const createdAt = githubUtcTime(run.created_at);
+        const updatedAt = githubUtcTime(run.updated_at);
+        if (createdAt === null || createdAt < windowStart || createdAt > windowEnd
+            || updatedAt === null || updatedAt < createdAt
+            || run.head_branch !== "main" || run.event !== "workflow_dispatch"
+            || typeof run.display_title !== "string"
+            || !Number.isSafeInteger(run.id) || run.id < 1 || seenRunIds.has(run.id)
+            || !Number.isSafeInteger(run.run_number) || run.run_number < 1
+            || validRunAttempt(run.run_attempt) === null
+            || !["queued", "waiting", "pending", "in_progress", "requested", "completed"].includes(run.status)
+            || ![null, "success", "failure", "cancelled", "timed_out", "skipped", "neutral", "action_required", "stale", "startup_failure"].includes(run.conclusion)
+            || (run.status === "completed") !== (run.conclusion !== null)) {
+          return { status: "metadata_unavailable", matches: [] };
+        }
+        seenRunIds.add(run.id);
+        if (titleControlRequestId(scope.workflow, run) === requestedId) {
+          matches.push({ kind: scope.kind, jobName: scope.jobName, run: workflowRun(scope.workflow, run) });
+        }
+      }
+    }
+    if (matches.length > 1) return { status: "ambiguous", matches: [] };
+    if (incomplete) return { status: "bounded_window_exhausted", matches: [] };
+    if (!matches.length) return { status: "bounded_not_found", matches: [] };
+    return { status: "bounded_match", matches };
+  } catch {
+    return { status: "metadata_unavailable", matches: [] };
+  }
+}
+
 type TerminalEvidence = {
   code: "INVENTORY_PLAN_FAILED" | "INVENTORY_NO_WORK" | "DELIVERY_CONTROL_SETUP_FAILED"
     | "DELIVERY_CONTROL_FAILED" | "CONTROL_RESULT_UNCONFIRMED" | "CONTROL_RESULT_VERIFIED";
@@ -438,11 +521,33 @@ type SnapshotEvidence = (
   | { state: "complete"; snapshot: AuthoritativeState }
 ) & { terminal?: TerminalEvidence };
 
-function terminalEvidence(candidate: SnapshotCandidate, jobs: GithubJob[]): TerminalEvidence | undefined {
+function terminalEvidence(candidate: SnapshotCandidate, jobs: GithubJob[], totalCount: unknown): TerminalEvidence | undefined {
   const run = candidate.run;
   // Only results from an exact, completed attempt can establish that no
   // collection/delivery was launched. A missing attempt remains uncertain.
   if (run.status !== "completed" || validRunAttempt(run.run_attempt) === null) return undefined;
+  // The exact attempt can show a stage, but only a complete, unique first
+  // attempt catalogue proves this UUID never launched later work.
+  const ids = new Set(jobs.map((job) => job.id));
+  // An incomplete page can still contain exact stage evidence. But explicit
+  // identity conflicts invalidate the stage itself, not merely no-effect.
+  const relevantNames = candidate.kind === "inventory"
+    ? ["plan", "persist-and-deliver", "operator-snapshot"]
+    : candidate.kind === "delivery" ? ["control"] : [];
+  const conflictingJobIdentity = ids.size !== jobs.length
+    || jobs.some((job) => !Number.isSafeInteger(job.id) || job.id <= 0
+      || (job.run_id !== undefined && job.run_id !== run.id)
+      || (job.run_attempt !== undefined && job.run_attempt !== run.run_attempt))
+    || relevantNames.some((name) => jobs.filter((job) => job.name === name).length > 1);
+  if (relevantNames.length && conflictingJobIdentity) {
+    return { code: "CONTROL_RESULT_UNCONFIRMED", stage: "operator_snapshot", no_effect: false };
+  }
+  const completeFirstAttempt = run.run_attempt === 1 && Number.isSafeInteger(totalCount)
+    && totalCount === jobs.length && jobs.length <= 100 && ids.size === jobs.length
+    && jobs.every((job) => Number.isSafeInteger(job.id) && job.id > 0
+      && job.run_id === run.id && job.run_attempt === run.run_attempt
+      && typeof job.name === "string" && job.status === "completed"
+      && typeof job.conclusion === "string");
   const failed = ["failure", "timed_out", "cancelled"].includes(run.conclusion ?? "");
   const unique = (name: string) => {
     const matches = jobs.filter((item) => item.name === name);
@@ -459,11 +564,11 @@ function terminalEvidence(candidate: SnapshotCandidate, jobs: GithubJob[]): Term
     if (failed && plan?.status === "completed"
         && ["failure", "timed_out", "cancelled"].includes(plan.conclusion ?? "")) {
       return { code: "INVENTORY_PLAN_FAILED", stage: "inventory_plan",
-        no_effect: noneCollected && skipped(persist) && skipped(snapshot) };
+        no_effect: completeFirstAttempt && noneCollected && skipped(persist) && skipped(snapshot) };
     }
     if (run.conclusion === "success" && plan?.status === "completed" && plan.conclusion === "success"
         && noneCollected && skipped(persist) && skipped(snapshot)) {
-      return { code: "INVENTORY_NO_WORK", stage: "inventory_plan", no_effect: true };
+      return { code: "INVENTORY_NO_WORK", stage: "inventory_plan", no_effect: completeFirstAttempt };
     }
   } else if (candidate.kind === "delivery" && failed) {
     const control = unique("control");
@@ -476,7 +581,7 @@ function terminalEvidence(candidate: SnapshotCandidate, jobs: GithubJob[]): Term
           ["Set up job", "Install JobSift", "Validate persistent runtime", "Configure Google credentials"].includes(item.name)
           && item.status === "completed" && ["failure", "timed_out", "cancelled"].includes(item.conclusion ?? ""));
         if (apply.conclusion === "skipped" && setupFailed) {
-          return { code: "DELIVERY_CONTROL_SETUP_FAILED", stage: "worker_setup", no_effect: true };
+          return { code: "DELIVERY_CONTROL_SETUP_FAILED", stage: "worker_setup", no_effect: completeFirstAttempt };
         }
         if (["failure", "timed_out", "cancelled"].includes(apply.conclusion ?? "")) {
           return { code: "DELIVERY_CONTROL_FAILED", stage: "worker_execution", no_effect: false };
@@ -538,12 +643,21 @@ async function snapshotEvidenceForRun(
   }
 
   try {
-    const jobs = await github<{ jobs: GithubJob[] }>(
+    const jobs = await github<{ jobs: GithubJob[]; total_count?: number }>(
       runJobsPath(candidate.run),
       token,
     );
-    const terminal = terminalEvidence(candidate, jobs.jobs);
-    const job = jobs.jobs.find((value) => value.name === candidate.jobName);
+    const terminal = terminalEvidence(candidate, jobs.jobs, jobs.total_count);
+    const matchingJobs = jobs.jobs.filter((value) => value.name === candidate.jobName);
+    const job = matchingJobs[0];
+    // Explicitly conflicting job ownership or duplicate job identity must
+    // never turn this exact attempt lookup into a foreign log read.
+    if (matchingJobs.length > 1 || (job && (
+      !Number.isSafeInteger(job.id) || job.id <= 0
+      || jobs.jobs.filter((value) => value.id === job.id).length !== 1
+      || (job.run_id !== undefined && job.run_id !== candidate.run.id)
+      || (job.run_attempt !== undefined && job.run_attempt !== candidate.run.run_attempt)
+    ))) return { state: "incomplete", reason: "Latest operator state job identity is ambiguous.", terminal };
     if (!job || (job.status === "completed" && job.conclusion === "skipped")) {
       const result: SnapshotEvidence = { state: "legacy", terminal };
       return candidate.run.status === "completed"
@@ -705,12 +819,15 @@ async function latestOperatorSnapshot(
     truncated: boolean;
   }> = [];
 
-  const requestEvidence = new Map<number, Promise<SnapshotEvidence>>();
+  const requestEvidence = new Map<string, Promise<SnapshotEvidence>>();
   function readEvidence(candidate: SnapshotCandidate) {
-    let evidence = requestEvidence.get(candidate.run.id);
+    // The older metadata lookup can observe a newer attempt of the same run.
+    // Never attach a recent snapshot's earlier attempt to that exact request.
+    const key = runEvidenceKey(candidate.run) ?? `${candidate.run.id}:legacy:${candidate.run.updated_at}`;
+    let evidence = requestEvidence.get(key);
     if (!evidence) {
       evidence = snapshotEvidenceForRun(candidate, token);
-      requestEvidence.set(candidate.run.id, evidence);
+      requestEvidence.set(key, evidence);
     }
     return evidence;
   }
@@ -781,47 +898,41 @@ async function latestOperatorSnapshot(
       ) ?? null
     : null;
 
-  if (
-    complete &&
-    requestedControlRequestId &&
-    !requestedSnapshot
-  ) {
-    const primaryIds = new Set(primaryCandidates.map((candidate) => candidate.run.id));
-    const olderCandidates = groups
-      .flatMap((group) =>
-        group.runs
-          .filter(
-            (run) => run.status === "completed" && !primaryIds.has(run.id),
-          )
-          .map(
-            (run): SnapshotCandidate => ({
-              kind: group.kind,
-              run,
-              jobName: group.jobName,
-            }),
-          ),
-      )
-      .sort(
-        (left, right) =>
-          Date.parse(right.run.created_at) - Date.parse(left.run.created_at),
-      );
-
-    for (const candidate of olderCandidates) {
-      const parsed = await parsedSnapshot(candidate);
-      if (parsed?.controlRequestId === requestedControlRequestId) {
-        requestedSnapshot = parsed;
-        break;
-      }
-    }
-  }
-
-  const titleMatches = requestedControlRequestId ? groups.flatMap((group) =>
+  let titleMatches = requestedControlRequestId ? groups.flatMap((group) =>
     group.runs.filter((run) => run.title_control_request_id === requestedControlRequestId)
       .map((run): SnapshotCandidate => ({ kind: group.kind, run, jobName: group.jobName }))
   ) : [];
+  let controlTraceLookup: ControlTraceLookup | null = null;
+  if (requestedControlRequestId) {
+    if (titleMatches.length > 1) {
+      controlTraceLookup = "ambiguous";
+    } else if (titleMatches.length === 1 && titleMatches[0].run.status !== "completed" && !requestedSnapshot) {
+      // Pending-only display cannot clear a request or assert terminal proof.
+      controlTraceLookup = "recent";
+    } else {
+      const recent = titleMatches[0];
+      const catalog = await lookupOlderControlRequest(requestedControlRequestId, token);
+      controlTraceLookup = catalog.status;
+      titleMatches = catalog.matches;
+      if (recent && titleMatches.length === 1
+          && (recent.kind !== titleMatches[0].kind || recent.run.id !== titleMatches[0].run.id
+              || recent.run.run_attempt !== titleMatches[0].run.run_attempt
+              || recent.run.updated_at !== titleMatches[0].run.updated_at
+              || recent.run.status !== titleMatches[0].run.status
+              || recent.run.conclusion !== titleMatches[0].run.conclusion)) {
+        controlTraceLookup = "metadata_unavailable";
+        titleMatches = [];
+      }
+    }
+  }
   // Duplicate dispatches of the same ID are ambiguous; do not infer a
   // no-effect result or release any request hold from one of those runs.
   const matched = titleMatches.length === 1 ? titleMatches[0] : null;
+  if (complete && requestedControlRequestId && matched?.run.status === "completed"
+      && !requestedSnapshot && validRunAttempt(matched.run.run_attempt) !== null) {
+    const parsed = await parsedSnapshot(matched);
+    if (parsed?.controlRequestId === requestedControlRequestId) requestedSnapshot = parsed;
+  }
   let controlTrace = null;
   if (matched && requestedControlRequestId) {
     const run = matched.run;
@@ -842,11 +953,14 @@ async function latestOperatorSnapshot(
   }
 
   const confirmedControlRequestId =
-    titleMatches.length <= 1 &&
+    controlTraceLookup === "bounded_match" && matched !== null &&
+    controlTrace?.code !== "CONTROL_RESULT_UNCONFIRMED" &&
     complete &&
     requestedControlRequestId &&
     requestedSnapshot &&
-    (!matched || matched.run.id === requestedSnapshot.candidate.run.id) &&
+    (matched.run.id === requestedSnapshot.candidate.run.id
+      && matched.run.run_attempt === requestedSnapshot.candidate.run.run_attempt
+      && matched.run.updated_at === requestedSnapshot.candidate.run.updated_at) &&
     Date.parse(requestedSnapshot.observedAt) <= chosenObservedTime
       ? requestedControlRequestId
       : null;
@@ -897,6 +1011,7 @@ async function latestOperatorSnapshot(
     confirmed_control_request_id: confirmedControlRequestId,
     confirmed_run: confirmedRun,
     control_trace: controlTrace,
+    ...(controlTraceLookup ? { control_trace_lookup: controlTraceLookup } : {}),
     state_error: stateError,
   };
 }
@@ -944,6 +1059,7 @@ export async function GET(request: NextRequest) {
             confirmed_control_request_id: null,
             confirmed_run: null,
             control_trace: null,
+            ...(requestedControlRequestId ? { control_trace_lookup: "metadata_unavailable" } : {}),
             state_error: "Production operator state is unavailable.",
           },
         },
