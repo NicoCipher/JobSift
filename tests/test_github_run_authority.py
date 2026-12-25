@@ -193,7 +193,7 @@ def test_slot_timebound_never_renews_or_backfills(before, after):
     assert len(attempts) == int(SLOT <= before < SLOT + timedelta(minutes=30))
 
 
-def test_actual_scoped_guarded_entrypoint_can_only_prove_mock_metadata_and_still_holds(monkeypatch):
+def test_actual_scoped_guarded_entrypoint_holds_without_continuity_before_mock_metadata(monkeypatch):
     for key, value in {
         **ENV, "JOBSIFT_SHARED_INDEX_GUARD": "true",
         "JOBSIFT_SCHEDULED_PUBLICATION_ENABLED": "true",
@@ -210,9 +210,9 @@ def test_actual_scoped_guarded_entrypoint_can_only_prove_mock_metadata_and_still
         with pytest.raises(ValueError, match="trusted scheduled authority unavailable"):
             workflow.run()  # Production invocation unchanged; no client.
         assert not attempts
-        with pytest.raises(ValueError, match="account and transport authority unavailable"):
+        with pytest.raises(ValueError, match="continuity policy unavailable"):
             workflow.run(metadata_client=client, metadata_workflow_id=WORKFLOW_ID)
-        assert len(attempts) == 1
+        assert not attempts
 
 
 def test_unknown_transport_and_real_unqualified_client_never_retry():
