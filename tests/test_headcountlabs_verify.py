@@ -1211,6 +1211,10 @@ def test_dual_rehearsal_uses_actual_discovery_shared_limits(tmp_path, monkeypatc
         assert report["status"] == "partial" and report["reason"] == "employer_verification_incomplete"
         assert regions["us"]["application_proofs"]["form_rate_limited"] == 1
         assert regions["eu"]["employer_requests_sent"] == 0
+        assert regions["eu"]["verification_stop_reason"] == "prior_region_rate_limit"
+        assert regions["eu"]["deferred_counts"]["deferred_prior_region_rate_limit"] > 0
+        assert "deferred_request_budget" not in regions["eu"]["deferred_counts"]
+        assert "deferred_request_budget" not in regions["eu"]["dispositions"]
     else:
         if scenario == "bounded":
             assert report["status"] == "bounded_complete"
@@ -1251,12 +1255,13 @@ def test_dual_rehearsal_manual_summary_omits_private_posting_details(
         "regions": {"eu": {
             "eligible_review_count": 1,
             "application_proofs": {"visible_application_controls": 1},
+            "unknown_future_field": "PRIVATE-URL-CANARY",
             "application_proof_postings": [{"source": "smartrecruiters", "posting_id": "PRIVATEPOSTINGID",
                                             "status": "visible_application_controls"}],
         }},
         "jobs": [{"official_url": "https://not-printed.example/secret"}],
     }), encoding="utf-8")
-    script = workflow.split('python - "$report" <<\'PY\' >> "$GITHUB_STEP_SUMMARY"\n', 1)[1].split("\n          PY", 1)[0]
+    script = workflow.split('python - "$report" <<\'PY\' >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || { rc=$?; echo "Isolated summary incomplete." >&2; exit "$rc"; }\n', 1)[1].split("\n          PY", 1)[0]
     summary = tmp_path / "summary.py"
     summary.write_text("\n".join(line[10:] for line in script.splitlines()), encoding="utf-8")
     monkeypatch.setattr(sys, "argv", ["summary", str(report)])
@@ -1265,7 +1270,7 @@ def test_dual_rehearsal_manual_summary_omits_private_posting_details(
     assert end.value.code == expected_exit
     output = capsys.readouterr().out
     assert "visible_application_controls" in output
-    assert "PRIVATEPOSTINGID" not in output
+    assert "PRIVATEPOSTINGID" not in output and "PRIVATE-URL-CANARY" not in output
     assert "not-printed.example" not in output
 
 
@@ -1506,3 +1511,76 @@ def test_workday_same_advertised_requisition_distinct_paths_are_independent(tmp_
     assert {key[2] for key in run.observations} == {first, second}
     with repo.connect() as connection:
         assert connection.execute("SELECT count(*) FROM jobs").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("status", ["success", "partial", "stopped"])
+def test_single_region_public_summary_never_emits_candidate_or_provider_detail(tmp_path, monkeypatch, capsys, status):
+    import json
+    import runpy
+    import sys
+
+    workflow = Path(".github/workflows/review-source-search.yml").read_text()
+    script = workflow.split('python - "$report" <<\'PY\' >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || { rc=$?; echo "Isolated summary incomplete." >&2; exit "$rc"; }\n', 1)[1].split("\n          PY", 1)[0]
+    summary = tmp_path / "summary.py"
+    summary.write_text("\n".join(line[10:] for line in script.splitlines()))
+    report = tmp_path / "report.json"
+    report.write_text(json.dumps({
+        "mode": "headcountlabs_live_job_check", "status": status, "production_writes": False,
+        "api_requests_sent": 5, "api_records_consumed": 24, "verified_at_employer": 2,
+        "eligible_review_count": 1, "stop_reason": "rate_limited", "stop_http_status": 429,
+        "stop_detail": "PRIVATE-RAW-ERROR https://fixture.invalid/secret",
+        "jobs": [{"provider_posting_id": "PRIVATE-ID", "employer": "PRIVATE-EMPLOYER", "title": "PRIVATE-TITLE",
+                  "official_url": "https://fixture.invalid/post", "error": "PRIVATE-JOB-ERROR"}],
+        "deferred_counts": {"deferred_request_budget": 2, "PRIVATE-COUNT-KEY": 1},
+        "dispositions": {"selected_for_review": 1},
+        "application_proofs": {"PRIVATE-FORM-ID": "visible_application_controls"},
+    }))
+    monkeypatch.setattr(sys, "argv", ["summary", str(report)])
+    if status == "success":
+        runpy.run_path(str(summary))
+    else:
+        with pytest.raises(SystemExit, match="Isolated Headcount API check did not complete successfully"):
+            runpy.run_path(str(summary))
+    captured = capsys.readouterr()
+    assert "PRIVATE-" not in captured.out + captured.err and "fixture.invalid" not in captured.out + captured.err
+    assert "Eligible Review rows (disposable SQLite): 1" in captured.out
+    assert "rate_limited (HTTP 429)" in captured.out and "'other': 1" in captured.out
+    assert "visible_application_controls" in captured.out and "Data discovered via Headcount Labs" in captured.out
+    assert '--output "$report" > /dev/null 2>/dev/null' in workflow
+
+
+@pytest.mark.parametrize("step_start,step_end,environment", [
+    ("Check Headcount Labs job-level auth", "Check exact optional employer publication", {"EUROPE_REHEARSAL": "DE,PL", "FORM_CHECK": "true"}),
+    ("Check exact optional employer publication", "Search public sources", {"SCOPES": "gem|fixture|US"}),
+    ("Check indexed optional employer evidence", "Inspect fixed Breezy", {}),
+    ("Search public sources", "Check indexed optional employer evidence", {"KNOWN_BOARD_REVIEW": "true"}),
+    ("Search public sources", "Check indexed optional employer evidence", {"BOARD_URLS": "https://fixture.invalid/board"}),
+])
+def test_public_diagnostic_failed_cli_does_not_echo_raw_stdout_or_stderr(tmp_path, step_start, step_end, environment):
+    import os
+    import subprocess
+    from textwrap import dedent
+
+    workflow = Path(".github/workflows/review-source-search.yml").read_text()
+    step = workflow.split("- name: " + step_start, 1)[1].split("- name: " + step_end, 1)[0]
+    script = dedent(step.split("run: |", 1)[1]).split('python - "$report"', 1)[0]
+    fake = tmp_path / "python"
+    fake.write_text('#!/bin/bash\nprintf "PRIVATE-STDOUT"\nprintf "PRIVATE-STDERR https://fixture.invalid/token" >&2\nexit 7\n')
+    fake.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "TMPDIR": str(tmp_path),
+           "HEADCOUNT_CHECK": "false", "FORM_CHECK": "false", "EUROPE_REHEARSAL": "", "KNOWN_BOARD_REVIEW": "false",
+           "BOARD_URLS": "", "SCOPES": "", "KREATIVE_FOUR": "false", "KREATIVE_IDENTITY": "false", "INDEX_CHECK": "false",
+           **environment}
+    result = subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True, check=False)
+    assert result.returncode == 7
+    assert b"PRIVATE-" not in result.stdout + result.stderr and b"fixture.invalid" not in result.stdout + result.stderr
+    assert b"failed before summary" in result.stderr
+
+
+def test_public_summary_counts_preserve_known_compounds_without_prefix_bypass():
+    from validation.public_review_summary import counts
+    assert counts({"not_reached": 1, "personio_held": 2, "breezy_retry": 3, "rejected_wrong_region": 4,
+                   "deferred_missing_posting_id": 5, "breezy_PRIVATE-POST": 6, "#": 7}) == {
+        "breezy_retry": 3, "deferred_missing_posting_id": 5, "not_reached": 1, "other": 13,
+        "personio_held": 2, "rejected_wrong_region": 4,
+    }
