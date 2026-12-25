@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { ownerApiGuard } from "../../../../lib/owner-auth";
-import { issueOperatorCapability } from "../../../../lib/operator-capability";
+import { issueOperatorCapability, operatorCapabilityKey } from "../../../../lib/operator-capability";
 import { decryptProvisioningPayload } from "../../../../lib/provisioning-crypto";
 import { issueSheetHandle } from "../../../../lib/sheet-handle";
 
@@ -1121,7 +1121,7 @@ export async function GET(request: NextRequest) {
         pending_items: pendingItems,
         pending_items_truncated: pendingItems.length > 0 && profile.pending_items_truncated,
         control_capability: profile.operator_managed
-          ? issueOperatorCapability(token, profile.profile_id)
+          ? issueOperatorCapability(operatorCapabilityKey(), profile.profile_id)
           : null,
         sheet_handle:
           profile.operator_managed && sheetUrl

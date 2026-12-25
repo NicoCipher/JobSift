@@ -259,6 +259,7 @@ test("operator profile catalogue rejects unlisted production controls", () => {
 
 test("control API rejects unconfigured, invalid, and cross-origin mutations", async ({ request }) => {
   const unconfigured = await request.post("/api/control/dispatch", {
+    headers: { Origin: "http://127.0.0.1:3000" },
     data: {
       command: "inventory-refresh",
       workday_targets: "1",
@@ -268,6 +269,7 @@ test("control API rejects unconfigured, invalid, and cross-origin mutations", as
   expect(unconfigured.status()).toBe(503);
 
   const invalidYieldBudget = await request.post("/api/control/dispatch", {
+    headers: { Origin: "http://127.0.0.1:3000" },
     data: {
       command: "inventory-refresh",
       workday_targets: "1",
@@ -278,6 +280,7 @@ test("control API rejects unconfigured, invalid, and cross-origin mutations", as
   expect(invalidYieldBudget.status()).toBe(400);
 
   const invalidProfile = await request.post("/api/control/dispatch", {
+    headers: { Origin: "http://127.0.0.1:3000" },
     data: {
       command: "client-control",
       operation: "pause",
@@ -287,6 +290,7 @@ test("control API rejects unconfigured, invalid, and cross-origin mutations", as
   expect(invalidProfile.status()).toBe(400);
 
   const maliciousTimezone = await request.post("/api/control/dispatch", {
+    headers: { Origin: "http://127.0.0.1:3000" },
     data: {
       command: "client-control",
       operation: "set-timezone",
@@ -297,6 +301,7 @@ test("control API rejects unconfigured, invalid, and cross-origin mutations", as
   expect(maliciousTimezone.status()).toBe(403);
 
   const maliciousBatch = await request.post("/api/control/dispatch", {
+    headers: { Origin: "http://127.0.0.1:3000" },
     data: {
       command: "client-control",
       operation: "release-batch",

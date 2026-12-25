@@ -1,0 +1,7 @@
+{
+  "git": {
+    "deploymentEnabled": {
+      "codex/owner-auth-p1": false
+    }
+  }
+}

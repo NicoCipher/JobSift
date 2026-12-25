@@ -1,3 +1,4 @@
+import { createLoginLimit } from "../../../../lib/login-limit";
 import { NextRequest, NextResponse } from "next/server";
 import {
   OWNER_COOKIE,
@@ -9,9 +10,16 @@ import {
 
 export const dynamic = "force-dynamic";
 
+const retryAfter = createLoginLimit();
+
+function reportFailure(reason: string) {
+  console.warn(JSON.stringify({ event: "owner_login_failed", reason }));
+}
+
 export async function POST(request: NextRequest) {
   const origin = request.headers.get("origin");
   if (!origin || !validOwnerLoginOrigin(request)) {
+    reportFailure("origin");
     return NextResponse.json(
       { error: { code: "FORBIDDEN", message: "Invalid owner sign-in origin." } },
       { status: 403, headers: { "Cache-Control": "no-store" } },
@@ -20,9 +28,18 @@ export async function POST(request: NextRequest) {
   if (!ownerAuthConfigured()) {
     return NextResponse.redirect(new URL("/owner-login?error=setup", origin), 303);
   }
+  const seconds = retryAfter();
+  if (seconds) {
+    reportFailure("rate_limit");
+    return NextResponse.json(
+      { error: { code: "RATE_LIMITED", message: "Too many sign-in attempts. Try again in a minute." } },
+      { status: 429, headers: { "Cache-Control": "no-store", "Retry-After": String(seconds) } },
+    );
+  }
   const type = request.headers.get("content-type") ?? "";
   if (!type.startsWith("application/x-www-form-urlencoded") &&
       !type.startsWith("multipart/form-data")) {
+    reportFailure("format");
     return NextResponse.json(
       { error: { code: "VALIDATION_ERROR", message: "Use the owner sign-in form." } },
       { status: 400, headers: { "Cache-Control": "no-store" } },
@@ -36,6 +53,7 @@ export async function POST(request: NextRequest) {
     key = null;
   }
   if (typeof key !== "string" || !validOwnerAccessKey(key)) {
+    reportFailure("invalid_key");
     return NextResponse.redirect(new URL("/owner-login?error=invalid", origin), 303);
   }
   const session = newOwnerSession();

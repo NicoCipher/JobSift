@@ -27,9 +27,9 @@ export default async function RootLayout({
   // The unauthenticated sign-in route is intentionally allowed by the proxy.
   // In explicit local-service mode it must not render or serialize any private
   // service context until the same owner cookie required by the BFF is valid.
-  const shellContext = operatorMode || (liveMode && ownerAuthRequired() && (
-    !ownerAuthConfigured() || !validOwnerSessionCookie((await cookies()).get(OWNER_COOKIE)?.value)
-  ))
+  const signedIn = ownerAuthRequired() && ownerAuthConfigured() &&
+    validOwnerSessionCookie((await cookies()).get(OWNER_COOKIE)?.value);
+  const shellContext = operatorMode || (liveMode && ownerAuthRequired() && !signedIn)
     ? null
     : await (async () => {
         const session = await api.getSession();
@@ -48,6 +48,11 @@ export default async function RootLayout({
           session={shellContext?.session ?? null}
         >
           {children}
+          {signedIn && (
+            <form method="post" action="/api/owner/logout">
+              <button type="submit" style={{ minHeight: 44 }}>Sign out</button>
+            </form>
+          )}
         </Shell>
       </body>
     </html>

@@ -15,6 +15,7 @@ const teamtailorLink = "https://fixture.teamtailor.com/jobs/123456-software-engi
 const personioLink = "https://fixture.jobs.personio.de/job/1234567?language=en";
 const breezyLink = "https://fixture.breezy.hr/p/0a68003e12a0-software-engineer";
 const domain = "http://127.0.0.1:3000";
+const capKey = Buffer.alloc(32, 85).toString("base64url");
 const githubToken = "no-network-fixture";
 const key = Buffer.alloc(32, 31);
 
@@ -102,6 +103,7 @@ test("signed owner request reads only its explicitly matched deferred profile; w
   const fetch = globalThis.fetch;
   const ownerSecret = Buffer.alloc(32, 42);
   Object.assign(process.env, {
+    JOBSIFT_OPERATOR_CAPABILITY_SECRET: capKey,
     JOBSIFT_GITHUB_TOKEN: githubToken,
     JOBSIFT_PROVISIONING_KEY: key.toString("base64url"),
     JOBSIFT_REQUIRE_OWNER_AUTH: "1",
@@ -116,7 +118,7 @@ test("signed owner request reads only its explicitly matched deferred profile; w
     method: "POST", headers: {
       "content-type": "application/json", host: "127.0.0.1:3000", origin, ...(auth ? { cookie } : {}),
     }, body: JSON.stringify({
-      evidence_kind: "deferred", profile_id: profile, profile_capability: issueOperatorCapability(githubToken, profile),
+      evidence_kind: "deferred", profile_id: profile, profile_capability: issueOperatorCapability(capKey, profile),
       ...body,
     }),
   }));
@@ -252,7 +254,7 @@ test("signed owner request reads only its explicitly matched deferred profile; w
 test("actual signed Review page shows unverified links in an isolated panel, without a release action", async ({ page }) => {
   const accessKey = process.env.JOBSIFT_OWNER_TEST_KEY;
   test.skip(!accessKey || process.env.JOBSIFT_DEFERRED_REVIEW_READ_ENABLED !== "1", "needs isolated signed browser configuration");
-  const cap = issueOperatorCapability(githubToken, profile);
+  const cap = issueOperatorCapability(capKey, profile);
   await page.route("**/api/control/status**", async (route) => route.fulfill({ json: { data: {
     control_ready: true, inventory: { state: "disabled" },
     operator_snapshot: { complete: true, truncated: false, profiles: [{
@@ -267,6 +269,8 @@ test("actual signed Review page shows unverified links in an isolated panel, wit
     reviewRequests++;
     // Exercise the actual server handler with a disposable mock for its GitHub transport.
     const external = globalThis.fetch;
+    const oldCap = process.env.JOBSIFT_OPERATOR_CAPABILITY_SECRET;
+    process.env.JOBSIFT_OPERATOR_CAPABILITY_SECRET = capKey;
     const oldToken = process.env.JOBSIFT_GITHUB_TOKEN;
     const oldKey = process.env.JOBSIFT_PROVISIONING_KEY;
     globalThis.fetch = fake.fetch;
@@ -283,6 +287,8 @@ test("actual signed Review page shows unverified links in an isolated panel, wit
       await route.fulfill({ status: response.status, body: await response.text(), contentType: "application/json" });
     } finally {
       globalThis.fetch = external;
+      if (oldCap === undefined) delete process.env.JOBSIFT_OPERATOR_CAPABILITY_SECRET;
+      else process.env.JOBSIFT_OPERATOR_CAPABILITY_SECRET = oldCap;
       if (oldToken === undefined) delete process.env.JOBSIFT_GITHUB_TOKEN;
       else process.env.JOBSIFT_GITHUB_TOKEN = oldToken;
       if (oldKey === undefined) delete process.env.JOBSIFT_PROVISIONING_KEY;

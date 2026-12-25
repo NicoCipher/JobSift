@@ -49,3 +49,13 @@ export function verifyOperatorCapability(
     timingSafeEqual(expectedBytes, suppliedBytes)
   );
 }
+
+export function operatorCapabilityKey(): string {
+  const key = process.env.JOBSIFT_OPERATOR_CAPABILITY_SECRET ?? "";
+  if (!/^[A-Za-z0-9_-]{43}$/.test(key) ||
+      Buffer.from(key, "base64url").toString("base64url") !== key ||
+      key === process.env.JOBSIFT_GITHUB_TOKEN?.trim() ||
+      key === process.env.JOBSIFT_OWNER_SESSION_SECRET ||
+      key === process.env.JOBSIFT_PROVISIONING_KEY?.trim()) return "";
+  return key;
+}
