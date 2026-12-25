@@ -1531,9 +1531,23 @@ def _run_dual_region_rehearsal(
             private_negatives.append(scope)
 
     private_unknown_error = False
+    peer_search = raw.get("regions", {}).get("eu", {})
+    # Both index searches finished before employer verification. Only an
+    # independently completed, genuinely empty peer needs no reserved slice.
+    # A partial, failed, skipped or nonempty peer keeps its existing allocation.
+    empty_peer_complete = (
+        peer_search.get("status") == "success"
+        and not peer_search.get("stopped_reason") and not peer_search.get("reason")
+        and not peer_search.get("retry_required") and not raw.get("reason")
+        and type(peer_search.get("raw_leads")) is int and peer_search["raw_leads"] == 0
+        and type(peer_search.get("records_consumed")) is int and peer_search["records_consumed"] == 0
+        and bool(peer_search.get("countries_queried")) and not peer_search.get("failures_by_reason")
+        and not leads["eu"]
+    )
     for region, brief in (("us", us_brief), ("eu", eu_brief)):
         # The peer receives unused capacity; neither can exceed the total cap.
-        cap = min(remaining, (employer_cap + 1) // 2) if region == "us" else remaining
+        cap = (remaining if region == "eu" or empty_peer_complete
+               else min(remaining, (employer_cap + 1) // 2))
         prior_region_rate_limited = halted
         routing = verify_and_route_leads(
             leads[region], repository=repository, brief=brief, now=now,

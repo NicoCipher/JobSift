@@ -34,6 +34,38 @@ from job_scout.storage.factory import create_repository
 MAX_PROFILE_SNAPSHOTS = 100
 MAX_BATCH_PREVIEW_ITEMS = 50
 
+_PENDING_PREVIEW_ROWS_SQL = (
+    "SELECT ordinal,export_row_json FROM daily_batch_items "
+    "WHERE batch_id=? ORDER BY ordinal LIMIT ?"
+)
+# The private preview consumes only these four canonical frozen export fields.
+# Missing keys use the existing empty-string default; preserve the entire row
+# if any present preview field is not a JSON string or decoding is unsafe.
+# Python's existing coercion/errors still govern these unusual legacy values.
+_POSTGRES_PENDING_PREVIEW_ROWS_SQL = """
+SELECT i.ordinal, CASE
+    WHEN jsonb_typeof(decoded.payload) = 'object'
+      AND COALESCE(jsonb_typeof(decoded.payload->'Job Title'), 'string') = 'string'
+      AND COALESCE(jsonb_typeof(decoded.payload->'Company Name'), 'string') = 'string'
+      AND COALESCE(jsonb_typeof(decoded.payload->'Job Link'), 'string') = 'string'
+      AND COALESCE(jsonb_typeof(decoded.payload->'Job Platform'), 'string') = 'string'
+    THEN jsonb_build_object(
+        'Job Title', COALESCE(decoded.payload->'Job Title', '""'::jsonb),
+        'Company Name', COALESCE(decoded.payload->'Company Name', '""'::jsonb),
+        'Job Link', COALESCE(decoded.payload->'Job Link', '""'::jsonb),
+        'Job Platform', COALESCE(decoded.payload->'Job Platform', '""'::jsonb)
+    )::text
+    ELSE i.export_row_json
+END AS export_row_json
+FROM daily_batch_items i
+CROSS JOIN LATERAL (
+    SELECT CASE WHEN pg_input_is_valid(i.export_row_json, 'jsonb')
+        THEN i.export_row_json::jsonb END AS payload
+    OFFSET 0
+) decoded
+WHERE i.batch_id=? ORDER BY i.ordinal LIMIT ?
+"""
+
 
 def _b64url(value: bytes) -> str:
     return base64.urlsafe_b64encode(value).rstrip(b"=").decode()
@@ -141,8 +173,8 @@ def _pending_batch(connection, *, client_id: str, destination: str, profile_id: 
     sealed_preview, preview_count = None, 0
     if key is not None and row["selected_count"] > 0:
         item_rows = connection.execute(
-            "SELECT ordinal,export_row_json FROM daily_batch_items "
-            "WHERE batch_id=? ORDER BY ordinal LIMIT ?",
+            _POSTGRES_PENDING_PREVIEW_ROWS_SQL
+            if getattr(connection, "is_postgres", False) else _PENDING_PREVIEW_ROWS_SQL,
             (row["batch_id"], MAX_BATCH_PREVIEW_ITEMS),
         ).fetchall()
         preview = []
