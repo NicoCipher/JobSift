@@ -22,6 +22,7 @@ from job_scout.storage.discovery_renewal_budget import (
 from job_scout.storage.sqlite import SQLiteRepository
 
 PUBLICATION_GRANT_SOURCE = "publication-grant-v1"
+SHARED_INDEX_QUOTA_SOURCE = "shared-index-quota-v1"
 MAX_HEALTH_CHECKS = 300
 MAX_ADMISSION_HEALTH_AGE_HOURS = 48
 
@@ -295,6 +296,8 @@ class SourceDiscoveryStore:
     ) -> None:
         if discovery_source == PUBLICATION_GRANT_SOURCE:
             raise ValueError("publication grant reservations are immutable")
+        if discovery_source == SHARED_INDEX_QUOTA_SOURCE:
+            raise ValueError("shared index quota requires its atomic writer")
         if page < 0 or pages < 1 or page >= pages:
             raise ValueError("invalid source-discovery cursor")
         with self.repository.connect() as connection:
