@@ -2,13 +2,11 @@
 
 Scope (JOB-5 / P1 free job indexes):
 - ``yubhub``: CC BY 4.0 (commercial permitted with attribution "Data by YubHub" + https://yubhub.co).
-  Keyless REST ``/search`` and ``feeds.yubhub.co/facet/{type}/{slug}.json`` (up to 100 newest live
-  jobs per request). 30 req/min/IP; 10-minute cooldown on HTTP 429.
+  Typed REST ``/search`` and ``/stats/by-facet/{type}/{value}`` only. Public facet feeds have no proved JobSummary contract. 30 req/min/IP; 10-minute cooldown on HTTP 429.
 - ``jobseveryhour``: Free for personal and commercial projects with attribution link back to the
   job page or https://jobseveryhour.com, and at most one fetch per feed per hour. Feed items link
   to intermediary ``jobseveryhour.com/job/{id}/`` pages, so leads remain held as
-  ``needs_employer_url_resolution`` unless an optional bounded resolver hook returns an official
-  employer/ATS URL.
+  ``needs_employer_url_resolution`` until the actual resolver response contract and authorization are established.
 - ``pegel``: CC0 1.0 structured facts (excludes employer descriptions/logos; credit "Source: Pegel"
   + ``pegelUrl``). Keyless ``/api/v1/jobs`` across configured European city markets (gracefully
   skipping HTTP 404 for unpublished markets). 60 req/min/IP; honors ``Retry-After`` on HTTP 429.
@@ -73,11 +71,7 @@ DEFAULT_JEH_FEEDS = (
     ("us", f"{JEH_BASE}/api/v1/categories/engineering.json"),
     ("europe", f"{JEH_BASE}/api/v1/locations/europe.json"),
 )
-DEFAULT_YUBHUB_FACETS = (
-    ("us", "category", "engineering"),
-    ("us", "remote", "united-states"),
-    ("europe", "remote", "all"),
-)
+DEFAULT_YUBHUB_FACETS: tuple[tuple[str, str, str], ...] = ()
 DEFAULT_YUBHUB_SEARCHES = (
     ("us", {"q": "software engineer", "country": "US", "arrangement": "remote"}),
     ("europe", {"q": "software engineer", "arrangement": "remote"}),
@@ -505,8 +499,13 @@ def _safe_http_url(value: Any) -> str | None:
     cleaned = value.strip()
     if not cleaned or len(cleaned) > 2048:
         return None
-    parsed = urlsplit(cleaned)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+    try:
+        parsed = urlsplit(cleaned)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
+            return None
+        # Accessing .port can itself raise for malformed authority.
+        _ = parsed.port
+    except ValueError:
         return None
     return cleaned
 
@@ -749,29 +748,40 @@ def normalize_yubhub_row(
     feed_url: str,
     candidate_extractor: Callable[[str], dict[str, Any] | None] = candidate_from_url,
 ) -> FreeIndexLead:
-    """Normalize one YubHub ``/search`` JobSummary or ``feeds.yubhub.co`` facet JSON item."""
+    """Normalize only the proved partial typed REST JobSummary contract, not public feed JSON."""
+    if candidate_extractor is not candidate_from_url:
+        raise ValueError("fixture extractor must be the canonical pure parser")
     spec = FREE_INDEX_SPECS["yubhub"]
-    raw_id = str(row.get("id") or row.get("guid") or "").strip()
+    raw_id = row["id"].strip() if type(row.get("id")) is str else ""
     title = str(row.get("title") or "").strip()
     company = str(row.get("company") or "").strip()
     location = str(row.get("location")).strip() if row.get("location") else None
-    arrangement = str(row.get("work_arrangement") or row.get("workArrangement") or "").strip().casefold()
-    remote_hint: bool | None = True if "remote" in arrangement or (location and "remote" in location.casefold()) else (False if arrangement in {"onsite", "on-site", "hybrid"} else None)
+    arrangement = row.get("work_arrangement")
+    remote_hint: bool | None = True if arrangement == "remote" else (False if arrangement in ("onsite", "on-site", "hybrid") else None)
 
-    raw_url = row.get("source_url") or row.get("url") or row.get("apply_url")
-    if not raw_id and raw_url:
-        raw_id = hashlib.sha256(str(raw_url).encode("utf-8")).hexdigest()[:16]
+    raw_url = row.get("source_url") if type(row.get("source_url")) is str else None
+    parts = urlsplit(feed_url)
+    typed_surface = (
+        parts.scheme == "https" and parts.netloc == "api.yubhub.co"
+        and (parts.path == "/search" or re.fullmatch(r"/stats/by-facet/[^/]+/[^/]+", parts.path))
+    )
+    if not typed_surface:
+        raw_url = None
 
     official_url, ats_candidate, posting_id, external_path, status = _classify_official_url(
         raw_url, candidate_extractor=candidate_extractor
     )
-    if status == "ready_for_verification" and remote_hint is False:
+    if not typed_surface:
+        status = "deferred_unproven_source_surface"
+    elif not raw_id:
+        status = "deferred_unproven_source_identity"
+    elif status == "ready_for_verification" and remote_hint is False:
         status = "non_remote"
     if status == "ready_for_verification" and region == "europe" and location and not _looks_europe_location(location):
         status = "wrong_region"
 
     enriched_iso = _epoch_ms_to_iso(row.get("enriched_at"))
-    index_date = str(row.get("datePosted")).strip() if isinstance(row.get("datePosted"), str) else enriched_iso
+    index_date = enriched_iso
     return FreeIndexLead(
         origin_source="yubhub",
         record_id=raw_id or "missing",
@@ -801,8 +811,7 @@ def normalize_yubhub_row(
 
 
 def _fixture_resolution_map(value: dict[str, str] | None) -> bool:
-    return value is None or (type(value) is dict and
-                             all(type(key) is str and type(url) is str for key, url in value.items()))
+    return value is None  # no saved, documented JEH resolver contract
 
 
 def normalize_jeh_row(
@@ -815,8 +824,7 @@ def normalize_jeh_row(
 ) -> FreeIndexLead:
     """Normalize one Jobs Every Hour ``/api/v1/*.json`` item.
 
-    Feed entries link to intermediary ``jobseveryhour.com/job/{id}/`` pages. Without an
-    pre-supplied fixture map holding an official employer URL, leads stay held as
+    Feed entries link to intermediary ``jobseveryhour.com/job/{id}/`` pages. The resolver contract is unproven, so leads stay held as
     ``needs_employer_url_resolution`` and never enter verified ATS checks or delivery.
     """
     spec = FREE_INDEX_SPECS["jobseveryhour"]
@@ -829,25 +837,12 @@ def normalize_jeh_row(
     intermediary_url = _safe_http_url(row.get("url"))
 
     if not _fixture_resolution_map(employer_url_resolver):
-        raise ValueError("fixture resolver requires a literal pre-supplied map")
+        raise ValueError("JEH employer resolution contract unavailable")
     if candidate_extractor is not candidate_from_url:
         raise ValueError("fixture extractor must be the canonical pure parser")
-    resolved_url: str | None = None
-    if employer_url_resolver is not None and raw_id and remote_hint is not False:
-        resolved_url = _safe_http_url(employer_url_resolver.get(raw_id))
-
-    if resolved_url:
-        official_url, ats_candidate, posting_id, external_path, status = _classify_official_url(
-            resolved_url, candidate_extractor=candidate_extractor
-        )
-    else:
-        official_url, ats_candidate, posting_id, external_path, status = (
-            None,
-            None,
-            None,
-            None,
-            "needs_employer_url_resolution",
-        )
+    official_url, ats_candidate, posting_id, external_path, status = (
+        None, None, None, None, "needs_employer_url_resolution",
+    )
 
     if status in {"ready_for_verification", "needs_employer_url_resolution"} and remote_hint is False:
         status = "non_remote"
@@ -888,6 +883,7 @@ def normalize_pegel_row(
     *,
     region: str = "europe",
     market: str = "berlin",
+    publication_eligibility_version: int | None = None,
     candidate_extractor: Callable[[str], dict[str, Any] | None] = candidate_from_url,
 ) -> FreeIndexLead:
     """Normalize one Pegel ``/api/v1/jobs`` item (CC0 1.0 structured facts only)."""
@@ -897,20 +893,35 @@ def normalize_pegel_row(
     company_raw = row.get("company")
     company = str(company_raw.get("name") or "").strip() if isinstance(company_raw, Mapping) else str(company_raw or "").strip()
     location = str(row.get("location")).strip() if row.get("location") else None
-    remote_mode = str(row.get("remoteModeTier") or "").strip().casefold()
+    remote_mode = row.get("remoteModeTier")
     remote_hint: bool | None = (
-        True if "remote" in remote_mode else (False if remote_mode in {"onsite", "on-site", "hybrid"} else None)
+        True if remote_mode == "remote-only" else (False if remote_mode in ("onsite", "hybrid") else None)
     )
-    job_status = str(row.get("status") or "").strip().casefold()
-    pegel_url = _safe_http_url(row.get("pegelUrl")) or spec.attribution_url
+    job_status = row.get("status")
+    candidate_credit = _safe_http_url(row.get("pegelUrl"))
+    credit_parts = urlsplit(candidate_credit) if candidate_credit else None
+    valid_credit = bool(credit_parts and credit_parts.scheme == "https"
+                        and credit_parts.netloc == "pegel.berlin"
+                        and credit_parts.path.startswith("/jobs/")
+                        and len(credit_parts.path) > len("/jobs/")
+                        and not credit_parts.query and not credit_parts.fragment)
+    pegel_url = candidate_credit if valid_credit else spec.attribution_url
 
     official_url, ats_candidate, posting_id, external_path, status = _classify_official_url(
         row.get("atsUrl"), candidate_extractor=candidate_extractor
     )
-    if job_status == "expired":
+    if type(publication_eligibility_version) is not int or publication_eligibility_version != 1:
+        status = "deferred_unproven_publication_contract"
+    elif not valid_credit:
+        status = "deferred_missing_exact_source_attribution"
+    elif not raw_id:
+        status = "deferred_unproven_source_identity"
+    elif job_status == "expired":
         status = "expired"
-    elif status == "ready_for_verification" and remote_hint is False:
-        status = "non_remote"
+    elif job_status != "active":
+        status = "deferred_unknown_index_status"
+    elif status == "ready_for_verification" and remote_hint is not True:
+        status = "non_remote" if remote_hint is False else "deferred_remote_hint_unproven"
 
     return FreeIndexLead(
         origin_source="pegel",
@@ -952,7 +963,7 @@ def fetch_yubhub(
     enabled: bool | None = None,
     candidate_extractor: Callable[[str], dict[str, Any] | None] = candidate_from_url,
 ) -> SourceFetchOutcome:
-    """Fetch YubHub facet JSON feeds first (up to 100 jobs/req), then bounded ``/search`` pages."""
+    """Fixture-only typed REST facet and search pages; no untyped feed transport."""
     spec = FREE_INDEX_SPECS["yubhub"]
     if not is_index_enabled("yubhub", explicit=enabled):
         return SourceFetchOutcome(source="yubhub", enabled=False, skipped_reason="disabled_by_default")
@@ -974,16 +985,11 @@ def fetch_yubhub(
     for region, facet_type, slug in facets:
         if requests_made >= max_requests or raw_rows >= max_records:
             break
-        url = f"{YUBHUB_FEEDS_BASE}/facet/{quote(facet_type, safe='')}/{quote(slug, safe='')}.json"
+        url = f"{YUBHUB_API_BASE}/stats/by-facet/{quote(facet_type, safe='')}/{quote(slug, safe='')}"
         payload, reqs, nbytes, is_304, hit_429, err = _http_get_json(
-            client,
-            url,
-            store=store,
-            source="yubhub",
-            now=now,
+            client, url, params={"page": 1, "perPage": min(30, max_records - raw_rows)},
+            store=store, source="yubhub", now=now,
             default_cooldown_seconds=spec.default_cooldown_seconds,
-            min_feed_interval_seconds=spec.min_feed_interval_seconds,
-            honor_feed_interval=True,
         )
         requests_made += reqs
         bytes_transferred += nbytes
@@ -998,7 +1004,8 @@ def fetch_yubhub(
             if err != "feed_interval_active":
                 last_error = err
             continue
-        jobs = payload.get("jobs") if isinstance(payload, Mapping) else None
+        data = payload.get("data") if isinstance(payload, Mapping) else None
+        jobs = data.get("jobs") if isinstance(data, Mapping) else None
         if not isinstance(jobs, list):
             last_error = "malformed_payload"
             continue
@@ -1011,7 +1018,11 @@ def fetch_yubhub(
             if not _software_title_hint(str(item.get("title") or "")):
                 statuses["filtered_non_software"] += 1
                 continue
-            lead = normalize_yubhub_row(item, region=region, feed_url=url, candidate_extractor=candidate_extractor)
+            try:
+                lead = normalize_yubhub_row(item, region=region, feed_url=url, candidate_extractor=candidate_extractor)
+            except (ValueError, TypeError, KeyError, OverflowError):
+                statuses["malformed_row"] += 1
+                continue
             leads.append(lead)
             statuses[lead.status] += 1
 
@@ -1019,7 +1030,7 @@ def fetch_yubhub(
         for region, query_params in searches:
             if requests_made >= max_requests or raw_rows >= max_records:
                 break
-            params = {**query_params, "page": 1, "perPage": 30}
+            params = {**query_params, "page": 1, "perPage": min(30, max_records - raw_rows)}
             url = f"{YUBHUB_API_BASE}/search"
             payload, reqs, nbytes, is_304, hit_429, err = _http_get_json(
                 client,
@@ -1056,7 +1067,11 @@ def fetch_yubhub(
                 if not _software_title_hint(str(item.get("title") or "")):
                     statuses["filtered_non_software"] += 1
                     continue
-                lead = normalize_yubhub_row(item, region=region, feed_url=url, candidate_extractor=candidate_extractor)
+                try:
+                    lead = normalize_yubhub_row(item, region=region, feed_url=url, candidate_extractor=candidate_extractor)
+                except (ValueError, TypeError, KeyError, OverflowError):
+                    statuses["malformed_row"] += 1
+                    continue
                 leads.append(lead)
                 statuses[lead.status] += 1
 
@@ -1094,7 +1109,7 @@ def fetch_jobseveryhour(
     if (not _fixture_client(client) or (store is not None and not _fixture_store(store))
             or candidate_extractor is not candidate_from_url):
         return SourceFetchOutcome(source="jobseveryhour", enabled=False, skipped_reason="shared_authority_unavailable")
-    if not _fixture_resolution_map(employer_url_resolver):
+    if not _fixture_resolution_map(employer_url_resolver) or max_resolutions != 0:
         return SourceFetchOutcome(source="jobseveryhour", enabled=False, skipped_reason="shared_authority_unavailable")
     if not _fixture_store(store):
         return SourceFetchOutcome(source="jobseveryhour", enabled=False, skipped_reason="feed_reservation_unavailable")
@@ -1109,7 +1124,6 @@ def fetch_jobseveryhour(
     statuses: Counter[str] = Counter()
     cooldown_applied = False
     last_error: str | None = None
-    resolutions_used = 0
     skipped_interval = 0
 
     for region, feed_url in feeds:
@@ -1153,17 +1167,14 @@ def fetch_jobseveryhour(
             if not _software_title_hint(str(item.get("title") or "")):
                 statuses["filtered_non_software"] += 1
                 continue
-            resolver_for_row = None
-            if employer_url_resolver is not None and resolutions_used < max_resolutions and item.get("remote") is not False:
-                resolutions_used += 1
-                resolver_for_row = employer_url_resolver
-            lead = normalize_jeh_row(
-                item,
-                region=region,
-                feed_url=feed_url,
-                employer_url_resolver=resolver_for_row,
-                candidate_extractor=candidate_extractor,
-            )
+            try:
+                lead = normalize_jeh_row(
+                    item, region=region, feed_url=feed_url,
+                    candidate_extractor=candidate_extractor,
+                )
+            except (ValueError, TypeError, KeyError, OverflowError):
+                statuses["malformed_row"] += 1
+                continue
             leads.append(lead)
             statuses[lead.status] += 1
 
@@ -1220,9 +1231,10 @@ def fetch_pegel(
         url = f"{PEGEL_BASE}/api/v1/jobs"
         params = {
             "market": market,
+            "role": "software-engineering",
             "postedWithin": posted_within,
             "page": 1,
-            "pageSize": min(100, max(1, max_records)),
+            "pageSize": min(100, max_records - raw_rows),
         }
         payload, reqs, nbytes, is_304, hit_429, err = _http_get_json(
             client,
@@ -1254,6 +1266,12 @@ def fetch_pegel(
             continue
         remaining = max(0, max_records - raw_rows)
         raw_rows += len(jobs)
+        version = payload.get("publicationEligibilityVersion")
+        pagination = payload.get("pagination")
+        if (type(version) is not int or version != 1 or type(pagination) is not dict
+                or not all(type(pagination.get(key)) is int for key in ("page", "pageSize", "totalCount", "totalPages"))):
+            last_error = "unproven_publication_contract"
+            continue
         for item in jobs[:remaining]:
             if not isinstance(item, Mapping):
                 statuses["malformed_row"] += 1
@@ -1261,12 +1279,17 @@ def fetch_pegel(
             if not _software_title_hint(str(item.get("title") or "")):
                 statuses["filtered_non_software"] += 1
                 continue
-            lead = normalize_pegel_row(
-                item,
-                region="europe",
-                market=market,
-                candidate_extractor=candidate_extractor,
-            )
+            try:
+                lead = normalize_pegel_row(
+                    item,
+                    region="europe",
+                    market=market,
+                    publication_eligibility_version=version,
+                    candidate_extractor=candidate_extractor,
+                )
+            except (ValueError, TypeError, KeyError, OverflowError):
+                statuses["malformed_row"] += 1
+                continue
             leads.append(lead)
             statuses[lead.status] += 1
 
@@ -1583,7 +1606,7 @@ def run_free_index_pipeline(
 ) -> FreeIndexRunReport:
     """Run explicitly requested fixture adapters; no live source or delivery authorization."""
     if (candidate_extractor is not candidate_from_url
-            or not _fixture_resolution_map(jeh_employer_url_resolver)):
+            or not _fixture_resolution_map(jeh_employer_url_resolver) or jeh_max_resolutions != 0):
         raise ValueError("fixture callbacks unavailable")
     flags = enabled_sources or {}
     if (any(is_index_enabled(source, explicit=flags.get(source)) for source in FREE_INDEX_SPECS)
