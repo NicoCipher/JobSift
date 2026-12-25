@@ -30,16 +30,37 @@ def feed_item(url, *, remote="fully", hours=1):
             f"<remoteStatus>{remote}</remoteStatus></item>")
 
 
-@pytest.mark.parametrize("scenario", ["board_only", "both", "same_post", "stale", "stale_detail", "closed", "throttle", "index_throttle", "deferred_index", "index_outage", "core_budget"])
+@pytest.mark.parametrize("scenario", ["board_only", "both", "same_post", "stale", "stale_detail", "closed", "throttle", "index_throttle", "deferred_index", "index_outage", "core_budget", "index_wrong_region", "index_wrong_role", "index_wrong_mode", "index_stale", "index_closed", "index_broken", "index_nonlisted", "index_not_current", "index_malformed_check", "index_duplicate_closed", "index_sibling_closed", "index_form_closed", "index_stale_employer", "index_closed_employer"])
 def test_existing_discovery_combines_both_methods_safely(repo, monkeypatch, tmp_path, scenario):  # noqa: F811
     brief, sheet, dest, grant = mixed_setup(repo, monkeypatch, tmp_path, cap=5 if scenario in {"deferred_index", "core_budget"} else 7)
     grant = replace(grant, provider_boards=(("teamtailor", frozenset({BOARD})),), board_discovery_enabled=True)
-    has_index = scenario in {"both", "same_post", "index_throttle", "deferred_index"}
+    same_board_index = scenario.startswith("index_") and scenario not in {"index_throttle", "index_outage"}
+    has_index = same_board_index or scenario in {"both", "same_post", "index_throttle", "deferred_index"}
     record = _hcl_record("indexed", URL, "teamtailor", country="US", source_posting_id=POST)
     record["postings"][0]["application_url"]["value"] = APPLY
+    if scenario in {"index_wrong_region", "index_closed", "index_broken", "index_nonlisted", "index_malformed_check", "index_duplicate_closed", "index_sibling_closed"}:
+        record["locations"][0]["value"]["country"] = "GB"
+    if scenario == "index_wrong_role":
+        record["title"]["value"] = "Graphic Designer"
+    if scenario == "index_wrong_mode":
+        record["work_arrangement"]["value"] = "hybrid"
+    if scenario in {"index_stale", "index_stale_employer", "index_closed_employer"}:
+        record["stale"] = True
+    if scenario == "index_not_current":
+        record["currentness"] = "not_current"
+    if scenario in {"index_closed", "index_broken"}:
+        record["postings"][0]["latest_application_check"]["result"] = scenario.removeprefix("index_")
+    if scenario == "index_nonlisted":
+        record["postings"][0]["posting_status"] = "removed"
+    if scenario == "index_malformed_check":
+        record["postings"][0]["latest_application_check"] = "invalid"
     second = _hcl_record("second", OTHER_URL, "teamtailor", country="US", source_posting_id="123457")
     second["postings"][0]["application_url"]["value"] = OTHER_APPLY
     records = [record, second] if scenario == "deferred_index" else [record] if has_index else []
+    if scenario in {"index_duplicate_closed", "index_sibling_closed"}:
+        sibling = _hcl_record("indexed" if scenario == "index_sibling_closed" else "sibling", OTHER_URL if scenario == "index_sibling_closed" else URL, "teamtailor", country="US", source_posting_id="123457" if scenario == "index_sibling_closed" else POST)
+        sibling["postings"][0]["latest_application_check"]["result"] = "closed"
+        records.append(sibling)
     if scenario == "core_budget":
         records = [_hcl_record(f"core-{n}", f"https://job-boards.greenhouse.io/10alabs/jobs/{90000+n}", "greenhouse", source_posting_id=str(90000+n)) for n in range(5)]
     calls = []
@@ -51,12 +72,15 @@ def test_existing_discovery_combines_both_methods_safely(repo, monkeypatch, tmp_
         if str(req.url) == FEED:
             if scenario == "throttle":
                 return httpx.Response(429, headers={"Retry-After": "120"})
-            url = URL if scenario == "same_post" else OTHER_URL
+            url = URL if scenario == "same_post" or same_board_index else OTHER_URL
             return httpx.Response(200, text="<rss><channel>" + feed_item(url, hours=73 if scenario == "stale" else 1)
                                   + feed_item(URL.replace(POST,"999999"), remote="hybrid") + "</channel></rss>")
         if str(req.url) == URL:
             if scenario == "index_throttle":
                 return httpx.Response(429, headers={"Retry-After":"120"})
+            if scenario == "index_stale_employer":
+                date = (NOW-timedelta(hours=73)).isoformat()
+                return page({**DETAIL, "datePosted":date}, published=date, extra=ANCHOR)
             return page(DETAIL, extra=ANCHOR)
         if str(req.url) == OTHER_URL:
             date = (NOW-timedelta(hours=73)).isoformat() if scenario == "stale_detail" else DETAIL["datePosted"]
@@ -65,7 +89,7 @@ def test_existing_discovery_combines_both_methods_safely(repo, monkeypatch, tmp_
                          "description": "<p>Build distributed backend systems. All team sessions are virtual.</p>"},
                         published=date, extra=f'<a href="{OTHER_APPLY}">Apply</a>')
         if str(req.url) in {OTHER_APPLY, APPLY}:
-            return httpx.Response(410) if scenario == "closed" else httpx.Response(200,text=FORM,headers={"content-type":"text/html"})
+            return httpx.Response(410) if scenario in {"closed", "index_form_closed", "index_closed_employer"} else httpx.Response(200,text=FORM,headers={"content-type":"text/html"})
         assert req.url.host == "api.headcountlabs.com"
         if req.url.path == "/v1/usage/analytics":
             if scenario == "index_outage":
@@ -84,7 +108,7 @@ def test_existing_discovery_combines_both_methods_safely(repo, monkeypatch, tmp_
         headcountlabs_factory=runner,discovery_factory=lambda *_a,**_k:type("NoCC",(),{"discover":lambda self,**_: {}})(),
         deferred_review_binding=(grant.client_id,grant.profile_id,KEY),publication_preparation_grant=grant,
     )
-    expected = {"board_only":1,"both":2,"same_post":1,"stale":0,"stale_detail":0,"closed":0,"throttle":0,"index_throttle":0,"deferred_index":2,"index_outage":1,"core_budget":1}[scenario]
+    expected = {"board_only":1,"both":2,"same_post":1,"stale":0,"stale_detail":0,"closed":0,"throttle":0,"index_throttle":0,"deferred_index":2,"index_outage":1,"core_budget":1, "index_wrong_region":1, "index_wrong_role":1, "index_wrong_mode":1, "index_stale":1, "index_closed":0, "index_broken":0, "index_nonlisted":0, "index_not_current":0, "index_malformed_check":0, "index_duplicate_closed":0, "index_sibling_closed":0, "index_form_closed":0, "index_stale_employer":0, "index_closed_employer":0}[scenario]
     assert calls.count(FEED)==(0 if scenario == "index_throttle" else 1)
     assert len([url for url in calls if "teamtailor.com" in url]) <= grant.max_requests
     assert report["headcountlabs"]["teamtailor_publication_prepared"] == expected
@@ -107,8 +131,11 @@ def test_existing_discovery_combines_both_methods_safely(repo, monkeypatch, tmp_
         assert calls.count(URL) == calls.count(APPLY) == calls.count(OTHER_URL) == calls.count(OTHER_APPLY) == 1
         assert report["headcountlabs"]["board_publication_requests"] == 3
         assert report["headcountlabs"]["retry_required"] == 0
-    if scenario == "same_post":
+    if scenario == "same_post" or same_board_index and expected:
         assert calls.count(URL)==calls.count(APPLY)==1
+    if same_board_index and not expected:
+        assert calls.count(URL) == (1 if scenario in {"index_form_closed", "index_stale_employer", "index_closed_employer"} else 0)
+        assert calls.count(APPLY) == (1 if scenario in {"index_form_closed", "index_closed_employer"} else 0)
     if scenario in {"stale","throttle"}:
         assert not any(url in calls for url in (URL,APPLY,OTHER_URL,OTHER_APPLY))
     if scenario == "stale_detail":
