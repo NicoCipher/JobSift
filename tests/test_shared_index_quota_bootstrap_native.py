@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import timedelta
 
 import pytest
+from test_postgres_integration import migration_database  # noqa: F401
 from test_shared_index_quota_native import (
     DAY_CAP,
     floor,
