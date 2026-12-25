@@ -1550,7 +1550,7 @@ def test_single_region_public_summary_never_emits_candidate_or_provider_detail(t
 
 
 @pytest.mark.parametrize("step_start,step_end,environment", [
-    ("Check Headcount Labs job-level auth", "Check exact optional employer publication", {"EUROPE_REHEARSAL": "DE,PL", "FORM_CHECK": "true"}),
+    ("Check Headcount Labs job-level auth", "Check exact optional employer publication", {"EUROPE_REHEARSAL": "DE,PL", "FORM_CHECK": "true", "PRIVATE_RECIPIENT": ""}),
     ("Check exact optional employer publication", "Search public sources", {"SCOPES": "gem|fixture|US"}),
     ("Check indexed optional employer evidence", "Inspect fixed Breezy", {}),
     ("Search public sources", "Check indexed optional employer evidence", {"KNOWN_BOARD_REVIEW": "true"}),
