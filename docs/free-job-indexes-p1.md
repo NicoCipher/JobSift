@@ -1,46 +1,26 @@
-# Free Job Indexes (P1 / JOB-5) — Audit, Design & Synthetic Scale Benchmark
+# Free job index fixtures (P1 / JOB-5)
 
-## Scope & Coordination Boundaries
-- **Branch:** `feat/free-job-indexes-yubhub-jeh-pegel` (from `origin/main` `d65e468`).
-- **Zero overlap with Cipher's active work:** adds only `job_scout/free_job_indexes.py`, `tests/test_free_job_indexes.py`, and this doc. Does **not** modify existing ATS collectors/contracts, `job_scout/headcountlabs.py` (PR #359), delivery code, privacy/redaction modules, workflows, schedulers, or `frontend/`.
-- **Default-off & no live runs:** all adapters require both `JOBSIFT_FREE_INDEXES_ENABLED=true` and their per-source flag (`JOBSIFT_FREE_INDEX_YUBHUB_ENABLED`, `JOBSIFT_FREE_INDEX_JEH_ENABLED`, `JOBSIFT_FREE_INDEX_PEGEL_ENABLED`). No production sourcing, Neon/Sheets writes, paid APIs, or scheduler changes.
+This candidate is **offline fixture-only**. No live index, employer transport, resolver, admission, inventory persistence or delivery is authorized by this module. Explicit boolean flags and the existing environment flags select fixtures, not production requests. Both index and employer clients must use trusted HTTPX MockTransport exclusively, with no ambient environment, auth, hooks, cookies, custom headers, client query parameters or mounts. Only the canonical pure coordinate parser and a literal pre-supplied fixture URL map are allowed; arbitrary callbacks and remote stores are rejected. No workflow, registry, shared quota configuration, or existing runner is changed.
 
-## Researched Free Source Audit Matrix (2026-12-25)
+## Research and attribution (retained source claims; live use still requires approval)
 
-| Source | Auth / Cost | Terms & Commercial Reuse | Attribution Required | Rate Limit / Caching | Official Employer Link | Disposition |
-|---|---|---|---|---|---|---|
-| **YubHub** (`api.yubhub.co`, `feeds.yubhub.co`) | Keyless, £0 | **CC BY 4.0** — explicit commercial reuse & redistribution permitted for structured fields (not employer original ad text). | `"Data by YubHub"` + `https://yubhub.co` | 30 req/min/IP on `/search`; 10-min 429 cooldown; hourly feed cache (facet JSON up to 100 jobs/req) | Yes (`source_url` / `apply_url`) | **Integrated (Tier 1, default-off)** |
-| **Jobs Every Hour** (`jobseveryhour.com/api/v1`) | Keyless, $0 | Explicit permission for **personal & commercial projects** with linkback and ≤ 1 fetch/hour/feed. | Link back to job page or `https://jobseveryhour.com` | **≤ 1 req/hour/feed** (enforced persistently in `source_discovery_cursors`) | Intermediary URL in JSON feed; official apply link via MCP `get_job` resolver hook | **Integrated (Tier 1, default-off; held as `needs_employer_url_resolution` without resolver)** |
-| **Pegel Jobs** (`pegel.berlin/api/v1`) | Keyless, €0 | **CC0 1.0** structured facts (excludes employer descriptions/logos; already in `shared_index_quota.py:_SOURCES`). | `"Source: Pegel"` + `pegelUrl` | 60 req/min/IP; honors `Retry-After` on 429; skips HTTP 404 unpublished markets | Yes (`atsUrl`) | **Integrated (Tier 1, default-off)** |
-| **Farro** (`api.farro.im/v1`) | Keyless, $0 | OpenAPI 3.1, zero-log privacy, `ETag`/`304`, `earlier_listings` repost history; **no explicit commercial license stated for `/v1/jobs`** (CC BY 4.0 covers `/v1/stats` only). | Credit Farro | 100 req/min/IP; `Retry-After: 60`; `ETag`/`304` | Yes (`apply_url` + `source`) | **Isolated Draft PR (`feat/free-index-farro-terms-gated`), blocked pending terms clearance** |
-| **JobYap** (`jobyap.com/api/v1`) | Keyless, $0 | ToS covers accounts/comments; no explicit commercial API redistribution license; asks to avoid bulk requests. | Link back | Cache headers; page size ≤ 50 | Only via `/jobs/{id}` (N+1) | Deferred (unclear commercial API terms) |
-| **Aramente EU Tech Jobs** | GitHub | MIT/CC BY | CC BY | Repo `pushed_at` `2026-11-17` (>30 days stale) | Mixed | Excluded (stale >72h) |
-| **Career Amplifier** | API key required | `/api-terms` returned 404; commercial wording ambiguous; paid overage tier | Yes + notification | 5k credits/mo | Unknown | Excluded (key + ambiguous terms) |
-| **Camide** | API key required | Commercial allowed; 1,000 jobs/mo hard stop | Unknown | 30 req/min | LinkedIn/Indeed/SEEK focus | Deferred (key + low cap) |
-| **Jobicy / Himalayas / Remotive / WWR / Adzuna / Arbeitnow** | Mixed | Previously screened out in `JOB-25` / PR #261 (downstream rights, paid direct links, or noncommercial terms) | — | — | — | Excluded |
+| Source | Research terms and credit | Source rate limits / shape |
+|---|---|---|
+| YubHub | CC BY 4.0 structured fields only; Data by YubHub, https://yubhub.co | 30 requests/min/IP, ten-minute 429 cooldown, up to 100 facet rows |
+| Jobs Every Hour | Personal and commercial with linkback https://jobseveryhour.com; link to job page if available | At most one request/hour/feed. Intermediary held unless a literal pre-supplied fixture map supplies exact official employer URL |
+| Pegel | CC0 1.0 structured facts only, not employer descriptions/logos; Source: Pegel, https://pegel.berlin and pegelUrl | 60 requests/min/IP, Retry-After, 404 unpublished markets skipped |
 
-## Shared Pipeline Reuse & Guardrails
-- **Exact official verification:** routes `greenhouse`, `lever`, `smartrecruiters`, and `workday` coordinates through `job_scout.exact_core_posting.observe_exact_core_posting` with separate non-authoritative `DiscoveryOrigin`. Index dates (`enriched_at`, `posted`, `posted_at`, `firstSeenAt`) are never treated as proof of employer publication age.
-- **No new database or tables:** persists `429 Retry-After` cooldowns, Jobs Every Hour's 1-hour-per-feed fence, and `ETag` conditional cache headers in the existing `source_discovery_cursors` table via `SourceDiscoveryStore` under `free-index:<source>`.
-- **Shared caps & fault isolation:** defaults to `MAX_RUN_REQUESTS` (40) and `MAX_RUN_RECORDS` (60) from `job_scout.storage.shared_index_quota`. A failing, 404, 429, or malformed source never blocks the others.
-- **Privacy:** `FreeIndexRunReport.public_summary()` outputs only allowlisted aggregate counts, ratios, and attribution notices — zero raw URLs, posting IDs, or private employer coordinates.
-- **Delivery safety:** verified jobs flow through `evaluate_recent_inventory` → `prepare_daily_batch` → `finalize_daily_batch` with unchanged 72h freshness, open-role, US/EU region, remote, management-avoidance, and dedupe checks.
+Farro remains held on unclear commercial license for /v1/jobs; JobYap unclear republication and N+1 details, Career Amplifier unclear terms and paid overage, Camide low quota/intermediary, Aramente stale in prior research. Other previously excluded indexes stay excluded. Retained terms claims are not newly verified here.
 
-## Synthetic Scale Benchmark (`tests/test_free_job_indexes.py`)
-1,200 synthetic indexed postings across 17 bounded index requests (YubHub: 6×100, Pegel: 4×100, Jobs Every Hour: 7×≤30) spanning US and Europe with overlapping duplicates (60 cross-source + 80 prior-seen), stale/unknown/closed/manager/Ashby/non-software rejections:
+## Safety and limits
 
-| Source | Raw Rows | Index Reqs | Employer Reqs | Verified Eligible | Yield / Index Req | Yield / Total Req |
-|---|---:|---:|---:|---:|---:|---:|
-| **YubHub** | 600 | 6 | 420 | 140 | **23.3333** | 0.3286 |
-| **Pegel** | 400 | 4 | 160 | 100 | **25.0000** | **0.6098** |
-| **Jobs Every Hour** | 200 | 7 | 80 | 40 | 5.7143 | 0.4598 |
-| **Combined** | **1,200** | **17** | **660** | **280** | **16.4706** | **0.4136** |
+- Normalize source-qualified record and exact employer coordinate separately, with region-specific matching. Same exact coordinate and identical employer label across regions can share one mock employer observation within an invocation, while each region keeps independent brief qualification. Conflicting index labels are held before observation rather than guessed. No authority to coalesce durable source attribution or delivery identity.
+- Index metadata is not authoritative original publication. Reuse the existing four-provider exact detail seam and strict matcher. Only a synthetic strong match counts as `fixture_strong_match`: it is **not** an independently accepting employer application form, verified delivery, or actual job. Possible matches remain held. Actual profile/board authority is absent.
+- Count all returned raw records, including malformed, filtered and over-requested records. Stop normalizing at remaining local record budget, charge every returned row against the fixture allowance and do not send another index request when exhausted. A provider can return more than requested; this does not claim a network-side hard cap.
+- A JEH fixture attempt requires a local SQLite store and atomic reservation in its existing cursor table before a mock send. Reservation remains after errors/timeouts, and an older response cannot replace a newer ETag. Missing/malformed/failed reservation holds. This is local test protection, not a production distributed rate/quota guarantee.
+- The aggregate summary omits raw employer URLs/IDs and labels mode fixture_only, delivery_authorized false. Credits are retained in private normalized observations; no real downstream redistribution is authorized.
+- The 1,200-row synthetic exercise spans 17 separate bounded mock requests with 100-row fixture pages; these are not current shared production limits, live supply, billed Neon bytes or a forecast. No Sheet rows are created outside a disposable local test.
 
-- Transfer bytes: **295,612 B** index + **156,072 B** employer = **451,684 B** across 677 total requests (~667 B/req).
-- **Important:** these are synthetic mock benchmark measurements demonstrating pipeline throughput, deduplication, and request efficiency — **not** live production yield or Neon wire transfer.
+## Release blockers
 
-## Release Prerequisites Before Activation
-1. Confirm Neon ≥1 GB reserve after the Jan 1 UTC reset and keep production sourcing paused until explicitly authorized.
-2. Wire an approved bounded MCP `get_job` resolver (or keep JEH in discovery-only hold) before activating Jobs Every Hour for delivery.
-3. Verify live outbound access to `api.yubhub.co`, `feeds.yubhub.co`, `jobseveryhour.com`, and `pegel.berlin` (note Cipher's earlier curl timeout on `pegel.berlin` from proxy).
-4. Review `feat/free-index-farro-terms-gated` separately once Farro provides explicit commercial reuse terms for `/v1/jobs`.
+A later, separately approved implementation must bind real source terms, exact transport and response caps, atomic shared quota/JEH feed reservation across processes, admitted exact boards and approved regional profile/brief, source-qualified durable cursor/resume, native publication/form proof for each ATS, commercial attribution retention, shared duplicate-safe delivery and privacy. Live operation remains off; no ad hoc resolver, extra database, publisher, or additional scheduler. Missing authority must hold before any source request.

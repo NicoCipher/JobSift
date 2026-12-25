@@ -1,4 +1,4 @@
-"""Commercially cleared, keyless free job-index adapters reusing JobSift's shared pipeline.
+"""Fixture-only research adapters for keyless free indexes; live authority not integrated.
 
 Scope (JOB-5 / P1 free job indexes):
 - ``yubhub``: CC BY 4.0 (commercial permitted with attribution "Data by YubHub" + https://yubhub.co).
@@ -13,9 +13,9 @@ Scope (JOB-5 / P1 free job indexes):
   + ``pegelUrl``). Keyless ``/api/v1/jobs`` across configured European city markets (gracefully
   skipping HTTP 404 for unpublished markets). 60 req/min/IP; honors ``Retry-After`` on HTTP 429.
 
-All adapters are default-off, persist cooldowns/hourly feed fences/ETags in the existing
+All adapters are fixture-only and default-off, persist mock cooldowns/hourly feed fences/ETags in the existing
 ``SourceDiscoveryStore`` cursor table (no new database or table), isolate failures per source,
-ignore index timestamps as proof of employer publication age, and route only exact supported ATS
+ignore index timestamps as proof of employer publication age, and exercise only exact supported ATS
 coordinates through ``job_scout.exact_core_posting.observe_exact_core_posting`` and ``match_job``.
 """
 
@@ -27,7 +27,7 @@ import os
 import re
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -49,7 +49,8 @@ from job_scout.matching.matcher import match_job
 from job_scout.search_brief import SearchBrief
 from job_scout.source_discovery import candidate_from_url
 from job_scout.storage.shared_index_quota import MAX_RUN_RECORDS, MAX_RUN_REQUESTS
-from job_scout.storage.source_discovery import SourceDiscoveryStore
+from job_scout.storage.source_discovery import SourceDiscoveryStore, _begin_write
+from job_scout.storage.sqlite import SQLiteRepository
 
 DEFAULT_USER_AGENT = "JobSift-FreeIndexDiscovery/1.0 (+https://github.com/NicoCipher/JobSift)"
 CURSOR_SOURCE_PREFIX = "free-index:"
@@ -209,12 +210,12 @@ class FreeIndexLead:
             source = str(self.ats_candidate.get("source") or "")
             target = str(self.ats_candidate.get("target_identity") or "")
             key_tail = self.external_path if (source == "workday" and self.external_path) else self.provider_posting_id
-            return f"ats:{target}:{key_tail.casefold()}"
+            return f"{self.region}:ats:{target}:{key_tail}"
         if self.official_url:
             parts = urlsplit(self.official_url)
             normalized = f"{parts.scheme.casefold()}://{parts.netloc.casefold()}{parts.path.rstrip('/')}"
-            return f"url:{hashlib.sha256(normalized.encode()).hexdigest()[:24]}"
-        return f"origin:{self.origin_source}:{self.record_id}"
+            return f"{self.region}:url:{hashlib.sha256(normalized.encode()).hexdigest()[:24]}"
+        return f"{self.region}:origin:{self.origin_source}:{self.record_id}"
 
 
 @dataclass(frozen=True)
@@ -270,7 +271,7 @@ class FreeIndexRunReport:
     index_bytes: int
     employer_requests: int
     employer_bytes: int
-    verified_eligible: int
+    fixture_strong_match: int
     verification_outcomes: tuple[VerificationOutcome, ...]
     rejection_counts: dict[str, int]
     by_source: dict[str, dict[str, Any]]
@@ -282,17 +283,19 @@ class FreeIndexRunReport:
         return self.index_requests + self.employer_requests
 
     @property
-    def unique_eligible_yield_per_request(self) -> float:
+    def fixture_strong_match_yield_per_request(self) -> float:
         total = self.total_requests
-        return round(self.verified_eligible / total, 4) if total > 0 else 0.0
+        return round(self.fixture_strong_match / total, 4) if total > 0 else 0.0
 
     @property
-    def unique_eligible_yield_per_index_request(self) -> float:
-        return round(self.verified_eligible / self.index_requests, 4) if self.index_requests > 0 else 0.0
+    def fixture_strong_match_yield_per_index_request(self) -> float:
+        return round(self.fixture_strong_match / self.index_requests, 4) if self.index_requests > 0 else 0.0
 
     def public_summary(self) -> dict[str, Any]:
-        """Strict aggregate summary with zero raw URLs, IDs, or private employer coordinates."""
+        """Aggregate fixture summary; no raw URLs, IDs or private employer coordinates."""
         return {
+            "mode": "fixture_only",
+            "delivery_authorized": False,
             "total_raw_rows": self.total_raw_rows,
             "total_leads": self.total_leads,
             "unique_leads": self.unique_leads,
@@ -303,9 +306,9 @@ class FreeIndexRunReport:
             "employer_requests": self.employer_requests,
             "employer_bytes": self.employer_bytes,
             "total_requests": self.total_requests,
-            "verified_eligible": self.verified_eligible,
-            "unique_eligible_yield_per_request": self.unique_eligible_yield_per_request,
-            "unique_eligible_yield_per_index_request": self.unique_eligible_yield_per_index_request,
+            "fixture_strong_match": self.fixture_strong_match,
+            "fixture_strong_match_yield_per_request": self.fixture_strong_match_yield_per_request,
+            "fixture_strong_match_yield_per_index_request": self.fixture_strong_match_yield_per_index_request,
             "dedupe_rate": round(self.duplicates_suppressed / self.total_leads, 4) if self.total_leads else 0.0,
             "bytes_per_request": round((self.index_bytes + self.employer_bytes) / self.total_requests, 1)
             if self.total_requests
@@ -318,17 +321,52 @@ class FreeIndexRunReport:
 
 
 def _env_truthy(name: str) -> bool:
-    return os.getenv(name, "").strip().casefold() in {"1", "true", "yes", "on"}
+    return os.getenv(name, "").strip().casefold() == "true"
 
 
 def is_index_enabled(source: str, *, explicit: bool | None = None) -> bool:
-    """Default-off gate requiring explicit enablement and cleared commercial terms."""
+    """Fixture selection only; not live authorization. Explicit flags must be literal booleans."""
     spec = FREE_INDEX_SPECS.get(source)
     if spec is None or not spec.commercial_permitted:
         return False
     if explicit is not None:
-        return bool(explicit)
+        return explicit is True
     return _env_truthy("JOBSIFT_FREE_INDEXES_ENABLED") and _env_truthy(spec.env_flag)
+
+
+def _fixture_headers(headers: httpx.Headers) -> bool:
+    # Only ordinary HTTPX default headers; no arbitrary key, cookie or auth values.
+    if len(headers.raw) != 4 or set(headers) != {"accept", "accept-encoding", "connection", "user-agent"}:
+        return False
+    return (
+        headers["accept"] == "*/*"
+        and headers["connection"] == "keep-alive"
+        and headers["user-agent"] == f"python-httpx/{httpx.__version__}"
+        and set(headers["accept-encoding"].split(", ")) <= {"gzip", "deflate", "br", "zstd"}
+    )
+
+
+def _fixture_client(client: httpx.Client) -> bool:
+    """No live transport is authorized until shared runtime authority is wired."""
+    return (
+        type(client) is httpx.Client
+        and type(client._transport) is httpx.MockTransport
+        and client.trust_env is False
+        and client.auth is None
+        and not client.cookies
+        and not client.params
+        and _fixture_headers(client.headers)
+        and not client._mounts
+        and not any(client.event_hooks.values())
+    )
+
+
+def _fixture_store(store: SourceDiscoveryStore | None) -> bool:
+    return (
+        type(store) is SourceDiscoveryStore
+        and type(store.repository) is SQLiteRepository
+        and not store.repository.remote_url
+    )
 
 
 def _cursor_source(source: str) -> str:
@@ -510,7 +548,9 @@ def _classify_official_url(
         return None, None, None, None, "unmapped_url"
     if _is_intermediary_url(url):
         return None, None, None, None, "needs_employer_url_resolution"
-    candidate = candidate_extractor(url)
+    if candidate_extractor is not candidate_from_url:
+        raise ValueError("fixture extractor must be the canonical pure parser")
+    candidate = candidate_from_url(url)
     if candidate is None:
         return url, None, None, None, "unmapped_url"
     source = str(candidate.get("source") or "")
@@ -559,6 +599,66 @@ def _software_title_hint(title: str) -> bool:
     )
 
 
+def _reserve_fixture_jeh_attempt(store, key, *, now):
+    """Reserve one mock feed attempt before send; never release on failed reply.
+
+    This SQLite-only test gate is not shared production authorization.
+    """
+    if not _fixture_store(store) or now.utcoffset() is None:
+        return "feed_reservation_unavailable", None
+    current = now.astimezone(UTC)
+    try:
+        with store.repository.connect() as connection:
+            _begin_write(connection)
+            row = connection.execute(
+                "SELECT crawl_id FROM source_discovery_cursors WHERE discovery_source=? AND query_id=?",
+                (_cursor_source("jobseveryhour"), key),
+            ).fetchone()
+            etag = None
+            if row is not None:
+                state = json.loads(row["crawl_id"])
+                last = datetime.fromisoformat(state["last_fetched_at"])
+                if last.utcoffset() is None:
+                    raise ValueError("invalid fixture cursor clock")
+                if current - last < timedelta(seconds=JEH_MIN_FEED_INTERVAL_SECONDS):
+                    return "feed_interval_active", None
+                etag = state.get("etag")
+                if etag is not None and not isinstance(etag, str):
+                    raise ValueError("invalid fixture cursor ETag")
+            connection.execute(
+                "INSERT INTO source_discovery_cursors "
+                "(discovery_source,query_id,crawl_id,page,pages,updated_at) VALUES (?,?,?,?,?,?) "
+                "ON CONFLICT(discovery_source,query_id) DO UPDATE SET "
+                "crawl_id=excluded.crawl_id,updated_at=excluded.updated_at",
+                (_cursor_source("jobseveryhour"), key,
+                 json.dumps({"last_fetched_at":current.isoformat(),"etag":etag}),
+                 0, 1, current.isoformat()),
+            )
+        return None, etag
+    except Exception:  # noqa: BLE001 - deny every uncertain fixture reservation before send
+        return "feed_reservation_unavailable", None
+
+
+def _complete_fixture_jeh_attempt(store, key, *, now, etag):
+    """Only the original reserved attempt may change its cached ETag."""
+    with store.repository.connect() as connection:
+        _begin_write(connection)
+        instant = now.astimezone(UTC).isoformat()
+        row = connection.execute(
+            "SELECT crawl_id FROM source_discovery_cursors WHERE discovery_source=? AND query_id=?",
+            (_cursor_source("jobseveryhour"), key),
+        ).fetchone()
+        if row is None:
+            return
+        state = json.loads(row["crawl_id"])
+        if state.get("last_fetched_at") != instant:
+            return
+        connection.execute(
+            "UPDATE source_discovery_cursors SET crawl_id=? WHERE discovery_source=? AND query_id=?",
+            (json.dumps({"last_fetched_at":instant,"etag":etag}), _cursor_source("jobseveryhour"), key),
+        )
+
+
 def _http_get_json(
     client: httpx.Client,
     url: str,
@@ -572,9 +672,11 @@ def _http_get_json(
     honor_feed_interval: bool = False,
 ) -> tuple[Any | None, int, int, bool, bool, str | None]:
     """Perform one guarded GET with cursor-backed ETag, hourly fence, and 429 cooldown."""
+    if not _fixture_client(client):
+        return None, 0, 0, False, False, "shared_authority_unavailable"
     spec = FREE_INDEX_SPECS[source]
     cache_key = _feed_cache_key(str(httpx.URL(url, params=params)))
-    if honor_feed_interval and _feed_throttled(
+    if source != "jobseveryhour" and honor_feed_interval and _feed_throttled(
         store, source, str(httpx.URL(url, params=params)), now=now, min_interval_seconds=min_feed_interval_seconds
     ):
         return None, 0, 0, False, False, "feed_interval_active"
@@ -583,8 +685,13 @@ def _http_get_json(
         "User-Agent": DEFAULT_USER_AGENT,
         "Accept": "application/json",
     }
-    cached = _read_json_cursor(store, source, cache_key)
-    etag = cached.get("etag") if cached else None
+    if source == "jobseveryhour":
+        denied, etag = _reserve_fixture_jeh_attempt(store, cache_key, now=now)
+        if denied:
+            return None, 0, 0, False, False, denied
+    else:
+        cached = _read_json_cursor(store, source, cache_key)
+        etag = cached.get("etag") if cached else None
     if isinstance(etag, str) and etag.strip():
         headers["If-None-Match"] = etag.strip()
 
@@ -601,13 +708,11 @@ def _http_get_json(
 
     body_bytes = len(response.content)
     if response.status_code == 304:
-        _write_json_cursor(
-            store,
-            source,
-            cache_key,
-            {"etag": etag, "last_fetched_at": now.astimezone(UTC).isoformat()},
-            now=now,
-        )
+        if source == "jobseveryhour":
+            _complete_fixture_jeh_attempt(store, cache_key, now=now, etag=etag)
+        else:
+            _write_json_cursor(store, source, cache_key,
+                               {"etag": etag, "last_fetched_at": now.astimezone(UTC).isoformat()}, now=now)
         return None, 1, body_bytes, True, False, "not_modified"
     if response.status_code == 429:
         cooldown = _parse_retry_after(response.headers.get("Retry-After"), now, default_cooldown_seconds)
@@ -625,17 +730,15 @@ def _http_get_json(
         return None, 1, body_bytes, False, False, "malformed_json"
 
     new_etag = response.headers.get("ETag") or etag
-    _write_json_cursor(
-        store,
-        source,
-        cache_key,
-        {
-            "etag": new_etag if isinstance(new_etag, str) else None,
-            "last_fetched_at": now.astimezone(UTC).isoformat(),
-            "attribution": spec.attribution_text,
-        },
-        now=now,
-    )
+    if source == "jobseveryhour":
+        _complete_fixture_jeh_attempt(store, cache_key, now=now, etag=new_etag)
+    else:
+        _write_json_cursor(
+            store, source, cache_key,
+            {"etag": new_etag if isinstance(new_etag, str) else None,
+             "last_fetched_at": now.astimezone(UTC).isoformat(),
+             "attribution": spec.attribution_text}, now=now,
+        )
     return payload, 1, body_bytes, False, False, None
 
 
@@ -697,18 +800,23 @@ def normalize_yubhub_row(
     )
 
 
+def _fixture_resolution_map(value: dict[str, str] | None) -> bool:
+    return value is None or (type(value) is dict and
+                             all(type(key) is str and type(url) is str for key, url in value.items()))
+
+
 def normalize_jeh_row(
     row: Mapping[str, Any],
     *,
     region: str,
     feed_url: str,
-    employer_url_resolver: Callable[[str], str | None] | None = None,
+    employer_url_resolver: dict[str, str] | None = None,
     candidate_extractor: Callable[[str], dict[str, Any] | None] = candidate_from_url,
 ) -> FreeIndexLead:
     """Normalize one Jobs Every Hour ``/api/v1/*.json`` item.
 
     Feed entries link to intermediary ``jobseveryhour.com/job/{id}/`` pages. Without an
-    injected resolver returning the official employer URL, leads stay held as
+    pre-supplied fixture map holding an official employer URL, leads stay held as
     ``needs_employer_url_resolution`` and never enter verified ATS checks or delivery.
     """
     spec = FREE_INDEX_SPECS["jobseveryhour"]
@@ -720,9 +828,13 @@ def normalize_jeh_row(
     remote_hint = remote_raw if isinstance(remote_raw, bool) else None
     intermediary_url = _safe_http_url(row.get("url"))
 
+    if not _fixture_resolution_map(employer_url_resolver):
+        raise ValueError("fixture resolver requires a literal pre-supplied map")
+    if candidate_extractor is not candidate_from_url:
+        raise ValueError("fixture extractor must be the canonical pure parser")
     resolved_url: str | None = None
     if employer_url_resolver is not None and raw_id and remote_hint is not False:
-        resolved_url = _safe_http_url(employer_url_resolver(raw_id))
+        resolved_url = _safe_http_url(employer_url_resolver.get(raw_id))
 
     if resolved_url:
         official_url, ats_candidate, posting_id, external_path, status = _classify_official_url(
@@ -844,6 +956,9 @@ def fetch_yubhub(
     spec = FREE_INDEX_SPECS["yubhub"]
     if not is_index_enabled("yubhub", explicit=enabled):
         return SourceFetchOutcome(source="yubhub", enabled=False, skipped_reason="disabled_by_default")
+    if (not _fixture_client(client) or (store is not None and not _fixture_store(store))
+            or candidate_extractor is not candidate_from_url):
+        return SourceFetchOutcome(source="yubhub", enabled=False, skipped_reason="shared_authority_unavailable")
     if _cooldown_active(store, "yubhub", now):
         return SourceFetchOutcome(source="yubhub", enabled=True, skipped_reason="cooldown_active")
 
@@ -857,7 +972,7 @@ def fetch_yubhub(
     last_error: str | None = None
 
     for region, facet_type, slug in facets:
-        if requests_made >= max_requests or len(leads) >= max_records:
+        if requests_made >= max_requests or raw_rows >= max_records:
             break
         url = f"{YUBHUB_FEEDS_BASE}/facet/{quote(facet_type, safe='')}/{quote(slug, safe='')}.json"
         payload, reqs, nbytes, is_304, hit_429, err = _http_get_json(
@@ -887,22 +1002,22 @@ def fetch_yubhub(
         if not isinstance(jobs, list):
             last_error = "malformed_payload"
             continue
-        for item in jobs:
+        remaining = max(0, max_records - raw_rows)
+        raw_rows += len(jobs)
+        for item in jobs[:remaining]:
             if not isinstance(item, Mapping):
+                statuses["malformed_row"] += 1
                 continue
-            raw_rows += 1
             if not _software_title_hint(str(item.get("title") or "")):
                 statuses["filtered_non_software"] += 1
                 continue
-            if len(leads) >= max_records:
-                break
             lead = normalize_yubhub_row(item, region=region, feed_url=url, candidate_extractor=candidate_extractor)
             leads.append(lead)
             statuses[lead.status] += 1
 
     if not cooldown_applied:
         for region, query_params in searches:
-            if requests_made >= max_requests or len(leads) >= max_records:
+            if requests_made >= max_requests or raw_rows >= max_records:
                 break
             params = {**query_params, "page": 1, "perPage": 30}
             url = f"{YUBHUB_API_BASE}/search"
@@ -932,15 +1047,15 @@ def fetch_yubhub(
             if not isinstance(jobs, list):
                 last_error = "malformed_payload"
                 continue
-            for item in jobs:
+            remaining = max(0, max_records - raw_rows)
+            raw_rows += len(jobs)
+            for item in jobs[:remaining]:
                 if not isinstance(item, Mapping):
+                    statuses["malformed_row"] += 1
                     continue
-                raw_rows += 1
                 if not _software_title_hint(str(item.get("title") or "")):
                     statuses["filtered_non_software"] += 1
                     continue
-                if len(leads) >= max_records:
-                    break
                 lead = normalize_yubhub_row(item, region=region, feed_url=url, candidate_extractor=candidate_extractor)
                 leads.append(lead)
                 statuses[lead.status] += 1
@@ -967,7 +1082,7 @@ def fetch_jobseveryhour(
     max_requests: int = 3,
     max_records: int = MAX_RUN_RECORDS,
     feeds: Sequence[tuple[str, str]] = DEFAULT_JEH_FEEDS,
-    employer_url_resolver: Callable[[str], str | None] | None = None,
+    employer_url_resolver: dict[str, str] | None = None,
     max_resolutions: int = 0,
     enabled: bool | None = None,
     candidate_extractor: Callable[[str], dict[str, Any] | None] = candidate_from_url,
@@ -976,6 +1091,13 @@ def fetch_jobseveryhour(
     spec = FREE_INDEX_SPECS["jobseveryhour"]
     if not is_index_enabled("jobseveryhour", explicit=enabled):
         return SourceFetchOutcome(source="jobseveryhour", enabled=False, skipped_reason="disabled_by_default")
+    if (not _fixture_client(client) or (store is not None and not _fixture_store(store))
+            or candidate_extractor is not candidate_from_url):
+        return SourceFetchOutcome(source="jobseveryhour", enabled=False, skipped_reason="shared_authority_unavailable")
+    if not _fixture_resolution_map(employer_url_resolver):
+        return SourceFetchOutcome(source="jobseveryhour", enabled=False, skipped_reason="shared_authority_unavailable")
+    if not _fixture_store(store):
+        return SourceFetchOutcome(source="jobseveryhour", enabled=False, skipped_reason="feed_reservation_unavailable")
     if _cooldown_active(store, "jobseveryhour", now):
         return SourceFetchOutcome(source="jobseveryhour", enabled=True, skipped_reason="cooldown_active")
 
@@ -991,7 +1113,7 @@ def fetch_jobseveryhour(
     skipped_interval = 0
 
     for region, feed_url in feeds:
-        if requests_made >= max_requests or len(leads) >= max_records:
+        if requests_made >= max_requests or raw_rows >= max_records:
             break
         payload, reqs, nbytes, is_304, hit_429, err = _http_get_json(
             client,
@@ -1022,15 +1144,15 @@ def fetch_jobseveryhour(
         if not isinstance(jobs, list):
             last_error = "malformed_payload"
             continue
-        for item in jobs:
+        remaining = max(0, max_records - raw_rows)
+        raw_rows += len(jobs)
+        for item in jobs[:remaining]:
             if not isinstance(item, Mapping):
+                statuses["malformed_row"] += 1
                 continue
-            raw_rows += 1
             if not _software_title_hint(str(item.get("title") or "")):
                 statuses["filtered_non_software"] += 1
                 continue
-            if len(leads) >= max_records:
-                break
             resolver_for_row = None
             if employer_url_resolver is not None and resolutions_used < max_resolutions and item.get("remote") is not False:
                 resolutions_used += 1
@@ -1077,6 +1199,9 @@ def fetch_pegel(
     spec = FREE_INDEX_SPECS["pegel"]
     if not is_index_enabled("pegel", explicit=enabled):
         return SourceFetchOutcome(source="pegel", enabled=False, skipped_reason="disabled_by_default")
+    if (not _fixture_client(client) or (store is not None and not _fixture_store(store))
+            or candidate_extractor is not candidate_from_url):
+        return SourceFetchOutcome(source="pegel", enabled=False, skipped_reason="shared_authority_unavailable")
     if _cooldown_active(store, "pegel", now):
         return SourceFetchOutcome(source="pegel", enabled=True, skipped_reason="cooldown_active")
 
@@ -1090,7 +1215,7 @@ def fetch_pegel(
     last_error: str | None = None
 
     for market in markets:
-        if requests_made >= max_requests or len(leads) >= max_records:
+        if requests_made >= max_requests or raw_rows >= max_records:
             break
         url = f"{PEGEL_BASE}/api/v1/jobs"
         params = {
@@ -1127,15 +1252,15 @@ def fetch_pegel(
         if not isinstance(jobs, list):
             last_error = "malformed_payload"
             continue
-        for item in jobs:
+        remaining = max(0, max_records - raw_rows)
+        raw_rows += len(jobs)
+        for item in jobs[:remaining]:
             if not isinstance(item, Mapping):
+                statuses["malformed_row"] += 1
                 continue
-            raw_rows += 1
             if not _software_title_hint(str(item.get("title") or "")):
                 statuses["filtered_non_software"] += 1
                 continue
-            if len(leads) >= max_records:
-                break
             lead = normalize_pegel_row(
                 item,
                 region="europe",
@@ -1159,6 +1284,31 @@ def fetch_pegel(
     )
 
 
+def _fixture_request_key(lead: FreeIndexLead) -> tuple[Any, ...] | None:
+    if lead.ats_candidate is None:
+        return None
+    return (
+        lead.ats_candidate.get("source"), lead.ats_candidate.get("target_identity"),
+        lead.provider_posting_id, lead.external_path,
+        json.dumps(lead.ats_candidate.get("coordinates"), sort_keys=True),
+    )
+
+
+def _hold_conflicting_employer_hints(leads: Sequence[FreeIndexLead]) -> list[FreeIndexLead]:
+    """No ambiguous index-supplied label may become authoritative fixture metadata."""
+    employer_labels: dict[tuple[Any, ...], set[str]] = {}
+    for lead in leads:
+        key = _fixture_request_key(lead)
+        if lead.status == "ready_for_verification" and key is not None:
+            employer_labels.setdefault(key, set()).add(lead.employer)
+    conflicts = {key for key, labels in employer_labels.items() if len(labels) > 1}
+    return [
+        replace(lead, status="deferred_conflicting_employer_hint")
+        if lead.status == "ready_for_verification" and _fixture_request_key(lead) in conflicts else lead
+        for lead in leads
+    ]
+
+
 def deduplicate_leads(
     leads: Sequence[FreeIndexLead],
     *,
@@ -1171,7 +1321,7 @@ def deduplicate_leads(
     prior_dupes = 0
     prior = prior_seen_keys or set()
 
-    for lead in leads:
+    for lead in _hold_conflicting_employer_hints(leads):
         key = lead.canonical_dedupe_key()
         if key in prior:
             prior_dupes += 1
@@ -1199,11 +1349,14 @@ def verify_free_index_leads(
     max_employer_requests: int = MAX_RUN_REQUESTS,
     max_age_hours: int = MAX_AGE_HOURS,
 ) -> list[VerificationOutcome]:
-    """Verify unique leads strictly through JobSift's shared single-posting core and matcher."""
+    """Exercise the core and matcher only on trusted synthetic transports; not admission or delivery."""
+    if not _fixture_client(client):
+        raise ValueError("shared employer authority unavailable")
     _validate_brief_for_region("europe", europe_brief)
     outcomes: list[VerificationOutcome] = []
     employer_requests_used = 0
     bytes_by_url: dict[str, int] = {}
+    observations = {}
 
     class _CountingTransport(httpx.BaseTransport):
         def __init__(self, inner: httpx.BaseTransport) -> None:
@@ -1221,7 +1374,7 @@ def verify_free_index_leads(
         trust_env=False,
     )
     try:
-        for lead in leads:
+        for lead in _hold_conflicting_employer_hints(leads):
             if lead.status != "ready_for_verification":
                 outcomes.append(
                     VerificationOutcome(
@@ -1264,7 +1417,9 @@ def verify_free_index_leads(
                 )
                 continue
 
-            if employer_requests_used >= max_employer_requests:
+            request_key = (_fixture_request_key(lead), lead.employer)
+            cached = observations.get(request_key)
+            if cached is None and employer_requests_used >= max_employer_requests:
                 outcomes.append(
                     VerificationOutcome(
                         origin_source=lead.origin_source,
@@ -1285,21 +1440,21 @@ def verify_free_index_leads(
                 continue
 
             before_bytes = sum(bytes_by_url.values())
-            observed = observe_exact_core_posting(
-                ExactPostingRequest(
-                    ats_candidate=lead.ats_candidate,
-                    employer_name=lead.employer,
-                    provider_posting_id=lead.provider_posting_id,
-                    external_path=lead.external_path,
-                ),
-                origin=DiscoveryOrigin(
-                    source=lead.origin_source,
-                    record_id=lead.record_id,
-                    evidence=lead.discovery_evidence,
-                ),
-                client=counting_client,
-                now=now,
-            )
+            origin = DiscoveryOrigin(lead.origin_source, lead.record_id, lead.discovery_evidence)
+            if cached is not None:
+                observed = replace(cached, origin=origin, employer_requests=0)
+            else:
+                observed = observe_exact_core_posting(
+                    ExactPostingRequest(
+                        ats_candidate=lead.ats_candidate,
+                        employer_name=lead.employer,
+                        provider_posting_id=lead.provider_posting_id,
+                        external_path=lead.external_path,
+                    ),
+                    origin=origin, client=counting_client, now=now,
+                )
+                if observed.job is not None or observed.status == "closed_at_employer":
+                    observations[request_key] = observed
             after_bytes = sum(bytes_by_url.values())
             employer_requests_used += observed.employer_requests
             req_bytes = after_bytes - before_bytes
@@ -1382,8 +1537,8 @@ def verify_free_index_leads(
                 continue
 
             match = match_job(enriched_job, brief)
-            eligible = match.decision in {MatchDecision.STRONG_MATCH, MatchDecision.POSSIBLE_MATCH}
-            status = "verified_eligible" if eligible else f"brief_{match.decision.value}"
+            eligible = match.decision == MatchDecision.STRONG_MATCH
+            status = "fixture_strong_match" if eligible else f"brief_{match.decision.value}"
             reasons = match.matched_reasons if eligible else match.rejection_reasons
             outcomes.append(
                 VerificationOutcome(
@@ -1422,12 +1577,18 @@ def run_free_index_pipeline(
     max_index_requests: int = MAX_RUN_REQUESTS,
     max_index_records: int = MAX_RUN_RECORDS,
     max_employer_requests: int = MAX_RUN_REQUESTS,
-    jeh_employer_url_resolver: Callable[[str], str | None] | None = None,
+    jeh_employer_url_resolver: dict[str, str] | None = None,
     jeh_max_resolutions: int = 0,
     candidate_extractor: Callable[[str], dict[str, Any] | None] = candidate_from_url,
 ) -> FreeIndexRunReport:
-    """Run all enabled Tier-1 free job indexes with fault isolation, dedupe, and exact ATS proof."""
+    """Run explicitly requested fixture adapters; no live source or delivery authorization."""
+    if (candidate_extractor is not candidate_from_url
+            or not _fixture_resolution_map(jeh_employer_url_resolver)):
+        raise ValueError("fixture callbacks unavailable")
     flags = enabled_sources or {}
+    if (any(is_index_enabled(source, explicit=flags.get(source)) for source in FREE_INDEX_SPECS)
+            and not (_fixture_client(index_client) and _fixture_client(employer_client))):
+        raise ValueError("shared index and employer authority unavailable")
     remaining_reqs = max(0, max_index_requests)
     remaining_recs = max(0, max_index_records)
     outcomes: list[SourceFetchOutcome] = []
@@ -1485,7 +1646,7 @@ def run_free_index_pipeline(
             )
         outcomes.append(outcome)
         remaining_reqs = max(0, remaining_reqs - outcome.requests_made)
-        remaining_recs = max(0, remaining_recs - len(outcome.leads))
+        remaining_recs = max(0, remaining_recs - outcome.raw_rows)
         all_leads.extend(outcome.leads)
 
     unique_leads, cross_dupes, prior_dupes = deduplicate_leads(
@@ -1498,7 +1659,7 @@ def run_free_index_pipeline(
         us_brief=us_brief,
         europe_brief=europe_brief,
         max_employer_requests=max_employer_requests,
-    )
+    ) if unique_leads else []
 
     rejection_counts: Counter[str] = Counter()
     by_source: dict[str, dict[str, Any]] = {}
@@ -1517,7 +1678,7 @@ def run_free_index_pipeline(
             "not_modified_hits": outcome.not_modified_hits,
             "raw_rows": outcome.raw_rows,
             "leads": len(outcome.leads),
-            "verified_eligible": 0,
+            "fixture_strong_match": 0,
             "employer_requests": 0,
             "employer_bytes": 0,
             "cooldown_applied": outcome.cooldown_applied,
@@ -1535,25 +1696,25 @@ def run_free_index_pipeline(
                 }
             )
 
-    verified_eligible = 0
+    fixture_strong_match = 0
     for item in verification:
         src_bucket = by_source.setdefault(item.origin_source, {})
         src_bucket["employer_requests"] = src_bucket.get("employer_requests", 0) + item.employer_requests
         src_bucket["employer_bytes"] = src_bucket.get("employer_bytes", 0) + item.bytes_transferred
-        reg_bucket = by_region.setdefault(item.region, {"leads": 0, "verified_eligible": 0, "rejected_or_deferred": 0})
+        reg_bucket = by_region.setdefault(item.region, {"leads": 0, "fixture_strong_match": 0, "rejected_or_deferred": 0})
         reg_bucket["leads"] += 1
-        if item.verification_status == "verified_eligible":
-            verified_eligible += 1
-            src_bucket["verified_eligible"] = src_bucket.get("verified_eligible", 0) + 1
-            reg_bucket["verified_eligible"] += 1
+        if item.verification_status == "fixture_strong_match":
+            fixture_strong_match += 1
+            src_bucket["fixture_strong_match"] = src_bucket.get("fixture_strong_match", 0) + 1
+            reg_bucket["fixture_strong_match"] += 1
         else:
             rejection_counts[item.verification_status] += 1
             reg_bucket["rejected_or_deferred"] += 1
 
     for src_bucket in by_source.values():
         total_reqs = src_bucket.get("index_requests", 0) + src_bucket.get("employer_requests", 0)
-        src_bucket["unique_eligible_yield_per_request"] = (
-            round(src_bucket.get("verified_eligible", 0) / total_reqs, 4) if total_reqs > 0 else 0.0
+        src_bucket["fixture_strong_match_yield_per_request"] = (
+            round(src_bucket.get("fixture_strong_match", 0) / total_reqs, 4) if total_reqs > 0 else 0.0
         )
 
     return FreeIndexRunReport(
@@ -1567,7 +1728,7 @@ def run_free_index_pipeline(
         index_bytes=sum(o.bytes_transferred for o in outcomes),
         employer_requests=sum(v.employer_requests for v in verification),
         employer_bytes=sum(v.bytes_transferred for v in verification),
-        verified_eligible=verified_eligible,
+        fixture_strong_match=fixture_strong_match,
         verification_outcomes=tuple(verification),
         rejection_counts=dict(sorted(rejection_counts.items())),
         by_source=by_source,
@@ -1580,5 +1741,4 @@ def sanitize_error_token(value: str | None) -> str | None:
     """Restrict error strings to safe tokens (no URLs or query parameters)."""
     if not value:
         return None
-    cleaned = re.sub(r"[^a-zA-Z0-9_:.-]", "_", value)[:64]
-    return cleaned
+    return "redacted_error"
