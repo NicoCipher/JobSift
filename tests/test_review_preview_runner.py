@@ -529,3 +529,193 @@ def test_changed_policy_cannot_skip_pending_journal_or_attempt_peer_candidate(in
     assert _action(capsys) == "review_preview_held"
     assert len(gateways) == 1 and book.appends == ["US Needs Review"]
     assert store.export_journal(held.batch_id) == initial_journal
+
+
+def test_paused_preview_landed_receipt_releases_verified_peer(invocation, capsys):
+    from job_scout.orchestration.daily_batch import finalize_daily_batch
+
+    book, us, _, _, gateways = invocation
+    repository = us[3].repository
+    eu = fixture._scope(repository, book, fixture.EU)
+    book.lose = True
+    with pytest.raises(SystemExit):
+        runner.main()
+    assert _action(capsys) == "review_preview_held"
+    assert book.appends == ["US Needs Review"]
+    with repository.connect() as c:
+        preview = c.execute("SELECT batch_id,generation_id,export_before_sha256,export_after_sha256 FROM daily_batches WHERE purpose='needs_review'").fetchone()
+        c.execute("UPDATE client_delivery_profiles SET status='paused' WHERE client_id=?", (fixture.US,))
+    verified = fixture._ordinary(repository, eu, fixture._normal_posting(), "eu-verified-after-preview")
+    assert verified.selected_count == 1
+    with pytest.raises(RetryableDestinationConflict, match="uncertain Review preview"):
+        finalize_daily_batch(repository=repository, batch_id=verified.batch_id, sheets_gateway=book)
+    runner.main()
+    assert _action(capsys) == "review_preview_reconciled"
+    assert len(gateways) == 2 and book.appends == ["US Needs Review"]
+    recovered = DailyBatchStore(repository).get(preview["batch_id"], preview=True)
+    assert recovered.status == "delivered" and recovered.generation_id == preview["generation_id"]
+    assert DailyBatchStore(repository).export_journal(preview["batch_id"]) == (preview["export_before_sha256"], preview["export_after_sha256"])
+    assert finalize_daily_batch(repository=repository, batch_id=verified.batch_id, sheets_gateway=book).status == "delivered"
+    assert book.appends == ["US Needs Review", "EU Jobs"]
+    profiles = ClientDeliveryProfileStore(repository)
+    assert profiles.get(fixture.US, us[0].destination_id).status == "paused"
+    assert profiles.delivered_today(us[2]) == 0
+    assert profiles.delivered_today(eu[2]) == 1
+    assert fixture._ordinary(repository, us, fixture._normal_posting(), "us-duplicate-after-eu").selected_count == 0
+    with repository.connect() as c:
+        assert c.execute("SELECT COUNT(*) FROM exports").fetchone()[0] == 1
+        assert c.execute("SELECT COUNT(*) FROM group_deliveries").fetchone()[0] == 1
+    with pytest.raises(SystemExit):
+        runner.main()
+    assert _action(capsys) == "review_preview_held"
+    assert len(gateways) == 2 and book.appends == ["US Needs Review", "EU Jobs"]
+
+
+@pytest.mark.parametrize("image", ["before", "divergent", "unreadable", "physical_changed"])
+def test_paused_preview_absent_or_changed_after_image_never_retries(invocation, capsys, monkeypatch, image):
+    book, us, _, _, gateways = invocation
+    repository = us[3].repository
+    monkeypatch.setattr(book, "append_table_rows", lambda *a: (_ for _ in ()).throw(OSError("synthetic uncertain reply")))
+    with pytest.raises(SystemExit):
+        runner.main()
+    assert _action(capsys) == "review_preview_held"
+    with repository.connect() as c:
+        prior = c.execute("SELECT batch_id,generation_id,export_before_sha256,export_after_sha256,status FROM daily_batches WHERE purpose='needs_review'").fetchone()
+        c.execute("UPDATE client_delivery_profiles SET status='paused' WHERE client_id=?", (fixture.US,))
+    if image == "divergent":
+        book.rows["US Needs Review"].append(["manual", "fixture", "https://example.invalid/job", "Needs Review"])
+    if image == "unreadable":
+        monkeypatch.setattr(book, "read_table_rows", lambda *a: (_ for _ in ()).throw(OSError("synthetic read unavailable")))
+    elif image == "physical_changed":
+        original_metadata = book.sheet_metadata
+        monkeypatch.setattr(book, "sheet_metadata", lambda *a: [
+            {**tab, "sheet_id": 99} if tab["title"] == "US Needs Review" else tab
+            for tab in original_metadata(*a)
+        ])
+    monkeypatch.setattr(book, "append_table_rows", lambda *a: pytest.fail("paused preview cannot append"))
+    for _ in range(2):
+        with pytest.raises(SystemExit):
+            runner.main()
+        assert _action(capsys) == "review_preview_held"
+    with repository.connect() as c:
+        after = c.execute("SELECT batch_id,generation_id,export_before_sha256,export_after_sha256,status FROM daily_batches WHERE purpose='needs_review'").fetchone()
+    assert tuple(after) == tuple(prior) and not book.appends and len(gateways) == 3
+    assert ClientDeliveryProfileStore(repository).delivered_today(us[2]) == 0
+
+
+@pytest.mark.parametrize("invalid", ["before_missing", "after_missing", "equal", "malformed", "wrong_key", "policy", "config", "snapshot_missing",
+                                      "parent_disabled", "preview_disabled", "parent_changed", "wrong_owner", "wrong_plan"])
+def test_paused_preview_recovery_scope_mismatch_never_opens_gateway(invocation, capsys, monkeypatch, invalid):
+    book, us, path, policy, gateways = invocation
+    repository = us[3].repository
+    book.lose = True
+    with pytest.raises(SystemExit):
+        runner.main()
+    assert _action(capsys) == "review_preview_held"
+    with repository.connect() as c:
+        c.execute("UPDATE client_delivery_profiles SET status='paused' WHERE client_id=?", (fixture.US,))
+        if invalid == "before_missing":
+            c.execute("UPDATE daily_batches SET export_before_sha256=NULL WHERE purpose='needs_review'")
+        elif invalid == "after_missing":
+            c.execute("UPDATE daily_batches SET export_after_sha256=NULL WHERE purpose='needs_review'")
+        elif invalid == "equal":
+            c.execute("UPDATE daily_batches SET export_before_sha256=export_after_sha256 WHERE purpose='needs_review'")
+        elif invalid == "malformed":
+            c.execute("UPDATE daily_batches SET export_before_sha256='not-digest' WHERE purpose='needs_review'")
+        elif invalid == "parent_disabled":
+            c.execute("UPDATE client_sheet_destinations SET status='disabled' WHERE client_id=? AND destination_id=?", (fixture.US, us[0].destination_id))
+        elif invalid == "preview_disabled":
+            c.execute("UPDATE client_sheet_destinations SET status='disabled' WHERE client_id=? AND destination_id=?", (fixture.US, us[1].destination_id))
+        elif invalid == "parent_changed":
+            c.execute("UPDATE client_sheet_destinations SET config_sha256=? WHERE client_id=? AND destination_id=?", ("f"*64, fixture.US, us[0].destination_id))
+        elif invalid == "wrong_plan":
+            c.execute("UPDATE client_delivery_profiles SET sourcing_plan_id='other-fixture-plan' WHERE client_id=?", (fixture.US,))
+        elif invalid == "snapshot_missing":
+            c.execute("DELETE FROM source_discovery_cursors WHERE discovery_source='private-deferred-review-v1' AND query_id=?", (us[3].profile_id,))
+        prior = c.execute("SELECT batch_id,generation_id,export_before_sha256,export_after_sha256,status FROM daily_batches WHERE purpose='needs_review'").fetchone()
+    if invalid == "wrong_key":
+        monkeypatch.setenv("JOBSIFT_PROVISIONING_KEY", base64.urlsafe_b64encode(b"z"*32).decode().rstrip("="))
+    elif invalid == "policy":
+        policy["allowlist"] = [["ashby", ["application_acceptance"]]]
+        path.write_text(json.dumps(policy))
+    elif invalid == "config":
+        policy["preview_config_sha256"] = "f"*64
+        path.write_text(json.dumps(policy))
+    elif invalid == "wrong_owner":
+        policy["client_id"] = fixture.EU
+        path.write_text(json.dumps(policy))
+    with pytest.raises(SystemExit):
+        runner.main()
+    assert _action(capsys) == "review_preview_held"
+    assert len(gateways) == 1 and book.appends == ["US Needs Review"]
+    with repository.connect() as c:
+        after = c.execute("SELECT batch_id,generation_id,export_before_sha256,export_after_sha256,status FROM daily_batches WHERE purpose='needs_review'").fetchone()
+    assert tuple(after) == tuple(prior)
+
+
+@pytest.mark.parametrize("snapshot", ["missing", "valid", "active_missing"])
+def test_preview_recovery_active_to_paused_rechecks_key_under_writer_lock(invocation, capsys, monkeypatch, snapshot):
+    book, us, _, _, gateways = invocation
+    repository = us[3].repository
+    book.lose = True
+    with pytest.raises(SystemExit):
+        runner.main()
+    assert _action(capsys) == "review_preview_held"
+    with repository.connect() as c:
+        if snapshot in {"missing", "active_missing"}:
+            c.execute("DELETE FROM source_discovery_cursors WHERE discovery_source='private-deferred-review-v1' AND query_id=?", (us[3].profile_id,))
+        prior = c.execute("SELECT batch_id,generation_id,export_before_sha256,export_after_sha256,status FROM daily_batches WHERE purpose='needs_review'").fetchone()
+    original_finalize = DailyBatchStore.finalize
+    def pause_at_lock(store, *args, **kwargs):
+        if snapshot != "active_missing":
+            with repository.connect() as c:
+                c.execute("UPDATE client_delivery_profiles SET status='paused' WHERE client_id=?", (fixture.US,))
+        return original_finalize(store, *args, **kwargs)
+    monkeypatch.setattr(DailyBatchStore, "finalize", pause_at_lock)
+    reads = []
+    original_read = book.read_table_rows
+    monkeypatch.setattr(book, "read_table_rows", lambda *a: reads.append(True) or original_read(*a))
+    monkeypatch.setattr(book, "append_table_rows", lambda *a: pytest.fail("reconciliation must not append"))
+    if snapshot == "missing":
+        with pytest.raises(SystemExit):
+            runner.main()
+        assert _action(capsys) == "review_preview_held"
+        assert not reads
+    else:
+        runner.main()
+        assert _action(capsys) == "review_preview_reconciled"
+        assert reads
+    with repository.connect() as c:
+        after = c.execute("SELECT batch_id,generation_id,export_before_sha256,export_after_sha256,status FROM daily_batches WHERE purpose='needs_review'").fetchone()
+    assert tuple(after)[:-1] == tuple(prior)[:-1]
+    assert after["status"] == ("failed" if snapshot == "missing" else "delivered")
+    assert len(gateways) == 2 and book.appends == ["US Needs Review"]
+
+
+def test_paused_prepared_preview_unreadable_preserves_receipt(invocation, capsys, monkeypatch):
+    book, us, _, _, gateways = invocation
+    repository = us[3].repository
+    # Process death at the append boundary leaves an already committed
+    # prepared journal. No simulated Sheet row was written.
+    def stop_process(*_args):
+        raise SystemExit(73)
+    monkeypatch.setattr(book, "append_table_rows", stop_process)
+    with pytest.raises(SystemExit) as crash:
+        runner.main()
+    assert crash.value.code == 73
+    assert capsys.readouterr().out == ""
+    with repository.connect() as c:
+        prior = c.execute("SELECT batch_id,generation_id,export_before_sha256,export_after_sha256,status,error FROM daily_batches WHERE purpose='needs_review'").fetchone()
+        assert prior["status"] == "prepared" and all(prior[name] for name in ("export_before_sha256", "export_after_sha256"))
+        c.execute("UPDATE client_delivery_profiles SET status='paused' WHERE client_id=?", (fixture.US,))
+    def unavailable(*_args):
+        raise OSError("synthetic worksheet read unavailable")
+    monkeypatch.setattr(book, "read_table_rows", unavailable)
+    monkeypatch.setattr(book, "append_table_rows", lambda *a: pytest.fail("paused recovery cannot append"))
+    with pytest.raises(SystemExit):
+        runner.main()
+    assert _action(capsys) == "review_preview_held"
+    with repository.connect() as c:
+        after = c.execute("SELECT batch_id,generation_id,export_before_sha256,export_after_sha256,status,error FROM daily_batches WHERE purpose='needs_review'").fetchone()
+    assert tuple(after) == tuple(prior)
+    assert len(gateways) == 2 and not book.appends

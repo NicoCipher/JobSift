@@ -105,9 +105,12 @@ def _verify(lead, brief, *, now, client, repository, authorized_boards, remainin
     job=job.model_copy(update={"raw_metadata":{**job.raw_metadata,"review_only":False,"form_sha256":form.body_sha256}})
     raw=job.raw_metadata
     extra={"company_id":raw["company_id"],"created_at":raw["created_at"]} if provider=="personio" else {}
+    # Personio's exact structured day can be source-local; preserve the
+    # corroborated offset in the existing typed proof, not in Job.posted_at.
+    proof_published=datetime.fromisoformat(raw["published_at"]) if provider=="personio" else job.posted_at
     proof=proof_type(job_id=job.id,board=job.source_board_id,provider_posting_id=job.source_job_id,
                      canonical_url=str(job.canonical_url),content_fingerprint=job.content_fingerprint,
-                     content_identity=raw["content_identity"],published_at=job.posted_at,
+                     content_identity=raw["content_identity"],published_at=proof_published,
                      modified_at=raw["modified_at"],valid_through=raw["valid_through"],verified_at=now,
                      application_url=str(job.apply_url),observed_form_url=form.form_url,
                      page_sha256=raw["page_sha256"],form_sha256=form.body_sha256,**extra)

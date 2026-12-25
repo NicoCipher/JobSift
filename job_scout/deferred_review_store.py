@@ -122,7 +122,7 @@ class DeferredReviewStore:
             },
         )
 
-    def _registered_config(self, c, client_id: str):
+    def _registered_config(self, c, client_id: str, *, allow_paused_recovery: bool = False):
         """Exact, bounded read: default briefs and ambiguous profiles cannot grant access."""
         if not isinstance(client_id, str) or not 1 <= len(client_id) <= 128:
             raise ValueError("invalid Review client")
@@ -142,7 +142,8 @@ class DeferredReviewStore:
             (client_id, config.destination_id),
         ).fetchone()
         if (
-            dest is None or profile is None or profile["status"] != "active"
+            dest is None or profile is None
+            or profile["status"] not in ({"active", "paused"} if allow_paused_recovery else {"active"})
             or profile["sourcing_plan_id"] != config.sourcing_plan_id or config.brief.client_id != client_id
             or config.brief_revision < 1 or self.profile_id != delivery_profile_control_id(client_id, config.destination_id)
             or provisioning_payload_sha256(json.loads(managed["search_brief_json"])) != config.brief_sha256

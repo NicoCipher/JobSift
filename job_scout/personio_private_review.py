@@ -237,11 +237,17 @@ def _typed_observation(page, *, board, post, url, brief, now, capture_publicatio
     if not isinstance(title, str) or raw.get("name") != title or not title.strip() or not isinstance(description, str):
         return fail("unavailable", "role_content_unproven")
     published, created = (_publication_timestamp(raw.get(key)) for key in ("published_at", "created_at"))
-    if (
-        published is None or created is None or not created <= published <= now
-        or detail.get("datePosted") != published.date().isoformat()
-    ):
+    if published is None or created is None or not created <= published <= now:
         return fail("unavailable", "publication_time_unproven")
+    # SSR supplies a strictly validated offset-bearing instant. The structured
+    # date may be its UTC calendar day (existing contract) or its explicit
+    # source-offset calendar day. Never infer another timezone or adjacent day.
+    proof_published = published
+    if detail.get("datePosted") != published.date().isoformat():
+        source_published = datetime.fromisoformat(raw["published_at"])
+        if detail.get("datePosted") != source_published.date().isoformat():
+            return fail("unavailable", "publication_time_unproven")
+        proof_published = source_published
     max_age = timedelta(hours=min(brief.posting_freshness.max_age_hours or 72, 72))
     if now - published > max_age or (now - published == max_age and capture_publication is None):
         return fail("held", "stale_publication")
@@ -298,7 +304,7 @@ def _typed_observation(page, *, board, post, url, brief, now, capture_publicatio
             "raw_metadata": {"review_only": True, "board": board, "provider_posting_id": post,
                 "company_id": company_id, "organization": employer, "remote_authority": "personio_ssr_corroborated_remote_country",
                 "applicant_countries": [country], "content_identity": content_identity,
-                "published_at": published.isoformat(), "created_at": created.isoformat(),
+                "published_at": proof_published.isoformat(), "created_at": created.isoformat(),
                 "structured_day": detail["datePosted"], "modified_at": changed.isoformat() if changed else None,
                 "valid_through": deadline.isoformat() if deadline else None, "page_sha256": page_sha256},
         }))

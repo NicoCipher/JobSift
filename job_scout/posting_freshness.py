@@ -576,11 +576,13 @@ class PersonioPublicationProof(_ExactEmployerPageProof):
 
         try:
             created = datetime.fromisoformat(job.raw_metadata["created_at"])
+            observed = datetime.fromisoformat(job.raw_metadata["published_at"])
         except (KeyError,ValueError,TypeError):
             return False
         return (self._matches(job,coordinates=exact_personio_coordinates,source=self.source)
                 and job.raw_metadata.get("company_id") == self.company_id
                 and created.utcoffset() is not None and created == self.created_at
+                and observed.utcoffset() == self.published_at.utcoffset()
                 and job.raw_metadata.get("structured_day") == self.published_at.date().isoformat())
 
 

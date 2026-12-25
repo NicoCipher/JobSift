@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from job_scout.deferred_review_store import DeferredReviewStore
+from job_scout.delivery_destinations import logical_destination
 from job_scout.delivery_profiles import delivery_profile_control_id
 from job_scout.domain.daily_batch import RetryableDestinationConflict
 from job_scout.domain.review_preview import review_key
@@ -73,15 +74,14 @@ def run_review_preview(*, repository, authorization, key, gateway_factory):
         key=key,
     )
     gate = _PreviewGate(repository, private, authorization)
-    # Preflight exact durable identities before constructing a Sheet gateway.
-    private.load_registered_brief(authorization.client_id)
+    # First look for an exact prior journal; a paused profile may only
+    # reconcile, never prepare or authorize another append.
     with repository.connect() as c:
         _schema(c)
-        _parent, preview = gate._bound_destinations(c)
         pending = c.execute(
             "SELECT batch_id,generation_id FROM daily_batches WHERE client_id=? AND destination=? "
             "AND status!='delivered' AND purpose='needs_review' AND export_after_sha256 IS NOT NULL "
-            "LIMIT 2", (authorization.client_id, preview.logical_uri),
+            "LIMIT 2", (authorization.client_id, logical_destination(authorization.preview_destination_id)),
         ).fetchall()
         if len(pending) > 1:
             raise RetryableDestinationConflict("ambiguous pending Review preview")
@@ -90,7 +90,7 @@ def run_review_preview(*, repository, authorization, key, gateway_factory):
             # Prove the exact immutable owning receipt before opening a gateway.
             prior = DailyBatchStore._load(c, pending[0]["batch_id"], preview=True)
             DailyBatchStore._require_generation(prior, pending[0]["generation_id"])
-            gate.check_binding(c, prior)
+            _PreviewGate(repository, private, authorization, reconcile_only=True).authenticate_recovery(c, prior)
     if pending:
         result = finalize_review_preview(
             repository=repository, private=private, authorization=authorization,
@@ -100,6 +100,11 @@ def run_review_preview(*, repository, authorization, key, gateway_factory):
         return {"action": "review_preview_reconciled" if result.status == "delivered"
                 else "review_preview_held"}
 
+    # Ordinary preview preparation requires the original active scope and
+    # protected key; no reconciliation exception reaches this branch.
+    private.load_registered_brief(authorization.client_id)
+    with repository.connect() as c:
+        _parent, preview = gate._bound_destinations(c)
     held_unpublished = Counter()
     for evidence in private.read(as_of=datetime.now(UTC)):
         if not authorization.permits(evidence):
