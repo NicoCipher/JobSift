@@ -670,6 +670,8 @@ def _http_get_json(
     min_feed_interval_seconds: int = 0,
     honor_feed_interval: bool = False,
     pegel_fixture_session=None,
+    yubhub_fixture_session=None,
+    fixture_region: str | None = None,
 ) -> tuple[Any | None, int, int, bool, bool, str | None]:
     """Perform one guarded GET with cursor-backed ETag, hourly fence, and 429 cooldown."""
     if not _fixture_client(client):
@@ -696,12 +698,23 @@ def _http_get_json(
         headers["If-None-Match"] = etag.strip()
 
     permit = None
+    session = pegel_fixture_session if pegel_fixture_session is not None else yubhub_fixture_session
+    if pegel_fixture_session is not None and yubhub_fixture_session is not None:
+        return None, 0, 0, False, False, "shared_authority_unavailable"
     if pegel_fixture_session is not None:
         from job_scout.pegel_fixture_session import PegelFixtureSession
 
         if source != "pegel" or type(pegel_fixture_session) is not PegelFixtureSession:
             return None, 0, 0, False, False, "shared_authority_unavailable"
         permit = pegel_fixture_session.reserve(client, store, url, params)
+        if permit is None:
+            return None, 0, 0, False, False, "shared_authority_unavailable"
+    elif yubhub_fixture_session is not None:
+        from job_scout.yubhub_fixture_session import YubHubFixtureSession
+
+        if source != "yubhub" or type(yubhub_fixture_session) is not YubHubFixtureSession:
+            return None, 0, 0, False, False, "shared_authority_unavailable"
+        permit = yubhub_fixture_session.reserve(client, store, url, params, region=fixture_region)
         if permit is None:
             return None, 0, 0, False, False, "shared_authority_unavailable"
     try:
@@ -716,8 +729,8 @@ def _http_get_json(
         return None, 1, 0, False, False, f"network_error:{type(exc).__name__}"
 
     body_bytes = len(response.content)
-    if permit is not None and not pegel_fixture_session.settle(permit, response):
-        if pegel_fixture_session.last_rate_limited:
+    if permit is not None and not session.settle(permit, response):
+        if session.last_rate_limited:
             return None, 1, body_bytes, False, True, "rate_limited_429"
         return None, 1, body_bytes, False, False, "shared_response_held"
     if response.status_code == 304:
@@ -976,6 +989,7 @@ def fetch_yubhub(
     searches: Sequence[tuple[str, dict[str, Any]]] = DEFAULT_YUBHUB_SEARCHES,
     enabled: bool | None = None,
     candidate_extractor: Callable[[str], dict[str, Any] | None] = candidate_from_url,
+    fixture_session=None,
 ) -> SourceFetchOutcome:
     """Fixture-only typed REST facet and search pages; no untyped feed transport."""
     spec = FREE_INDEX_SPECS["yubhub"]
@@ -1004,6 +1018,7 @@ def fetch_yubhub(
             client, url, params={"page": 1, "perPage": min(30, max_records - raw_rows)},
             store=store, source="yubhub", now=now,
             default_cooldown_seconds=spec.default_cooldown_seconds,
+            yubhub_fixture_session=fixture_session, fixture_region=region,
         )
         requests_made += reqs
         bytes_transferred += nbytes
@@ -1017,6 +1032,10 @@ def fetch_yubhub(
         if err:
             if err != "feed_interval_active":
                 last_error = err
+            if err in {"shared_authority_unavailable", "shared_response_held"}:
+                if err == "shared_response_held" and fixture_session.last_confirmed_charge is not None:
+                    raw_rows += fixture_session.last_confirmed_charge
+                break
             continue
         data = payload.get("data") if isinstance(payload, Mapping) else None
         jobs = data.get("jobs") if isinstance(data, Mapping) else None
@@ -1040,7 +1059,7 @@ def fetch_yubhub(
             leads.append(lead)
             statuses[lead.status] += 1
 
-    if not cooldown_applied:
+    if not cooldown_applied and last_error not in {"shared_authority_unavailable", "shared_response_held"}:
         for region, query_params in searches:
             if requests_made >= max_requests or raw_rows >= max_records:
                 break
@@ -1054,6 +1073,7 @@ def fetch_yubhub(
                 source="yubhub",
                 now=now,
                 default_cooldown_seconds=spec.default_cooldown_seconds,
+                yubhub_fixture_session=fixture_session, fixture_region=region,
             )
             requests_made += reqs
             bytes_transferred += nbytes
@@ -1066,6 +1086,10 @@ def fetch_yubhub(
                 break
             if err:
                 last_error = err
+                if err in {"shared_authority_unavailable", "shared_response_held"}:
+                    if err == "shared_response_held" and fixture_session.last_confirmed_charge is not None:
+                        raw_rows += fixture_session.last_confirmed_charge
+                    break
                 continue
             data = payload.get("data") if isinstance(payload, Mapping) else None
             jobs = data.get("jobs") if isinstance(data, Mapping) else None

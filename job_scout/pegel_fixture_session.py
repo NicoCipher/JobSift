@@ -30,6 +30,47 @@ _ENDPOINT = "https://pegel.berlin/api/v1/jobs"
 _MARKETS = frozenset({"berlin", "hamburg", "munich", "paris"})
 
 
+def _reject_json_constant(_):
+    raise ValueError("non-JSON fixture constant")
+
+
+def record_fixture_rate_limit(guard, source: str, response: httpx.Response) -> None:
+    """Exact source fixture cooldown under the existing writer lock."""
+    from job_scout.free_job_indexes import (
+        MAX_COOLDOWN_SECONDS,
+        PEGEL_DEFAULT_COOLDOWN_SECONDS,
+        YUBHUB_DEFAULT_COOLDOWN_SECONDS,
+        _fixture_store,
+        _parse_retry_after,
+    )
+
+    if source not in {"pegel","yubhub"} or not _fixture_store(guard.store):
+        raise ValueError("fixture cooldown authority unavailable")
+    default = PEGEL_DEFAULT_COOLDOWN_SECONDS if source=="pegel" else YUBHUB_DEFAULT_COOLDOWN_SECONDS
+    minimum = 1 if source=="pegel" else YUBHUB_DEFAULT_COOLDOWN_SECONDS
+    namespace="free-index:"+source
+    with guard.store.repository.connect() as connection:
+        _begin_write(connection)
+        now=_utc(guard.clock())
+        delay=_parse_retry_after(response.headers.get("Retry-After"),now,default)
+        until=now+timedelta(seconds=min(max(delay,minimum),MAX_COOLDOWN_SECONDS))
+        existing=connection.execute(
+            "SELECT crawl_id FROM source_discovery_cursors WHERE discovery_source=? AND query_id=?",
+            (namespace,"__cooldown__"),
+        ).fetchone()
+        previous=PegelFixtureSession._cooldown_until(existing)
+        until=max(until,previous) if previous is not None else until
+        payload=json.dumps({"until":until.isoformat(),"reason":"http_429",
+                             "seconds":int((until-now).total_seconds())},sort_keys=True,separators=(",",":"))
+        connection.execute(
+            "INSERT INTO source_discovery_cursors "
+            "(discovery_source,query_id,crawl_id,page,pages,updated_at) VALUES (?,?,?,?,?,?) "
+            "ON CONFLICT(discovery_source,query_id) DO UPDATE SET "
+            "crawl_id=excluded.crawl_id,updated_at=excluded.updated_at",
+            (namespace,"__cooldown__",payload,0,1,now.isoformat()),
+        )
+
+
 @dataclass(frozen=True)
 class TrustedPegelFixtureEvidence:
     """Test-injected source/egress/scope assertion; never environment authority."""
@@ -96,34 +137,7 @@ class PegelFixtureSession:
         return until is not None and _utc(self.guard.clock()) < until
 
     def _record_rate_limit(self, response: httpx.Response) -> None:
-        from job_scout.free_job_indexes import (
-            MAX_COOLDOWN_SECONDS,
-            PEGEL_DEFAULT_COOLDOWN_SECONDS,
-            _parse_retry_after,
-        )
-        # Use the actual trusted fixture clock, not caller-provided fetch time.
-        # Extend an existing source-wide fence atomically; never shorten it.
-        with self.guard.store.repository.connect() as connection:
-            _begin_write(connection)
-            now = _utc(self.guard.clock())
-            delay = _parse_retry_after(response.headers.get("Retry-After"), now, PEGEL_DEFAULT_COOLDOWN_SECONDS)
-            until = now + timedelta(seconds=min(max(delay, 1), MAX_COOLDOWN_SECONDS))
-            existing = connection.execute(
-                "SELECT crawl_id FROM source_discovery_cursors WHERE discovery_source=? AND query_id=?",
-                ("free-index:pegel", "__cooldown__"),
-            ).fetchone()
-            previous = self._cooldown_until(existing)
-            until = max(until, previous) if previous is not None else until
-            payload = json.dumps({"until": until.isoformat(), "reason": "http_429",
-                                  "seconds": int((until-now).total_seconds())},
-                                 sort_keys=True, separators=(",", ":"))
-            connection.execute(
-                "INSERT INTO source_discovery_cursors "
-                "(discovery_source,query_id,crawl_id,page,pages,updated_at) VALUES (?,?,?,?,?,?) "
-                "ON CONFLICT(discovery_source,query_id) DO UPDATE SET "
-                "crawl_id=excluded.crawl_id,updated_at=excluded.updated_at",
-                ("free-index:pegel", "__cooldown__", payload, 0, 1, now.isoformat()),
-            )
+        record_fixture_rate_limit(self.guard, "pegel", response)
         self.last_rate_limited = True
 
     def reserve(self, client: httpx.Client, store, url: str, params: dict | None) -> Reservation | None:
@@ -164,6 +178,12 @@ class PegelFixtureSession:
             except (RuntimeError, ValueError, TypeError, KeyError, OSError, sqlite3.DatabaseError):
                 return None
 
+    def hold_unknown(self, permit: Reservation) -> None:
+        """Consume an unusable fixture reply without releasing its pending debit."""
+        with self._lock:
+            if self._inflight is not None and self._inflight[0] == permit:
+                self._inflight = None
+
     def settle(self, permit: Reservation, response: httpx.Response) -> bool:
         from job_scout.free_job_indexes import MAX_RESPONSE_BYTES
 
@@ -188,7 +208,15 @@ class PegelFixtureSession:
                 if (not self._within_slot() or response.status_code != 200
                         or len(response.content) > MAX_RESPONSE_BYTES):
                     return False
-                body = response.json()
+                def unique(pairs):
+                    result = {}
+                    for key, value in pairs:
+                        if key in result:
+                            raise ValueError("ambiguous fixture response")
+                        result[key] = value
+                    return result
+
+                body = json.loads(response.content, object_pairs_hook=unique, parse_constant=_reject_json_constant)
                 if not isinstance(body, dict) or not isinstance(body.get("data"), list):
                     return False
                 version, pagination = body.get("publicationEligibilityVersion"), body.get("pagination")

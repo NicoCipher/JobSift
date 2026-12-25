@@ -64,3 +64,18 @@ A separate local-only FixtureSharedIndexQuotaV2 proves that the existing transac
 The existing shared transaction counts YubHub, Pegel and HCL separately; immutable pending maxima survive unknown outcomes, receipt mismatch/replay and confirmed over-return halt retain the previous safeguards. A conservative local slot maximum of 30 YubHub attempts and 60 Pegel attempts (subject to the lower 40 total run cap) is checked atomically within the shared writer; this is not proof of actual provider-wide rolling IP rates or other consumers. Existing per-source fixture cooldown is checked inside the same writer lock and preserved. No source request or transport is enabled by this compatibility test.
 
 Real activation still requires an independently trusted complete predecessor and atomic paused migration/reconciliation protocol, protected source-qualified provider/egress identity and actual current floors/rate ownership, exact authorized source transport/response settlement and native PostgreSQL validation. Those requirements are not inferred from a synthetic seed. JEH resolution, actual application proof and delivery activation remain separate holds.
+
+### Additional synthetic coverage
+
+The local Pegel and YubHub fixtures exercise bounded index requests, exact
+employer evidence, shared quota accounting and separate encrypted display
+reports. YubHub schema-only coverage performs no employer requests. Unknown
+or malformed responses retain pending quota; overreturns stop the fixture
+ledger. Repeated observations are held, source identities remain distinct,
+and source credit is preserved inside the private fixture report.
+
+All observations and delivery rehearsals use synthetic data, disposable local
+storage and mock responses. Existing default-off behavior is unchanged. This
+coverage is not evidence of a live source, accepting application form,
+production quota authority or delivery. Further live testing requires
+separate trusted approval and independent source and verification evidence.
