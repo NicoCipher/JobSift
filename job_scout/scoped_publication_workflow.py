@@ -10,16 +10,30 @@ import sys
 import tempfile
 from pathlib import Path
 
+import httpx
+
 from job_scout import source_discovery
+from job_scout.github_run_authority import verify_server_created_slot
 from job_scout.headcountlabs import is_enabled, resolve_api_key, shared_index_guard_requested
 from job_scout.operator_transport import transport_key
 from job_scout.publication_grant_policy import load_publication_grant, scheduled_slot_policy
 
 
-def run() -> None:
+def run(*, metadata_client: httpx.Client | None = None, metadata_workflow_id: int | None = None) -> None:
     if shared_index_guard_requested():
-        # Current workflow cannot authenticate original scheduled creation/slot,
-        # account reconciliation or response period. No fallback or grant claim.
+        # Only explicitly injected mock metadata proof is available. Even a
+        # validated server-created slot cannot establish the missing account,
+        # restore, response or production transport proof. No claim or fallback.
+        if (metadata_client is not None and metadata_workflow_id is not None
+                and os.getenv("JOBSIFT_SHARED_INDEX_GUARD") == "true"
+                and os.getenv("JOBSIFT_SCHEDULED_PUBLICATION_ENABLED") == "true"
+                and os.getenv("JOBSIFT_PUBLICATION_REQUESTED") == "false"
+                and os.getenv("JOBSIFT_REVIEWED_GREENHOUSE_REQUESTED") == "false"):
+            verify_server_created_slot(
+                env=os.environ, expected_workflow_id=metadata_workflow_id,
+                client=metadata_client, clock=source_discovery.utc_now,
+            )
+            raise ValueError("shared quota account and transport authority unavailable")
         raise ValueError("shared quota trusted scheduled authority unavailable")
     # Both modes require pinned private authority; a workflow boolean alone
     # is not authority. Scheduled mode uses the ordinary existing cron and

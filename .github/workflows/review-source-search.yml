@@ -12,6 +12,11 @@ on:
         description: Optional review of up to three candidate ATS board or posting URLs, one per line
         required: false
         type: string
+      headcountlabs_usage_diagnostic:
+        description: Inspect free Headcount usage response shape only (one analytics GET, no records or delivery)
+        required: false
+        type: boolean
+        default: false
       headcountlabs_check:
         description: Run isolated free Headcount Labs auth/count/job-level check (disposable SQLite only, no Neon or Sheets)
         required: false
@@ -69,8 +74,34 @@ jobs:
           python-version: "3.12"
       - name: Install JobSift without delivery extras
         run: python -m pip install -e .
+      - name: Validate exclusive usage diagnostic input (no credentials or requests)
+        if: ${{ inputs.headcountlabs_usage_diagnostic == true }}
+        env:
+          KNOWN_BOARD_REVIEW: ${{ inputs.known_board_review }}
+          BOARD_URLS: ${{ inputs.board_urls }}
+          HEADCOUNT_CHECK: ${{ inputs.headcountlabs_check }}
+          EUROPE_REHEARSAL: ${{ inputs.headcountlabs_europe_rehearsal }}
+          FORM_CHECK: ${{ inputs.headcountlabs_form_check }}
+          INDEX_CHECK: ${{ inputs.headcountlabs_optional_index_check }}
+          SCOPES: ${{ inputs.optional_publication_scopes }}
+          KREATIVE_FOUR: ${{ inputs.optional_publication_kreative_four }}
+          KREATIVE_IDENTITY: ${{ inputs.optional_publication_kreative_identity }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" != "workflow_dispatch" || "$GITHUB_REF" != "refs/heads/main" || "$GITHUB_RUN_ATTEMPT" != "1" || "$KNOWN_BOARD_REVIEW" != "false" || -n "$BOARD_URLS" || "$HEADCOUNT_CHECK" != "false" || -n "$EUROPE_REHEARSAL" || "$FORM_CHECK" != "false" || "$INDEX_CHECK" != "false" || -n "$SCOPES" || "$KREATIVE_FOUR" != "false" || "$KREATIVE_IDENTITY" != "false" ]]; then
+            echo "Choose only one first-attempt isolated usage diagnostic on main." >&2
+            exit 2
+          fi
+      - name: Inspect Headcount usage response categories only (no records or delivery)
+        if: ${{ inputs.headcountlabs_usage_diagnostic == true }}
+        env:
+          HEADCOUNTLABS_API_KEY: ${{ secrets.HEADCOUNTLABS_API_KEY }}
+          USAGE_DIAGNOSTIC: ${{ inputs.headcountlabs_usage_diagnostic }}
+        run: |
+          set -euo pipefail
+          timeout --signal=TERM 20s python -m validation.headcount_usage_diagnostic >> "$GITHUB_STEP_SUMMARY"
       - name: Check Headcount Labs job-level auth and routing (no Neon/Sheets)
-        if: ${{ inputs.headcountlabs_check == true && inputs.optional_publication_scopes == '' && inputs.headcountlabs_optional_index_check != true && inputs.optional_publication_kreative_four != true && inputs.optional_publication_kreative_identity != true }}
+        if: ${{ inputs.headcountlabs_usage_diagnostic != true && inputs.headcountlabs_check == true && inputs.optional_publication_scopes == '' && inputs.headcountlabs_optional_index_check != true && inputs.optional_publication_kreative_four != true && inputs.optional_publication_kreative_identity != true }}
         env:
           HEADCOUNTLABS_API_KEY: ${{ secrets.HEADCOUNTLABS_API_KEY }}
           EUROPE_REHEARSAL: ${{ inputs.headcountlabs_europe_rehearsal }}
@@ -148,7 +179,7 @@ jobs:
               raise SystemExit("Isolated Headcount API check did not complete successfully.")
           PY
       - name: Check exact optional employer publication and application form (no Neon/Sheets)
-        if: ${{ ((inputs.optional_publication_scopes != '' && inputs.headcountlabs_optional_index_check != true) || inputs.optional_publication_kreative_four == true) && inputs.optional_publication_kreative_identity != true }}
+        if: ${{ inputs.headcountlabs_usage_diagnostic != true && ((inputs.optional_publication_scopes != '' && inputs.headcountlabs_optional_index_check != true) || inputs.optional_publication_kreative_four == true) && inputs.optional_publication_kreative_identity != true }}
         env:
           SCOPES: ${{ inputs.optional_publication_scopes }}
           KREATIVE_FOUR: ${{ inputs.optional_publication_kreative_four }}
@@ -213,7 +244,7 @@ jobs:
           print("No production admission, real history checks, database/Sheets writes, application submissions, or delivery. Valid candidates are not confirmed new Sheet links.")
           PY
       - name: Search public sources and show only aggregate evidence
-        if: ${{ inputs.headcountlabs_check != true && inputs.optional_publication_scopes == '' && inputs.headcountlabs_optional_index_check != true && inputs.optional_publication_kreative_four != true && inputs.optional_publication_kreative_identity != true }}
+        if: ${{ inputs.headcountlabs_usage_diagnostic != true && inputs.headcountlabs_check != true && inputs.optional_publication_scopes == '' && inputs.headcountlabs_optional_index_check != true && inputs.optional_publication_kreative_four != true && inputs.optional_publication_kreative_identity != true }}
         env:
           BOARD_URLS: ${{ inputs.board_urls }}
           KNOWN_BOARD_REVIEW: ${{ inputs.known_board_review }}
@@ -291,7 +322,7 @@ jobs:
           print("No production admission, client delivery, delivery-history check, or uploads.")
           PY
       - name: Check indexed optional employer evidence (no Neon/Sheets)
-        if: ${{ inputs.headcountlabs_optional_index_check == true && inputs.optional_publication_kreative_four != true && inputs.optional_publication_kreative_identity != true }}
+        if: ${{ inputs.headcountlabs_usage_diagnostic != true && inputs.headcountlabs_optional_index_check == true && inputs.optional_publication_kreative_four != true && inputs.optional_publication_kreative_identity != true }}
         env:
           HEADCOUNTLABS_API_KEY: ${{ secrets.HEADCOUNTLABS_API_KEY }}
           HEADCOUNT_CHECK: ${{ inputs.headcountlabs_check }}
@@ -343,7 +374,7 @@ jobs:
           PY
 
       - name: Inspect fixed Breezy identity structure (one GET, no form)
-        if: ${{ inputs.optional_publication_kreative_identity == true }}
+        if: ${{ inputs.headcountlabs_usage_diagnostic != true && inputs.optional_publication_kreative_identity == true }}
         env:
           SCOPES: ${{ inputs.optional_publication_scopes }}
           KREATIVE_FOUR: ${{ inputs.optional_publication_kreative_four }}
