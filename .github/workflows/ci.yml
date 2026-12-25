@@ -158,3 +158,34 @@ jobs:
           export JOBSIFT_OWNER_SESSION_SECRET="$owner_session_secret"
           export JOBSIFT_REQUIRE_OWNER_AUTH="1"
           npx playwright test tests/operator-home.spec.ts tests/owner-auth.spec.ts
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install loopback read service
+        working-directory: .
+        run: python -m pip install -e '.[service]'
+      - name: Signed browser to disposable read service
+        env:
+          NEXT_PUBLIC_JOBSIFT_OPERATOR: "0"
+          NEXT_PUBLIC_JOBSIFT_LIVE: "1"
+          NEXT_TELEMETRY_DISABLED: "1"
+          JOBSIFT_REQUIRE_OWNER_AUTH: "1"
+          JOBSIFT_TEST_REAL_SERVICE: "1"
+          JOBSIFT_SERVICE_URL: http://127.0.0.1:8009
+        run: |
+          set -euo pipefail
+          # Reuse the already-installed Chrome. The only catalogue and credentials
+          # are synthetic, local to this step, and discarded even on failure.
+          fixture_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$fixture_dir"' EXIT
+          python ../tests/fixtures/operator_service_browser_fixture.py "$fixture_dir/catalogue" 8009
+          export JOBSIFT_SERVICE_CONFIG="$fixture_dir/catalogue/operator.service.local.json"
+          export JOBSIFT_SERVICE_TEST_DB="$fixture_dir/catalogue/domain.sqlite"
+          export JOBSIFT_SERVICE_TEST_LOG="$fixture_dir/catalogue/service.log"
+          read -r owner_key owner_hash owner_session_secret < <(node -e 'const c=require("node:crypto");const k=c.randomBytes(32).toString("base64url");console.log(k+" "+c.createHash("sha256").update(k).digest("hex")+" "+c.randomBytes(32).toString("base64url"))')
+          export JOBSIFT_OWNER_TEST_KEY="$owner_key"
+          export JOBSIFT_OWNER_ACCESS_KEY_SHA256="$owner_hash"
+          export JOBSIFT_OWNER_SESSION_SECRET="$owner_session_secret"
+          ./node_modules/.bin/playwright test --config=playwright.operator-service.config.ts --grep 'signed mobile browser'

@@ -6,10 +6,15 @@ import argparse
 import json
 import os
 from datetime import UTC, datetime
+from urllib.parse import urlsplit
 
 import httpx
 
-from job_scout.breezy_identity import exact_breezy_coordinates
+from job_scout.breezy_identity import (
+    breezy_structured_identity_matches,
+    exact_breezy_coordinates,
+    is_documented_breezy_tracking_url,
+)
 from job_scout.breezy_private_review import observe_exact_breezy_review
 from job_scout.headcountlabs import load_us_brief
 from job_scout.scoped_provider_requests import public_cookie_jar
@@ -25,9 +30,23 @@ def _url_structure(value, url):
         return "non_string"
     if value == url:
         return "exact"
+    if is_documented_breezy_tracking_url(value, url):
+        return "documented_tracking_url"
     identity = exact_breezy_coordinates(value)
     if identity is None:
-        return "unrecognized"
+        # Diagnostic categorization only: no acceptance or URL reconstruction.
+        if not value or len(value) > 512 or any(ord(c) <= 32 or ord(c) >= 127 or c == "\\" for c in value):
+            return "unrecognized"
+        try:
+            parsed = urlsplit(value)
+            if not parsed.scheme and not parsed.netloc:
+                return "relative_url"
+            expected = urlsplit(url)
+            if parsed.scheme != "https" or parsed.netloc != expected.netloc:
+                return "foreign_origin"
+            return "same_host_unsupported_url"
+        except ValueError:
+            return "unrecognized"
     if identity == exact_breezy_coordinates(url):
         return "same_coordinate_different_url"
     return "different_coordinate"
@@ -45,6 +64,7 @@ def describe_structure(page, url):
     result = {
         "structured_job_count": count,
         "structured_job_complete": page.chunk is None,
+        "document_has_base": page.has_base,
         "canonical": canonical,
         "identifier": "not_evaluated",
         "structured_url": "not_evaluated",
@@ -67,10 +87,8 @@ def describe_structure(page, url):
     structured_url = _url_structure(detail.get("url"), url)
     result.update(
         identifier=identifier, structured_url=structured_url,
-        identity_gate_passes=(
-            identifier in ("absent", "exact") and structured_url in ("absent", "exact")
-            and (identifier, structured_url) != ("absent", "absent")
-            and canonical in ("absent", "exact")
+        identity_gate_passes=breezy_structured_identity_matches(
+            raw, detail.get("url"), page.canonical, url=url, has_base=page.has_base,
         ),
     )
     return result
