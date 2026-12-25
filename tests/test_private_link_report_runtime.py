@@ -1,6 +1,7 @@
 """Real isolated CLI/routing with synthetic transports; no workflow/upload."""
 from __future__ import annotations
 
+import hashlib
 import json
 import socket
 import stat
@@ -8,6 +9,7 @@ from datetime import timedelta
 
 import httpx
 import pytest
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from test_headcountlabs_verify import NOW, _hcl_record
 
 from job_scout import headcountlabs_verify as verify
@@ -316,20 +318,25 @@ def test_bad_key_and_incompatible_scope_rejected_before_credentials(tmp_path, mo
 @pytest.mark.parametrize("scenario", ["mixed", "unexpected"])
 def test_real_cli_context_and_local_output_no_leak(tmp_path, monkeypatch, capsys, scenario):
     original = verify.run_live_job_level_check
-    key = crypto.generate_recipient_key()
+    key = X25519PrivateKey.from_private_bytes(hashlib.sha256(b"synthetic-hyphen-key-6").digest())
+    recipient = crypto.recipient_public_key(key)
+    assert recipient.startswith("-")
     def invoke(kwargs):
         # The actual CLI supplies private context, country scope and output;
         # only inject socket-free transport/clock/credential from this fixture.
         def actual(**cli_kwargs):
+            if cli_kwargs["private_report_recipient"] != recipient:
+                pytest.fail("recipient argument changed")
             cli_kwargs.update({k: kwargs[k] for k in ("api_key", "now", "hcl_client", "ats_client")})
             return original(**cli_kwargs)
         monkeypatch.setattr(verify, "run_live_job_level_check", actual)
         return verify.main(["verify-live", "--europe-rehearsal-countries", "DE", "--check-application-forms",
                             "--output", str(tmp_path / "aggregate.json"), "--private-report-output", str(tmp_path / "private.enc"),
-                            "--private-report-recipient", crypto.recipient_public_key(key)])
+                            f"--private-report-recipient={recipient}"])
     code, _, _ = run_with_mock(scenario, tmp_path=tmp_path, invoke=invoke)
     captured = capsys.readouterr()
     assert CANARY not in captured.out + captured.err and "jobs.smartrecruiters.com" not in captured.out + captured.err
+    assert recipient not in captured.out + captured.err
     if scenario == "unexpected":
         assert code == 2 and captured.err.strip() == "Private link report rejected."
         assert not (tmp_path / "private.enc").exists()
@@ -342,8 +349,7 @@ def test_cli_invalid_hosted_context_rejected_without_run(tmp_path, monkeypatch, 
     key = crypto.generate_recipient_key()
     monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
     monkeypatch.setattr(verify, "run_live_job_level_check", lambda **_: pytest.fail("no run"))
-    assert verify.main(["verify-live", "--europe-rehearsal-countries", "DE", "--private-report-recipient",
-                        crypto.recipient_public_key(key), "--private-report-output", str(tmp_path / "private.enc")]) == 2
+    assert verify.main(["verify-live", "--europe-rehearsal-countries", "DE", f"--private-report-recipient={crypto.recipient_public_key(key)}", "--private-report-output", str(tmp_path / "private.enc")]) == 2
     assert capsys.readouterr().err.strip() == "Private link report rejected."
     assert not (tmp_path / "private.enc").exists()
 
@@ -363,8 +369,7 @@ def test_private_scope_holds_inherited_production_or_foreign_context_before_cred
     monkeypatch.setattr(verify, "resolve_api_key", forbidden)
     monkeypatch.setattr(verify, "create_repository", forbidden)
     key = crypto.generate_recipient_key()
-    assert verify.main(["verify-live", "--europe-rehearsal-countries", "DE", "--private-report-recipient",
-                        crypto.recipient_public_key(key), "--private-report-output", str(tmp_path / "private.enc")]) == 2
+    assert verify.main(["verify-live", "--europe-rehearsal-countries", "DE", f"--private-report-recipient={crypto.recipient_public_key(key)}", "--private-report-output", str(tmp_path / "private.enc")]) == 2
     output = capsys.readouterr()
     assert output.out == "" and output.err.strip() == "Private link report rejected."
     assert not (tmp_path / "private.enc").exists()

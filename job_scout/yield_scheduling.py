@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from job_scout.domain.models import Job, MatchDecision, SearchBrief
 from job_scout.matching.matcher import match_job
+from job_scout.matching.payload_projection import postgres_match_payload
 from job_scout.production_registry import ProductionSourceRegistry, ProductionTarget
 from job_scout.storage.inventory_runs import InventoryRunStore
 
@@ -36,9 +37,9 @@ _FULL_YIELD_PAYLOAD_SQL = "SELECT j.id,j.payload_json " + _YIELD_PAYLOAD_FROM + 
 # Keep unfamiliar timestamps intact for Python's authoritative parsing.
 # Materialize timestamp validation before joining repeated memberships; collapse
 # to one row per job before decoding the payload or choosing description text.
-# Yield matching never consumes raw provider metadata. Omit valid objects only;
-# preserve invalid values so Job validation still fails closed. Delete all
-# omitted keys in a single pass over the decoded payload.
+# Yield matching needs the exact native attendance marker only. Preserve
+# malformed metadata or text for Job validation. Other provider metadata
+# stays in storage, and omitted keys are removed in one projection pass.
 _UTC_STAMP = (
     "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
     "([.][0-9]{1,6}){0,1}(Z|[+]00:00)$"
@@ -62,6 +63,7 @@ WITH validated_observations AS MATERIALIZED (
 SELECT j.id, CASE
     WHEN jsonb_typeof(decoded.payload)='object'
       AND COALESCE(jsonb_typeof(decoded.payload->'description_html'),'null') IN ('null','string')
+      AND COALESCE(jsonb_typeof(decoded.payload->'raw_metadata'),'object')='object'
     THEN (CASE
         WHEN COALESCE(jsonb_typeof(decoded.payload->'description_text'),'null') IN ('null','string')
           AND CASE
@@ -69,14 +71,8 @@ SELECT j.id, CASE
               WHEN posted.stamp ~ '{_UTC_STAMP}' AND pg_input_is_valid(posted.stamp,'timestamptz')
               THEN posted.stamp::timestamptz < retained.earliest - interval '24 hours'
               ELSE false END
-        THEN decoded.payload - CASE
-            WHEN jsonb_typeof(decoded.payload->'raw_metadata')='object'
-            THEN ARRAY['description_html','description_text','raw_metadata']
-            ELSE ARRAY['description_html','description_text'] END
-        ELSE decoded.payload - CASE
-            WHEN jsonb_typeof(decoded.payload->'raw_metadata')='object'
-            THEN ARRAY['description_html','raw_metadata']
-            ELSE ARRAY['description_html'] END
+        THEN {postgres_match_payload("decoded.payload", omit_stale_text=True)}
+        ELSE {postgres_match_payload("decoded.payload")}
         END)::text
     ELSE j.payload_json
 END AS payload_json

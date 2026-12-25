@@ -976,3 +976,244 @@ def test_admission_store_cannot_extend_runtime_health_age_or_candidate_limit(tmp
     with pytest.raises(ValueError, match="candidate limit"):
         store.health_candidates(now=NOW, limit=301)
     assert store.health_candidates(now=NOW, limit=300, admission_max_age_hours=48)
+
+
+def exercise_monotonic_health(store):
+    active = {
+        "classification": "active", "current_postings": 1, "inventory_exact": True,
+        "http_status": 200, "request_count": 1, "error": None,
+    }
+    invalid = {
+        "classification": "invalid", "current_postings": None, "inventory_exact": None,
+        "http_status": 404, "request_count": 1, "error": "HTTP 404",
+    }
+    latest = NOW + timedelta(hours=2)
+    earlier = latest - timedelta(hours=1)
+
+    def observe(board):
+        url = f"https://job-boards.greenhouse.io/{board}/jobs/123"
+        candidate = candidate_from_url(url)
+        assert candidate is not None
+        store.observe_candidate(
+            **candidate, discovery_source="commoncrawl-cdx", crawl_id="synthetic-health",
+            query_id="greenhouse", captured_at=NOW.isoformat(),
+            discovered_url=url, observed_at=NOW,
+        )
+        return candidate["target_identity"]
+
+    def record(identity, checked, result):
+        return store.record_health_batch([(identity, checked, result)])
+
+    def state(identity):
+        with store.repository.connect() as connection:
+            return dict(connection.execute(
+                "SELECT latest_health_classification,latest_health_checked_at,"
+                "latest_health_evidence_sha256,admitted,admitted_at,next_health_check_at "
+                "FROM source_discovery_targets WHERE target_identity=?", (identity,),
+            ).fetchone())
+
+    first = observe("monotonic-active")
+    assert record(first, latest, active) == [(first, "newly_admitted")]
+    before = state(first)
+    assert record(first, earlier, invalid) == []
+    assert state(first) == before
+    assert first in {target.target_identity for target in store.admitted_targets(now=latest)}
+
+    second = observe("monotonic-invalid")
+    assert record(second, latest, invalid) == []
+    before = state(second)
+    assert record(second, earlier, active) == []
+    assert state(second) == before
+    assert second not in {target.target_identity for target in store.admitted_targets(now=latest)}
+
+    # Equal-time distinct observations hold, regardless of arrival order;
+    # exact duplicate replay is idempotent and cannot clear the hold.
+    for board, initial, conflicting in (
+        ("monotonic-tie-a", active, invalid), ("monotonic-tie-b", invalid, active),
+    ):
+        identity = observe(board)
+        assert record(identity, latest, initial) == (
+            [(identity, "newly_admitted")] if initial == active else []
+        )
+        exact = state(identity)
+        assert record(identity, latest, initial) == []
+        assert state(identity) == exact
+        assert record(identity, latest, conflicting) == []
+        held = state(identity)
+        assert held["latest_health_classification"] == "transient_failure"
+        assert held["admitted"] == 0
+        assert held["next_health_check_at"] == (latest + timedelta(hours=6)).isoformat()
+        record(identity, latest, initial)
+        record(identity, earlier, active)
+        assert state(identity) == held
+        assert identity not in {target.target_identity for target in store.admitted_targets(now=latest)}
+        with store.repository.connect() as connection:
+            rows = connection.execute(
+                "SELECT classification,request_count,evidence_sha256 "
+                "FROM source_discovery_health_evidence WHERE target_identity=?",
+                (identity,),
+            ).fetchall()
+        assert len(rows) == 4
+        markers = [row for row in rows if row["evidence_sha256"] == held["latest_health_evidence_sha256"]]
+        assert len(markers) == 1
+        assert markers[0]["request_count"] == 0
+        # Retention cannot delete the current witness even if tied hashes sort
+        # after it. A newer valid observation may later clear the local hold.
+        store.prune_evidence(now=latest + timedelta(days=31), retention_days=30)
+        with store.repository.connect() as connection:
+            marker = connection.execute(
+                "SELECT request_count FROM source_discovery_health_evidence WHERE evidence_sha256=?",
+                (held["latest_health_evidence_sha256"],),
+            ).fetchone()
+        assert marker is not None and marker["request_count"] == 0
+        assert record(identity, latest + timedelta(hours=7), active) == [
+            (identity, "reactivated" if initial == active else "newly_admitted"),
+        ]
+        assert identity in {
+            target.target_identity for target in store.admitted_targets(now=latest + timedelta(hours=7))
+        }
+
+    # A temporary active intermediate state in the same transaction has
+    # never become an externally visible admission transition.
+    transient = observe("monotonic-batch-transient")
+    assert store.record_health_batch([
+        (transient, latest, active), (transient, latest, invalid),
+    ]) == []
+    assert state(transient)["admitted"] == 0
+    assert state(transient)["admitted_at"] is None
+    recovered_at = latest + timedelta(hours=7)
+    assert record(transient, recovered_at, active) == [(transient, "newly_admitted")]
+    assert state(transient)["admitted_at"] == recovered_at.isoformat()
+    # Committed historical admission must not disappear when a later batch
+    # ends held after an intermediate observation.
+    historically_admitted = observe("monotonic-batch-historical")
+    assert record(historically_admitted, NOW, active) == [(historically_admitted, "newly_admitted")]
+    assert store.record_health_batch([
+        (historically_admitted, latest, active), (historically_admitted, latest, invalid),
+    ]) == []
+    assert state(historically_admitted)["admitted_at"] == NOW.isoformat()
+    assert state(historically_admitted)["admitted"] == 0
+    assert record(historically_admitted, recovered_at, active) == [(historically_admitted, "reactivated")]
+    assert state(historically_admitted)["admitted_at"] == NOW.isoformat()
+    # The actual indexed and board runtime inputs consume the same admission
+    # state; verify the recovered exact employer lead through normal inventory.
+    from test_headcountlabs_verify import US_BRIEF, _hcl_record
+
+    from job_scout.headcountlabs import extract_headcountlabs_lead
+    from job_scout.headcountlabs_verify import persist_admitted_verified_leads
+
+    verification_now = latest + timedelta(hours=7)
+    admitted = store.admitted_targets(now=verification_now)
+    approved = {target.target_identity: target.company_hint for target in admitted}
+    runtime, _ = overlay_admitted_targets(_base_registry(), admitted)
+    assert first in {target.target_identity for target in runtime.targets}
+    assert second not in {target.target_identity for target in runtime.targets}
+    urls = [
+        "https://job-boards.greenhouse.io/monotonic-active/jobs/123",
+        "https://job-boards.greenhouse.io/monotonic-invalid/jobs/123",
+    ]
+    leads = []
+    for index, url in enumerate(urls):
+        record = _hcl_record(
+            f"monotonic-{index}", url, "greenhouse", source_posted_at=NOW.isoformat(),
+        )
+        record["postings"][0].update(
+            first_seen_at=NOW.isoformat(), last_completed_fetch_at=latest.isoformat(),
+            latest_application_check={"result": "available", "checked_at": latest.isoformat()},
+        )
+        leads.append(extract_headcountlabs_lead(
+            record, region="us", allowed_countries={"US"}, brief=US_BRIEF,
+        ))
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        assert request.url.path == "/v1/boards/monotonic-active/jobs/123"
+        return httpx.Response(200, json={
+            "id": 123, "title": "Software Engineer", "absolute_url": urls[0],
+            "location": {"name": "Remote, United States"},
+            "content": "<p>Remote US software engineer role.</p>",
+            "first_published": NOW.isoformat(),
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        report = persist_admitted_verified_leads(
+            leads, repository=store.repository, brief=US_BRIEF, now=verification_now,
+            client=client, approved_companies=approved,
+        )
+    assert calls == ["/v1/boards/monotonic-active/jobs/123"]
+    assert report["persisted_jobs"] == 1
+    assert report["deferred_unadmitted"] == 1
+
+
+def test_health_admission_observations_are_monotonic(tmp_path):
+    exercise_monotonic_health(SourceDiscoveryStore(SQLiteRepository(tmp_path / "monotonic.sqlite3")))
+
+
+def test_run_report_counts_only_actual_committed_admission_transitions(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from job_scout import source_discovery
+
+    database = tmp_path / "transitions.sqlite3"
+    store = SourceDiscoveryStore(SQLiteRepository(database))
+    active = {
+        "classification": "active", "current_postings": 1, "inventory_exact": True,
+        "http_status": 200, "request_count": 1, "error": None,
+    }
+    invalid = {
+        "classification": "invalid", "current_postings": None, "inventory_exact": None,
+        "http_status": 404, "request_count": 1, "error": "HTTP 404",
+    }
+    identities = {}
+    for name in ("new", "reactivated", "stale", "duplicate"):
+        url = f"https://job-boards.greenhouse.io/synthetic-{name}/jobs/123"
+        candidate = candidate_from_url(url)
+        assert candidate is not None
+        identity = candidate["target_identity"]
+        identities[name] = identity
+        store.observe_candidate(
+            **candidate, discovery_source="commoncrawl-cdx", crawl_id="synthetic",
+            query_id="greenhouse", captured_at=NOW.isoformat(), discovered_url=url,
+            observed_at=NOW - timedelta(days=10),
+        )
+        if name == "reactivated":
+            store.record_health(target_identity=identity, checked_at=NOW - timedelta(days=9), result=active)
+            store.record_health(target_identity=identity, checked_at=NOW - timedelta(days=8), result=invalid)
+
+    # Simulate a reviewed selection without introducing any real employer or
+    # changing the ordinary review authority implementation.
+    monkeypatch.setattr(source_discovery, "REVIEWED_GREENHOUSE_SEEDS", [
+        SimpleNamespace(identity=identity) for identity in identities.values()
+    ])
+    monkeypatch.setattr(source_discovery, "_queue_reviewed_greenhouse", lambda *args, **kwargs: {})
+
+    def probe(_self, candidate, **_kwargs):
+        identity = candidate["target_identity"]
+        if identity == identities["stale"]:
+            # This older in-progress observation completes after a newer
+            # independent result has already become authoritative.
+            store.record_health(
+                target_identity=identity, checked_at=NOW + timedelta(minutes=1), result=invalid,
+            )
+        elif identity == identities["duplicate"]:
+            # Another caller committed exactly this observation first.
+            store.record_health(target_identity=identity, checked_at=NOW, result=active)
+        return active
+
+    monkeypatch.setattr(SourceAdmissionProbe, "probe", probe)
+    registry = tmp_path / "registry.json"
+    registry.write_text(_base_registry().model_dump_json(), encoding="utf-8")
+    report = run_once(
+        database=database, base_registry_path=registry, output=tmp_path / "report.json",
+        max_health_checks=4, now=NOW, skip_discovery=True, include_reviewed_greenhouse_v1=True,
+    )
+    assert report["health"]["checked"] == 4
+    assert report["health"]["classifications"] == {"active": 4}
+    assert report["health"]["newly_admitted"] == 1
+    assert report["health"]["reactivated"] == 1
+    assert report["reviewed_seed"]["newly_admitted_identities"] == [identities["new"]]
+    assert set(report["reviewed_seed"]["active_in_final_overlay"]) == {
+        identities["new"], identities["reactivated"], identities["duplicate"],
+    }
+    assert report["runtime_overlay"]["dynamic_admitted_targets"] == 3
