@@ -61,7 +61,6 @@ def _public_result(profile, result: dict[str, object]) -> dict[str, object]:
         "retention",
         "sheet_reconciliation",
         "client_funnel",
-        "priority_greenhouse_confirmed_new",
         "priority_greenhouse_confirmed_employers",
     )
     public = {

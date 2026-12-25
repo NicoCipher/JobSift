@@ -14,8 +14,9 @@ import pytest
 from test_shard_benchmark import NOW, _all, _job, _registry
 
 from job_scout import inventory_refresh, shard_benchmark
-from job_scout.domain.models import CollectionResult, CollectionStatus
+from job_scout.domain.models import CollectionResult, CollectionStatus, RuleIntent, SearchBrief
 from job_scout.public_log_summary import (
+    benchmark_fan_in_projection,
     plan_projection,
     public_summary,
     shard_projection,
@@ -111,6 +112,139 @@ def test_collect_cli_exact_original_artifact_bytes_and_counts(kind, monkeypatch,
     assert summary["counts"] == artifact.metrics.model_dump() and SECRET not in json.dumps(summary)
 
 
+def test_benchmark_plan_sidecar_keeps_private_plan_bytes(monkeypatch, tmp_path, capsys):
+    registry = _registry().model_copy(update={"registry_id": SECRET})
+    registry_file = tmp_path / "registry.json"
+    registry_file.write_text(registry.model_dump_json())
+    base, protected, sidecar = (tmp_path/name for name in ("base", "protected", "summary.json"))
+    args = ["fixture", "plan", "--registry", str(registry_file)]
+    for source in _all(1):
+        args.extend(["--limit", f"{source}=1", "--shards", f"{source}=1"])
+    monkeypatch.setattr(sys, "argv", [*args, "--output-dir", str(base)])
+    shard_benchmark.main()
+    assert SECRET in capsys.readouterr().out
+    monkeypatch.setattr(sys, "argv", [*args, "--output-dir", str(protected), "--public-summary-file", str(sidecar)])
+    shard_benchmark.main()
+    assert not capsys.readouterr().out
+    assert {p.name: p.read_bytes() for p in base.glob("*.json")} == {p.name: p.read_bytes() for p in protected.glob("*.json")}
+    assert SECRET.encode() in (protected / "plan.json").read_bytes()
+    summary = public_summary("benchmark_plan", sidecar, 0)
+    assert summary["counts"]["total_targets"] == 5
+    assert summary["counts"]["total_shards"] == 5
+    assert SECRET not in json.dumps(summary)
+
+
+def test_benchmark_fan_in_sidecar_preserves_report_and_persistence(monkeypatch, tmp_path, capsys):
+    registry = _registry().model_copy(update={"registry_id": SECRET})
+    _, subset, manifest = shard_benchmark.build_benchmark_plan(
+        registry, target_limits_by_source=_all(1), shard_counts_by_source=_all(1),
+    )
+
+    class Collector:
+        client = None
+
+        def __init__(self, source):
+            self.source = source
+
+        def collect(self, target):
+            return CollectionResult(
+                source=self.source, target=target, status=CollectionStatus.SUCCESS,
+                jobs=[_job(self.source, target)], raw_postings_received=1,
+            )
+
+    artifacts_dir = tmp_path / "artifacts"
+    artifacts_dir.mkdir()
+    for shard in manifest.shards:
+        artifact = collect_shard(
+            registry=subset, manifest=manifest, shard_id=shard.shard_id,
+            collector_factory=Collector, now=lambda: NOW, monotonic=lambda: 0.0,
+        )
+        (artifacts_dir / f"{shard.shard_id}.json").write_text(artifact.model_dump_json())
+    registry_file, manifest_file, brief_file = (
+        tmp_path / name for name in ("registry.json", "manifest.json", "brief.json")
+    )
+    registry_file.write_text(subset.model_dump_json())
+    manifest_file.write_text(manifest.model_dump_json())
+    brief_file.write_text(SearchBrief(
+        client_id=SECRET, target_roles=["Software Engineer"], management_roles=RuleIntent.IGNORE,
+    ).model_dump_json())
+    original_persist = shard_benchmark.persist_shard_artifacts
+    monkeypatch.setattr(shard_benchmark, "persist_shard_artifacts",
+                        lambda **kwargs: original_persist(**kwargs, now=lambda: NOW))
+    original_fan_in = shard_benchmark.run_benchmark_fan_in
+    raw_databases = {}
+
+    def capture_real_persistence(**kwargs):
+        report = original_fan_in(**kwargs)
+        repository = kwargs["repository"]
+        with repository.connect() as connection:
+            assert connection.execute("SELECT COUNT(*) FROM exports").fetchone()[0] == 0
+        path = Path(repository.path)
+        raw_databases[path] = path.read_bytes()
+        return report
+
+    monkeypatch.setattr(shard_benchmark, "run_benchmark_fan_in", capture_real_persistence)
+    args = ["fixture", "fan-in", "--registry", str(registry_file), "--manifest", str(manifest_file),
+            "--artifacts-dir", str(artifacts_dir), "--brief", str(brief_file)]
+    files_before = {p.name: p.read_bytes() for p in artifacts_dir.glob("*.json")}
+    base, protected, sidecar = (tmp_path / name for name in ("base.json", "protected.json", "summary.json"))
+    legacy_db, protected_db = (tmp_path / name for name in ("legacy.sqlite3", "protected.sqlite3"))
+    monkeypatch.setattr(sys, "argv", [*args, "--database", str(legacy_db), "--output", str(base)])
+    shard_benchmark.main()
+    assert SECRET in capsys.readouterr().out
+    monkeypatch.setattr(sys, "argv", [*args, "--database", str(protected_db), "--output", str(protected),
+                                      "--public-summary-file", str(sidecar)])
+    shard_benchmark.main()
+    assert not capsys.readouterr().out
+    assert base.read_bytes() == protected.read_bytes() and SECRET.encode() in protected.read_bytes()
+    assert {p.name: p.read_bytes() for p in artifacts_dir.glob("*.json")} == files_before
+    # Projection never touches either database after actual persistence.
+    assert all(path.read_bytes() == raw for path, raw in raw_databases.items())
+    summary = public_summary("benchmark_fan_in", sidecar, 0)
+    assert SECRET not in json.dumps(summary)
+    assert summary["counts"]["fan_in_status"] == "success"
+    assert summary["counts"]["targets_attempted"] == 5
+    assert summary["counts"]["freshness_eligible_matches"] == 5
+    assert summary["counts"]["active_inventory_jobs"] == 5
+    assert summary["counts"]["distinct_matched_delivery_groups"] == 5
+
+
+def test_benchmark_fan_in_projection_rejects_hostile_values(tmp_path):
+    report = NS(active_inventory_jobs=1, distinct_matched_employers=True,
+                fan_in=NS(status=SECRET, registry_id=SECRET, run_id=SECRET,
+                          metrics=NS(targets_attempted=1, targets_failed=-1, raw_postings_received=SECRET)),
+                evaluation=NS(client_id=SECRET, freshness_eligible_matches=2, total_evaluated=[]))
+    counts = benchmark_fan_in_projection(report)
+    assert counts == {"active_inventory_jobs": 1, "targets_attempted": 1, "freshness_eligible_matches": 2}
+    sidecar = tmp_path / "summary.json"
+    write_sidecar(sidecar, {**counts, "client_id": SECRET, "fan_in_status": SECRET, "run_id": SECRET})
+    assert public_summary("benchmark_fan_in", sidecar, 0)["counts"] == counts
+    assert SECRET not in json.dumps(public_summary("benchmark_fan_in", sidecar, 0))
+
+
+@pytest.mark.parametrize("command", ["plan", "fan-in"])
+def test_benchmark_public_mode_error_is_static(monkeypatch, tmp_path, capsys, command):
+    def fail(*_args, **_kwargs):
+        raise ValueError(SECRET)
+
+    monkeypatch.setattr(shard_benchmark, "load_production_registry", fail)
+    extra = (["--output-dir", "unused", "--limit", "greenhouse=1", "--shards", "greenhouse=1"]
+             if command == "plan" else ["--manifest", "unused", "--artifacts-dir", "unused",
+                                        "--database", "unused", "--output", "unused"])
+    args = ["fixture", command, "--registry", "unused", *extra]
+    monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(SystemExit) as local:
+        shard_benchmark.main()
+    assert local.value.code == 2 and SECRET in capsys.readouterr().err
+    monkeypatch.setattr(sys, "argv", [*args, "--public-summary-file", str(tmp_path / "summary.json")])
+    with pytest.raises(SystemExit) as hosted:
+        shard_benchmark.main()
+    assert hosted.value.code == 2
+    captured = capsys.readouterr()
+    assert SECRET not in captured.err and SECRET not in captured.out
+    assert "benchmark failed" in captured.err
+
+
 def test_inventory_plan_sidecar_keeps_private_plan_bytes(monkeypatch, tmp_path, capsys):
     registry = _registry()
     registry_file = tmp_path/"registry.json"
@@ -142,7 +276,7 @@ def _step(path, name, end):
     return dedent(raw.split("run: |",1)[1])
 
 
-@pytest.mark.parametrize("kind", ["live_runner", "inventory_plan", "inventory_shard", "benchmark_shard"])
+@pytest.mark.parametrize("kind", ["live_runner", "inventory_plan", "inventory_shard", "benchmark_plan", "benchmark_shard", "benchmark_fan_in"])
 @pytest.mark.parametrize("code", [0, 2, 7])
 @pytest.mark.parametrize("summary_failure", [False, True])
 def test_workflow_hosted_shell_hides_child_output_and_preserves_status(kind, code, summary_failure, tmp_path):
@@ -153,6 +287,12 @@ def test_workflow_hosted_shell_hides_child_output_and_preserves_status(kind, cod
     elif kind == "inventory_plan":
         shell = _step(".github/workflows/refresh-live-inventory.yml", "Build rotating refresh cohort", "      - name: Export worker matrix")
         machine = tmp_path/"refresh-plan/plan.json"
+    elif kind == "benchmark_plan":
+        shell = _step(".github/workflows/bounded-source-benchmark.yml", "Build bounded benchmark plan", "      - name: Export worker matrix")
+        machine = tmp_path / "benchmark-plan/plan.json"
+    elif kind == "benchmark_fan_in":
+        shell = _step(".github/workflows/bounded-source-benchmark.yml", "Validate, persist locally, and evaluate", "      - name: Publish benchmark evidence")
+        machine = tmp_path / "benchmark-result/report.json"
     else:
         path = ".github/workflows/refresh-live-inventory.yml" if kind == "inventory_shard" else ".github/workflows/bounded-source-benchmark.yml"
         shell = _step(path, "Collect ${{ matrix.shard_id }}", "      - uses: actions/upload-artifact")
@@ -161,6 +301,10 @@ def test_workflow_hosted_shell_hides_child_output_and_preserves_status(kind, cod
     fake = tmp_path/"python"
     fake.write_text('''#!/usr/bin/env bash
 set -eu
+if [[ "$1" == -c ]]; then
+  printf '%s\n' "$PRIVATE_ERROR" >&2
+  exit 0
+fi
 if [[ "$2" == job_scout.public_log_summary ]]; then
   if [[ "$SUMMARY_FAILURE" == true ]]; then printf '%s\\n' "$PRIVATE_ERROR" >&2; exit 99; fi
   exec "$REAL_PYTHON" "$@"
@@ -185,7 +329,7 @@ exit "$CHILD_STATUS"
     env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "REAL_PYTHON": sys.executable, "PYTHONPATH": str(ROOT),
            "PRIVATE_JSON": private, "PRIVATE_ERROR": SECRET, "KIND": kind, "MACHINE": str(machine), "CHILD_STATUS": str(code),
            "SUMMARY_FAILURE": str(summary_failure).lower(),
-           "REFRESH_MODE": "scheduled", "REPEAT_INVALID_ONCE": "", "CYPHER_RANKED": "false", "GITHUB_REF": "refs/heads/main",
+           "EVENT_NAME": "push", "REFRESH_MODE": "scheduled", "REPEAT_INVALID_ONCE": "", "CYPHER_RANKED": "false", "GITHUB_REF": "refs/heads/main",
            "WORKDAY_TARGETS": "25", "WORKDAY_DETAIL_CONCURRENCY": "4", "FAST_PROVIDER_COVERAGE_COHORTS": "6",
            "YIELD_EXTRA_BUDGET": "100", "LOGICAL_COHORT": "0", "JOBSIFT_DATABASE": "unused-synthetic"}
     result = subprocess.run(["bash", "-e", "-c", shell], cwd=tmp_path, env=env, capture_output=True, check=False, text=True)
