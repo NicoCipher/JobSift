@@ -45,6 +45,7 @@ from job_scout.provider_delivery_policy import (
 )
 from job_scout.storage.factory import postgres_database_url
 from job_scout.storage.inventory_runs import latest_hpe_observation
+from job_scout.storage.postgres_connect import NeonTransferAdmissionHeld, connect_postgres
 
 if TYPE_CHECKING:
     from job_scout.storage.sqlite import SQLiteRepository
@@ -815,8 +816,8 @@ class DailyBatchStore:
 
             raw = None
             try:
-                raw = psycopg.connect(
-                    database_url,
+                raw = connect_postgres(
+                    "batch_review", database_url,
                     row_factory=dict_row,
                     autocommit=False,
                     connect_timeout=5,
@@ -828,7 +829,7 @@ class DailyBatchStore:
                 rows = DailyBatchStore._frozen_rows(connection, result)
                 raw.rollback()
                 return result, rows
-            except psycopg.Error as error:
+            except (psycopg.Error, NeonTransferAdmissionHeld) as error:
                 if raw is not None:
                     raw.rollback()
                 raise sqlite3.DatabaseError(str(error)) from error

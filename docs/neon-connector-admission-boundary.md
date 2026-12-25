@@ -1,0 +1,55 @@
+# Prospective Postgres connection boundary — no production authority
+
+This isolated code-only change centralizes six existing Python PostgreSQL
+connection sites, preserving the raw driver, parameters and transaction
+semantics when the default guard is off. No workflow, scheduler, secret,
+connection target, data, budget, or deployment settings are changed.
+There is no provider usage request, database mutation, or new persistent state.
+
+| Connector site | Existing consumption |
+|---|---|
+| repository | Factory and direct PostgresRepository construction (including initialized-only), subsequent read and write operations, inventory, sourcing, delivery, operator snapshots and maintenance |
+| batch_review | Exact prepared batch read-only review |
+| strict_review | Strict-release repeatable-read verification |
+| read_service | Optional loopback trusted-development read-only service |
+| operator_health | Backend database connectivity check |
+| pilot_attribution | Bounded post-run pilot attribution (existing pilot-specific allowance still checked) |
+
+`JOBSIFT_NEON_TRANSFER_GUARD` is an **unconfigured prospective** flag:
+absent or exactly `false` retains the legacy connector. Exactly `true` without
+a scoped controlled connector holds before the driver call. Unrecognized values
+also hold. A guard-enabled operation cannot use the existing injected health
+test connector as a fallback. The scoped adapter is never installed by the
+normal entrypoints; injecting a callable is not proof of authentication.
+No process, workflow or settings have been enabled. Legacy operation is
+still subject to the owner's existing pause and prior release restrictions.
+
+The adapter must independently consume a durable whole-operation reservation
+before the first connection (including repository initialization), bind the
+approved account/target, role, deadline and all connections/retries/recovery,
+and enforce the entire operation transport allowance. This seam does not
+have a real adapter, provider meter, wire measurement, CAS store, protected
+host authority, or enforceable billed-transfer ceiling. It makes no claim
+that SQL result size, client received bytes, TLS/protocol overhead estimates,
+or delayed project-level provider metrics are equal to account-wide billed
+transfer. A lost/uncertain operation must remain conservatively reserved;
+month boundaries, account/connection changes, and restore reconciliation are
+external obligations. The established 1 GB pilot reserve and its check remain
+unchanged; do not change them to the prospective 4.7 GB account ceiling.
+
+**Uncovered existing raw connection:** the manually dispatched
+`diagnose-neon-target.yml` contains inline Python and installs only psycopg,
+not JobSift. It still calls the raw driver. It must remain held and requires
+separate approved shared admission wiring before claiming all-consumer
+coverage. Source AST checks identify this explicit exception and every
+currently known centralized Python call site; they are not a malicious-code
+sandbox. Other unregulated consumers outside this repository (direct access,
+old commits/retries, other projects, credentials or manual tools) are not
+accounted for. Existing separate GitHub concurrency groups do not constitute
+an account-wide atomic budget.
+
+Verified locally with fake connector objects only. The tests exercise the
+actual six entrypoints, default-off kwargs/transaction/close behavior,
+guard-on absence, invalid flags, adapter denial/exception redaction,
+no fallback, no retry and preservation of the existing read-only behavior.
+No real connection, source request or production approval is implied.

@@ -14,6 +14,7 @@ from job_scout.delivery_profiles import delivery_profile_control_id
 from job_scout.domain.daily_batch import RetryableDestinationConflict
 from job_scout.sourcing_plan import SourcingPlan
 from job_scout.storage.factory import create_repository, postgres_database_url
+from job_scout.storage.postgres_connect import NeonTransferAdmissionHeld, connect_postgres
 from job_scout.strict_generation_scope import (
     _HEX,
     _UNRESOLVED,
@@ -104,14 +105,14 @@ def reading(database: Path):
     from job_scout.storage.postgres import PostgresConnection
 
     try:
-        with closing(psycopg.connect(url, row_factory=dict_row, connect_timeout=5)) as raw:
+        with closing(connect_postgres("strict_review", url, row_factory=dict_row, connect_timeout=5)) as raw:
             try:
                 raw.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
                 raw.execute("SET LOCAL statement_timeout = '5s'")
                 yield PostgresConnection(raw)
             finally:
                 raw.rollback()
-    except psycopg.Error:
+    except (psycopg.Error, NeonTransferAdmissionHeld):
         raise sqlite3.DatabaseError("strict scope could not read the destination state") from None
 
 
