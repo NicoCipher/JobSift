@@ -23,6 +23,7 @@ from job_scout.service.schemas import (
     Provenance,
 )
 from job_scout.storage.factory import postgres_database_url
+from job_scout.storage.postgres_connect import NeonTransferAdmissionHeld, connect_postgres
 
 
 def safe_url(value, vacancy=False):
@@ -80,13 +81,12 @@ class ReadStore:
         if database_url:
             raw = None
             try:
-                import psycopg
                 from psycopg.rows import dict_row
 
                 from job_scout.storage.postgres import PostgresConnection
 
-                raw = psycopg.connect(
-                    database_url,
+                raw = connect_postgres(
+                    "read_service", database_url,
                     row_factory=dict_row,
                     autocommit=False,
                     connect_timeout=5,
@@ -96,7 +96,7 @@ class ReadStore:
                 c.execute("SET LOCAL statement_timeout = '5s'")
                 yield c
                 raw.rollback()
-            except (ValueError, KeyError, TypeError):
+            except (ValueError, KeyError, TypeError, NeonTransferAdmissionHeld):
                 if raw is not None:
                     raw.rollback()
                 raise ServiceError("EVIDENCE_UNAVAILABLE") from None

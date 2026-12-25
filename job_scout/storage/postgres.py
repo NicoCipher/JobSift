@@ -23,6 +23,7 @@ from job_scout.dedupe.resolver import delivery_keys
 from job_scout.domain.models import Job, JobLifecycle
 from job_scout.domain.review_preview import REVIEW_CLIENTS, REVIEW_PROVIDERS
 from job_scout.incremental_collection import INCREMENTAL_SOURCES
+from job_scout.storage.postgres_connect import connect_postgres
 from job_scout.storage.sqlite import SQLiteRepository
 
 POSTGRES_SCHEMA_VERSION = "postgres-v1"
@@ -1073,8 +1074,8 @@ class PostgresRepository(SQLiteRepository):
 
         raw = None
         try:
-            raw = psycopg.connect(
-                self.database_url,
+            raw = connect_postgres(
+                "repository", self.database_url,
                 row_factory=dict_row,
                 autocommit=False,
                 connect_timeout=5,

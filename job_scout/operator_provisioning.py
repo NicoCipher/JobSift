@@ -36,6 +36,7 @@ from job_scout.operator_clients import (
     provisioning_payload_sha256,
 )
 from job_scout.storage.factory import create_repository
+from job_scout.storage.postgres_connect import connect_postgres
 
 
 class ProvisioningFailure(ValueError):
@@ -319,14 +320,9 @@ def health_check(
     try:
         if not database_url.strip():
             raise ValueError("database URL is missing")
-        if database_connect is None:
-            import psycopg
-
-            connect = psycopg.connect
-        else:
-            connect = database_connect
-        with connect(
-            database_url,
+        with connect_postgres(
+            "operator_health", database_url,
+            legacy_connect=database_connect,
             connect_timeout=8,
             options="-c default_transaction_read_only=on",
         ) as connection:
