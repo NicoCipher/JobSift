@@ -1743,3 +1743,15 @@ def test_postgres_operator_delivered_count_projects_only_frozen_link(migration_d
     from test_operator_snapshot import exercise_delivered_today_projection
 
     exercise_delivered_today_projection(PostgresRepository(migration_database))
+
+
+def test_postgres_warm_destination_observations(migration_database, monkeypatch):
+    from test_warm_destination_observations import exercise_warm_destination_observations
+
+    exercise_warm_destination_observations(PostgresRepository(migration_database), monkeypatch)
+
+
+def test_postgres_concurrent_destination_observations(migration_database):
+    from test_warm_destination_observations import exercise_concurrent_destination_observations
+
+    exercise_concurrent_destination_observations(PostgresRepository(migration_database))

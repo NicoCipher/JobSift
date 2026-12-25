@@ -978,22 +978,51 @@ class SQLiteRepository:
             reject_preview_target(connection, client_id, destination)
             if before_import is not None:
                 before_import(connection)
-            for normalized, identity in sorted(unique.items()):
-                source, board, job_id = identity
-                inserted += connection.execute(
-                    "INSERT OR IGNORE INTO destination_observed_links "
-                    "(client_id,destination,normalized_url,source,source_board_id,"
-                    "source_job_id,first_observed_at) VALUES (?,?,?,?,?,?,?)",
-                    (
-                        client_id,
-                        destination,
-                        normalized,
-                        source,
-                        board,
-                        job_id,
-                        now,
-                    ),
-                ).rowcount
+            # A warm reconciliation may repeatedly see thousands of old Sheet
+            # links. Send the exact normalized URLs in bounded chunks, returning
+            # only missing ordinals instead of a full copy of stored history.
+            # The existing writer lock protects membership and insertion together.
+            ordered = sorted(unique.items())
+            # The first import has no existing membership to subtract. Avoid
+            # sending every URL twice on that cold path.
+            has_history = connection.execute(
+                "SELECT 1 FROM destination_observed_links WHERE client_id=? "
+                "AND destination=? LIMIT 1",
+                (client_id, destination),
+            ).fetchone() is not None
+            for start in range(0, len(ordered), 200):
+                chunk = ordered[start:start + 200]
+                if has_history:
+                    values = ",".join(f"({ordinal},?)" for ordinal in range(len(chunk)))
+                    missing = connection.execute(
+                        "WITH observed_candidate(ordinal,normalized_url) AS (VALUES "
+                        + values + ") "
+                        "SELECT c.ordinal FROM observed_candidate c WHERE NOT EXISTS ("
+                        "SELECT 1 FROM destination_observed_links d "
+                        "WHERE d.client_id=? AND d.destination=? "
+                        "AND d.normalized_url=c.normalized_url) ORDER BY c.ordinal",
+                        (*[normalized for normalized, _ in chunk], client_id, destination),
+                    ).fetchall()
+                    ordinals = [row[0] for row in missing]
+                else:
+                    ordinals = range(len(chunk))
+                for ordinal in ordinals:
+                    normalized, identity = chunk[ordinal]
+                    source, board, job_id = identity
+                    inserted += connection.execute(
+                        "INSERT OR IGNORE INTO destination_observed_links "
+                        "(client_id,destination,normalized_url,source,source_board_id,"
+                        "source_job_id,first_observed_at) VALUES (?,?,?,?,?,?,?)",
+                        (
+                            client_id,
+                            destination,
+                            normalized,
+                            source,
+                            board,
+                            job_id,
+                            now,
+                        ),
+                    ).rowcount
         return inserted, len(unique)
 
     @staticmethod

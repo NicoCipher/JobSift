@@ -8,6 +8,7 @@ creates inventory, JobMatch, group, export, or destination-observation records.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from uuid import NAMESPACE_URL, uuid5
@@ -87,6 +88,9 @@ class _PreviewGate:
     repository: object
     private: DeferredReviewStore = field(repr=False)
     authorization: ReviewPreviewAuthorization
+    reconcile_only: bool = False
+    _snapshot_authenticated: bool = field(default=False, init=False, repr=False, compare=False)
+    _paused_at_binding: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self):
         if (
@@ -101,7 +105,9 @@ class _PreviewGate:
     def _bound_destinations(self, c):
         a = self.authorization
         try:
-            registered = self.private._registered_config(c, a.client_id)
+            registered = self.private._registered_config(
+                c, a.client_id, allow_paused_recovery=self.reconcile_only,
+            )
         except PRIVATE_REVIEW_ERRORS:
             raise RetryableDestinationConflict("Review profile is not active and registered") from None
         if registered.destination_id != a.verified_destination_id:
@@ -121,7 +127,7 @@ class _PreviewGate:
             raise RetryableDestinationConflict("Review preview destination binding changed")
         return verified, preview
 
-    def check_binding(self, c, result: ReviewPreviewResult):
+    def check_binding(self, c, result: ReviewPreviewResult, *, _before_authentication: bool = False):
         a = self.authorization
         r = result.request
         if (
@@ -135,6 +141,52 @@ class _PreviewGate:
         ):
             raise RetryableDestinationConflict("Review preview receipt scope changed")
         self._bound_destinations(c)
+        if self.reconcile_only:
+            # Only an exact immutable prior journal can use the paused-profile
+            # registration exception. This route cannot prepare or append.
+            journal = c.execute(
+                "SELECT b.export_before_sha256,b.export_after_sha256,b.delivered_at,p.status "
+                "FROM daily_batches b JOIN client_delivery_profiles p ON p.client_id=b.client_id "
+                "AND p.destination_id=? WHERE b.batch_id=? AND b.generation_id=? "
+                "AND b.purpose='needs_review' AND b.client_id=? AND b.destination=?",
+                (a.verified_destination_id, result.batch_id, result.generation_id,
+                 a.client_id, r.destination),
+            ).fetchone()
+            if (journal is None or (journal["delivered_at"] is not None and result.status != "delivered")
+                    or journal["export_before_sha256"] == journal["export_after_sha256"]
+                    or not all(isinstance(journal[name], str) and re.fullmatch(r"[0-9a-f]{64}", journal[name])
+                               for name in ("export_before_sha256", "export_after_sha256"))):
+                raise RetryableDestinationConflict("exact Review append journal not proved")
+            paused = journal["status"] == "paused"
+            if paused and not _before_authentication and not self._snapshot_authenticated:
+                # A profile may pause between entry authentication and either
+                # writer lock. A missing snapshot permitted while active never
+                # proves authority to inspect a paused owner's worksheet.
+                raise RetryableDestinationConflict("paused Review recovery key not authenticated")
+            object.__setattr__(self, "_paused_at_binding", paused)
+            return journal
+        return None
+
+    def authenticate_recovery(self, c, result: ReviewPreviewResult):
+        """Authenticate the key at entry, without reading payloads under every lock."""
+        if not self.reconcile_only:
+            raise RetryableDestinationConflict("Review recovery mode required")
+        object.__setattr__(self, "_snapshot_authenticated", False)
+        journal = self.check_binding(c, result, _before_authentication=True)
+        # Authenticate the protected snapshot before allowing a read of
+        # the recorded worksheet. Do not expose or re-use its evidence.
+        try:
+            snapshot = self.private._read_row(c)
+            if snapshot is None:
+                if journal["status"] == "paused":
+                    raise ValueError("paused recovery key cannot be authenticated")
+            else:
+                stored_client, _brief, _items, _holds = self.private._open(snapshot["sealed"])
+                if stored_client != self.authorization.client_id:
+                    raise ValueError("private scope mismatch")
+                object.__setattr__(self, "_snapshot_authenticated", True)
+        except PRIVATE_REVIEW_ERRORS:
+            raise RetryableDestinationConflict("Review recovery scope unavailable") from None
 
     def _find_evidence(self, c, key):
         a = self.authorization
@@ -192,6 +244,8 @@ class _PreviewGate:
     def verify(self, c, result: ReviewPreviewResult):
         # Called under the common writer lock, including immediately before
         # append. Reconcile-only after-images do not require still-live evidence.
+        if self.reconcile_only:
+            raise RetryableDestinationConflict("Review reconciliation cannot append")
         self.check_binding(c, result)
         evidence = self._find_evidence(c, result.request.preview_key)
         self._reject_known(c, evidence)
@@ -251,16 +305,30 @@ def finalize_review_preview(
     reconcile_only: bool = False,
 ) -> ReviewPreviewResult:
     """Use the same frozen-row publisher and durable journal as verified delivery."""
-    gate = _PreviewGate(repository, private, authorization)
+    gate = _PreviewGate(repository, private, authorization, reconcile_only=reconcile_only)
     store = DailyBatchStore(repository, initialize=False)
     result = store.get(batch_id, preview=True)
     DailyBatchStore._require_generation(result, expected_generation_id)
     with repository.connect() as c:
-        gate.check_binding(c, result)
+        if reconcile_only:
+            gate.authenticate_recovery(c, result)
+        else:
+            gate.check_binding(c, result)
         _verified, preview = gate._bound_destinations(c)
     publisher = ClientSheetPublisher(result, sheets_gateway, preview)
+
+    def inspect():
+        try:
+            return publisher.inspect()
+        except (OSError, ValueError):
+            if reconcile_only and gate._paused_at_binding:
+                # A read error is not a new append failure. Preserve the
+                # exact journal and receipt status on paused reconciliation.
+                raise RetryableDestinationConflict("paused Review append not confirmed") from None
+            raise
+
     return store.finalize(
-        batch_id, publisher.plan, publisher.inspect, publisher.publish,
+        batch_id, publisher.plan, inspect, publisher.publish,
         expected_generation_id=expected_generation_id, reconcile_only=reconcile_only,
         publish_checked=publisher.publish, preview_gate=gate,
     )
