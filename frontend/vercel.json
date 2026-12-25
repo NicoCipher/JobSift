@@ -1,7 +1,8 @@
 {
   "git": {
     "deploymentEnabled": {
-      "codex/owner-auth-p1": false
+      "codex/owner-auth-p1": false,
+      "cipher/jobsift-sentry-maintenance-dec25": false
     }
   }
 }

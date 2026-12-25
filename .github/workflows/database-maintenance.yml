@@ -34,11 +34,28 @@ jobs:
       - name: Install JobSift
         run: python -m pip install -e '.[postgres]'
 
+      # Optional telemetry must never prevent the existing retention pass.
+      - name: Install optional error monitoring
+        id: install_monitoring
+        if: >-
+          github.repository == 'NicoCipher/JobSift' &&
+          github.ref == 'refs/heads/main' &&
+          github.run_attempt == '1' &&
+          vars.JOBSIFT_SENTRY_MAINTENANCE_ENABLED == 'true'
+        continue-on-error: true
+        env:
+          NEON_DATABASE_URL: ""
+        run: python -m pip install -e '.[monitoring]'
+
       - name: Validate persistent runtime
         run: |
           test -n "$NEON_DATABASE_URL" || { echo "Missing NEON_DATABASE_URL secret"; exit 1; }
 
       - name: Prune expired inventory
+        env:
+          JOBSIFT_SENTRY_ENABLED: ${{ steps.install_monitoring.outcome == 'success' && 'true' || '' }}
+          JOBSIFT_SENTRY_DSN: ${{ steps.install_monitoring.outcome == 'success' && secrets.JOBSIFT_SENTRY_DSN || '' }}
+          JOBSIFT_SENTRY_APPROVED_DSN_SHA256: ${{ steps.install_monitoring.outcome == 'success' && secrets.JOBSIFT_SENTRY_APPROVED_DSN_SHA256 || '' }}
         run: |
           mkdir -p maintenance-result
           python -m job_scout.inventory_refresh prune \
