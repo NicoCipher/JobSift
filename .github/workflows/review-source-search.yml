@@ -1,63 +1,23 @@
+# TEMPORARY BRANCH-ONLY FILE. Never merge to main.
 name: Review source search
 
 on:
   workflow_dispatch:
     inputs:
-      known_board_review:
-        description: Run ranked known-board checks only (ten ATSs, no delivery)
-        required: false
-        type: boolean
-        default: false
-      board_urls:
-        description: Optional review of up to three candidate ATS board or posting URLs, one per line
-        required: false
-        type: string
-      headcountlabs_usage_diagnostic:
-        description: Inspect free Headcount usage response shape only (one analytics GET, no records or delivery)
-        required: false
-        type: boolean
-        default: false
-      headcountlabs_check:
-        description: Run isolated free Headcount Labs auth/count/job-level check (disposable SQLite only, no Neon or Sheets)
-        required: false
-        type: boolean
-        default: false
-      headcountlabs_europe_rehearsal:
-        description: Optional explicit Europe rehearsal ISO countries (for example DE,PL,GB; blank keeps US-only)
+      schema_source:
+        description: Select one previously approved keyless schema observation
+        required: true
+        type: choice
+        default: none
+        options:
+          - none
+          - yubhub_schema
+          - pegel_schema
+      expected_sha:
+        description: Exact reviewed branch commit (full SHA)
         required: false
         type: string
         default: ""
-      private_link_report_recipient:
-        description: Optional new recipient PUBLIC key for encrypted isolated dual verification only (never supply private key)
-        required: false
-        type: string
-        default: ""
-      headcountlabs_form_check:
-        description: Also check exact supported application controls within the same request cap
-        required: false
-        type: boolean
-        default: false
-      headcountlabs_optional_index_check:
-        description: Isolated targeted optional ATS indexed evidence (US, DE/GB/PL, max 100 free records, 14 index requests and 30 employer GETs, no delivery)
-        required: false
-        type: boolean
-        default: false
-      optional_publication_scopes:
-        description: Explicit isolated optional employer coordinates, provider|board|country separated by semicolons or newlines (max seven, no delivery)
-        required: false
-        type: string
-        default: ""
-      optional_publication_kreative_four:
-        description: Explicit Kreative US Breezy four-candidate sample (only that scope, max nine GETs, no delivery)
-        required: false
-        type: boolean
-        default: false
-
-      optional_publication_kreative_identity:
-        description: One fixed unverified Kreative Breezy posting, structural identity only (max one GET, no form or delivery)
-        required: false
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -67,378 +27,54 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  review:
+  isolated-schema:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 5
     steps:
+      - name: Hold all nonapproved branch or repeated invocations before setup
+        env:
+          SOURCE: ${{ inputs.schema_source }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$SOURCE" != "yubhub_schema" && "$SOURCE" != "pegel_schema" ]]; then
+            echo "Schema test held." >&2
+            exit 2
+          fi
+          if [[ "$GITHUB_EVENT_NAME" != "workflow_dispatch" || "$GITHUB_RUN_ATTEMPT" != "1" || "$GITHUB_REPOSITORY" != "NicoCipher/JobSift" || "$GITHUB_REPOSITORY_ID" != "1356268330" || "$GITHUB_REF" != "refs/heads/diagnostic/keyless-source-shape-once-dec25" || "$GITHUB_WORKFLOW_REF" != "NicoCipher/JobSift/.github/workflows/review-source-search.yml@refs/heads/diagnostic/keyless-source-shape-once-dec25" || ! "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ || "$EXPECTED_SHA" == "0000000000000000000000000000000000000000" || "$GITHUB_SHA" != "$EXPECTED_SHA" || "$GITHUB_WORKFLOW_SHA" != "$EXPECTED_SHA" ]]; then
+            echo "Schema test held." >&2
+            exit 2
+          fi
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install JobSift without delivery extras
-        run: python -m pip install -e .
-      - name: Validate isolated private link report input (no credentials or source requests)
-        if: ${{ inputs.private_link_report_recipient != '' }}
+      - name: Install schema reader dependency only
+        run: python -m pip install 'httpx==0.28.1'
+      - name: One keyless schema request, aggregate only
         env:
-          PRIVATE_RECIPIENT: ${{ inputs.private_link_report_recipient }}
-          KNOWN_BOARD_REVIEW: ${{ inputs.known_board_review }}
-          BOARD_URLS: ${{ inputs.board_urls }}
-          USAGE_DIAGNOSTIC: ${{ inputs.headcountlabs_usage_diagnostic }}
-          HEADCOUNT_CHECK: ${{ inputs.headcountlabs_check }}
-          EUROPE_REHEARSAL: ${{ inputs.headcountlabs_europe_rehearsal }}
-          INDEX_CHECK: ${{ inputs.headcountlabs_optional_index_check }}
-          SCOPES: ${{ inputs.optional_publication_scopes }}
-          KREATIVE_FOUR: ${{ inputs.optional_publication_kreative_four }}
-          KREATIVE_IDENTITY: ${{ inputs.optional_publication_kreative_identity }}
+          SOURCE: ${{ inputs.schema_source }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
         run: |
           set -euo pipefail
-          if [[ "$KNOWN_BOARD_REVIEW" != "false" || -n "$BOARD_URLS" || "$USAGE_DIAGNOSTIC" != "false" || "$HEADCOUNT_CHECK" != "true" || -z "$EUROPE_REHEARSAL" || "$INDEX_CHECK" != "false" || -n "$SCOPES" || "$KREATIVE_FOUR" != "false" || "$KREATIVE_IDENTITY" != "false" ]]; then
-            echo "Choose only the isolated dual verification for a private report." >&2
+          if [[ "$(git rev-parse HEAD)" != "$EXPECTED_SHA" || "$GITHUB_SHA" != "$EXPECTED_SHA" || "$GITHUB_REF" != "refs/heads/diagnostic/keyless-source-shape-once-dec25" || "$GITHUB_RUN_ATTEMPT" != "1" ]]; then
+            echo "Schema test held." >&2
             exit 2
           fi
-          python - <<'PY' 2>/dev/null || { echo "Private link report rejected." >&2; exit 2; }
-          import os
-          from job_scout.private_link_report import private_report_workflow_context, validate_private_report_recipient
-          run, attempt = private_report_workflow_context(os.environ)
-          validate_private_report_recipient(os.environ["PRIVATE_RECIPIENT"], run_id=run, attempt=attempt)
-          PY
-      - name: Validate exclusive usage diagnostic input (no credentials or requests)
-        if: ${{ inputs.headcountlabs_usage_diagnostic == true }}
-        env:
-          KNOWN_BOARD_REVIEW: ${{ inputs.known_board_review }}
-          BOARD_URLS: ${{ inputs.board_urls }}
-          HEADCOUNT_CHECK: ${{ inputs.headcountlabs_check }}
-          EUROPE_REHEARSAL: ${{ inputs.headcountlabs_europe_rehearsal }}
-          FORM_CHECK: ${{ inputs.headcountlabs_form_check }}
-          INDEX_CHECK: ${{ inputs.headcountlabs_optional_index_check }}
-          SCOPES: ${{ inputs.optional_publication_scopes }}
-          KREATIVE_FOUR: ${{ inputs.optional_publication_kreative_four }}
-          KREATIVE_IDENTITY: ${{ inputs.optional_publication_kreative_identity }}
-        run: |
-          set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" != "workflow_dispatch" || "$GITHUB_REF" != "refs/heads/main" || "$GITHUB_RUN_ATTEMPT" != "1" || "$KNOWN_BOARD_REVIEW" != "false" || -n "$BOARD_URLS" || "$HEADCOUNT_CHECK" != "false" || -n "$EUROPE_REHEARSAL" || "$FORM_CHECK" != "false" || "$INDEX_CHECK" != "false" || -n "$SCOPES" || "$KREATIVE_FOUR" != "false" || "$KREATIVE_IDENTITY" != "false" ]]; then
-            echo "Choose only one first-attempt isolated usage diagnostic on main." >&2
-            exit 2
-          fi
-      - name: Inspect Headcount usage response categories only (no records or delivery)
-        if: ${{ inputs.headcountlabs_usage_diagnostic == true }}
-        env:
-          HEADCOUNTLABS_API_KEY: ${{ secrets.HEADCOUNTLABS_API_KEY }}
-          USAGE_DIAGNOSTIC: ${{ inputs.headcountlabs_usage_diagnostic }}
-        run: |
-          set -euo pipefail
-          timeout --signal=TERM 20s python -m validation.headcount_usage_diagnostic >> "$GITHUB_STEP_SUMMARY"
-      - name: Check Headcount Labs job-level auth and routing (no Neon/Sheets)
-        id: headcount_job_check
-        if: ${{ inputs.headcountlabs_usage_diagnostic != true && inputs.headcountlabs_check == true && inputs.optional_publication_scopes == '' && inputs.headcountlabs_optional_index_check != true && inputs.optional_publication_kreative_four != true && inputs.optional_publication_kreative_identity != true }}
-        env:
-          HEADCOUNTLABS_API_KEY: ${{ secrets.HEADCOUNTLABS_API_KEY }}
-          EUROPE_REHEARSAL: ${{ inputs.headcountlabs_europe_rehearsal }}
-          FORM_CHECK: ${{ inputs.headcountlabs_form_check }}
-          PRIVATE_RECIPIENT: ${{ inputs.private_link_report_recipient }}
-        run: |
-          set -euo pipefail
+          python_bin="$(command -v python)"
+          [[ "$python_bin" == /* ]] || { echo "Schema test held." >&2; exit 2; }
           report="$(mktemp)"
           trap 'rm -f "$report"' EXIT
-          args=()
-          if [[ -n "$EUROPE_REHEARSAL" ]]; then
-            args+=(--europe-rehearsal-countries "$EUROPE_REHEARSAL")
+          rc=0
+          env -i PATH=/usr/bin:/bin LC_ALL=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 /usr/bin/timeout --signal=TERM --kill-after=1s 20s "$python_bin" -m validation.protected_index_fixture_contract.direct_schema_once --source "$SOURCE" --execute-direct-one-shot > "$report" 2>/dev/null || rc=$?
+          summary_rc=0
+          "$python_bin" -m validation.protected_index_fixture_contract.branch_schema_summary "$SOURCE" "$report" "$rc" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || summary_rc=$?
+          if [[ "$summary_rc" != 0 ]]; then
+            echo "Schema summary held; no retry." >&2
+            if [[ "$rc" != 0 ]]; then exit "$rc"; fi
+            exit 3
           fi
-          if [[ "$FORM_CHECK" == "true" ]]; then
-            args+=(--check-application-forms)
-          fi
-          if [[ -n "$PRIVATE_RECIPIENT" ]]; then
-            args+=("--private-report-recipient=$PRIVATE_RECIPIENT" --private-report-output "$RUNNER_TEMP/jobsift-private-link-report.enc")
-          fi
-          python -m job_scout.headcountlabs_verify verify-live "${args[@]}" \
-            --max-records 25 \
-            --max-employer-requests 15 \
-            --output "$report" > /dev/null 2>/dev/null || { rc=$?; echo "Isolated Headcount diagnostic failed before summary." >&2; exit "$rc"; }
-          python - "$report" <<'PY' >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || { rc=$?; if [ "$rc" -eq 3 ]; then echo "Isolated Headcount diagnostic incomplete; aggregate summary available." >&2; exit 1; fi; echo "Isolated summary incomplete." >&2; exit "$rc"; }
-          import json
-          import os
-          import sys
-          from pathlib import Path
-          from validation.public_review_summary import count, counts, label, labels, regional
-
-          with open(sys.argv[1], encoding="utf-8") as handle:
-              r = json.load(handle)
-          print("Data discovered via Headcount Labs (ODbL 1.0)")
-          print(f"### Headcount Labs isolated job-level check: {label(r.get('status'))}")
-          print(f"- Production writes: {r.get('production_writes') if type(r.get('production_writes')) is bool else 'unconfirmed'}")
-          print(f"- API requests sent: {count(r.get('api_requests_sent', 0))}")
-          print(f"- API records consumed: {count(r.get('api_records_consumed', 0))}")
-          print(f"- Monthly records used / cap: {count(r.get('monthly_records_used')) if type(r.get('monthly_records_used')) is int else 'unknown'} / {count(r.get('monthly_record_cap', 90000))}")
-          if r.get("mode") == "headcountlabs_dual_region_rehearsal":
-              print(f"- Raw discovery status: {label(r.get('discovery_status'))}")
-              print(f"- Explicit Europe rehearsal countries: {labels(r.get('europe_rehearsal_countries', []))}")
-              for region, result in r.get("regions", {}).items():
-                  print(f"- {label(region).upper()} rehearsal: {regional(result)}")
-              print(f"- Shared employer requests: {count(r.get('employer_requests_sent', 0))} / {count(r.get('employer_request_cap', 15))}")
-              print("No production registration or delivery. Counts are per region, not delivered yield.")
-              if os.environ.get("PRIVATE_RECIPIENT"):
-                  private_status = r.get("private_report_status")
-                  if private_status == "sealed":
-                      from job_scout.private_link_report import (
-                          MAX_ENVELOPE_BYTES, MAX_ROWS, private_report_workflow_context, validate_private_report_envelope,
-                      )
-                      rows = r.get("private_report_rows")
-                      controlled_partial = r.get("status") == "partial" and r.get("reason") in {
-                          "employer_verification_incomplete", "rate_limited", "quota_exhausted", "daily_request_cap", "run_request_cap",
-                      }
-                      encrypted = Path(os.environ["RUNNER_TEMP"]) / "jobsift-private-link-report.enc"
-                      if (type(rows) is not int or not 1 <= rows <= MAX_ROWS
-                              or r.get("status") not in {"success", "bounded_complete"} and not controlled_partial
-                              or not encrypted.is_file() or encrypted.is_symlink()):
-                          raise SystemExit("Private link report rejected.")
-                      with encrypted.open("rb") as handle:
-                          envelope = handle.read(MAX_ENVELOPE_BYTES + 1)
-                      run, attempt = private_report_workflow_context(os.environ)
-                      validate_private_report_envelope(envelope, os.environ["PRIVATE_RECIPIENT"], run_id=run, attempt=attempt)
-                      print(f"- Private encrypted report: sealed; rows {rows}")
-                      # No private key or raw links: output readiness alone
-                      # after valid aggregate, before expected partial exit.
-                      with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-                          output.write("private_report_ready=true\n")
-                  else:
-                      print("- Private encrypted report: withheld; rows 0")
-              if r.get("status") not in {"success", "bounded_complete"}:
-                  raise SystemExit(3)
-              raise SystemExit(0)
-          print(f"- Role-first free count (US remote software, all sources): {counts(r.get('provider_counts_us_remote_software', {}))}")
-          print(f"- Employer single-posting requests sent: {count(r.get('employer_requests_sent', 0))}")
-          print(f"- Raw indexed leads: {count(r.get('raw_indexed_leads', 0))}")
-          print(f"- Verified at employer: {count(r.get('verified_at_employer', 0))}")
-          print(f"- Eligible Review rows (disposable SQLite): {count(r.get('eligible_review_count', 0))}")
-          print(f"- Repeat control selected: {count(r.get('repeat_control_selected', 0))}")
-          print(f"- Deferred counts: {counts(r.get('deferred_counts', {}))}")
-          print(f"- Dispositions: {counts(r.get('dispositions', {}))}")
-          controls = r.get("negative_controls", {})
-          print(f"- Negative controls: selected {count(controls.get('selected_for_review'))}, dispositions {counts(controls.get('dispositions'))}")
-          if "application_proofs" in r:
-              from collections import Counter
-              print(f"- Optional form evidence: {counts(dict(Counter(label(value) for value in r['application_proofs'].values())))}")
-          if r.get("stop_reason") or r.get("reason"):
-              print(f"- Stop reason: {label(r.get('stop_reason') or r.get('reason'))} (HTTP {count(r.get('stop_http_status') or r.get('http_status'))})")
-          print("No Neon, Sheets, production admission, or live delivery writes.")
-          if r.get("status") != "success":
-              raise SystemExit(3)
-          PY
-      - name: Preserve private ciphertext only (one day; never a plaintext report)
-        if: ${{ !cancelled() && inputs.private_link_report_recipient != '' && steps.headcount_job_check.outputs.private_report_ready == 'true' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: jobsift-private-link-report-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/jobsift-private-link-report.enc
-          if-no-files-found: error
-          retention-days: 1
-          compression-level: 0
-      - name: Check exact optional employer publication and application form (no Neon/Sheets)
-        if: ${{ inputs.headcountlabs_usage_diagnostic != true && ((inputs.optional_publication_scopes != '' && inputs.headcountlabs_optional_index_check != true) || inputs.optional_publication_kreative_four == true) && inputs.optional_publication_kreative_identity != true }}
-        env:
-          SCOPES: ${{ inputs.optional_publication_scopes }}
-          KREATIVE_FOUR: ${{ inputs.optional_publication_kreative_four }}
-          INDEX_CHECK: ${{ inputs.headcountlabs_optional_index_check }}
-          HEADCOUNT_CHECK: ${{ inputs.headcountlabs_check }}
-          FORM_CHECK: ${{ inputs.headcountlabs_form_check }}
-          EUROPE_REHEARSAL: ${{ inputs.headcountlabs_europe_rehearsal }}
-          KNOWN_BOARD_REVIEW: ${{ inputs.known_board_review }}
-          BOARD_URLS: ${{ inputs.board_urls }}
-        run: |
-          set -euo pipefail
-          if [[ "$HEADCOUNT_CHECK" != "false" || "$FORM_CHECK" != "false" || -n "$EUROPE_REHEARSAL" || "$KNOWN_BOARD_REVIEW" != "false" || -n "$BOARD_URLS" || "${INDEX_CHECK:-false}" != "false" ]]; then
-            echo "Choose only one isolated validation mode." >&2
-            exit 2
-          fi
-          if [[ "${KREATIVE_FOUR:-false}" == "true" && "$SCOPES" != 'breezy|kreative-technologies-llc|US' ]]; then
-            echo "Four-candidate evidence requires only the exact Kreative US Breezy scope." >&2
-            exit 2
-          fi
-          report="$(mktemp)"
-          trap 'rm -f "$report"' EXIT
-          args=()
-          while IFS= read -r row; do
-            row="${row%$'\r'}"
-            if [[ -n "$row" ]]; then args+=(--scope "$row"); fi
-          # GitHub uses a single-line workflow input; semicolons preserve scope boundaries.
-          done <<< "${SCOPES//;/$'\n'}"
-          if [[ "${KREATIVE_FOUR:-false}" == "true" ]]; then args+=(--kreative-four); fi
-          python -m validation.optional_publication_evidence "${args[@]}" > "$report" 2>/dev/null || { rc=$?; echo "Isolated employer diagnostic failed before summary." >&2; exit "$rc"; }
-          python - "$report" <<'PY' >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || { rc=$?; echo "Isolated summary incomplete." >&2; exit "$rc"; }
-          import html
-          import json
-          import sys
-          from validation.public_review_summary import count, counts, label, labels, http_codes
-          with open(sys.argv[1], encoding="utf-8") as f:
-              report = json.load(f)
-          print("### Disposable optional employer publication evidence")
-          print(f"Verified candidates: {count(report['verified_candidates'])}; employer GETs: {count(report['external_requests'])} / {count(report['request_cap'])}")
-          if "attempted_candidates" in report:
-              print(f"Matching hints: {count(report['matching_hints'])}; exact candidates attempted: {count(report['attempted_candidates'])}; not attempted: {count(report['unattempted_hints'])}")
-              print(f"Attempt outcomes: {count(report['verified_candidates'])} verified; {count(report['definitely_ineligible'])} definitely ineligible; {count(report['evidence_held'])} held for evidence.")
-          for row in report["boards"]:
-              name = label(row["provider"]) + " / " + label(row["country"])
-              status = label(row["status"])
-              print(f"- {name}: {status}; {count(row['matching_hints'])} matching hints; {count(row['requests'])} GETs")
-              if "attempted_candidates" in row:
-                  print(f"  - Attempted: {count(row['attempted_candidates'])}; not attempted: {count(row['unattempted_hints'])}; definitely ineligible: {count(row['definitely_ineligible'])}; held for evidence: {count(row['evidence_held'])}")
-              if "first_failure_counts" in row:
-                  print(f"  - Minimum newly attempted vs run #13 (exact IDs from prior run were not retained): {count(row['minimum_new_attempts_vs_run_13'])}")
-                  for reason, number in counts(row["first_failure_counts"]).items():
-                      print(f"  - First gate: {label(reason)} ({int(number)})")
-              elif row.get("first_failure"):
-                  print(f"  - First gate: {label(row['first_failure'])}")
-              if row.get("http_statuses") or row.get("request_holds"):
-                  codes = ", ".join(str(int(code)) for code in http_codes(row.get("http_statuses", []))) or "none"
-                  holds = ", ".join(label(reason) for reason in labels(row.get("request_holds", []))) or "none"
-                  print(f"  - HTTP statuses: {codes}; local holds: {holds}")
-          print("No production admission, real history checks, database/Sheets writes, application submissions, or delivery. Valid candidates are not confirmed new Sheet links.")
-          PY
-      - name: Search public sources and show only aggregate evidence
-        if: ${{ inputs.headcountlabs_usage_diagnostic != true && inputs.headcountlabs_check != true && inputs.optional_publication_scopes == '' && inputs.headcountlabs_optional_index_check != true && inputs.optional_publication_kreative_four != true && inputs.optional_publication_kreative_identity != true }}
-        env:
-          BOARD_URLS: ${{ inputs.board_urls }}
-          KNOWN_BOARD_REVIEW: ${{ inputs.known_board_review }}
-        run: |
-          set -euo pipefail
-          report="$(mktemp)"
-          trap 'rm -f "$report"' EXIT
-          args=()
-          while IFS= read -r url; do
-            url="${url%$'\r'}"
-            if [[ -n "$url" ]]; then
-              args+=(--board-url "$url")
-            fi
-          done <<< "$BOARD_URLS"
-          if [[ "$KNOWN_BOARD_REVIEW" == "true" ]]; then
-            if (( ${#args[@]} != 0 )); then
-              echo "Choose known-board review or supply board links, not both." >&2
-              exit 2
-            fi
-            python -m validation.no_neon_discovery.known_board_review > "$report" 2>/dev/null || { rc=$?; echo "Isolated board diagnostic failed before summary." >&2; exit "$rc"; }
-          elif [[ -z "$KNOWN_BOARD_REVIEW" || "$KNOWN_BOARD_REVIEW" == "false" ]]; then
-            python -m validation.no_neon_discovery.search "${args[@]}" > "$report" 2>/dev/null || { rc=$?; echo "Isolated source diagnostic failed before summary." >&2; exit "$rc"; }
-          else
-            exit 2
-          fi
-          python - "$report" <<'PY' >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || { rc=$?; echo "Isolated summary incomplete." >&2; exit "$rc"; }
-          import json
-          import sys
-          from validation.public_review_summary import count, counts, label
-
-          with open(sys.argv[1], encoding="utf-8") as handle:
-              report = json.load(handle)
-          if report["mode"] == "isolated_known_board_review":
-              print("### Known-board review (no discovery or delivery)")
-              print(f"Requests: {count(report['requests'])}; ambiguous aliases held: "
-                    f"{count(report['held_ambiguous_board_count'])}.")
-              print("| Result | Requests | Verified observations |")
-              print("|---|---:|---:|")
-              for row in report["boards"]:
-                  print(f"| {label(row['status'])} | "
-                        f"{count(row['requests'])} | {count(row['verified_observed'])} |")
-              print("No production admission, delivery, or data upload.")
-              raise SystemExit(0)
-          if report["mode"] == "supplemental_board_review":
-              rows = report["boards"]
-              verified = sum(row["status"] == "success" and row.get("normalized", 0) > 0 for row in rows)
-              print("### Supplemental board verification (no admission)")
-              print(f"Candidates: {len(rows)}. Boards with listings: {verified}.")
-              print(f"Provider requests: {sum(count(row.get('requests', 0)) for row in rows)}.")
-              for row in rows:
-                  print(f"- {label(row['status'])}: {count(row.get('normalized', 0))} observed listings; "
-                        f"{len(row.get('review_only', []))} held for review.")
-              raise SystemExit(0)
-          companies = report["companies"]
-          discovery = companies.get("report", {}).get("discovery", {})
-          health = companies.get("report", {}).get("health", {})
-          print("### No-Neon source search (not delivery)")
-          print(f"Company discovery: {label(discovery.get('status', companies.get('status', 'unknown')))}.")
-          checked = "unconfirmed" if health.get("checked_known") is False else health.get("checked", 0)
-          print(f"Company boards checked: {count(checked) if type(checked) is int else 'unconfirmed'}.")
-          if discovery.get("deadline_seconds"):
-              print(f"Company discovery deadline: {count(discovery['deadline_seconds'])} seconds.")
-          print()
-          print("| Provider | Status | Requests | Normalized | Review rows |")
-          print("|---|---|---:|---:|---:|")
-          for source, result in report["providers"].items():
-              print(f"| {label(source)} | {label(result['status'])} | {count(result.get('requests'))} | "
-                    f"{count(result.get('normalized')) if type(result.get('normalized')) is int else '—'} | {len(result.get('review_only', []))} |")
-          print()
-          for source, result in report["providers"].items():
-              gaps = result.get("review_gap_counts", {})
-              if gaps:
-                  print(f"- {label(source)} review gaps: " + ", ".join(
-                      f"{name}={number}" for name, number in counts(gaps).items() if number
-                  ))
-          print("No production admission, client delivery, delivery-history check, or uploads.")
-          PY
-      - name: Check indexed optional employer evidence (no Neon/Sheets)
-        if: ${{ inputs.headcountlabs_usage_diagnostic != true && inputs.headcountlabs_optional_index_check == true && inputs.optional_publication_kreative_four != true && inputs.optional_publication_kreative_identity != true }}
-        env:
-          HEADCOUNTLABS_API_KEY: ${{ secrets.HEADCOUNTLABS_API_KEY }}
-          HEADCOUNT_CHECK: ${{ inputs.headcountlabs_check }}
-          FORM_CHECK: ${{ inputs.headcountlabs_form_check }}
-          EUROPE_REHEARSAL: ${{ inputs.headcountlabs_europe_rehearsal }}
-          KNOWN_BOARD_REVIEW: ${{ inputs.known_board_review }}
-          BOARD_URLS: ${{ inputs.board_urls }}
-          SCOPES: ${{ inputs.optional_publication_scopes }}
-        run: |
-          set -euo pipefail
-          if [[ "$HEADCOUNT_CHECK" != "false" || "$FORM_CHECK" != "false" || -n "$EUROPE_REHEARSAL" || "$KNOWN_BOARD_REVIEW" != "false" || -n "$BOARD_URLS" || -n "$SCOPES" ]]; then
-            echo "Choose only one isolated validation mode." >&2
-            exit 2
-          fi
-          report="$(mktemp)"
-          trap 'rm -f "$report"' EXIT
-          python -m validation.indexed_optional_evidence --targeted > "$report" 2>/dev/null || { rc=$?; echo "Isolated indexed diagnostic failed before summary." >&2; exit "$rc"; }
-          python - "$report" <<'PY' >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || { rc=$?; echo "Isolated summary incomplete." >&2; exit "$rc"; }
-          import html
-          import json
-          import sys
-          from validation.public_review_summary import count, counts, label, labels, http_codes
-          with open(sys.argv[1], encoding="utf-8") as f:
-              report = json.load(f)
-          print("### Disposable indexed optional provider evidence")
-          print(f"Status: {label(report['status'])}; verified candidates: {count(report['verified_candidates'])}; free records: {count(report['api_records_consumed'])}/{count(report['record_cap'])}; employer GETs: {count(report['external_requests'])}/{count(report['request_cap'])}; index requests: {count(report['api_requests_sent'])}/14")
-          print("Data discovered via Headcount Labs (ODbL 1.0)")
-          for query in report.get("targeted_queries", []):
-              print(f"- Targeted {label(query['region']) + ' / ' + label(query['provider'])}: {int(count(query['returned']))} returned, {int(count(query['mapped']))} mapped; further results: {bool(query['continuation'])}")
-              if query.get("coordinate_rejections"):
-                  reasons = ", ".join(f"{label(reason)}={int(number)}" for reason, number in counts(query["coordinate_rejections"]).items())
-                  print(f"  - Coordinate rejections: {reasons}")
-          for region, source_counts in report["indexed_counts"].items():
-              print(f"- {label(region).upper()} indexed source counts: " + ", ".join(f"{provider}={number}" for provider, number in counts(source_counts).items()))
-          for row in report["providers"]:
-              name = label(row["region"]) + " / " + label(row["provider"])
-              status = label(row["status"])
-              print(f"- {name}: {status}; {count(row['indexed'])} indexed, {count(row['exact_hints'])} exact hints; {count(row['requests'])} GETs")
-              if row.get("http_statuses") or row.get("request_holds"):
-                  codes = ", ".join(str(int(code)) for code in http_codes(row.get("http_statuses", []))) or "none"
-                  holds = ", ".join(label(reason) for reason in labels(row.get("request_holds", []))) or "none"
-                  print(f"  - HTTP statuses: {codes}; local holds: {holds}")
-          print("No production admission, real history checks, database/Sheets writes, application submissions, or delivery. Valid candidates are not confirmed new Sheet links.")
-          if report["status"] not in {"success", "bounded_complete"}:
-              raise SystemExit("Disposable indexed discovery stopped or was incomplete.")
-          PY
-
-      - name: Inspect fixed Breezy identity structure (one GET, no form)
-        if: ${{ inputs.headcountlabs_usage_diagnostic != true && inputs.optional_publication_kreative_identity == true }}
-        env:
-          SCOPES: ${{ inputs.optional_publication_scopes }}
-          KREATIVE_FOUR: ${{ inputs.optional_publication_kreative_four }}
-          INDEX_CHECK: ${{ inputs.headcountlabs_optional_index_check }}
-          HEADCOUNT_CHECK: ${{ inputs.headcountlabs_check }}
-          FORM_CHECK: ${{ inputs.headcountlabs_form_check }}
-          EUROPE_REHEARSAL: ${{ inputs.headcountlabs_europe_rehearsal }}
-          KNOWN_BOARD_REVIEW: ${{ inputs.known_board_review }}
-          BOARD_URLS: ${{ inputs.board_urls }}
-        run: |
-          set -euo pipefail
-          if [[ "$HEADCOUNT_CHECK" != "false" || "$FORM_CHECK" != "false" || -n "$EUROPE_REHEARSAL" || "$KNOWN_BOARD_REVIEW" != "false" || -n "$BOARD_URLS" || "$INDEX_CHECK" != "false" || "$KREATIVE_FOUR" != "false" || -n "$SCOPES" ]]; then
-            echo "Choose only one isolated validation mode." >&2
-            exit 2
-          fi
-          python -m validation.breezy_identity_structure --fixed-kreative-identity >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || { rc=$?; echo "Isolated identity diagnostic incomplete." >&2; exit "$rc"; }
+          exit "$rc"
