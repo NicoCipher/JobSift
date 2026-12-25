@@ -68,10 +68,43 @@ def same_review_link(candidate: str, existing: str) -> bool:
     try:
         first, second = urlsplit(candidate), urlsplit(existing.strip())
         path = first.path.rstrip("/")
+        if (
+            first.scheme != "https"
+            or second.scheme != "https"
+            or first.netloc.casefold() != second.netloc.casefold()
+        ):
+            return False
+        if second.path.rstrip("/") in {path, path + "/application", path + "/apply"}:
+            return True
+        # These providers use an exact /applications/new route. The existing
+        # history-only coordinate parsers also recognize an official posting
+        # alias, not a parent requisition or title heuristic. This is comparison
+        # against an already visible row, never authorization to fetch a URL.
+        # Ignore tracking/query/fragment and a trailing slash only for this
+        # comparison, as the previous direct-path duplicate check does.
+        from job_scout.pinpoint_identity import (
+            exact_pinpoint_coordinates,
+            pinpoint_history_coordinates,
+        )
+        from job_scout.teamtailor_identity import exact_teamtailor_coordinates
+
+        visible = second._replace(
+            netloc=second.netloc.casefold(),
+            path=second.path.rstrip("/"),
+            query="",
+            fragment="",
+        ).geturl()
+        pinpoint = exact_pinpoint_coordinates(candidate)
+        if pinpoint is not None:
+            return pinpoint_history_coordinates(visible) == pinpoint
+        teamtailor = exact_teamtailor_coordinates(candidate)
         return (
-            first.scheme == second.scheme == "https"
-            and first.netloc.casefold() == second.netloc.casefold()
-            and second.path.rstrip("/") in {path, path + "/application", path + "/apply"}
+            teamtailor is not None
+            and exact_teamtailor_coordinates(
+                visible,
+                allow_application=True,
+            )
+            == teamtailor
         )
     except ValueError:
         return False

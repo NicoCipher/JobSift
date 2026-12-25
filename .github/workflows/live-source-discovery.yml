@@ -79,7 +79,7 @@ jobs:
             --base-registry config/source_registries/production_active_v1.json \
             --max-health-checks 300 \
             --admission-max-age-hours 48 \
-            --output source-discovery-result/report.json "${reviewed_args[@]}"
+            --output source-discovery-result/report.json "${reviewed_args[@]}" > /dev/null 2>/dev/null || { rc=$?; echo "Source discovery command failed." >&2; exit "$rc"; }
 
 
       - name: Authorize private publication mode

@@ -59,7 +59,7 @@ def discovery_summary(report: object) -> str:
     hcl = report.get("headcountlabs")
     if isinstance(hcl, dict) and hcl.get("status") != "disabled":
         hcl_status = hcl.get("status")
-        if not isinstance(hcl_status, str):
+        if not isinstance(hcl_status, str) or hcl_status not in {"success", "partial", "failed", "skipped", "stopped", "cooldown"}:
             hcl_status = "unknown"
         lines.extend([
             "",

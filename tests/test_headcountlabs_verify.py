@@ -541,10 +541,21 @@ def test_live_check_cli_flow_and_secondary_board_fallback_summary(tmp_path: Path
 
 
 @pytest.mark.parametrize("new_board_admitted", [False, True])
-def test_automatic_source_discovery_persists_direct_job_into_shared_inventory(tmp_path, monkeypatch, new_board_admitted):
+@pytest.mark.parametrize("nonexact_application", [False, True])
+def test_automatic_source_discovery_persists_direct_job_into_shared_inventory(
+    tmp_path, monkeypatch, new_board_admitted, nonexact_application,
+):
+    import socket
+
     from job_scout.source_discovery import run_once
     from job_scout.sourcing_plan import evaluate_recent_inventory
 
+    def deny(*args, **kwargs):
+        raise AssertionError("real network forbidden")
+
+    monkeypatch.setattr(socket.socket, "connect", deny)
+    monkeypatch.setattr(socket.socket, "connect_ex", deny)
+    monkeypatch.setattr(socket, "create_connection", deny)
     calls = []
     fresh = (NOW - timedelta(hours=6)).isoformat()
     approved = "https://job-boards.greenhouse.io/10alabs/jobs/777"
@@ -556,6 +567,14 @@ def test_automatic_source_discovery_persists_direct_job_into_shared_inventory(tm
         _hcl_record("stale", stale, "greenhouse"),
         _hcl_record("unknown", unknown, "greenhouse"),
     ]
+
+    if nonexact_application:
+        # Exact vacancy is in posting_url; the other URL identifies the same
+        # board but lacks the numeric Greenhouse posting ID.
+        for record in records[:2]:
+            record["postings"][0]["application_url"]["value"] = (
+                "https://job-boards.greenhouse.io/10alabs/jobs/backend-engineer"
+            )
 
     def handler(request):
         calls.append(str(request.url))
@@ -1584,3 +1603,22 @@ def test_public_summary_counts_preserve_known_compounds_without_prefix_bypass():
         "breezy_retry": 3, "deferred_missing_posting_id": 5, "not_reached": 1, "other": 13,
         "personio_held": 2, "rejected_wrong_region": 4,
     }
+
+
+@pytest.mark.parametrize(("application", "posting", "expected_id", "expected_field"), [
+    ("/acme/jobs/backend", "/acme/jobs/123", "123", "posting_url"),
+    ("/acme/jobs/backend", "/other/jobs/123", None, "application_url"),
+    ("/acme/jobs/backend", "/acme/jobs/no-id", None, "application_url"),
+    ("/acme/jobs/456", "/acme/jobs/123", "456", "application_url"),
+])
+def test_greenhouse_sibling_exact_link_never_changes_existing_bound_board_or_id(
+    application, posting, expected_id, expected_field,
+):
+    host = "https://job-boards.greenhouse.io"
+    record = _hcl_record("sibling", host + posting, "greenhouse")
+    record["postings"][0]["application_url"]["value"] = host + application
+    lead = extract_headcountlabs_lead(record, region="us", allowed_countries={"US"}, brief=US_BRIEF)
+    assert lead.provider_posting_id == expected_id
+    assert lead.source_url_field == expected_field
+    assert lead.ats_candidate["target_identity"] == "greenhouse:acme"
+    assert lead.source_posting_evidence["authoritative_publication_proof"] is False
