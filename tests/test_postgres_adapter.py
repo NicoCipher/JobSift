@@ -206,7 +206,7 @@ def test_postgres_group_assignment_20k_stays_set_oriented():
         call for call in connection.execute_calls
         if call[0].startswith("DELETE FROM delivery_keys")
     ]
-    assert len(reads) == 120
+    assert len(reads) == 80
     assert len(key_deletes) == 40
     assert len(connection.executemany_calls) == 3
     assert sorted(len(rows) for _, rows in connection.executemany_calls) == [

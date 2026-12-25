@@ -44,7 +44,7 @@ from job_scout.shard_collection import (
 )
 from job_scout.shard_fanin import FanInReport, persist_shard_artifacts
 from job_scout.source_discovery import overlay_admitted_targets
-from job_scout.storage.factory import create_repository
+from job_scout.storage.factory import create_repository, selected_backend
 from job_scout.storage.inventory_runs import (
     HPE_TARGET_ID,
     InventoryRunStore,
@@ -1591,7 +1591,15 @@ def main() -> None:
 
         if args.command == "schedule-prepare":
             args.database.parent.mkdir(parents=True, exist_ok=True)
-            repository = create_repository(args.database)
+            # The hourly decision only reads/writes schedule state and may
+            # read one pending receipt flag. Legacy delivery-group repair
+            # belongs to the existing inventory/delivery consumers, not this
+            # preflight. Keep PostgreSQL schema/trigger validation and preserve
+            # fresh SQLite initialization for local use.
+            repository = (
+                create_repository(args.database, initialized_only=True)
+                if selected_backend() == "postgres" else create_repository(args.database)
+            )
             try:
                 payload = prepare_scheduled_cohort(
                     repository=repository,

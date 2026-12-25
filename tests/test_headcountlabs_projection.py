@@ -127,6 +127,7 @@ def test_actual_run_once_projection_equivalence_and_legacy_rollover(tmp_path, mo
                     return httpx.Response(200, json={"count": 60 if phase < 2 else 1})
                 assert request.url.path == "/v1/jobs"
                 fields = request.url.params.get("fields")
+                assert (request.url.params.get("has_application_url") == "true") == (legacy and phase < 2)
                 assert fields == (None if legacy and phase < 2 else LEAD_LIST_PROJECTION)
                 if phase == 0:
                     page, next_cursor = records[:30], "next"
@@ -134,7 +135,9 @@ def test_actual_run_once_projection_equivalence_and_legacy_rollover(tmp_path, mo
                     assert request.url.params["cursor"] == "next"
                     page, next_cursor = records[30:], None
                 else:
-                    assert request.url.params.get("updated_since")
+                    # Legacy URL-filter scope receives exactly one bounded
+                    # recent overlap rather than inheriting incomplete coverage.
+                    assert bool(request.url.params.get("updated_since")) == (not legacy)
                     page, next_cursor = [records[-1]], None
                 if fields:
                     page = [_project(record) for record in page]
@@ -285,8 +288,9 @@ def test_legacy_pending_page_hash_remains_full_until_completion(tmp_path):
             return httpx.Response(200, json={"count": 2})
         assert request.url.path == "/v1/jobs"
         assert request.url.params.get("fields") == (None if phase < 2 else LEAD_LIST_PROJECTION)
+        assert (request.url.params.get("has_application_url") == "true") == (phase < 2)
         if phase >= 2:
-            assert request.url.params.get("updated_since")
+            assert "updated_since" not in request.url.params  # one legacy->new overlap
         return httpx.Response(
             200,
             json={

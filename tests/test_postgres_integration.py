@@ -1824,3 +1824,46 @@ def test_postgres_health_admission_observations_are_monotonic(migration_database
     from test_source_discovery import exercise_monotonic_health
 
     exercise_monotonic_health(SourceDiscoveryStore(PostgresRepository(migration_database)))
+
+
+def test_postgres_frozen_row_projection_preserves_lost_append_receipt(migration_database, monkeypatch):
+    from test_daily_batch import FakeSheets
+    from test_frozen_row_projection import RecordedRows, logical_bytes, prepare_fixture, read_kind
+
+    from job_scout.orchestration.daily_batch import finalize_daily_batch
+
+    repository = PostgresRepository(migration_database)
+    batch = prepare_fixture(repository, size=25)
+    trace = []
+    original = PostgresConnection.execute
+
+    def record(connection, statement, parameters=()):
+        cursor = original(connection, statement, parameters)
+        kind = read_kind(statement)
+        if kind is None:
+            return cursor
+        values = cursor.fetchall()
+        trace.append((kind, len(values), logical_bytes(values), values))
+        return RecordedRows(values)
+
+    monkeypatch.setattr(PostgresConnection, "execute", record)
+    gateway = FakeSheets()
+    gateway.uncertain = True
+    failed = finalize_daily_batch(repository=repository, batch_id=batch.batch_id, sheets_gateway=gateway)
+    assert failed.status == "failed" and gateway.append_calls == 1
+    assert [entry[:2] for entry in trace] == [("capture", 25), ("projected", 25)]
+    assert trace[1][2] < trace[0][2] // 10
+    import hashlib
+
+    assert [
+        (*tuple(row)[:5], hashlib.sha256(row[5].encode("utf-8")).hexdigest())
+        for row in trace[0][3]
+    ] == [tuple(row) for row in trace[1][3]]
+    journal = DailyBatchStore(repository).export_journal(batch.batch_id)
+    image = [row.copy() for row in gateway.values]
+    trace.clear()
+    recovered = finalize_daily_batch(repository=repository, batch_id=batch.batch_id, sheets_gateway=gateway)
+    assert recovered.status == "delivered" and gateway.append_calls == 1
+    assert gateway.values == image
+    assert DailyBatchStore(repository).export_journal(batch.batch_id) == journal
+    assert [entry[:2] for entry in trace] == [("full", 25)]

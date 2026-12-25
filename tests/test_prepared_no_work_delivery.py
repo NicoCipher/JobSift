@@ -58,6 +58,30 @@ def test_existing_no_work_tick_then_eligible_scheduled_consumer(repo,monkeypatch
             connection.execute("UPDATE client_delivery_profiles SET delivery_mode='review' WHERE client_id=? AND destination_id=?",(brief.client_id,dest.destination_id))
     opted=inventory_refresh.prepare_scheduled_cohort(repository=repo,now=clock["now"],check_auto_proof_receipts=True)
     assert opted["proof_receipt_due"]==(scenario!="mode_changed")
+    # Exercise the actual PG-selected schedule-prepare CLI against the same
+    # prepared receipt. The constructor spy models only the chosen mode; the
+    # real one-bit receipt query and authoritative schedule store still run.
+    import json
+    import sys
+
+    from job_scout.storage import refresh_schedule
+
+    seen=[]
+    def schedule_repository(path, *, initialized_only=False):
+        assert path==Path(repo.path)
+        seen.append(initialized_only)
+        return repo
+    due_path,recovery_path=tmp_path/"cli-due.json",tmp_path/"cli-recovery.json"
+    with monkeypatch.context() as mp:
+        mp.setenv("JOBSIFT_PERSISTENCE_BACKEND","postgres")
+        mp.setattr(inventory_refresh,"create_repository",schedule_repository)
+        mp.setattr(refresh_schedule,"datetime",Clock)
+        mp.setattr(sys,"argv",["inventory_refresh","schedule-prepare","--database",str(repo.path),
+            "--output",str(due_path),"--recovery-output",str(recovery_path),"--check-auto-proof-receipts"])
+        inventory_refresh.main()
+    assert seen==[True]
+    assert json.loads(due_path.read_text())=={key:value for key,value in opted.items() if key!="recovery"}
+    assert json.loads(recovery_path.read_text())==opted["recovery"] and sheet.append_calls==0
     if scenario in {"near_cutoff_idle","lost_append","mode_changed"}:
         independent=repo if repo.remote_url else SQLiteRepository(repo.path,initialized_only=True)
         if scenario=="lost_append":sheet.uncertain=True

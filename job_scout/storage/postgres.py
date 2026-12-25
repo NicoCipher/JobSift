@@ -507,15 +507,6 @@ class PostgresRepository(SQLiteRepository):
             existing_job_groups.update(
                 {row["job_id"]: row["group_id"] for row in group_rows}
             )
-            key_rows = connection.execute(
-                "SELECT job_id,kind,value FROM delivery_keys "
-                f"WHERE job_id IN ({placeholders})",
-                chunk,
-            ).fetchall()
-            for row in key_rows:
-                old_keys_by_job[row["job_id"]].add(
-                    (row["kind"], row["value"])
-                )
 
         relevant_keys = sorted(
             {
@@ -537,9 +528,15 @@ class PostgresRepository(SQLiteRepository):
                 [value for key in chunk for value in key],
             ).fetchall()
             for row in rows:
-                holders_by_key.setdefault(
-                    (row["kind"], row["value"]), {}
-                )[row["job_id"]] = row["group_id"]
+                key = (row["kind"], row["value"])
+                holder = row["job_id"]
+                holders_by_key.setdefault(key, {})[holder] = row["group_id"]
+                # Only incoming relevant keys can affect the sequential
+                # resolver. Recover their old memberships from this same
+                # holder read; unrelated old keys cannot appear in it and
+                # are still deleted by job ID after the merge.
+                if holder in old_keys_by_job:
+                    old_keys_by_job[holder].add(key)
 
         parent: dict[str, str] = {}
 
