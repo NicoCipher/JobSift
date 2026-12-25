@@ -157,8 +157,11 @@ jobs:
         env:
           GOOGLE_APPLICATION_CREDENTIALS: ${{ runner.temp }}/google-service-account.json
         run: |
-          set -o pipefail
-          python -m job_scout.live_runner | tee /tmp/jobsift-run-result.json
+          umask 077
+          status=0
+          python -m job_scout.live_runner > /tmp/jobsift-run-result.json 2>/dev/null || status=$?
+          python -m job_scout.public_log_summary live_runner /tmp/jobsift-run-result.json "$status" 2>/dev/null || true
+          exit "$status"
 
       - name: Verify manual export artifacts
         id: verify-manual-export

@@ -1,0 +1,209 @@
+"""Isolated redaction proof; private machine output is never rewritten."""
+from __future__ import annotations
+
+import json
+import os
+import socket
+import subprocess
+import sys
+from pathlib import Path
+from textwrap import dedent
+from types import SimpleNamespace as NS
+
+import pytest
+from test_shard_benchmark import NOW, _all, _job, _registry
+
+from job_scout import inventory_refresh, shard_benchmark
+from job_scout.domain.models import CollectionResult, CollectionStatus
+from job_scout.public_log_summary import (
+    plan_projection,
+    public_summary,
+    shard_projection,
+    write_sidecar,
+)
+from job_scout.shard_collection import collect_shard
+
+ROOT = Path(__file__).resolve().parents[1]
+SECRET = "SYNTHETIC_PRIVATE_CANARY"
+
+
+@pytest.fixture(autouse=True)
+def no_sockets(monkeypatch):
+    def deny(*_a, **_k):
+        raise AssertionError("public log test forbids sockets")
+
+    monkeypatch.setattr(socket.socket, "connect", deny)
+    monkeypatch.setattr(socket.socket, "connect_ex", deny)
+
+
+def test_allowlist_no_dynamic_names_or_nested_values(tmp_path):
+    plan = NS(total_targets=10, total_shards=2, target_counts_by_source={"greenhouse": 10, SECRET: 100},
+              shard_counts_by_source={"greenhouse": 2}, workday_briefs=[SECRET])
+    result = plan_projection(plan)
+    assert result == {"total_targets": 10, "total_shards": 2, "target_counts_by_source": {"greenhouse": 10},
+                      "shard_counts_by_source": {"greenhouse": 2}}
+    sidecar = tmp_path / "summary.json"
+    write_sidecar(sidecar, {**result, "private": SECRET, "raw_error": SECRET})
+    assert SECRET not in json.dumps(public_summary("inventory_plan", sidecar, 0))
+    original = sidecar.read_bytes()
+    write_sidecar(sidecar, {"total_targets": 99})
+    assert sidecar.read_bytes() == original
+    assert public_summary("inventory_plan", sidecar, 2) == {"operation": "inventory_plan", "outcome": "failed"}
+    artifact = NS(metrics=NS(targets_attempted=1, targets_succeeded=True, targets_failed=-1, raw_postings_received=4,
+                             target_runtime_p50_ms=SECRET), targets=[SECRET])
+    assert shard_projection(artifact) == {"targets_attempted": 1, "raw_postings_received": 4}
+
+
+def test_live_result_never_exposes_private_fields_and_preserves_bytes(tmp_path):
+    result = {"action": "manual_exported", "batch_status": "delivered", "selected_count": 1, "shortfall": 0,
+              "selected_jobs": [{"title": SECRET, "link": "https://example.invalid/"+SECRET}], "client_id": SECRET,
+              "destination_id": SECRET, "error": SECRET, "provider": SECRET}
+    path = tmp_path / "run-result.json"
+    path.write_text(json.dumps(result))
+    original = path.read_bytes()
+    summary = public_summary("live_runner", path, 0)
+    assert summary["counts"] == {"selected_count": 1, "shortfall": 0, "action": "manual_exported", "batch_status": "delivered"}
+    assert SECRET not in json.dumps(summary) and path.read_bytes() == original
+    result.update(action=SECRET, batch_status=SECRET)
+    path.write_text(json.dumps(result))
+    assert SECRET not in json.dumps(public_summary("live_runner", path, 0))
+
+
+@pytest.mark.parametrize("kind", ["inventory_shard", "benchmark_shard"])
+def test_collect_cli_exact_original_artifact_bytes_and_counts(kind, monkeypatch, tmp_path, capsys):
+    registry = _registry()
+    if kind == "inventory_shard":
+        plan, subset, manifest = inventory_refresh.build_refresh_plan(registry=registry, cohort=0, limits=_all(1))
+        module, arg = inventory_refresh, "--refresh-plan"
+    else:
+        plan, subset, manifest = shard_benchmark.build_benchmark_plan(registry, target_limits_by_source=_all(1), shard_counts_by_source=_all(1))
+        module, arg = shard_benchmark, "--benchmark-plan"
+
+    class Collector:
+        client = None
+        def __init__(self, source):
+            self.source = source
+        def collect(self, target):
+            job = _job(self.source, target).model_copy(update={"title": SECRET, "description_text": SECRET,
+                                                               "raw_metadata": {"fixture": SECRET}})
+            return CollectionResult(source=self.source, target=target, status=CollectionStatus.SUCCESS,
+                                    jobs=[job], raw_postings_received=1)
+
+    shard_id = manifest.shards[0].shard_id
+    artifact = collect_shard(registry=subset, manifest=manifest, shard_id=shard_id, collector_factory=Collector,
+                             now=lambda: NOW, monotonic=lambda: 0.0)
+    function = "collect_refresh_shard" if kind == "inventory_shard" else "collect_shard"
+    monkeypatch.setattr(module, function, lambda **_: artifact)
+    files = {"registry": subset, "manifest": manifest, "plan": plan}
+    for name, value in files.items():
+        (tmp_path / f"{name}.json").write_text(value.model_dump_json())
+    args = ["fixture", "collect", "--registry", str(tmp_path/"registry.json"), "--manifest", str(tmp_path/"manifest.json"),
+            arg, str(tmp_path/"plan.json"), "--shard-id", shard_id]
+    baseline, protected, sidecar = (tmp_path/name for name in ("base.json", "protected.json", "summary.json"))
+    monkeypatch.setattr(sys, "argv", [*args, "--output", str(baseline)])
+    module.main()
+    assert SECRET in capsys.readouterr().out  # Local legacy CLI deliberately unchanged.
+    monkeypatch.setattr(sys, "argv", [*args, "--output", str(protected), "--public-summary-file", str(sidecar)])
+    module.main()
+    assert SECRET not in capsys.readouterr().out
+    assert baseline.read_bytes() == protected.read_bytes() and SECRET.encode() in protected.read_bytes()
+    summary = public_summary(kind, sidecar, 0)
+    assert summary["counts"] == artifact.metrics.model_dump() and SECRET not in json.dumps(summary)
+
+
+def test_inventory_plan_sidecar_keeps_private_plan_bytes(monkeypatch, tmp_path, capsys):
+    registry = _registry()
+    registry_file = tmp_path/"registry.json"
+    registry_file.write_text(registry.model_dump_json())
+    plan_dir = tmp_path/"empty-plans"
+    plan_dir.mkdir()
+    # Disposable local SQLite only. No connected account or actual provider.
+    monkeypatch.setenv("JOBSIFT_PERSISTENCE_BACKEND", "sqlite")
+    monkeypatch.delenv("TURSO_DATABASE_URL", raising=False)
+    monkeypatch.delenv("TURSO_AUTH_TOKEN", raising=False)
+    args = ["fixture", "plan", "--registry", str(registry_file), "--cohort", "0", "--database", str(tmp_path/"synthetic.db"),
+            "--plan-dir", str(plan_dir), "--repo-root", str(tmp_path)]
+    base, protected, sidecar = (tmp_path/name for name in ("base", "protected", "summary.json"))
+    monkeypatch.setattr(sys, "argv", [*args, "--output-dir", str(base)])
+    inventory_refresh.main()
+    assert "matrix" in capsys.readouterr().out
+    monkeypatch.setattr(sys, "argv", [*args, "--output-dir", str(protected), "--public-summary-file", str(sidecar)])
+    inventory_refresh.main()
+    assert "matrix" not in capsys.readouterr().out
+    assert {p.name: p.read_bytes() for p in base.glob("*.json")} == {p.name: p.read_bytes() for p in protected.glob("*.json")}
+    private = json.loads((base/"plan.json").read_text())
+    summary = public_summary("inventory_plan", sidecar, 0)
+    assert summary["counts"]["total_targets"] == private["total_targets"]
+    assert summary["counts"]["total_shards"] == private["total_shards"]
+
+
+def _step(path, name, end):
+    raw = (ROOT/path).read_text().split(f"      - name: {name}",1)[1].split(end,1)[0]
+    return dedent(raw.split("run: |",1)[1])
+
+
+@pytest.mark.parametrize("kind", ["live_runner", "inventory_plan", "inventory_shard", "benchmark_shard"])
+@pytest.mark.parametrize("code", [0, 2, 7])
+@pytest.mark.parametrize("summary_failure", [False, True])
+def test_workflow_hosted_shell_hides_child_output_and_preserves_status(kind, code, summary_failure, tmp_path):
+    if kind == "live_runner":
+        shell = _step(".github/workflows/live-jobs.yml", "Run JobSift", "      - name: Verify manual export")
+        shell = shell.replace("/tmp/jobsift-run-result.json", str(tmp_path/"run-result.json"))
+        machine = tmp_path/"run-result.json"
+    elif kind == "inventory_plan":
+        shell = _step(".github/workflows/refresh-live-inventory.yml", "Build rotating refresh cohort", "      - name: Export worker matrix")
+        machine = tmp_path/"refresh-plan/plan.json"
+    else:
+        path = ".github/workflows/refresh-live-inventory.yml" if kind == "inventory_shard" else ".github/workflows/bounded-source-benchmark.yml"
+        shell = _step(path, "Collect ${{ matrix.shard_id }}", "      - uses: actions/upload-artifact")
+        shell = shell.replace("${{ matrix.shard_id }}", "fixture")
+        machine = tmp_path/"shard-output/fixture.json"
+    fake = tmp_path/"python"
+    fake.write_text('''#!/usr/bin/env bash
+set -eu
+if [[ "$2" == job_scout.public_log_summary ]]; then
+  if [[ "$SUMMARY_FAILURE" == true ]]; then printf '%s\\n' "$PRIVATE_ERROR" >&2; exit 99; fi
+  exec "$REAL_PYTHON" "$@"
+fi
+summary=""
+while (( $# )); do
+  case "$1" in --public-summary-file) summary="$2"; shift;; esac
+  shift
+done
+printf '%s\\n' "$PRIVATE_JSON"
+printf '%s\\n' "$PRIVATE_ERROR" >&2
+if [[ "$KIND" != live_runner ]]; then
+  mkdir -p "$(dirname "$MACHINE")"
+  printf '%s\\n' "$PRIVATE_JSON" > "$MACHINE"
+  printf '%s\\n' '{"targets_attempted":1,"total_targets":1,"total_shards":1,"raw_postings_received":1}' > "$summary"
+fi
+exit "$CHILD_STATUS"
+''')
+    fake.chmod(0o755)
+    private = json.dumps({"action": "manual_exported", "batch_status": "delivered", "selected_count": 1,
+                          "selected_jobs": [{"title": SECRET}], "destination_id": SECRET})
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "REAL_PYTHON": sys.executable, "PYTHONPATH": str(ROOT),
+           "PRIVATE_JSON": private, "PRIVATE_ERROR": SECRET, "KIND": kind, "MACHINE": str(machine), "CHILD_STATUS": str(code),
+           "SUMMARY_FAILURE": str(summary_failure).lower(),
+           "REFRESH_MODE": "scheduled", "REPEAT_INVALID_ONCE": "", "CYPHER_RANKED": "false", "GITHUB_REF": "refs/heads/main",
+           "WORKDAY_TARGETS": "25", "WORKDAY_DETAIL_CONCURRENCY": "4", "FAST_PROVIDER_COVERAGE_COHORTS": "6",
+           "YIELD_EXTRA_BUDGET": "100", "LOGICAL_COHORT": "0", "JOBSIFT_DATABASE": "unused-synthetic"}
+    result = subprocess.run(["bash", "-e", "-c", shell], cwd=tmp_path, env=env, capture_output=True, check=False, text=True)
+    assert result.returncode == code
+    assert SECRET not in result.stdout and SECRET not in result.stderr
+    assert machine.read_bytes() == (private+"\n").encode()  # including failed-child bytes: no alteration
+    if summary_failure:
+        assert not result.stdout
+    else:
+        assert json.loads(result.stdout)["outcome"] == ("completed" if code == 0 else "failed")
+
+
+def test_missing_or_malformed_plan_sidecar_is_unavailable_not_zero(tmp_path):
+    sidecar = tmp_path / "summary.json"
+    write_sidecar(tmp_path / "missing-parent" / "summary.json", {"total_targets": 1, "total_shards": 1})
+    assert public_summary("inventory_plan", sidecar, 0) == {"operation": "inventory_plan", "outcome": "completed", "summary": "unavailable"}
+    for value in ({}, {"private": SECRET}, {"total_targets": 1}, {"total_targets": True, "total_shards": 1}):
+        sidecar.write_text(json.dumps(value))
+        assert public_summary("inventory_plan", sidecar, 0)["summary"] == "unavailable"
+    sidecar.write_text(json.dumps({"total_targets": 0, "total_shards": 0, "target_counts_by_source": {"greenhouse": 0}}))
+    assert public_summary("inventory_plan", sidecar, 0)["counts"]["total_targets"] == 0

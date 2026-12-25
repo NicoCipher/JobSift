@@ -221,6 +221,9 @@ jobs:
           else
             defer_args+=(--scheduled-priority-greenhouse)
           fi
+          public_summary_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$public_summary_dir"' EXIT
+          status=0
           python -m job_scout.inventory_refresh plan "${defer_args[@]}" \
             --registry config/source_registries/production_active_v1.json \
             --database "$JOBSIFT_DATABASE" \
@@ -231,7 +234,10 @@ jobs:
             --workday-detail-concurrency "$WORKDAY_DETAIL_CONCURRENCY" \
             --fast-provider-coverage-cohorts "$FAST_PROVIDER_COVERAGE_COHORTS" \
             --yield-extra-budget "$YIELD_EXTRA_BUDGET" \
-            --output-dir refresh-plan
+            --output-dir refresh-plan \
+            --public-summary-file "$public_summary_dir/summary.json" >/dev/null 2>&1 || status=$?
+          python -m job_scout.public_log_summary inventory_plan "$public_summary_dir/summary.json" "$status" 2>/dev/null || true
+          exit "$status"
 
       - name: Export worker matrix
         id: matrix
@@ -280,6 +286,9 @@ jobs:
       - name: Collect ${{ matrix.shard_id }}
         run: |
           mkdir -p shard-output
+          public_summary_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$public_summary_dir"' EXIT
+          status=0
           python -m job_scout.inventory_refresh collect \
             --registry refresh-plan/registry.json \
             --manifest refresh-plan/manifest.json \
@@ -287,7 +296,10 @@ jobs:
             --shard-id "${{ matrix.shard_id }}" \
             --repo-root . \
             --output "shard-output/${{ matrix.shard_id }}.json" \
-            --pilot-budget-output "pilot-budget/${{ matrix.shard_id }}.json"
+            --pilot-budget-output "pilot-budget/${{ matrix.shard_id }}.json" \
+            --public-summary-file "$public_summary_dir/summary.json" >/dev/null 2>&1 || status=$?
+          python -m job_scout.public_log_summary inventory_shard "$public_summary_dir/summary.json" "$status" 2>/dev/null || true
+          exit "$status"
 
       - uses: actions/upload-artifact@v4
         if: ${{ always() && hashFiles('pilot-budget/*.json') != '' }}

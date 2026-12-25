@@ -1458,6 +1458,7 @@ def main() -> None:
     plan.add_argument("--registry", type=Path, required=True)
     plan.add_argument("--cohort", type=int, required=True)
     plan.add_argument("--output-dir", type=Path, required=True)
+    plan.add_argument("--public-summary-file", type=Path)
     plan.add_argument("--incremental-checkpoint", type=Path)
     plan.add_argument("--database", type=Path, required=True)
     plan.add_argument("--plan-dir", type=Path, default=Path("config/sourcing_plans"))
@@ -1524,6 +1525,7 @@ def main() -> None:
     collect.add_argument("--refresh-plan", type=Path, required=True)
     collect.add_argument("--shard-id", required=True)
     collect.add_argument("--output", type=Path, required=True)
+    collect.add_argument("--public-summary-file", type=Path)
     collect.add_argument("--repo-root", type=Path, default=Path("."))
     collect.add_argument("--pilot-budget-output", type=Path)
 
@@ -1912,7 +1914,12 @@ def main() -> None:
                     ],
                 },
             )
-            print(json.dumps(refresh.model_dump(mode="json"), sort_keys=True))
+            if args.public_summary_file is not None:
+                from job_scout.public_log_summary import plan_projection, write_sidecar
+
+                write_sidecar(args.public_summary_file, plan_projection(refresh))
+            else:
+                print(json.dumps(refresh.model_dump(mode="json"), sort_keys=True))
             return
 
         if args.command == "verify-profile-snapshot":
@@ -1995,7 +2002,12 @@ def main() -> None:
                     raise ValueError("pilot shard exhausted its request budget")
                 _write_json(args.output, artifact)
                 completed = True
-                print(json.dumps(artifact.model_dump(mode="json"), sort_keys=True))
+                if args.public_summary_file is not None:
+                    from job_scout.public_log_summary import shard_projection, write_sidecar
+
+                    write_sidecar(args.public_summary_file, shard_projection(artifact))
+                else:
+                    print(json.dumps(artifact.model_dump(mode="json"), sort_keys=True))
             finally:
                 if meter is not None:
                     receipt = meter.receipt(proof, args.shard_id)
