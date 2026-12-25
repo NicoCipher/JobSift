@@ -401,4 +401,6 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    from job_scout.service.sentry_errors import run_cli
+
+    run_cli("profile_delivery_runner", main)

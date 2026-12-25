@@ -36,6 +36,7 @@ from job_scout.service.schemas import (
     Scope,
     Session,
 )
+from job_scout.service.sentry_errors import BoundaryErrorReporter
 from job_scout.service.snapshots import Snapshots
 
 
@@ -55,6 +56,7 @@ def create_app(config: ServiceConfig | None = None):
     store = ReadStore(catalog)
     snapshots = Snapshots()
     admission = Admission(config)
+    reporter = BoundaryErrorReporter.from_environment()
     app = FastAPI(
         title="JobSift operator service V1",
         version="1.0.0",
@@ -83,7 +85,8 @@ def create_app(config: ServiceConfig | None = None):
             response = await call_next(request)
         except ServiceError as e:
             response = error_response(request, e.code)
-        except Exception:  # noqa: BLE001 -- public boundary must redact unexpected failures.
+        except Exception as error:  # noqa: BLE001 -- public boundary must redact unexpected failures.
+            reporter.capture(error)
             response = error_response(request, "INTERNAL_ERROR")
         finally:
             if entered:
