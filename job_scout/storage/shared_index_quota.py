@@ -29,7 +29,8 @@ MAX_UNRESOLVED_ATTEMPTS = DAILY_REQUEST_CAP
 _STATE = "__state__"
 _BOOTSTRAP = "__bootstrap__"
 _RUN_PREFIX = "run:"
-_SOURCES = {"headcountlabs", "pegel"}
+_SOURCES = frozenset({"headcountlabs", "pegel"})
+_PREFIXES = ("hcl", "pegel")
 _MAX_VALUE = 1_000_000_000
 _STATE_LIMIT = 1024
 _RUN_LIMIT = 4096
@@ -40,6 +41,8 @@ class QuotaDenial(StrEnum):
     REPLAY_OR_ORDER = "replay_or_order"
     BOOTSTRAP_HELD = "bootstrap_held"
     RUN_REQUEST_CAP = "run_request_cap"
+    SOURCE_REQUEST_CAP = "source_request_cap"
+    SOURCE_COOLDOWN = "source_cooldown"
     RUN_RECORD_CAP = "run_record_cap"
     DAILY_REQUEST_CAP = "daily_request_cap"
     MONTHLY_RECORD_CAP = "monthly_record_cap"
@@ -189,48 +192,46 @@ def _validate_state(value):
     return prior
 
 
-def _apply_floor(state, now, floor):
+def _apply_floor(state, now, floor, *, validate=_validate_state, prefixes=_PREFIXES):
     if (
         not isinstance(floor, ProviderFloor) or floor.day != now.date().isoformat()
         or floor.month != now.strftime("%Y-%m")
         or not _integer(floor.records) or not _integer(floor.requests)
     ):
         raise ValueError("current provider usage floor unavailable")
-    new_day = _advance_window(state, now)
+    new_day = _advance_window(state, now, validate=validate, prefixes=prefixes)
     state["provider_records"] = max(state["provider_records"], floor.records)
     state["provider_requests"] = max(state["provider_requests"], floor.requests)
     return new_day
 
 
-def _advance_window(state, now):
-    prior = _validate_state(state)
+def _advance_window(state, now, *, validate=_validate_state, prefixes=_PREFIXES):
+    prior = validate(state)
     if now < prior:
         raise ValueError("shared quota clock regressed")
     day, month = now.date().isoformat(), now.strftime("%Y-%m")
     new_day = state["day"] != day
     if new_day:
-        state.update(day=day, hcl_requests=0, pegel_requests=0, provider_requests=0,
-                     day_pending_attempts=0)
+        state.update(day=day, provider_requests=0, day_pending_attempts=0,
+                     **dict.fromkeys((prefix+"_requests" for prefix in prefixes),0))
     if state["month"] != month:
-        state.update(month=month, hcl_confirmed=0, pegel_confirmed=0, provider_records=0)
+        state.update(month=month, provider_records=0,
+                     **dict.fromkeys((prefix+"_confirmed" for prefix in prefixes),0))
     state["last_at"] = now.isoformat()
     # Reset period-specific counters, not pending maxima or halt. A bootstrap
     # without a verified current floor must keep the separate marker pending.
     return new_day
 
 
-def _records(state):
-    return (
-        state["provider_records"] + state["hcl_confirmed"] + state["pegel_confirmed"]
-        + state["hcl_pending"] + state["pegel_pending"]
+def _records(state, prefixes=_PREFIXES):
+    return state["provider_records"] + sum(
+        state[prefix+"_confirmed"] + state[prefix+"_pending"] for prefix in prefixes
     )
 
 
-def _requests(state):
-    return (
-        state["provider_requests"] + state["hcl_requests"] + state["pegel_requests"]
-        + state["pending_attempts"] - state["day_pending_attempts"]
-    )
+def _requests(state, prefixes=_PREFIXES):
+    return (state["provider_requests"] + sum(state[prefix+"_requests"] for prefix in prefixes)
+            + state["pending_attempts"] - state["day_pending_attempts"])
 
 
 def _source_prefix(source):
@@ -243,7 +244,7 @@ def _run_value(scope):
     return {"record_cap": scope.record_cap, "request_cap": scope.request_cap, "attempts": []}
 
 
-def _validate_run(value, scope, page):
+def _validate_run(value, scope, page, *, sources=_SOURCES):
     if (
         not isinstance(value, dict) or set(value) != {"record_cap", "request_cap", "attempts"}
         or type(value["record_cap"]) is not int or type(value["request_cap"]) is not int
@@ -259,8 +260,8 @@ def _validate_run(value, scope, page):
         token, source, maximum, actual, bootstrap = entry
         if (
             type(bootstrap) is not bool or (bootstrap and (source != "headcountlabs" or maximum or tokens))
-            or not _uuid4(token) or token in tokens or source not in _SOURCES
-            or not _integer(maximum, limit=scope.record_cap) or (source == "pegel" and maximum == 0)
+            or not _uuid4(token) or token in tokens or source not in sources
+            or not _integer(maximum, limit=scope.record_cap) or (source != "headcountlabs" and maximum == 0)
             or (actual is not None and not _integer(actual))
         ):
             raise ValueError("shared quota run ledger malformed")
@@ -306,7 +307,7 @@ def _delete(c, key):
     )
 
 
-def _prune(c, day):
+def _prune(c, day, *, sources=_SOURCES):
     # Only all-settled past-day rows. Exact old run IDs can never reserve again.
     # Validate bounded compact row payloads once per UTC rollover; a malformed
     # page=0 marker cannot silently delete an unresolved attempt.
@@ -321,7 +322,7 @@ def _prune(c, day):
         if not isinstance(run, dict) or row["pages"] != MAX_RUN_REQUESTS + 1:
             raise ValueError("shared quota run ledger malformed")
         scope = RunScope(row["query_id"].removeprefix(_RUN_PREFIX), run.get("record_cap"), run.get("request_cap"))
-        if _scope_day(scope) >= day or _validate_run(run, scope, row["page"]):
+        if _scope_day(scope) >= day or _validate_run(run, scope, row["page"], sources=sources):
             raise ValueError("shared quota run ledger malformed")
     if rows:
         c.execute(
@@ -352,7 +353,7 @@ def _bootstrap_marker(c):
     return value
 
 
-def _verify_bootstrap_owner(c, marker):
+def _verify_bootstrap_owner(c, marker, *, sources=_SOURCES):
     row = _read(c, _RUN_PREFIX + marker["owner"], _RUN_LIMIT)
     if row is None:
         raise ValueError("shared quota bootstrap owner missing")
@@ -361,7 +362,7 @@ def _verify_bootstrap_owner(c, marker):
         raise ValueError("shared quota bootstrap owner malformed")
     scope = RunScope(marker["owner"], run.get("record_cap"), run.get("request_cap"))
     _scope_day(scope)
-    _validate_run(run, scope, page)
+    _validate_run(run, scope, page, sources=sources)
     if not run["attempts"]:
         raise ValueError("shared quota bootstrap owner missing")
     token, source, maximum, actual, bootstrap = run["attempts"][0]
@@ -372,6 +373,12 @@ def _verify_bootstrap_owner(c, marker):
 
 class SharedIndexQuota:
     """Isolated atomic proof; no environment switch or automatic runtime caller."""
+
+    _sources = _SOURCES
+    _prefixes = _PREFIXES
+    _requires_existing_state = False
+    _validate_aggregate = staticmethod(_validate_state)
+    _counter_prefix = staticmethod(_source_prefix)
 
     def __init__(self, store: SourceDiscoveryStore, *, clock: Callable[[], datetime]):
         self.store = store
@@ -386,6 +393,12 @@ class SharedIndexQuota:
     def _deny(self, reason: QuotaDenial):
         self._local.denial = reason
 
+    def _source_request_limit(self, source: str) -> int | None:
+        return None  # default v1 policy unchanged
+
+    def _source_admission_held(self, connection, source: str, now: datetime) -> bool:
+        return False  # default v1 policy unchanged
+
     def diagnostics(self) -> dict:
         """Last persisted compact state, not a fresh quota/admission authority.
 
@@ -396,7 +409,7 @@ class SharedIndexQuota:
             state = self._state(c, _utc(self.clock()))
         return {
             **state, "admission_authority": False,
-            "conservative_records": _records(state), "conservative_requests": _requests(state),
+            "conservative_records": _records(state, self._prefixes), "conservative_requests": _requests(state, self._prefixes),
         }
 
     def _begin(self, c):
@@ -405,8 +418,7 @@ class SharedIndexQuota:
         _begin_write(c)
         return _utc(self.clock())
 
-    @staticmethod
-    def _state(c, now):
+    def _state(self, c, now):
         row = _read(c, _STATE, _STATE_LIMIT)
         if row is None:
             # A missing aggregate beside any retained run is not a new ledger.
@@ -415,30 +427,30 @@ class SharedIndexQuota:
                 (SHARED_INDEX_QUOTA_SOURCE,),
             ).fetchone() is not None:
                 raise ValueError("shared quota aggregate missing")
+            if self._requires_existing_state:
+                raise ValueError("explicit fixture predecessor required")
             return _initial(now)
         state, page, pages = row
         if page != 0 or pages != 1:
             raise ValueError("shared quota aggregate malformed")
-        _validate_state(state)
+        self._validate_aggregate(state)
         return state
 
-    @staticmethod
-    def _run(c, key, scope):
+    def _run(self, c, key, scope):
         row = _read(c, key, _RUN_LIMIT)
         if row is None:
             return None
         value, page, pages = row
         if pages != MAX_RUN_REQUESTS + 1:
             raise ValueError("shared quota run ledger malformed")
-        _validate_run(value, scope, page)
+        _validate_run(value, scope, page, sources=self._sources)
         return value
 
-    @staticmethod
-    def _save(c, state, now, *, new_day):
-        _validate_state(state)
+    def _save(self, c, state, now, *, new_day):
+        self._validate_aggregate(state)
         _write(c, _STATE, state, 0, 1, now)
         if new_day:
-            _prune(c, state["day"])
+            _prune(c, state["day"], sources=self._sources)
 
     def reserve(
         self, scope: RunScope, *, ordinal: int, source: str, max_records: int, floor: ProviderFloor | None,
@@ -447,11 +459,11 @@ class SharedIndexQuota:
         """Charge maximum before GET. Any duplicate or ambiguous commit cannot send."""
         self._local.denial = None
         day = _scope_day(scope)
-        prefix = _source_prefix(source)
+        prefix = self._counter_prefix(source)
         if (
             not _integer(ordinal, limit=MAX_RUN_REQUESTS)
             or not _integer(max_records, limit=scope.record_cap)
-            or (source == "pegel" and max_records == 0)
+            or (source != "headcountlabs" and max_records == 0)
         ):
             raise ValueError("invalid shared quota attempt")
         if (type(bootstrap) is not bool or type(require_bootstrapped) is not bool
@@ -477,7 +489,7 @@ class SharedIndexQuota:
                     if (state["day"] != day or state["hcl_requests"] < 1
                             or not marker["ready"] and state["day_pending_attempts"] < 1):
                         raise ValueError("shared quota bootstrap aggregate inconsistent")
-                    _verify_bootstrap_owner(c, marker)
+                    _verify_bootstrap_owner(c, marker, sources=self._sources)
                 elif state["day"] == day and state["hcl_requests"]:
                     raise ValueError("shared quota current-day bootstrap marker missing")
             if floor is None:
@@ -487,9 +499,9 @@ class SharedIndexQuota:
                 # zero-record bootstrap may reserve, subject to local limits.
                 if today and marker["ready"] and state["day"] != day:
                     raise ValueError("shared quota bootstrap aggregate inconsistent")
-                new_day = _advance_window(state, now)
+                new_day = _advance_window(state, now, validate=self._validate_aggregate, prefixes=self._prefixes)
             else:
-                new_day = _apply_floor(state, now, floor)
+                new_day = _apply_floor(state, now, floor, validate=self._validate_aggregate, prefixes=self._prefixes)
             if (today and not marker["ready"]) or (require_bootstrapped and not bootstrap and not today):
                 self._save(c, state, now, new_day=new_day)
                 return self._deny(QuotaDenial.BOOTSTRAP_HELD)
@@ -503,12 +515,17 @@ class SharedIndexQuota:
                 # provider floor. Retain it without charging a new attempt.
                 self._save(c, state, now, new_day=new_day)
                 return self._deny(QuotaDenial.REPLAY_OR_ORDER)
+            source_limit = self._source_request_limit(source)
             reason = (
                 QuotaDenial.LEDGER_HALTED if state["halted"] else
                 QuotaDenial.UNRESOLVED_ATTEMPT_CAP if state["pending_attempts"] >= MAX_UNRESOLVED_ATTEMPTS else
                 QuotaDenial.RUN_REQUEST_CAP if ordinal >= scope.request_cap else
-                QuotaDenial.DAILY_REQUEST_CAP if _requests(state) + 1 > DAILY_REQUEST_CAP else
-                QuotaDenial.MONTHLY_RECORD_CAP if _records(state) + max_records > MONTHLY_RECORD_CAP else
+                QuotaDenial.SOURCE_COOLDOWN if self._source_admission_held(c, source, now) else
+                QuotaDenial.SOURCE_REQUEST_CAP if source_limit is not None and sum(
+                    entry[1] == source for entry in run["attempts"]
+                ) >= source_limit else
+                QuotaDenial.DAILY_REQUEST_CAP if _requests(state, self._prefixes) + 1 > DAILY_REQUEST_CAP else
+                QuotaDenial.MONTHLY_RECORD_CAP if _records(state, self._prefixes) + max_records > MONTHLY_RECORD_CAP else
                 QuotaDenial.RUN_RECORD_CAP if _run_records(run) + max_records > scope.record_cap else None
             )
             if reason is not None:
@@ -547,7 +564,7 @@ class SharedIndexQuota:
         if not isinstance(reservation, Reservation):
             raise TypeError("invalid shared quota receipt")
         day = _scope_day(reservation.scope)
-        prefix = _source_prefix(reservation.source)
+        prefix = self._counter_prefix(reservation.source)
         if (
             type(reservation.bootstrap) is not bool or not _uuid4(reservation.token)
             or not _integer(reservation.ordinal, limit=reservation.scope.request_cap - 1)
@@ -570,7 +587,7 @@ class SharedIndexQuota:
                 self._deny(QuotaDenial.RECEIPT_MISMATCH)
                 return False
             state = self._state(c, now)
-            new_day = _apply_floor(state, now, floor)
+            new_day = _apply_floor(state, now, floor, validate=self._validate_aggregate, prefixes=self._prefixes)
             if (
                 state[prefix + "_pending"] < reservation.max_records
                 or state["pending_attempts"] < 1 or day > state["day"]
