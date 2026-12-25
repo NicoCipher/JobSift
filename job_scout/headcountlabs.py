@@ -1050,6 +1050,7 @@ class HeadcountLabsDiscovery:
         now: datetime,
         expect_records: bool,
         known_used: int,
+        reclaim_same_day: bool = False,
     ) -> tuple[dict[str, Any], int]:
         """Send one authenticated GET request and enforce quota/rate limits."""
         if self._daily_requests_exhausted:
@@ -1064,6 +1065,14 @@ class HeadcountLabsDiscovery:
         if self._shared_index_required and self._shared_index_session is None:
             raise HeadcountLabsStopError("shared_quota_held", "Shared quota trusted run authority unavailable")
         self._throttle()
+        if reclaim_same_day:
+            latest = self._clock()
+            if latest.utcoffset() is None or latest.astimezone(UTC).date() != now.date():
+                # Optional continuation must not acquire a reservation or
+                # consume an HTTP request in a different UTC allowance window.
+                raise HeadcountLabsStopError(
+                    "reclaim_day_changed", "Optional reclaim UTC allowance window changed",
+                )
         permit = None
         if self._shared_index_session is not None:
             permit = self._shared_index_session.reserve(path, params)
@@ -1381,6 +1390,7 @@ class HeadcountLabsDiscovery:
         remaining_run_records: int,
         fair_share: int | None = None,
         new_page_limit: int = MAX_JOBS_PAGE_LIMIT,
+        expected_reclaim_state: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], int, int]:
         """Page a role-filtered search instead of consuming the global changes feed.
 
@@ -1391,6 +1401,11 @@ class HeadcountLabsDiscovery:
         query_id = f"region:{region}"
         chunks = list(_chunk_countries(countries))
         state = self._get_json_cursor(query_id) or {}
+        if expected_reclaim_state is not None and _digest_json(state) != _digest_json(expected_reclaim_state):
+            # Another operation or unexpected storage response changed the
+            # exact continuation. Never start/recount/replay a different page
+            # as part of optional unused-capacity recovery.
+            return {"_reclaim_not_attempted": True}, month_used, remaining_run_records
         started = now
         previous = None
         chunk_index = 0
@@ -1510,9 +1525,11 @@ class HeadcountLabsDiscovery:
         consumed = 0
         snapshot_id = f"hcl-{region}-{started.strftime('%Y%m%dT%H%M%S')}"
         stopped = None
+        saved_position = None
 
         def save_position(complete: bool = False) -> None:
-            self._set_json_cursor(query_id, {
+            nonlocal saved_position
+            position = {
                 "mode": "filtered-list-v1",
                 "scope": expected_scope,
                 "started_at": started.isoformat(),
@@ -1523,7 +1540,9 @@ class HeadcountLabsDiscovery:
                 "complete": complete,
                 **({"projection": projection} if projection is not None else {}),
                 **({"page_progress": page_progress} if page_progress is not None and not complete else {}),
-            }, updated_at=now)
+            }
+            self._set_json_cursor(query_id, position, updated_at=now)
+            saved_position = position
 
         # This marks progress after each ingested page, never before persistence.
         # A failed page will be replayed under the ordinary quota safeguards.
@@ -1575,9 +1594,12 @@ class HeadcountLabsDiscovery:
                     params["cursor"] = cursor
                 charged_before = self._records_consumed
                 body, month_used = self._request_json(
-                    "/v1/jobs", params=params, now=now, expect_records=True, known_used=month_used
+                    "/v1/jobs", params=params, now=now, expect_records=True, known_used=month_used,
+                    reclaim_same_day=expected_reclaim_state is not None,
                 )
             except HeadcountLabsStopError as exc:
+                if expected_reclaim_state is not None and exc.reason == "reclaim_day_changed":
+                    return {"_reclaim_not_attempted": True}, month_used, remaining_run_records
                 if (cursor or page_progress) and exc.reason == "invalid_request":
                     # Expired cursor: restart this exact chunk, not the next one.
                     cursor, page_limit, page_progress = None, None, None
@@ -1682,6 +1704,9 @@ class HeadcountLabsDiscovery:
                 chunk_index += 1
                 cursor, page_limit = None, None
             save_position(complete=chunk_index == len(chunks))
+            if expected_reclaim_state is not None and chunk_index < len(chunks):
+                stopped = "quota_or_run_record_cap"
+                break
 
         report: dict[str, Any] = {
             **{key: totals[key] for key in (
@@ -1701,6 +1726,15 @@ class HeadcountLabsDiscovery:
         }
         if stopped:
             report["stopped_reason"] = stopped
+        if (
+            fair_share is not None and stopped == "quota_or_run_record_cap" and consumed > 0
+            and cursor and type(page_limit) is int and page_limit > 0 and page_progress is None
+            and saved_position is not None and saved_position.get("cursor") == cursor
+            and saved_position.get("page_limit") == page_limit and saved_position.get("complete") is False
+        ):
+            # Internal only: the peer must finish first. Reclaim exactly this
+            # committed next continuation if it fits the remaining budget.
+            report["_reclaim_state"] = saved_position
         return report, month_used, remaining_run_records + reserved_for_peer
 
     def discover(
@@ -1816,6 +1850,8 @@ class HeadcountLabsDiscovery:
                 {"next_region": region_specs[1][0]},
                 updated_at=now,
             )
+        region_specs = list(region_specs)
+        first_reclaim_state = None
         for index, (region, countries, brief) in enumerate(region_specs):
             if region == "eu" and not countries:
                 base_report["regions"][region] = {
@@ -1846,19 +1882,39 @@ class HeadcountLabsDiscovery:
                     remaining_run_records=remaining_run_records,
                     fair_share=share if index == 0 else None,
                     new_page_limit=page_cap,
+                    expected_reclaim_state=first_reclaim_state if index == 2 else None,
                 )
             except HeadcountLabsStopError as exc:
                 stop_error = exc
+                prior_report = base_report["regions"].get(region, {})
                 base_report["regions"][region] = {
+                    **prior_report,
                     "region": region,
-                    "status": "stopped",
+                    "status": "partial" if prior_report else "stopped",
                     "reason": exc.reason,
                     "error": str(exc),
                 }
                 totals_failures[exc.reason] += 1
                 break
 
-            base_report["regions"][region] = {"status": "partial" if region_report.get("stopped_reason") else "success", **region_report}
+            if region_report.pop("_reclaim_not_attempted", False):
+                continue
+            reclaim_state = region_report.pop("_reclaim_state", None)
+            if index == 0:
+                first_reclaim_state = reclaim_state
+            combined_region = region_report.copy()
+            if index == 2:
+                prior = base_report["regions"][region]
+                for key, value in region_report.items():
+                    if type(value) is int:
+                        combined_region[key] += prior.get(key, 0)
+                for key in ("failures_by_reason", "supported_urls_by_source"):
+                    combined_region[key] = dict(sorted(
+                        (Counter(prior[key]) + Counter(region_report[key])).items()
+                    ))
+            base_report["regions"][region] = {
+                "status": "partial" if region_report.get("stopped_reason") else "success", **combined_region,
+            }
             base_report["raw_leads"] += region_report["raw_leads"]
             base_report["canonical_ats_leads"] += region_report["canonical_ats_leads"]
             base_report["single_posting_verifiable"] += region_report.get("single_posting_verifiable", 0)
@@ -1884,6 +1940,21 @@ class HeadcountLabsDiscovery:
                 # global stop; do not use the peer's share to retry the API.
                 base_report["reason"] = region_report["stopped_reason"]
                 break
+            if (
+                both_configured and index == 1 and first_reclaim_state is not None
+                and not region_report.get("stopped_reason") and not region_report.get("retry_required")
+                and first_reclaim_state["page_limit"] <= min(
+                    remaining_run_records, self.monthly_record_cap - month_used,
+                )
+                and self._requests_sent < self.max_requests_per_run
+                and not self._daily_requests_exhausted
+            ):
+                # At most one extra turn, on the first region's existing
+                # continuation. No new count or change to the pinned limit.
+                # Do not extend the invocation across a UTC quota boundary.
+                latest = self._clock()
+                if latest.utcoffset() is not None and latest.astimezone(UTC).date() == now.date():
+                    region_specs.append(region_specs[0])
 
         base_report["records_consumed"] = self._records_consumed
         base_report["requests_sent"] = self._requests_sent
