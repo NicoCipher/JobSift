@@ -245,23 +245,10 @@ def test_jeh_hourly_feed_fence_and_intermediary_url_hold(tmp_path: Path) -> None
     client.close()
     client_304.close()
 
-    # With an official URL resolver hook, canonical ATS coordinates are extracted cleanly.
-    resolved = normalize_jeh_row(
-        {
-            "id": "abc123",
-            "title": "Senior Software Engineer",
-            "company": "Acme",
-            "location": "Remote, United States",
-            "remote": True,
-            "url": "https://jobseveryhour.com/job/abc123/",
-        },
-        region="us",
-        feed_url=feed[0][1],
-        employer_url_resolver={"abc123": "https://job-boards.greenhouse.io/acme/jobs/777"},
-    )
-    assert resolved.status == "ready_for_verification"
-    assert resolved.provider_posting_id == "777"
-    assert resolved.attribution_url == "https://jobseveryhour.com/job/abc123/"
+    # No documented resolver response; even a guessed fixture map is rejected.
+    with pytest.raises(ValueError, match="JEH employer resolution contract unavailable"):
+        normalize_jeh_row({"id": "abc123"}, region="us", feed_url=feed[0][1],
+                          employer_url_resolver={"abc123": "https://job-boards.greenhouse.io/acme/jobs/777"})
 
 
 def test_pegel_skips_unpublished_404_markets_and_rejects_expired(tmp_path: Path) -> None:
@@ -280,7 +267,7 @@ def test_pegel_skips_unpublished_404_markets_and_rejects_expired(tmp_path: Path)
                         "title": "Senior Backend Engineer",
                         "company": {"slug": "acme", "name": "Acme"},
                         "location": "Remote, Germany",
-                        "remoteModeTier": "remote",
+                        "remoteModeTier": "remote-only",
                         "status": "active",
                         "postedAt": FRESH_ISO,
                         "atsUrl": "https://job-boards.greenhouse.io/acme/jobs/9001",
@@ -291,13 +278,14 @@ def test_pegel_skips_unpublished_404_markets_and_rejects_expired(tmp_path: Path)
                         "title": "Backend Engineer",
                         "company": {"slug": "acme", "name": "Acme"},
                         "location": "Remote, Germany",
-                        "remoteModeTier": "remote",
+                        "remoteModeTier": "remote-only",
                         "status": "expired",
                         "atsUrl": "https://job-boards.greenhouse.io/acme/jobs/9002",
                         "pegelUrl": "https://pegel.berlin/jobs/acme-pg-2",
                     },
                 ],
                 "pagination": {"page": 1, "pageSize": 100, "totalCount": 2, "totalPages": 1},
+                "publicationEligibilityVersion": 1,
             },
         )
 
@@ -318,11 +306,11 @@ def test_pegel_skips_unpublished_404_markets_and_rejects_expired(tmp_path: Path)
             "id": "pg-3",
             "title": "Software Engineer",
             "company": {"name": "Foo"},
-            "remoteModeTier": "remote",
+            "remoteModeTier": "remote-only",
             "status": "active",
             "atsUrl": "https://ats.rippling.com/foo/jobs/123",
             "pegelUrl": "https://pegel.berlin/jobs/foo-pg-3",
-        }
+        }, publication_eligibility_version=1,
     )
     assert excluded.status == "unmapped_url"
 
@@ -334,11 +322,11 @@ def test_fault_isolation_dedupe_privacy_and_disposable_delivery_batch(tmp_path: 
     def index_handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         if "yubhub" in url:
-            if "facet/category/engineering" in url:
+            if request.url.path == "/search" and request.url.params.get("country") == "US":
                 return httpx.Response(
                     200,
                     json={
-                        "jobs": [
+                        "data": {"jobs": [
                             {
                                 "id": "yh-us-fresh",
                                 "title": "Senior Backend Engineer",
@@ -381,7 +369,7 @@ def test_fault_isolation_dedupe_privacy_and_disposable_delivery_batch(tmp_path: 
                                 "work_arrangement": "remote",
                                 "source_url": "https://gamma.example/careers/99",
                             },
-                        ]
+                        ]}
                     },
                 )
             return httpx.Response(200, json={"data": {"jobs": []}})
@@ -391,13 +379,15 @@ def test_fault_isolation_dedupe_privacy_and_disposable_delivery_batch(tmp_path: 
             return httpx.Response(
                 200,
                 json={
+                    "publicationEligibilityVersion": 1,
+                    "pagination": {"page": 1, "pageSize": 100, "totalCount": 2, "totalPages": 1},
                     "data": [
                         {
                             "id": "pg-eu-fresh",
                             "title": "Senior Backend Engineer",
                             "company": {"slug": "euro", "name": "EuroCorp"},
                             "location": "Remote, Germany",
-                            "remoteModeTier": "remote",
+                            "remoteModeTier": "remote-only",
                             "status": "active",
                             "postedAt": FRESH_ISO,
                             "atsUrl": "https://job-boards.greenhouse.io/euro/jobs/201",
@@ -408,7 +398,7 @@ def test_fault_isolation_dedupe_privacy_and_disposable_delivery_batch(tmp_path: 
                             "title": "Senior Backend Engineer",
                             "company": {"slug": "acme", "name": "Acme"},
                             "location": "Remote, United States",
-                            "remoteModeTier": "remote",
+                            "remoteModeTier": "remote-only",
                             "status": "active",
                             "atsUrl": "https://job-boards.greenhouse.io/acme/jobs/101",
                             "pegelUrl": "https://pegel.berlin/jobs/acme-101",
@@ -530,7 +520,7 @@ def test_scale_synthetic_yield_per_request_benchmark(tmp_path: Path) -> None:
     # Build deterministic synthetic catalog of 1,200 rows:
     # - YubHub: 600 rows (US engineering/remote + EU remote) across 6 facet pages of 100
     # - Pegel: 400 rows (EU berlin/germany) across 4 pages of 100
-    # - Jobs Every Hour: 200 rows across 7 feeds of <=30 (with resolver for half)
+    # - Jobs Every Hour: 200 rows across 7 feeds of <=30; intermediary held
     employer_payloads: dict[str, tuple[int, dict[str, Any] | None]] = {}
     yh_pages: list[list[dict[str, Any]]] = [[] for _ in range(6)]
     pg_pages: list[list[dict[str, Any]]] = [[] for _ in range(4)]
@@ -642,7 +632,7 @@ def test_scale_synthetic_yield_per_request_benchmark(tmp_path: Path) -> None:
                 "title": title,
                 "company": {"slug": board, "name": board},
                 "location": loc,
-                "remoteModeTier": "onsite" if (9 <= mod < 12) else "remote",
+                "remoteModeTier": "onsite" if (9 <= mod < 12) else "remote-only",
                 "status": "expired" if (15 <= mod < 17) else "active",
                 "postedAt": FRESH_ISO,
                 "atsUrl": url,
@@ -650,7 +640,7 @@ def test_scale_synthetic_yield_per_request_benchmark(tmp_path: Path) -> None:
             }
         )
 
-    # 3. JEH 200 synthetic rows (half resolved to official ATS URLs, half held as intermediary)
+    # 3. JEH 200 synthetic rows, all intermediary held
     for i in range(200):
         page_idx = i // 30
         jid = f"jeh-{i}"
@@ -704,8 +694,6 @@ def test_scale_synthetic_yield_per_request_benchmark(tmp_path: Path) -> None:
             max_index_requests=40,
             max_index_records=100,
             max_employer_requests=100,
-            jeh_employer_url_resolver=jeh_resolved,
-            jeh_max_resolutions=30,
         )
         total_raw += report.total_raw_rows
         total_unique += report.unique_leads
@@ -735,7 +723,7 @@ def test_scale_synthetic_yield_per_request_benchmark(tmp_path: Path) -> None:
         region = "europe" if idx >= 4 else "us"
         s = _store(tmp_path / f"yh_{idx}")
         yh_outcome = fetch_yubhub(
-            httpx.Client(trust_env=False, transport=httpx.MockTransport(lambda _r, p=page: httpx.Response(200, json={"jobs": p}))),
+            httpx.Client(trust_env=False, transport=httpx.MockTransport(lambda _r, p=page: httpx.Response(200, json={"data": {"jobs": p}}))),
             store=s,
             now=NOW,
             max_requests=1,
@@ -775,7 +763,8 @@ def test_scale_synthetic_yield_per_request_benchmark(tmp_path: Path) -> None:
     for idx, page in enumerate(pg_pages):
         s = _store(tmp_path / f"pg_{idx}")
         pg_outcome = fetch_pegel(
-            httpx.Client(trust_env=False, transport=httpx.MockTransport(lambda _r, p=page: httpx.Response(200, json={"data": p}))),
+            httpx.Client(trust_env=False, transport=httpx.MockTransport(lambda _r, p=page: httpx.Response(200, json={"data": p, "publicationEligibilityVersion": 1,
+                              "pagination": {"page":1,"pageSize":100,"totalCount":len(p),"totalPages":1}}))),
             store=s,
             now=NOW,
             max_requests=1,
@@ -820,8 +809,6 @@ def test_scale_synthetic_yield_per_request_benchmark(tmp_path: Path) -> None:
             max_requests=1,
             max_records=100,
             feeds=(("us", f"{JEH_BASE}/api/v1/skills/bench-{idx}.json"),),
-            employer_url_resolver=jeh_resolved,
-            max_resolutions=30,
             enabled=True,
         )
         uniq, cross_d, prior_d = deduplicate_leads(jeh_outcome.leads, prior_seen_keys=set(all_seen))
@@ -969,7 +956,7 @@ def test_raw_rows_include_unprocessed_and_malformed_and_region_origins_are_disti
     calls = []
     def index_handler(request):
         calls.append(request.method)
-        return httpx.Response(200, json={"jobs":[None, row, row, row, row]})
+        return httpx.Response(200, json={"data":{"jobs":[None, row, row, row, row]}})
     with httpx.Client(trust_env=False, transport=httpx.MockTransport(index_handler)) as mock:
         fetched = fetch_yubhub(mock, enabled=True, now=NOW, max_records=2)
         assert fetched.raw_rows == 5 and len(fetched.leads) == 1
@@ -1034,12 +1021,12 @@ def test_mock_client_hooks_auth_and_arbitrary_resolvers_held_before_execution(tm
         with pytest.raises(ValueError, match="fixture callbacks"):
             run_free_index_pipeline(index_client=mock, employer_client=mock,
                                     now=NOW, candidate_extractor=forbidden)
-        with pytest.raises(ValueError, match="fixture resolver requires"):
+        with pytest.raises(ValueError, match="JEH employer resolution contract unavailable"):
             normalize_jeh_row({"id":"fixture"}, region="us", feed_url=JEH_BASE,
                               employer_url_resolver=forbidden)
         with pytest.raises(ValueError, match="fixture extractor"):
             normalize_yubhub_row({"id":"fixture","source_url":"https://job-boards.greenhouse.io/mock/jobs/1"},
-                                region="us",feed_url=YUBHUB_API_BASE,candidate_extractor=forbidden)
+                                region="us",feed_url=YUBHUB_API_BASE+"/search",candidate_extractor=forbidden)
     assert not calls
 
 
@@ -1052,7 +1039,7 @@ def test_conflicting_employer_labels_hold_without_cross_region_authority_guess()
     a = normalize_yubhub_row({"id":"a", "title":"Software Engineer", "company":"First",
                              "location":"Remote, United States",
                              "source_url":"https://job-boards.greenhouse.io/fixture/jobs/321"},
-                            region="us",feed_url=YUBHUB_API_BASE)
+                            region="us",feed_url=YUBHUB_API_BASE+"/search")
     b = replace(a, region="europe", origin_source="pegel", employer="Conflicting")
     c = replace(b, region="us")
     unique, _, _ = deduplicate_leads([a,b,c])
@@ -1065,3 +1052,107 @@ def test_conflicting_employer_labels_hold_without_cross_region_authority_guess()
                                            us_brief=_us_brief(), europe_brief=_eu_brief())
     assert {item.verification_status for item in outcomes} == {"deferred_conflicting_employer_hint"}
     assert sum(item.employer_requests for item in outcomes) == 0
+
+
+def test_partial_contract_yubhub_typed_rest_only_no_alternate_link_fields():
+    # This is a partial fictional fixture, not a copy of the complete JobSummary schema.
+    row = {"id":"synthetic", "title":"Software Engineer", "company":"Fixture",
+           "work_arrangement":"remote", "source_url":"https://job-boards.greenhouse.io/fixture/jobs/1",
+           "enriched_at":int(NOW.timestamp()*1000)}
+    calls = []
+    def handler(request):
+        calls.append((request.url.host, request.url.path))
+        return httpx.Response(200, json={"data":{"jobs":[row]}})
+    with httpx.Client(transport=httpx.MockTransport(handler), trust_env=False) as mock:
+        result = fetch_yubhub(mock, enabled=True, now=NOW, facets=(("us","skill","python"),), searches=())
+    assert calls == [("api.yubhub.co","/stats/by-facet/skill/python")]
+    assert result.leads[0].status == "ready_for_verification"
+    assert result.leads[0].discovery_evidence["authoritative_publication_date"] is False
+    assert normalize_yubhub_row(row,region="us",feed_url="https://feeds.yubhub.co/facet/skill/python.json").status == "deferred_unproven_source_surface"
+    for alternative in ("url","apply_url"):
+        other = {**row, alternative:row["source_url"], "source_url":None}
+        held = normalize_yubhub_row(other,region="us",feed_url=YUBHUB_API_BASE+"/search")
+        assert held.status != "ready_for_verification" and held.official_url is None
+    with httpx.Client(transport=httpx.MockTransport(lambda _:httpx.Response(200,json={"jobs":[row]})),
+                      trust_env=False) as mock:
+        held = fetch_yubhub(mock, enabled=True, now=NOW, max_requests=1)
+    assert not held.leads and held.error == "malformed_payload"
+
+
+def test_partial_contract_pegel_version_exact_remote_and_credit():
+    row = {"id":"partial-fixture", "title":"Software Engineer", "company":{"name":"Example"},
+           "status":"active", "remoteModeTier":"remote-only", "postedAt":None,
+           "atsUrl":"https://job-boards.greenhouse.io/example/jobs/1",
+           "pegelUrl":"https://pegel.berlin/jobs/fictional"}
+    for version in (None, True, "1", 2):
+        assert normalize_pegel_row(row, publication_eligibility_version=version).status == "deferred_unproven_publication_contract"
+    assert normalize_pegel_row(row, publication_eligibility_version=1).status == "ready_for_verification"
+    for remote in (None,"remote","berlin-or-remote","hybrid","remote_or_hybrid"):
+        assert normalize_pegel_row({**row,"remoteModeTier":remote},publication_eligibility_version=1).status != "ready_for_verification"
+    for credit in (None,"https://other.example/jobs/fictional","https://pegel.berlin/jobs/fictional?tracking=1"):
+        assert normalize_pegel_row({**row,"pegelUrl":credit},publication_eligibility_version=1).status == "deferred_missing_exact_source_attribution"
+    seen=[]
+    def handler(request):
+        seen.append(request.url.params["role"])
+        return httpx.Response(200,json={"data":[row], "pagination":{"page":1,"pageSize":25,"totalCount":1,"totalPages":1}})
+    with httpx.Client(transport=httpx.MockTransport(handler),trust_env=False) as mock:
+        held=fetch_pegel(mock, enabled=True, now=NOW, markets=("berlin",))
+    assert seen == ["software-engineering"] and held.raw_rows == 1
+    assert not held.leads and held.error == "unproven_publication_contract"
+
+
+@pytest.mark.parametrize("raw_cap,request_cap,expected_calls", [(3,3,3),(2,3,1),(10,1,1)])
+def test_malformed_url_row_charges_actual_requests_and_raw_cap(raw_cap,request_cap,expected_calls):
+    bad = {"id":"bad","title":"Software Engineer","company":"Mock","work_arrangement":"remote",
+           "source_url":"https://[malformed"}
+    good = {**bad,"id":"good","source_url":"https://job-boards.greenhouse.io/fixture/jobs/1"}
+    other = {"id":"other","title":"Software Engineer","company":{"name":"Mock"},
+             "status":"active","remoteModeTier":"remote-only",
+             "atsUrl":"https://job-boards.greenhouse.io/fixture/jobs/2",
+             "pegelUrl":"https://pegel.berlin/jobs/fictional"}
+    calls=[]
+    def handler(request):
+        calls.append((request.url.host, request.url.path))
+        if request.url.host == "api.yubhub.co":
+            rows = [bad,good] if request.url.params.get("country") == "US" else []
+            return httpx.Response(200,json={"data":{"jobs":rows}})
+        assert request.url.host == "pegel.berlin"
+        assert request.url.params["pageSize"] == "1"
+        return httpx.Response(200,json={"data":[other],"publicationEligibilityVersion":1,
+            "pagination":{"page":1,"pageSize":1,"totalCount":1,"totalPages":1}})
+    def no_employer(request):
+        pytest.fail("fixture employer cap zero")
+    with (httpx.Client(transport=httpx.MockTransport(handler),trust_env=False) as index,
+          httpx.Client(transport=httpx.MockTransport(no_employer),trust_env=False) as employer):
+        report=run_free_index_pipeline(index_client=index,employer_client=employer,now=NOW,
+             enabled_sources={"yubhub":True,"pegel":True,"jobseveryhour":False},
+             max_index_requests=request_cap,max_index_records=raw_cap,max_employer_requests=0)
+    assert len(calls) == report.index_requests == expected_calls
+    assert report.total_raw_rows == (3 if expected_calls == 3 else 2)
+    assert report.by_source["yubhub"]["raw_rows"] == 2
+    assert report.by_source["yubhub"]["index_requests"] == (2 if expected_calls == 3 else 1)
+    assert report.rejection_counts["unmapped_url"] == 1
+    assert report.rejection_counts["deferred_budget_exhausted"] == (2 if expected_calls == 3 else 1)
+    assert report.employer_requests == 0
+    assert report.by_source["pegel"]["index_requests"] == (1 if expected_calls == 3 else 0)
+
+
+
+def test_row_normalization_error_is_local_and_charged(monkeypatch):
+    import job_scout.free_job_indexes as adapters
+
+    original = adapters.normalize_yubhub_row
+    def normalize(row, **kwargs):
+        if row.get("id") == "bad":
+            raise ValueError("synthetic private canary")
+        return original(row, **kwargs)
+    monkeypatch.setattr(adapters, "normalize_yubhub_row", normalize)
+    good = {"id":"good","title":"Software Engineer","company":"Mock",
+            "source_url":"https://job-boards.greenhouse.io/fixture/jobs/1"}
+    with httpx.Client(transport=httpx.MockTransport(lambda _:httpx.Response(200,json={
+            "data":{"jobs":[{**good,"id":"bad"},good]}})),trust_env=False) as mock:
+        result=fetch_yubhub(mock,now=NOW,enabled=True,max_records=2,max_requests=1)
+    assert result.raw_rows==2 and result.requests_made==1
+    assert result.status_counts["malformed_row"]==1
+    assert len(result.leads)==1 and result.leads[0].record_id=="good"
+    assert result.error is None
