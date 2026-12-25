@@ -367,7 +367,7 @@ jobs:
 
       - name: Validate single-run request receipts
         if: ${{ hashFiles('refresh-plan/repeat-invalid-pilot.json') != '' }}
-        run: python -m job_scout.repeat_invalid_pilot --plan-dir refresh-plan --receipts pilot-budget --shards shard-artifacts
+        run: python -m job_scout.repeat_invalid_pilot --plan-dir refresh-plan --receipts pilot-budget --shards shard-artifacts > /dev/null 2>/dev/null || { rc=$?; echo "Single-run request receipt validation failed." >&2; exit "$rc"; }
 
       - name: Validate persistent runtime
         run: |

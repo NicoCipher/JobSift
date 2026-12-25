@@ -756,6 +756,34 @@ def extract_headcountlabs_lead(
                     candidate,
                     source_posting_id=source_posting_id,
                 )
+                # An index application URL may identify the Greenhouse board
+                # without a numeric posting ID. Prefer a precise sibling URL
+                # of the *same index posting* only when its board identity
+                # matches; never guess a posting ID or change provider/board.
+                if (
+                    url_field == "application_url"
+                    and source_platform == candidate.get("source") == "greenhouse"
+                    and provider_posting_id is None
+                ):
+                    sibling = unwrap_field(posting.get("posting_url"))
+                    if isinstance(sibling, str) and sibling.strip():
+                        sibling = sibling.strip()
+                        try:
+                            sibling_candidate = extractor(sibling)
+                            sibling_id = (
+                                extract_posting_coordinates(sibling, sibling_candidate)[0]
+                                if sibling_candidate is not None else None
+                            )
+                        except ValueError:
+                            sibling_candidate, sibling_id = None, None
+                        if (
+                            sibling_candidate is not None
+                            and sibling_candidate.get("source") == "greenhouse"
+                            and sibling_candidate.get("target_identity") == candidate.get("target_identity")
+                            and sibling_candidate.get("coordinates") == candidate.get("coordinates")
+                            and sibling_id is not None
+                        ):
+                            continue
                 return HeadcountLabsLead(
                     job_id=job_id,
                     region=region,
