@@ -64,6 +64,16 @@ def load_publication_grant(
 ) -> PublicationPreparationGrant:
     with path.open("rb") as stream:
         raw = stream.read(8193)
+    return load_publication_grant_bytes(
+        raw, digest, database=database, output=output, client_id=client_id, profile_id=profile_id, now=now,
+    )
+
+
+def load_publication_grant_bytes(
+    raw: bytes, digest: str, *, database: Path, output: Path, client_id: str,
+    profile_id: str, now: datetime,
+) -> PublicationPreparationGrant:
+    """Same strict parse as file loader; no storage, claim or request."""
     if not re.fullmatch(r"[0-9a-f]{64}", digest) or len(raw) > 8192 or sha256(raw).hexdigest() != digest:
         raise ValueError("publication policy does not match its pinned digest")
     policy = json.loads(raw, object_pairs_hook=_unique)

@@ -16,10 +16,38 @@ from job_scout import source_discovery
 from job_scout.github_run_authority import verify_server_created_slot
 from job_scout.headcountlabs import is_enabled, resolve_api_key, shared_index_guard_requested
 from job_scout.operator_transport import transport_key
-from job_scout.publication_grant_policy import load_publication_grant, scheduled_slot_policy
+from job_scout.publication_grant_policy import (
+    load_publication_grant,
+    load_publication_grant_bytes,
+    scheduled_slot_policy,
+)
+from job_scout.shared_index_continuity import (
+    IndependentContinuityEvidence,
+    continuity_evidence_matches,
+    load_continuity_policy,
+)
 
 
-def run(*, metadata_client: httpx.Client | None = None, metadata_workflow_id: int | None = None) -> None:
+def _take_pinned_policy() -> tuple[bytes, str]:
+    # Secrets are supplied only to this step. Exact private bytes never enter
+    # a shell expression, command line, public input or report directory.
+    encoded = os.environ.pop("JOBSIFT_PUBLICATION_POLICY_B64", "")
+    digest = os.environ.pop("JOBSIFT_PUBLICATION_POLICY_SHA256", "")
+    if not 1 <= len(encoded) <= 10924:
+        raise ValueError("scoped publication policy missing")
+    raw = base64.b64decode(encoded, validate=True)
+    if (
+        not 1 <= len(raw) <= 8192
+        or base64.b64encode(raw).decode("ascii") != encoded
+        or hashlib.sha256(raw).hexdigest() != digest
+    ):
+        raise ValueError("scoped publication policy digest mismatch")
+
+    return raw, digest
+
+
+def run(*, metadata_client: httpx.Client | None = None, metadata_workflow_id: int | None = None,
+        continuity_evidence: IndependentContinuityEvidence | None = None) -> None:
     if shared_index_guard_requested():
         # Only explicitly injected mock metadata proof is available. Even a
         # validated server-created slot cannot establish the missing account,
@@ -29,10 +57,42 @@ def run(*, metadata_client: httpx.Client | None = None, metadata_workflow_id: in
                 and os.getenv("JOBSIFT_SCHEDULED_PUBLICATION_ENABLED") == "true"
                 and os.getenv("JOBSIFT_PUBLICATION_REQUESTED") == "false"
                 and os.getenv("JOBSIFT_REVIEWED_GREENHOUSE_REQUESTED") == "false"):
-            verify_server_created_slot(
+            # Existing protected policy bytes only; no new secret/setting.
+            # Pending, absent or unverified continuity holds before even the
+            # mock metadata request and never claims a publication grant.
+            try:
+                raw, digest = _take_pinned_policy()
+                policy = load_continuity_policy(raw, digest, now=source_discovery.utc_now())
+            except (ValueError, TypeError):
+                raise ValueError("shared quota continuity policy unavailable") from None
+            if not continuity_evidence_matches(policy, continuity_evidence, now=source_discovery.utc_now()):
+                raise ValueError("shared quota continuity evidence unavailable")
+            slot = verify_server_created_slot(
                 env=os.environ, expected_workflow_id=metadata_workflow_id,
                 client=metadata_client, clock=source_discovery.utc_now,
             )
+            if (not continuity_evidence_matches(policy, continuity_evidence, now=source_discovery.utc_now())
+                    or continuity_evidence.original_slot_scope != slot.scope_id):
+                raise ValueError("shared quota continuity evidence unavailable")
+            # The existing strict recurring parser is invoked only with the
+            # immutable mock server-created original slot, never wall clock.
+            try:
+                derived_raw = scheduled_slot_policy(policy.recurring, now=slot.slot)
+                derived = json.loads(derived_raw)
+                if derived.get("grant_id") != slot.grant_id:
+                    raise ValueError
+                # Validate all ordinary nested publication restrictions using
+                # the identical pure file-loader parser, without writing a
+                # temporary policy or constructing/connecting a repository.
+                load_publication_grant_bytes(
+                    derived_raw, hashlib.sha256(derived_raw).hexdigest(),
+                    database=Path("unused-isolated-continuity"), output=Path("unused-isolated-continuity"),
+                    client_id=derived["client_id"], profile_id=derived["profile_id"], now=source_discovery.utc_now(),
+                )
+            except (ValueError, TypeError, KeyError):
+                raise ValueError("shared quota recurring publication policy unavailable") from None
+            # No live account/restore witness or controlled transport adapter
+            # exists. Even matching synthetic evidence is a hold, not consent.
             raise ValueError("shared quota account and transport authority unavailable")
         raise ValueError("shared quota trusted scheduled authority unavailable")
     # Both modes require pinned private authority; a workflow boolean alone
@@ -62,19 +122,7 @@ def run(*, metadata_client: httpx.Client | None = None, metadata_workflow_id: in
     ):
         raise ValueError("scoped publication not authorized")
 
-    # Secrets are supplied only to this step. Exact private bytes never enter
-    # a shell expression, command line, public input or report directory.
-    encoded = os.environ.pop("JOBSIFT_PUBLICATION_POLICY_B64", "")
-    digest = os.environ.pop("JOBSIFT_PUBLICATION_POLICY_SHA256", "")
-    if not 1 <= len(encoded) <= 10924:
-        raise ValueError("scoped publication policy missing")
-    raw = base64.b64decode(encoded, validate=True)
-    if (
-        not 1 <= len(raw) <= 8192
-        or base64.b64encode(raw).decode("ascii") != encoded
-        or hashlib.sha256(raw).hexdigest() != digest
-    ):
-        raise ValueError("scoped publication policy digest mismatch")
+    raw, digest = _take_pinned_policy()
 
     if scheduled:
         raw = scheduled_slot_policy(raw, now=source_discovery.utc_now())
