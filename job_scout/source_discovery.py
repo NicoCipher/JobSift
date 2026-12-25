@@ -1199,10 +1199,18 @@ def run_once(
     health_batch_size = 10
 
     def flush_health_results() -> None:
+        nonlocal newly_admitted, reactivated
         if not health_results:
             return
-        store.record_health_batch(health_results.copy())
+        transitions = store.record_health_batch(health_results.copy())
         health_results.clear()
+        for identity, transition in transitions:
+            if transition == "newly_admitted":
+                newly_admitted += 1
+                if reviewed_seed is not None and identity in reviewed_expected:
+                    reviewed_newly_admitted.add(identity)
+            elif transition == "reactivated":
+                reactivated += 1
 
     with httpx.Client(
         timeout=httpx.Timeout(20.0),
@@ -1260,19 +1268,11 @@ def run_once(
                 continue
             checked += 1
             selection_reasons[candidate["health_selection_reason"]] += 1
-            before = candidate.get("latest_health_classification")
             health_results.append((candidate["target_identity"], current, result))
             classifications[result["classification"]] += 1
             identity = candidate["target_identity"]
             if reviewed_seed is not None and identity in reviewed_expected:
                 reviewed_probe_results[identity] = result["classification"]
-            if result["classification"] == "active":
-                if not candidate["ever_admitted"]:
-                    newly_admitted += 1
-                    if reviewed_seed is not None and identity in reviewed_expected:
-                        reviewed_newly_admitted.add(identity)
-                elif before != "active":
-                    reactivated += 1
             if len(health_results) >= health_batch_size:
                 flush_health_results()
     flush_health_results()

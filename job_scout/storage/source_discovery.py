@@ -176,7 +176,11 @@ class SourceDiscoveryStore:
             ).rowcount
             counts["deleted_health_evidence"] = connection.execute(
                 "DELETE FROM source_discovery_health_evidence AS old "
-                "WHERE old.checked_at < ? AND EXISTS ("
+                "WHERE old.checked_at < ? AND NOT EXISTS ("
+                "SELECT 1 FROM source_discovery_targets AS target "
+                "WHERE target.target_identity=old.target_identity "
+                "AND target.latest_health_evidence_sha256=old.evidence_sha256"
+                ") AND EXISTS ("
                 "SELECT 1 FROM source_discovery_health_evidence AS newer "
                 "WHERE newer.target_identity=old.target_identity "
                 "AND (newer.checked_at>old.checked_at OR "
@@ -656,17 +660,9 @@ class SourceDiscoveryStore:
         ]
 
     @staticmethod
-    def _record_health_one(
-        connection,
-        *,
-        target_identity: str,
-        checked_at: datetime,
-        result: dict[str, Any],
-    ) -> None:
-        checked = _aware(checked_at)
-        classification = str(result["classification"])
-        admitted = classification == "active"
-        next_check = checked + _health_interval(classification)
+    def _insert_health_evidence(
+        connection, *, target_identity: str, checked: datetime, result: dict[str, Any],
+    ) -> str:
         evidence_payload = {
             "target_identity": target_identity,
             "checked_at": checked.isoformat(),
@@ -674,12 +670,6 @@ class SourceDiscoveryStore:
         }
         evidence_json = _canonical(evidence_payload)
         evidence_sha = hashlib.sha256(evidence_json.encode()).hexdigest()
-
-        if connection.execute(
-            "SELECT 1 FROM source_discovery_targets WHERE target_identity=?",
-            (target_identity,),
-        ).fetchone() is None:
-            raise ValueError("cannot health-check an unknown discovered target")
 
         connection.execute(
             "INSERT OR IGNORE INTO source_discovery_health_evidence "
@@ -690,12 +680,12 @@ class SourceDiscoveryStore:
                 evidence_sha,
                 target_identity,
                 checked.isoformat(),
-                classification,
+                str(result["classification"]),
                 result.get("current_postings"),
                 (
                     None
                     if result.get("inventory_exact") is None
-                    else int(bool(result.get("inventory_exact")))
+                    else int(bool(result["inventory_exact"]))
                 ),
                 result.get("http_status"),
                 int(result.get("request_count") or 0),
@@ -704,13 +694,68 @@ class SourceDiscoveryStore:
                 evidence_sha,
             ),
         )
+        return evidence_sha
+
+    @staticmethod
+    def _record_health_one(
+        connection,
+        *,
+        target_identity: str,
+        checked_at: datetime,
+        result: dict[str, Any],
+        initial_state: tuple[bool, str | None, bool] | None,
+    ) -> tuple[bool, str | None, bool]:
+        checked = _aware(checked_at)
+        current = connection.execute(
+            "SELECT latest_health_checked_at,latest_health_evidence_sha256,admitted,admitted_at "
+            "FROM source_discovery_targets WHERE target_identity=?",
+            (target_identity,),
+        ).fetchone()
+        if current is None:
+            raise ValueError("cannot health-check an unknown discovered target")
+
+        was_admitted = bool(current["admitted"])
+        before, initial_admitted_at, _ = (
+            initial_state if initial_state is not None
+            else (was_admitted, current["admitted_at"], was_admitted)
+        )
+        evidence_sha = SourceDiscoveryStore._insert_health_evidence(
+            connection, target_identity=target_identity, checked=checked, result=result,
+        )
+        # The writer lock serializes commits, not the preceding HTTP calls.
+        # Keep historical evidence, but never let an older observation
+        # replace a newer admission decision or postpone its next check.
+        if current["latest_health_checked_at"] is not None:
+            previous = _aware(datetime.fromisoformat(current["latest_health_checked_at"]))
+            if checked < previous:
+                return before, initial_admitted_at, was_admitted
+            if checked == previous:
+                if current["latest_health_evidence_sha256"] == evidence_sha:
+                    return before, initial_admitted_at, was_admitted
+                # Conflicting observations at the same instant have no
+                # authoritative ordering. Keep both facts and a deterministic
+                # zero-request local hold until a strictly later probe.
+                result = {
+                    "classification": "transient_failure",
+                    "current_postings": None,
+                    "inventory_exact": None,
+                    "http_status": None,
+                    "request_count": 0,
+                    "error": "conflicting health observations at same check time",
+                }
+                evidence_sha = SourceDiscoveryStore._insert_health_evidence(
+                    connection, target_identity=target_identity, checked=checked, result=result,
+                )
+        classification = str(result["classification"])
+        admitted = classification == "active"
+        next_check = checked + _health_interval(classification)
+
         connection.execute(
             "UPDATE source_discovery_targets SET "
             "latest_health_classification=?,latest_health_checked_at=?,"
             "latest_health_evidence_sha256=?,health_current_postings=?,"
             "health_inventory_exact=?,health_error=?,"
-            "admitted=?,admitted_at=CASE WHEN ?=1 THEN COALESCE(admitted_at,?) "
-            "ELSE admitted_at END,next_health_check_at=? "
+            "admitted=?,admitted_at=?,next_health_check_at=? "
             "WHERE target_identity=?",
             (
                 classification,
@@ -724,29 +769,42 @@ class SourceDiscoveryStore:
                 ),
                 result.get("error"),
                 int(admitted),
-                int(admitted),
-                checked.isoformat(),
+                (
+                    checked.isoformat() if admitted and initial_admitted_at is None
+                    else initial_admitted_at
+                ),
                 next_check.isoformat(),
                 target_identity,
             ),
         )
+        return before, initial_admitted_at, admitted
 
     def record_health_batch(
         self,
         values: list[tuple[str, datetime, dict[str, Any]]],
-    ) -> None:
-        """Persist one bounded health batch atomically with one remote sync."""
+    ) -> list[tuple[str, str]]:
+        """Persist a bounded batch and report only committed admission transitions."""
+        states: dict[str, tuple[bool, str | None, bool]] = {}
         if not values:
-            return
+            return []
         with self.repository.connect() as connection:
             _begin_write(connection)
             for target_identity, checked_at, result in values:
-                self._record_health_one(
+                # Preserve the first committed admission timestamp until the
+                # batch commits. An intermediate active state that ends held
+                # was never admitted and cannot create historical admission.
+                states[target_identity] = self._record_health_one(
                     connection,
                     target_identity=target_identity,
                     checked_at=checked_at,
                     result=result,
+                    initial_state=states.get(target_identity),
                 )
+        return [
+            (identity, "reactivated" if initial is not None else "newly_admitted")
+            for identity, (before, initial, after) in states.items()
+            if not before and after
+        ]
 
     def record_health(
         self,

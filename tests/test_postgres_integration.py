@@ -537,7 +537,7 @@ def test_postgres_run_matching_projects_only_unused_payload_fields(migration_dat
         assert projected[jobs[1].id] == raw[jobs[1].id]
         assert "description_html" in json.loads(raw[jobs[0].id])
         assert "description_html" not in json.loads(projected[jobs[0].id])
-        assert json.loads(projected[jobs[0].id])["raw_metadata"] == jobs[0].raw_metadata
+        assert "raw_metadata" not in json.loads(projected[jobs[0].id])
         raw_bytes = sum(len(payload.encode()) for payload in raw.values())
         projected_bytes = sum(len(payload.encode()) for payload in projected.values())
         print(f"Run matcher PostgreSQL result payloads: {raw_bytes:,} to {projected_bytes:,} B")
@@ -1755,3 +1755,72 @@ def test_postgres_concurrent_destination_observations(migration_database):
     from test_warm_destination_observations import exercise_concurrent_destination_observations
 
     exercise_concurrent_destination_observations(PostgresRepository(migration_database))
+
+
+def test_postgres_matcher_projection_retains_exact_lever_attendance_and_saved_receipt(migration_database, tmp_path):
+    from test_lever_public_requirements_review import _NOW
+    from test_matcher_projection_attendance import (
+        _brief_with_signal,
+        _evaluate_and_prepare,
+        _fixture_jobs,
+    )
+    from test_yield_scheduling import _small_greenhouse_registry
+
+    from job_scout.matching.attendance import LEVER_PUBLIC_ATTENDANCE_KEY
+    from job_scout.production_registry import ProductionTarget
+    from job_scout.sourcing_plan import load_recent_inventory_snapshot
+    from job_scout.yield_scheduling import _POSTGRES_YIELD_PAYLOAD_SQL, load_target_yield_state
+
+    jobs = _fixture_jobs()
+    brief = _brief_with_signal()
+    target = ProductionTarget(source="lever", target_identity="lever:global:fixturecompany",
+                              coordinates={"instance": "global", "site": "fixturecompany"}, company_hint="Synthetic Example")
+    registry = _small_greenhouse_registry(1).model_copy(update={"targets": [target], "target_counts_by_source": {"lever": 1}})
+    outcomes = []
+    run_id = "attendance-projection-run"
+    for label, repo in (("sqlite", SQLiteRepository(tmp_path / "attendance.sqlite3")), ("pg", PostgresRepository(migration_database))):
+        store = InventoryRunStore(repo)
+        store.create(run_id=run_id, plan_id="fixture", started_at=_NOW)
+        store.persist_jobs_and_finish(
+            run_id=run_id, jobs=jobs, memberships=[(target.target_identity, job) for job in jobs],
+            target_observations=[(target.target_identity, target.source, "success", _NOW, _NOW, 100, len(jobs), len(jobs), len(jobs), 1)],
+            status="success", completed_at=_NOW,
+        )
+        recent = load_recent_inventory_snapshot(repository=repo, evaluated_at=_NOW)
+        batch = _evaluate_and_prepare(repo, brief, recent, _NOW, tmp_path, label)
+        run = evaluate_inventory_run(repository=repo, run_id=run_id, brief=brief, retention_hours=72,
+                                     evaluated_at=_NOW, match_scope_id="attendance-run")
+        with repo.connect() as connection:
+            matches = [tuple(row) for row in connection.execute(
+                "SELECT * FROM scoped_job_matches WHERE match_scope_id=? ORDER BY job_id", ("attendance-run",),
+            ).fetchall()]
+        signals = load_target_yield_state(repo, registry, [brief], now=_NOW)
+        outcomes.append((batch, run.model_dump(), matches, signals))
+        if label == "pg":
+            assert next(job for job in recent.jobs if job.id == jobs[0].id).raw_metadata == {LEVER_PUBLIC_ATTENDANCE_KEY: True}
+            assert all("unused_provider_payload" not in job.raw_metadata for job in recent.jobs)
+            with repo.connect() as connection:
+                # Compare the former run-scoped HTML-only projection against
+                # the new query's actual result bytes in disposable PG.
+                old = connection.execute(
+                    "SELECT (j.payload_json::jsonb - 'description_html')::text AS payload_json FROM jobs j "
+                    "JOIN (SELECT DISTINCT job_id FROM inventory_run_jobs WHERE run_id=?) r ON r.job_id=j.id ORDER BY j.id", (run_id,),
+                ).fetchall()
+                lean = connection.execute(_POSTGRES_RUN_MATCH_INVENTORY_SQL, (run_id,)).fetchall()
+                yielded = connection.execute(_POSTGRES_YIELD_PAYLOAD_SQL, ((_NOW-timedelta(hours=72)).isoformat(),)).fetchall()
+                old_bytes = sum(len(row["payload_json"].encode()) for row in old)
+                lean_bytes = sum(len(row["payload_json"].encode()) for row in lean)
+                print(f"Actual disposable PostgreSQL matcher payload bytes: {old_bytes:,} -> {lean_bytes:,}")
+                assert lean_bytes < old_bytes / 5
+                assert next(json.loads(row["payload_json"]) for row in yielded if row["id"] == jobs[0].id)["raw_metadata"] == {LEVER_PUBLIC_ATTENDANCE_KEY: True}
+                assert all("unused_provider_payload" not in row["payload_json"] for row in yielded)
+    assert outcomes[0] == outcomes[1]
+    assert outcomes[1][0][1] == tuple(sorted(job.id for job in jobs[1:]))
+    assert len(outcomes[1][0][-1]) == 2
+    assert outcomes[1][-1][target.target_identity].eligible_fresh_jobs == 2
+
+
+def test_postgres_health_admission_observations_are_monotonic(migration_database):
+    from test_source_discovery import exercise_monotonic_health
+
+    exercise_monotonic_health(SourceDiscoveryStore(PostgresRepository(migration_database)))

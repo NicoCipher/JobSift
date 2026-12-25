@@ -33,6 +33,7 @@ from job_scout.domain.models import (
 from job_scout.funnel_diagnostics import ClientFunnelAccumulator, ClientFunnelDiagnostics
 from job_scout.greenhouse_request import GreenhouseAttemptDenied
 from job_scout.matching.matcher import match_job
+from job_scout.matching.payload_projection import postgres_match_payload
 from job_scout.orchestration.pipeline import PipelineSummary, run_pipeline
 from job_scout.retention import retention_basis
 from job_scout.search_brief import load_search_brief
@@ -527,14 +528,15 @@ def collect_inventory_plan(
     return report
 
 
-# Matching reads normalized evidence, not rendered HTML. Keep provider metadata
-# for full Python validation. If decoding or the HTML type is unexpected,
-# return the original payload (including JSONB-unsupported values).
-_POSTGRES_RUN_MATCH_INVENTORY_SQL = """
+# Matching reads normalized evidence, not rendered HTML or unrelated provider
+# metadata. Keep the exact native matcher marker; preserve the original payload
+# for malformed omitted fields and JSONB-unsupported values.
+_POSTGRES_RUN_MATCH_INVENTORY_SQL = f"""
 SELECT j.id, CASE
     WHEN jsonb_typeof(decoded.payload) = 'object'
       AND COALESCE(jsonb_typeof(decoded.payload->'description_html'), 'null') IN ('null', 'string')
-    THEN (decoded.payload - 'description_html')::text
+      AND COALESCE(jsonb_typeof(decoded.payload->'raw_metadata'), 'object') = 'object'
+    THEN ({postgres_match_payload("decoded.payload")})::text
     ELSE j.payload_json
 END AS payload_json, j.first_seen_at, e.posted_at AS retention_posted_at
 FROM (SELECT DISTINCT job_id FROM inventory_run_jobs WHERE run_id=?) r
@@ -645,17 +647,18 @@ def evaluate_inventory_run(
     )
 
 
-# Shared-inventory matching and funnel diagnostics consume normalized evidence,
-# not the provider report or rendered HTML. Batch assembly still reads the
-# unchanged stored jobs. Keep the original payload for unexpected types so
+# Shared-inventory matching and funnel diagnostics consume normalized evidence
+# and the exact native attendance marker, not the full provider report or HTML.
+# Batch assembly still reads unchanged stored jobs. Keep the original payload
+# for unexpected types so
 # dropping these fields cannot hide a validation failure. The safe projection
 # also falls back for valid Python JSON that jsonb cannot represent (e.g. NUL).
-_POSTGRES_MATCH_INVENTORY_SQL = """
+_POSTGRES_MATCH_INVENTORY_SQL = f"""
 SELECT CASE
     WHEN jsonb_typeof(payload) = 'object'
       AND COALESCE(jsonb_typeof(payload->'description_html'), 'null') IN ('null','string')
       AND COALESCE(jsonb_typeof(payload->'raw_metadata'), 'object') = 'object'
-    THEN (payload - ARRAY['description_html', 'raw_metadata'])::text
+    THEN ({postgres_match_payload("payload")})::text
     ELSE j.payload_json
 END AS payload_json,
 CASE WHEN NULLIF(e.posted_at,'') IS NOT NULL THEN NULL
