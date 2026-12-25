@@ -98,8 +98,12 @@ export function newOwnerSession(): string | null {
   return secret ? issueOwnerSession(secret) : null;
 }
 
+export function validOwnerSessionCookie(cookie: string | undefined): boolean {
+  return verifyOwnerSession(cookie, sessionSecret());
+}
+
 export function isOwner(request: NextRequest): boolean {
-  return verifyOwnerSession(request.cookies.get(OWNER_COOKIE)?.value, sessionSecret());
+  return validOwnerSessionCookie(request.cookies.get(OWNER_COOKIE)?.value);
 }
 
 export function ownerApiGuard(request: NextRequest): NextResponse | null {
