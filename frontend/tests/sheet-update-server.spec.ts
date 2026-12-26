@@ -116,7 +116,7 @@ test("Sheet receipt uses signed exact request and main first attempt; malformed/
   };
   const read = (id = requestId) => receipt(new NextRequest("http://localhost:3000/api/onboarding?control_request_id=" + controlId + "&request_id=" + id,
     { headers: signedHeaders() }));
-  let response = await read();
+  const response = await read();
   assert.equal(response.status, 200);
   assert.deepEqual((await response.json()).data.result, result);
   assert.equal(response.headers.get("Cache-Control"), "no-store");
