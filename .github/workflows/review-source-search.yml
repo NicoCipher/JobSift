@@ -11,9 +11,9 @@ on:
         default: none
         options:
           - none
-          - standalone_tool_schema_only
+          - standalone_search_get_job
       allow_get_job:
-        description: "Must remain false: schema-only observation, no tool calls"
+        description: Separate explicit approval for the exact advertised get_job call
         type: boolean
         required: true
         default: false
@@ -44,7 +44,7 @@ jobs:
           EXPECTED_SHA: ${{ inputs.expected_sha }}
         run: |
           set -euo pipefail
-          if [[ "$OPERATION:$ALLOW_GET_JOB" != "standalone_tool_schema_only:false" ]]; then
+          if [[ "$OPERATION:$ALLOW_GET_JOB" != "standalone_search_get_job:true" ]]; then
             echo "JEH observation held." >&2
             exit 2
           fi
@@ -61,7 +61,7 @@ jobs:
           python-version: "3.12"
       - name: Install isolated reader dependencies
         run: python -m pip install 'httpx==0.28.1' 'cryptography==50.0.2' 'pydantic==2.14.4'
-      - name: One standalone MCP tool declaration observation (no tool calls)
+      - name: One standalone role-first MCP search and conditional exact observation
         env:
           OPERATION: ${{ inputs.operation }}
           ALLOW_GET_JOB: ${{ inputs.allow_get_job }}
@@ -81,12 +81,12 @@ jobs:
             GITHUB_REPOSITORY_ID="$GITHUB_REPOSITORY_ID" GITHUB_REF="$GITHUB_REF" GITHUB_WORKFLOW_REF="$GITHUB_WORKFLOW_REF" \
             GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" GITHUB_SHA="$GITHUB_SHA" GITHUB_WORKFLOW_SHA="$GITHUB_WORKFLOW_SHA" GITHUB_RUN_ID="$GITHUB_RUN_ID" \
             PRIVATE_RECIPIENT="$PRIVATE_RECIPIENT" RUNNER_TEMP="$RUNNER_TEMP" \
-            "$python_bin" -m validation.protected_index_fixture_contract.jeh_tool_schema_hosted 2>/dev/null
+            "$python_bin" -m validation.protected_index_fixture_contract.jeh_standalone_private_hosted 2>/dev/null
       - name: Upload only the encrypted schema coordinate observation
         uses: actions/upload-artifact@v4
         with:
-          name: jeh-private-tool-schema
-          path: ${{ runner.temp }}/jeh-private-tool-schema.enc
+          name: jeh-private-coordinate-schema
+          path: ${{ runner.temp }}/jeh-private-coordinate-schema.enc
           if-no-files-found: error
           retention-days: 1
           compression-level: 0

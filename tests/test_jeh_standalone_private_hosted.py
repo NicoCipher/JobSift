@@ -15,6 +15,7 @@ from validation.protected_index_fixture_contract import jeh_combined_hosted as h
 from validation.protected_index_fixture_contract import jeh_combined_schema as schema
 from validation.protected_index_fixture_contract import jeh_standalone_private_hosted as runner
 from validation.protected_index_fixture_contract import jeh_private_coordinate_schema as codec
+from validation.protected_index_fixture_contract import jeh_private_tool_schema as evidence
 from validation.protected_index_fixture_contract.jeh_combined_private_hosted import EARLIEST
 
 SLUG="synthetic-search-private"
@@ -68,29 +69,42 @@ class Standalone(unittest.TestCase):
                 return httpx.Response(202)
             if method=="tools/list":
                 self.calls.append("list")
-                props={"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":10}}
-                if remote: props["remote_only"]={"type":"boolean"}
+                props={"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":10},
+                       "fixture_switch":{"type":"boolean","default":False},"fixture_page":{"type":"integer","default":1},
+                       "fixture_enum":{"type":"string","enum":["fictional"]}}
+                if remote: props["remote_only"]={"type":"boolean","default":False}
                 if scenario=="wrong_schema": props["limit"]={"type":"string"}
                 if scenario=="bad_cap": props["limit"]={"type":"integer","minimum":10}
-                tool={"name":"search_jobs","inputSchema":{"type":"object","properties":props,"required":["query"]},"annotations":{"readOnlyHint":True}}
+                tool={"name":"search_jobs","inputSchema":{"type":"object","properties":props},"annotations":{"readOnlyHint":True,"destructiveHint":False}}
+                if scenario=="annotation_missing": tool["annotations"]={"readOnlyHint":True}
+                if scenario=="required_extra": tool["inputSchema"]["required"]=["fixture_switch"]
                 if scenario=="declared_conflict": tool["outputSchema"]={"type":"object","properties":{"other":{"type":"array","items":{"type":"object"}}}}
                 if scenario=="declared_item_conflict":
                     tool["outputSchema"]={"type":"object","properties":{"observedList":{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"],"additionalProperties":False}}}}
                 if scenario=="declared_null": tool["outputSchema"]=None
                 if scenario=="valid_declared":
                     tool["outputSchema"]={"type":"object","properties":{"observedList":{"type":"array","items":{"type":"object","properties":{"actualId":{"type":"string"},"actualPage":{"type":"string"},"title":{"type":"string"}},"required":["actualId","actualPage"],"additionalProperties":False}}},"required":["observedList"],"additionalProperties":False}
-                getter={"name":"get_job","inputSchema":{"type":"object","properties":{"job":{"type":"string"}},"required":["job"]}}
+                getter={"name":"get_job","inputSchema":{"type":"object","properties":{"job":{"type":"string"}},"required":["job"]},"annotations":{"readOnlyHint":True,"destructiveHint":False}}
                 if scenario=="get_declared_conflict": getter["outputSchema"]={"type":"object","properties":{"id":{"type":"integer"}},"required":["id"],"additionalProperties":False}
                 if scenario=="get_declared_null": getter["outputSchema"]=None
                 if scenario=="get_declared_unsupported": getter["outputSchema"]={"type":"object","oneOf":[]}
                 if scenario=="valid_declared": getter["outputSchema"]={"type":"object","properties":{
                     "literalEcho":{"type":"string"},"actualEmployerField":{"type":"string"},"title":{"type":"string"}},
                     "required":["literalEcho","actualEmployerField"],"additionalProperties":False}
-                return httpx.Response(200,json=rpc(2,{"tools":[tool,getter]}))
+                declared={"tools":[tool,getter]}
+                # Synthetic declarations deliberately never match the actual
+                # private observation pin. A test-only pin binds a specific
+                # fixture projection rather than copying real provider schema.
+                if scenario!="projection_drift":
+                    try:
+                        schema.OBSERVED_TOOL_SCHEMA_SHA256=hashlib.sha256(evidence._json(evidence.project_tools(declared))).hexdigest()
+                    except ValueError:
+                        pass
+                return httpx.Response(200,json=rpc(2,declared))
             name=obj["params"]["name"]
             self.calls.append(name)
             if name=="search_jobs":
-                self.assertEqual(obj["params"]["arguments"],{"query":schema.SEARCH_QUERY,"limit":3,**({"remote_only":True} if remote else {})})
+                self.assertEqual(obj["params"]["arguments"],{"query":schema.SEARCH_QUERY,"limit":3,"remote_only":True})
                 if scenario=="rate": return httpx.Response(429)
                 if scenario=="unstructured": return httpx.Response(200,json=rpc(3,{"content":[{"type":"text","text":PAGE}]}))
                 count=4 if scenario=="overrun" else 1
@@ -104,7 +118,8 @@ class Standalone(unittest.TestCase):
             self.assertEqual(obj["params"]["arguments"],{"job":PAGE})
             echo=PAGE if scenario!="wrong_echo" else "https://jobseveryhour.com/job/wrong/"
             return httpx.Response(200,json=rpc(4,{"content":[],"structuredContent":{"literalEcho":echo,"actualEmployerField":CANDIDATE,"title":"canary-private-title"}}))
-        report,rc=runner._run(self.env(),mcp_factory=lambda:httpx.MockTransport(mcp),clock=lambda:NOW)
+        with patch.object(schema,"OBSERVED_TOOL_SCHEMA_SHA256",schema.OBSERVED_TOOL_SCHEMA_SHA256):
+            report,rc=runner._run(self.env(),mcp_factory=lambda:httpx.MockTransport(mcp),clock=lambda:NOW)
         self.assertEqual(report["mcp_requests"],len(self.calls))
         self.assertEqual(report["index_requests"],0)
         self.assertEqual(report["employer_requests"],0)
@@ -115,7 +130,7 @@ class Standalone(unittest.TestCase):
         return report,rc
 
     def test_sessionless_search_and_exact_private_get(self):
-        report,rc=self.execute(remote=False)
+        report,rc=self.execute()
         self.assertEqual((rc,report["search_requests"],report["get_job_requests"],report["search_raw_records"]),(0,1,1,1))
         self.assertEqual(self.calls,["initialize","notify","list","search_jobs","get_job"])
         data=(self.path/codec.ARTIFACT).read_bytes()
@@ -133,7 +148,7 @@ class Standalone(unittest.TestCase):
         self.assertEqual(report["mcp_requests"],6)
 
     def test_schema_incompatible_no_search(self):
-        for scenario in ("wrong_schema","bad_cap"):
+        for scenario in ("wrong_schema","bad_cap","projection_drift","annotation_missing","required_extra","declared_null","get_declared_null","get_declared_unsupported"):
             with self.subTest(scenario=scenario):
                 self.calls.clear()
                 report,rc=self.execute(scenario=scenario)
@@ -143,11 +158,15 @@ class Standalone(unittest.TestCase):
                 self.assertEqual(report["get_job_requests"],0)
                 self.assertEqual(self.calls,["initialize","notify","list"])
 
+    def test_required_remote_filter_must_be_advertised(self):
+        report,rc=self.execute(remote=False)
+        self.assertEqual((rc,report["status"],report["search_requests"],report["get_job_requests"]),(3,"search_schema_held",0,0))
+        self.assertEqual(self.calls,["initialize","notify","list"])
+
     def test_search_hold_no_get_job(self):
         for scenario,status,count in (("wrong_identity","search_identity_held",1), ("alternate","search_identity_held",1),
                 ("duplicate","search_identity_held",2),("overrun","search_record_overrun",4),
-                ("unstructured","search_shape_held",None),("declared_conflict","search_shape_held",1),("declared_item_conflict","search_shape_held",1),
-                ("declared_null","search_shape_held",1)):
+                ("unstructured","search_shape_held",None),("declared_conflict","search_shape_held",1),("declared_item_conflict","search_shape_held",1)):
             with self.subTest(scenario=scenario):
                 self.calls.clear()
                 report,rc=self.execute(session=True,scenario=scenario)
@@ -167,7 +186,7 @@ class Standalone(unittest.TestCase):
                 self.assertEqual(list(self.path.iterdir()),[])
 
     def test_get_declared_output_contradiction_no_ciphertext(self):
-        for scenario in ("get_declared_conflict","get_declared_null","get_declared_unsupported"):
+        for scenario in ("get_declared_conflict",):
             with self.subTest(scenario=scenario):
                 self.calls.clear()
                 report,rc=self.execute(session=True,scenario=scenario)

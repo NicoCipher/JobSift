@@ -8,6 +8,7 @@ independently approved observation, never guessed application proof.
 from __future__ import annotations
 
 import json
+import hashlib
 import math
 import re
 from collections import Counter
@@ -144,47 +145,58 @@ def get_job_schema(result):
 SEARCH_QUERY = "software engineer remote United States"
 SEARCH_CAP = 3
 SEARCH_ORIGIN = "jeh_mcp_search_jobs"
+# SHA-256 of the authenticated, recipient-only public tool metadata from the
+# completed schema-only observation (#34). No raw declaration is embedded.
+OBSERVED_TOOL_SCHEMA_SHA256 = "cdddb57a8b80dab168fa39e02eadaba2149c06041a60b00e4b3e9709e66b26d6"
 
 
 def search_arguments(result):
-    """Accept only the currently advertised bounded, read-only input contract.
+    """Use the exact previously observed public declaration, not a guessed schema.
 
-    No schema key is inferred from data or supplied by provider text. The
-    fixed role-first query and cap are the only allowed argument values.
+    Both tool projections must match the authenticated observation. Only the
+    three independently observed argument types/bounds are used; all other
+    optional filters (including unretained enum labels) remain omitted.
     """
-    tools = result["tools"]  # get_job_schema already validated list shape/uniqueness
-    matches = [tool for tool in tools if tool["name"] == "search_jobs"]
-    require(len(matches) == 1)
-    tool = matches[0]
-    ann = tool.get("annotations")
-    require(type(ann) is dict and ann.get("readOnlyHint") is True
-            and ann.get("destructiveHint", False) is False
-            and ann.get("idempotentHint", True) is True)
+    from validation.protected_index_fixture_contract import jeh_private_tool_schema as evidence
+
+    try:
+        projected = evidence.project_tools(result)
+        digest = hashlib.sha256(evidence._json(projected)).hexdigest()
+        require(digest == OBSERVED_TOOL_SCHEMA_SHA256)
+    except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
+        raise Held("JEH schema held") from None
+    tools = result["tools"]
+    tool = next(t for t in tools if t["name"] == "search_jobs")
+    for selected in (tool, next(t for t in tools if t["name"] == "get_job")):
+        ann = selected.get("annotations")
+        require(type(ann) is dict and ann.get("readOnlyHint") is True
+                and ann.get("destructiveHint") is False
+                and ann.get("idempotentHint", True) is True)
     contract = tool.get("inputSchema")
-    require(type(contract) is dict and set(contract) <= {"type", "properties", "required", "additionalProperties"}
-            and contract.get("type") == "object" and type(contract.get("properties")) is dict
-            and type(contract.get("required")) is list and contract["required"] == ["query"]
-            and ("additionalProperties" not in contract or type(contract["additionalProperties"]) is bool))
+    require(type(contract) is dict and contract.get("type") == "object"
+            and type(contract.get("properties")) is dict
+            and contract.get("required", []) == [])
     props = contract["properties"]
-    require({"query", "limit"} <= set(props) <= {"query", "limit", "remote_only"})
-    for name,value in props.items():
-        expected = {"query":"string", "limit":"integer", "remote_only":"boolean"}[name]
-        require(type(value) is dict and (value.get("type") == expected
-                or name == "limit" and value.get("type") == "number"))
-        keys = {"type", "title", "description"}
-        if name == "limit": keys |= {"minimum", "maximum", "default"}
-        if name == "remote_only": keys.add("default")
-        require(set(value) <= keys)
-        for key in ("title", "description"):
-            require(key not in value or (type(value[key]) is str and len(value[key]) <= 4096))
+    # With nothing required, omission never requires inventing an argument.
+    # Only explicitly reviewed query, record cap and remote-only are sent.
+    require({"query", "limit", "remote_only"} <= set(props))
+    for name,kind in (("query","string"),("limit","integer"),("remote_only","boolean")):
+        prop = props[name]
+        require(type(prop) is dict and prop.get("type") == kind)
+        metadata = {"type","title","description","examples","$comment"}
+        if name=="limit": metadata |= {"minimum","maximum","default"}
+        if name=="remote_only": metadata.add("default")
+        require(set(prop) <= metadata)
     limit = props["limit"]
-    for name in ("minimum", "maximum", "default"):
-        require(name not in limit or type(limit[name]) in {int,float} and math.isfinite(limit[name]))
-    require(limit.get("minimum", SEARCH_CAP) <= SEARCH_CAP <= limit.get("maximum",SEARCH_CAP))
-    if "remote_only" in props:
-        require("default" not in props["remote_only"] or type(props["remote_only"]["default"]) is bool)
-    return {"query":SEARCH_QUERY,"limit":SEARCH_CAP,
-            **({"remote_only":True} if "remote_only" in props else {})}
+    require(type(limit.get("minimum")) is int and type(limit.get("maximum")) is int
+            and limit["minimum"] <= SEARCH_CAP <= limit["maximum"]
+            and type(props["remote_only"].get("default")) is bool)
+    # Omitted filters may have only the authenticated scalar defaults; no
+    # redacted string defaults or unseen constraints can alter our request.
+    for key,value in projected["tools"]["search_jobs"]["inputSchema"]["properties"].items():
+        if key not in {"query","limit","remote_only"}:
+            require(value.get("default_type") != "string")
+    return {"query": SEARCH_QUERY, "limit": SEARCH_CAP, "remote_only": True}
 
 
 def validated_tool_result(result):
