@@ -82,7 +82,7 @@ class OneShotTests(unittest.TestCase):
                       "GITHUB_WORKFLOW_REF", "GITHUB_TRIGGERING_ACTOR", "GITHUB_REF", "GITHUB_EVENT_NAME"):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 check_scope({**current, field: "different"})
-        value = {"request": {}, "service_account_email": "synthetic", "database_host": "synthetic", "excluded_workbook": "old-test"}
+        value = {"request": {}, "service_account_email": "synthetic", "database_host": "synthetic", "database_name": "neondb", "database_role": "neondb_owner", "excluded_workbook": "old-test"}
         current.update(
             JOBSIFT_MANUAL_REGISTER_ENVELOPE=json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False),
             JOBSIFT_MANUAL_REGISTER_PIN_DIGEST=provisioning_payload_sha256(value),
@@ -96,7 +96,7 @@ class OneShotTests(unittest.TestCase):
         from job_scout.manual_test_registration_once import RegistrationTrace, _validated_database_target
 
         host = "db.example.invalid"
-        base = f"postgresql://fixture-user:fixture-pass@{host}/neondb"
+        base = f"postgresql://neondb_owner:fixture-pass@{host}/neondb"
         secret = "JOBSIFT_MANUAL_REGISTER_DIRECT_DSN"
         cases = [
             ({}, "DSN_MISSING"),
@@ -106,7 +106,9 @@ class OneShotTests(unittest.TestCase):
             ({secret: base.replace("fixture-pass", "%zz")}, "DSN_MALFORMED"),
             ({secret: base.replace("postgresql", "https")}, "SCHEME"),
             ({secret: base.replace(host, "db-pooler.example.invalid")}, "HOST"),
-            ({secret: base.replace("/neondb", "/other")}, "PATH"),
+            ({secret: base.rsplit("/", 1)[0] + "/other"}, "PATH"),
+            ({secret: base.rsplit("/", 1)[0].replace("neondb_owner", "jobsift_owner") + "/jobsift"}, "ROLE"),
+            ({secret: base.replace("neondb_owner", "other_role")}, "ROLE"),
             ({secret: base.replace(host, host + ":5433")}, "PORT"),
             ({secret: base.replace(host, host + ":bad")}, "PORT"),
             ({secret: base + "#"}, "FRAGMENT"),
@@ -126,20 +128,33 @@ class OneShotTests(unittest.TestCase):
                 with self.subTest(reason=reason):
                     trace = RegistrationTrace()
                     with self.assertRaisesRegex(ValueError, "^database target held$"):
-                        _validated_database_target(env, expected_host=host, trace=trace)
+                        _validated_database_target(env, expected_host=host, expected_database="neondb", expected_role="neondb_owner", trace=trace)
                     self.assertEqual(trace.stage, "DATABASE_TARGET_" + reason)
-            for dsn in (base, base + "?sslmode=require&channel_binding=require",
-                        base.replace(host, host + ":5432").replace("fixture-pass", "fixture%40pass")):
+            for dsn, password, channel_binding in (
+                (base, "fixture-pass", "prefer"),
+                (base.rsplit("/", 1)[0] + "/jobsift", "fixture-pass", "prefer"),
+                (base + "?sslmode=require&channel_binding=require", "fixture-pass", "require"),
+                (base.replace(host, host + ":5432").replace("fixture-pass", "fixture%40pass"), "fixture@pass", "prefer"),
+            ):
                 self.assertEqual(_validated_database_target(
-                    {secret: dsn, "NEON_DATABASE_URL": "must-not-use"}, expected_host=host, trace=RegistrationTrace(),
-                ), (dsn, host))
+                    {secret: dsn, "NEON_DATABASE_URL": "must-not-use"}, expected_host=host,
+                    expected_database="neondb", expected_role="neondb_owner", trace=RegistrationTrace(),
+                ), {"host": host, "port": 5432, "dbname": "neondb", "user": "neondb_owner",
+                    "password": password, "sslmode": "verify-full",
+                    "sslrootcert": "/etc/ssl/certs/ca-certificates.crt", "channel_binding": channel_binding})
+            for database_name, role in (("jobsift", "neondb_owner"), ("neondb", "jobsift_owner")):
+                trace = RegistrationTrace()
+                with self.assertRaises(ValueError):
+                    _validated_database_target({secret: base}, expected_host=host, expected_database=database_name,
+                                               expected_role=role, trace=trace)
+                self.assertEqual(trace.stage, "DATABASE_TARGET_PIN")
             trace = RegistrationTrace()
             with patch("job_scout.manual_test_registration_once.os.access", return_value=False), self.assertRaises(ValueError):
-                _validated_database_target({secret: base}, expected_host=host, trace=trace)
+                _validated_database_target({secret: base}, expected_host=host, expected_database="neondb", expected_role="neondb_owner", trace=trace)
             self.assertEqual(trace.stage, "DATABASE_TARGET_CA")
             trace = RegistrationTrace()
             with patch.dict("os.environ", {"PGHOSTADDR": "untrusted"}), self.assertRaises(ValueError):
-                _validated_database_target({secret: base}, expected_host=host, trace=trace)
+                _validated_database_target({secret: base}, expected_host=host, expected_database="neondb", expected_role="neondb_owner", trace=trace)
             self.assertEqual(trace.stage, "DATABASE_TARGET_AMBIENT_PG")
 
     def test_exact_full_grid(self):
@@ -204,11 +219,12 @@ class OneShotTests(unittest.TestCase):
         request["header_sha256"] = sha256(json.dumps(list(DELIVERY_FIELDS), ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
         request["payload"]["criteria"]["freshness_hours"] = 72
         payload = {"request": request, "service_account_email": "synthetic@example.invalid",
-                   "database_host": "db.example.invalid", "excluded_workbook": "old-test"}
+                   "database_host": "db.example.invalid", "database_name": "neondb",
+                   "database_role": "neondb_owner", "excluded_workbook": "old-test"}
         current = scope()
         current.update(JOBSIFT_MANUAL_REGISTER_ENVELOPE=json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False),
                        JOBSIFT_MANUAL_REGISTER_PIN_DIGEST=provisioning_payload_sha256(payload),
-                       JOBSIFT_MANUAL_REGISTER_DIRECT_DSN="postgresql://fixture-user:fixture-pass@db.example.invalid/neondb?sslmode=require",
+                       JOBSIFT_MANUAL_REGISTER_DIRECT_DSN="postgresql://neondb_owner:fixture-pass@db.example.invalid/jobsift?sslmode=require",
                        GOOGLE_SERVICE_ACCOUNT_JSON=json.dumps({
                            "type": "service_account", "client_email": payload["service_account_email"],
                            "token_uri": "https://oauth2.googleapis.com/token"}))
@@ -231,7 +247,11 @@ class OneShotTests(unittest.TestCase):
         @contextmanager
         def connect(*args, **kwargs):
             calls.append("connection")
-            self.assertEqual(len(args), 1)
+            self.assertEqual(args, ())
+            self.assertEqual(kwargs["dbname"], "neondb")
+            self.assertEqual(kwargs["user"], "neondb_owner")
+            self.assertEqual(kwargs["password"], "fixture-pass")
+            self.assertEqual(kwargs["channel_binding"], "prefer")
             self.assertEqual(kwargs["connect_timeout"], 5)
             self.assertEqual(kwargs["sslmode"], "verify-full")
             self.assertEqual(kwargs["host"], "db.example.invalid")
@@ -293,6 +313,14 @@ class OneShotTests(unittest.TestCase):
                     "JOBSIFT_MANUAL_REGISTER_DIRECT_DSN"].replace("db.example.invalid", "db-pooler.example.invalid")},
                     trace=trace)
             self.assertEqual(trace.stage, "DATABASE_TARGET_HOST")
+            for wrong_dsn, reason in (
+                (current["JOBSIFT_MANUAL_REGISTER_DIRECT_DSN"].replace("neondb_owner", "jobsift_owner"), "ROLE"),
+                (current["JOBSIFT_MANUAL_REGISTER_DIRECT_DSN"].replace("/jobsift", "/other"), "PATH"),
+                (current["JOBSIFT_MANUAL_REGISTER_DIRECT_DSN"] + "&hostaddr=127.0.0.1", "OPTION_KEYS"),
+            ):
+                with self.assertRaises(ValueError):
+                    run_once({**current, "JOBSIFT_MANUAL_REGISTER_DIRECT_DSN": wrong_dsn}, trace=trace)
+                self.assertEqual(trace.stage, "DATABASE_TARGET_" + reason)
         self.assertEqual(calls, [])
         self.assertEqual(fake.calls, [])
         self.assertEqual(fixture.counts(), [0] * 7)

@@ -42,6 +42,7 @@ STAGES = frozenset({
     "DATABASE_TARGET_DSN_MISSING", "DATABASE_TARGET_DSN_MALFORMED",
     "DATABASE_TARGET_SCHEME", "DATABASE_TARGET_HOST", "DATABASE_TARGET_PATH",
     "DATABASE_TARGET_PORT", "DATABASE_TARGET_FRAGMENT", "DATABASE_TARGET_AUTH",
+    "DATABASE_TARGET_PIN", "DATABASE_TARGET_ROLE",
     "DATABASE_TARGET_OPTION_KEYS", "DATABASE_TARGET_OPTION_DUPLICATES",
     "DATABASE_TARGET_OPTION_BLANK", "DATABASE_TARGET_OPTION_VALUES",
 })
@@ -98,7 +99,8 @@ def private_envelope(env):
     value = json.loads(raw)
     if (
         not isinstance(value, dict)
-        or set(value) != {"request", "service_account_email", "database_host", "excluded_workbook"}
+        or set(value) != {"request", "service_account_email", "database_host",
+                       "database_name", "database_role", "excluded_workbook"}
         or json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False) != raw
         or provisioning_payload_sha256(value) != env["JOBSIFT_MANUAL_REGISTER_PIN_DIGEST"]
     ):
@@ -329,17 +331,23 @@ def _project_locked_receipt(connection, *, value, digest, prepared, result, env)
     }
 
 
-def _validated_database_target(env, *, expected_host, trace):
-    """Return only the explicitly pinned direct URI; never read the legacy DSN.
+def _validated_database_target(env, *, expected_host, expected_database, expected_role, trace):
+    """Build explicit libpq parameters from a pinned target and scoped credential.
 
+    Neither the source URI nor its database path reaches libpq. The one known
+    sibling path is allowed only as a credential container for the SAME exact
+    independently pinned role on the same direct host. Never read a legacy DSN.
     The exact failure category is public-safe, not a raw parser/driver error.
-    A different target (including pooler) always holds prior to runtime import.
     """
     def held(reason):
         trace.mark("DATABASE_TARGET_" + reason)
         raise ValueError("database target held") from None
 
     trace.mark("DATABASE_TARGET")
+    # The exact protected payload digest pins these independently verified
+    # control-plane names. No arbitrary new database, role or sibling allowed.
+    if expected_database != "neondb" or expected_role != "neondb_owner":
+        held("PIN")
     # Retain the original fail-closed ambient libpq check. Do not clear or
     # reinterpret process settings and accidentally allow a hidden fallback.
     if any(name.startswith("PG") for name in env) or any(name.startswith("PG") for name in os.environ):
@@ -360,7 +368,7 @@ def _validated_database_target(env, *, expected_host, trace):
         held("SCHEME")
     if "#" in dsn:
         held("FRAGMENT")
-    if url.path != "/neondb":
+    if url.path not in {"/" + expected_database, "/jobsift"}:
         held("PATH")
     if (type(expected_host) is not str or len(expected_host) > 253
             or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+", expected_host)
@@ -383,6 +391,8 @@ def _validated_database_target(env, *, expected_host, trace):
     if any(not item.strip() or any(ord(char) < 32 or ord(char) == 127 for char in item)
            for item in (username, password)):
         held("AUTH")
+    if username != expected_role:
+        held("ROLE")
     if url.netloc.rsplit("@", 1)[1] not in {expected_host, expected_host + ":5432"}:
         held("PORT")
     try:
@@ -398,7 +408,19 @@ def _validated_database_target(env, *, expected_host, trace):
     if (params.get("sslmode", ["verify-full"])[0] not in {"require", "verify-ca", "verify-full"}
             or params.get("channel_binding", ["prefer"])[0] not in {"prefer", "require"}):
         held("OPTION_VALUES")
-    return dsn, expected_host
+    # Never pass the original URI to the driver: explicit host, database,
+    # role, password and verified TLS are the entire credential/target binding.
+    # The caller never logs this private mapping, even on connection failure.
+    return {
+        "host": expected_host,
+        "port": 5432,
+        "dbname": expected_database,
+        "user": expected_role,
+        "password": password,
+        "sslmode": "verify-full",
+        "sslrootcert": SYSTEM_CA,
+        "channel_binding": params.get("channel_binding", ["prefer"])[0],
+    }
 
 
 def run_once(env, *, trace=None):
@@ -417,7 +439,10 @@ def run_once(env, *, trace=None):
     config = json.loads(env["GOOGLE_SERVICE_ACCOUNT_JSON"])
     if config.get("type") != "service_account" or config.get("client_email") != value["service_account_email"] or config.get("token_uri") != TOKEN_URI:
         raise ValueError("worker identity held")
-    dsn, database_host = _validated_database_target(env, expected_host=value["database_host"], trace=trace)
+    database_target = _validated_database_target(
+        env, expected_host=value["database_host"], expected_database=value["database_name"],
+        expected_role=value["database_role"], trace=trace,
+    )
     trace.mark("RUNTIME_IMPORT")
     from google.oauth2.service_account import Credentials
     import psycopg
@@ -447,9 +472,7 @@ def run_once(env, *, trace=None):
     # The owner must independently authorize this exact temporary protected
     # run; SQL deadlines/results are NOT a billed-wire-byte guarantee.
     trace.mark("DATABASE_CONNECT")
-    with psycopg.connect(dsn, row_factory=dict_row, autocommit=False, connect_timeout=5,
-                         sslmode="verify-full", sslrootcert=SYSTEM_CA, host=database_host,
-                         port=5432, dbname="neondb") as raw:
+    with psycopg.connect(row_factory=dict_row, autocommit=False, connect_timeout=5, **database_target) as raw:
         trace.mark("DATABASE_PREFLIGHT")
         raw.execute("SET LOCAL search_path=public,pg_catalog")
         raw.execute("SET LOCAL statement_timeout='2s'")

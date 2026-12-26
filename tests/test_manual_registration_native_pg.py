@@ -33,7 +33,7 @@ from job_scout.manual_test_registration_once import (
 from job_scout.operator_clients import provisioning_payload_sha256
 
 LOCAL_CI = "postgresql://postgres:postgres@127.0.0.1:5432/postgres"
-SYNTHETIC_DSN = "postgresql://fixture-user:fixture-pass@fixture.invalid/neondb?sslmode=require"
+SYNTHETIC_DSN = "postgresql://neondb_owner:fixture-pass@fixture.invalid/jobsift?sslmode=require&channel_binding=require"
 TABLES = (
     "operator_clients",
     "client_sheet_destinations",
@@ -95,7 +95,8 @@ class ManualRegistrationNativeTests(unittest.TestCase):
         }
         self.request = request
         value = {"request": request, "service_account_email": "fixture@example.invalid",
-                 "database_host": "fixture.invalid", "excluded_workbook": "synthetic-other"}
+                 "database_host": "fixture.invalid", "database_name": "neondb",
+                 "database_role": "neondb_owner", "excluded_workbook": "synthetic-other"}
         self.env = scope()
         self.env.update(
             JOBSIFT_MANUAL_REGISTER_ENVELOPE=json.dumps(
@@ -152,12 +153,13 @@ class ManualRegistrationNativeTests(unittest.TestCase):
             return SimpleNamespace(refresh=refresh, token="synthetic-token")
 
         @contextmanager
-        def loopback_only(dsn, **kwargs):
-            self.assertEqual(dsn, SYNTHETIC_DSN)
+        def loopback_only(*args, **kwargs):
+            self.assertEqual(args, ())
             self.assertEqual(kwargs, {
                 "row_factory": self.dict_row, "autocommit": False, "connect_timeout": 5,
                 "sslmode": "verify-full", "sslrootcert": "/etc/ssl/certs/ca-certificates.crt",
                 "host": "fixture.invalid", "port": 5432, "dbname": "neondb",
+                "user": "neondb_owner", "password": "fixture-pass", "channel_binding": "require",
             })
             calls.append("connection")
             # Only these literal locally generated fixture credentials ever
