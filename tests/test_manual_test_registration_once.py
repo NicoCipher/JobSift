@@ -1,6 +1,7 @@
 from copy import deepcopy
 import json
 import unittest
+from urllib.parse import unquote
 
 from job_scout.delivery_destinations import DELIVERY_FIELDS
 from job_scout.manual_test_registration_once import (
@@ -53,11 +54,8 @@ class Session:
             "sheetId": sheet_id, "title": title, "sheetType": "GRID",
             "gridProperties": {"rowCount": 1000, "columnCount": 26},
         }}]}
-        self.values = {"spreadsheetId": "new-test", "valueRanges": [{
-            "dataFilters": [{"gridRange": {"sheetId": sheet_id}}],
-            "valueRange": {"range": title + "!A1:Z1000", "majorDimension": "ROWS",
-                           "values": [list(DELIVERY_FIELDS)]},
-        }]}
+        self.values = {"range": title + "!A1:Z1000", "majorDimension": "ROWS",
+                       "values": [list(DELIVERY_FIELDS)]}
         self.after = deepcopy(self.metadata)
         self.calls = []
         self.headers = {}
@@ -66,18 +64,21 @@ class Session:
         self.calls.append((method, url, kwargs))
         assert kwargs["stream"] is True and kwargs["allow_redirects"] is False
         assert url.startswith("https://sheets.googleapis.com/v4/spreadsheets/new-test")
+        assert method == "GET"
+        base = "https://sheets.googleapis.com/v4/spreadsheets/new-test"
         if len(self.calls) == 1:
+            assert url == base
             return Response(self.metadata)
         if len(self.calls) == 2:
-            assert method == "POST" and url.endswith("/values:batchGetByDataFilter")
-            assert kwargs["json"] == {"dataFilters": [{"gridRange": {"sheetId": self.sheet_id,
-                "startRowIndex": 0, "endRowIndex": 1000, "startColumnIndex": 0, "endColumnIndex": 26}}],
-                "majorDimension": "ROWS", "valueRenderOption": "FORMULA"}
+            assert unquote(url) == base + "/values/'" + self.title.replace("'", "''") + "'!A1:Z1000"
+            assert kwargs["params"] == {"majorDimension": "ROWS", "valueRenderOption": "FORMULA"}
+            assert "json" not in kwargs and "data" not in kwargs
             if self.content_error:
                 raise RuntimeError("synthetic private network error")
             return self.content_response or Response(self.values)
-        assert len(self.calls) == 3 and method == "GET"
+        assert len(self.calls) == 3 and url == base
         return Response(self.after)
+
 
 
 class OneShotTests(unittest.TestCase):
@@ -164,101 +165,97 @@ class OneShotTests(unittest.TestCase):
             self.assertEqual(trace.stage, "DATABASE_TARGET_AMBIENT_PG")
 
     def test_exact_full_grid(self):
-        # Exact explicit bounds and equivalent omitted unbounded defaults
-        # from provider are accepted only with numeric sheet and full A1 echo.
+        # GET is bounded to exact quoted A1 full grid, while numeric identity
+        # is proven by both surrounding metadata responses.
         for sheet_id in (0, 173839282):
-            for grid in (
-                {"sheetId": sheet_id},
-                {"sheetId": sheet_id, "startRowIndex": 0, "endRowIndex": 1000,
-                 "startColumnIndex": 0, "endColumnIndex": 26},
-                {"sheetId": sheet_id, "endRowIndex": 1000, "endColumnIndex": 26},
-                {"sheetId": sheet_id, "startRowIndex": 0, "startColumnIndex": 0},
-            ):
-                session = Session(sheet_id)
-                session.values["valueRanges"][0]["dataFilters"] = [{"gridRange": grid}]
-                if sheet_id:
-                    session.values["valueRanges"][0]["valueRange"]["range"] = "'Sheet1'!A1:Z1000"
-                prepared = PreparedSheet(session, "new-test", sheet_id, "Sheet1")
-                self.assertEqual(prepared.read_rows("new-test", "Sheet1"), [list(DELIVERY_FIELDS)])
-                self.assertEqual(len(session.calls), 3)
+            for title in ("Sheet1", "Owner's jobs"):
+                for quoted_response in (False, True):
+                    session = Session(sheet_id, title)
+                    if quoted_response:
+                        session.values["range"] = "'" + title.replace("'", "''") + "'!A1:Z1000"
+                    prepared = PreparedSheet(session, "new-test", sheet_id, title)
+                    self.assertEqual(prepared.read_rows("new-test", title), [list(DELIVERY_FIELDS)])
+                    self.assertEqual([call[0] for call in session.calls], ["GET"] * 3)
 
     def test_full_grid_holds_formula_hidden_partial_rename_and_overflow(self):
         from job_scout.manual_test_registration_once import RegistrationTrace
 
         for mode, reason in (
-            ("formula", "HEADER"), ("hidden", "HEADER"), ("partial", "GRID"), ("rename", "RECHECK"),
-            ("overflow", "BODY"), ("null", "HEADER"), ("wrong_id", "GRID"), ("missing_id", "GRID"),
-            ("bool_id", "GRID"), ("late_row", "GRID"), ("late_col", "GRID"), ("oversize_grid", "GRID"),
-            ("null_bound", "GRID"), ("extra_grid_key", "GRID"), ("alternate_filter", "FILTER"),
-            ("extra_filter", "FILTER"), ("wrong_spreadsheet", "FILTER"), ("wrong_range", "RANGE"),
-            ("unbounded_range", "RANGE"), ("bad_range_type", "RANGE"), ("wrong_dimension", "RANGE"),
-            ("transport", "TRANSPORT"), ("http", "HTTP"), ("encoding", "BODY"),
-            ("json", "JSON"), ("duplicate_json", "JSON"),
+            ("formula", "HEADER"), ("hidden", "HEADER"), ("partial", "RANGE"), ("rename", "RECHECK"),
+            ("overflow", "BODY"), ("null", "HEADER"), ("missing_values", "HEADER"),
+            ("wrong_id_before", "METADATA"), ("wrong_id_after", "RECHECK"),
+            ("bool_id_before", "METADATA"), ("extra_tab_before", "METADATA"),
+            ("extra_tab_after", "RECHECK"), ("wrong_file_before", "METADATA"), ("wrong_file_after", "RECHECK"),
+            ("short_grid_before", "METADATA"), ("expanded_grid_after", "RECHECK"),
+            ("wrong_title", "RANGE"), ("unbounded_range", "RANGE"), ("bad_range_type", "RANGE"),
+            ("extra_field", "RANGE"), ("wrong_dimension", "RANGE"), ("transport", "TRANSPORT"),
+            ("http_400", "HTTP_400"), ("http_401", "HTTP_401"), ("http_403", "HTTP_403"),
+            ("http_404", "HTTP_404"), ("http_429", "HTTP_429"), ("http_503", "HTTP_OTHER"),
+            ("encoding", "BODY"), ("json", "JSON"), ("duplicate_json", "JSON"),
         ):
             session = Session()
-            matched = session.values["valueRanges"][0]
-            values = matched["valueRange"]
-            grid = matched["dataFilters"][0]["gridRange"]
+            values = session.values
             if mode == "formula":
                 values["values"].append(['=""'])
             elif mode == "hidden":
                 values["values"].append([""] * 9 + ["hidden J"])
             elif mode == "partial":
-                grid["endColumnIndex"] = 9
+                values["range"] = "Sheet1!A1:I1"
             elif mode == "rename":
                 session.after["sheets"][0]["properties"]["title"] = "Renamed"
             elif mode == "overflow":
                 values["values"].append(["a" * MAX_BODY])
             elif mode == "null":
                 values["values"] = None
-            elif mode == "wrong_id":
-                grid["sheetId"] = 1
-            elif mode == "missing_id":
-                del grid["sheetId"]
-            elif mode == "bool_id":
-                grid["sheetId"] = False
-            elif mode == "late_row":
-                grid["startRowIndex"] = 1
-            elif mode == "late_col":
-                grid["startColumnIndex"] = 1
-            elif mode == "oversize_grid":
-                grid["endRowIndex"] = 1001
-            elif mode == "null_bound":
-                grid["endRowIndex"] = None
-            elif mode == "extra_grid_key":
-                grid["other"] = 0
-            elif mode == "alternate_filter":
-                matched["dataFilters"][0]["a1Range"] = "Sheet1!A1:Z1000"
-            elif mode == "extra_filter":
-                matched["dataFilters"].append({"gridRange": {"sheetId": 0}})
-            elif mode == "wrong_spreadsheet":
-                session.values["spreadsheetId"] = "wrong"
-            elif mode == "wrong_range":
-                values["range"] = "Sheet1!A1:I1"
+            elif mode == "missing_values":
+                del values["values"]
+            elif mode == "wrong_id_before":
+                session.metadata["sheets"][0]["properties"]["sheetId"] = 1
+            elif mode == "wrong_id_after":
+                session.after["sheets"][0]["properties"]["sheetId"] = 1
+            elif mode == "bool_id_before":
+                session.metadata["sheets"][0]["properties"]["sheetId"] = False
+            elif mode == "extra_tab_before":
+                session.metadata["sheets"].append({"properties": {"sheetId": 5, "title": "Other"}})
+            elif mode == "extra_tab_after":
+                session.after["sheets"].append({"properties": {"sheetId": 5, "title": "Other"}})
+            elif mode == "wrong_file_before":
+                session.metadata["spreadsheetId"] = "wrong"
+            elif mode == "wrong_file_after":
+                session.after["spreadsheetId"] = "wrong"
+            elif mode == "short_grid_before":
+                session.metadata["sheets"][0]["properties"]["gridProperties"]["columnCount"] = 9
+            elif mode == "expanded_grid_after":
+                session.after["sheets"][0]["properties"]["gridProperties"]["rowCount"] = 1001
+            elif mode == "wrong_title":
+                values["range"] = "Other!A1:Z1000"
             elif mode == "unbounded_range":
                 values["range"] = "Sheet1!A:Z"
             elif mode == "bad_range_type":
                 values["range"] = []
+            elif mode == "extra_field":
+                values["spreadsheetId"] = "wrong"
             elif mode == "wrong_dimension":
                 values["majorDimension"] = "COLUMNS"
             elif mode == "transport":
                 session.content_error = True
             else:
                 response = Response(session.values)
-                if mode == "http":
-                    response.status_code = 403
+                if mode.startswith("http_"):
+                    response.status_code = int(mode.removeprefix("http_"))
                 elif mode == "encoding":
                     response.headers = {"Content-Encoding": "gzip"}
                 elif mode == "json":
                     response.data = b"invalid json"
                 elif mode == "duplicate_json":
-                    response.data = b'{"spreadsheetId":"wrong","spreadsheetId":"new-test","valueRanges":[]}'
+                    response.data = b'{"range":"Other!A1:Z1000","range":"Sheet1!A1:Z1000"}'
                 session.content_response = response
             trace = RegistrationTrace()
             with self.subTest(mode=mode), self.assertRaises(ValueError):
                 PreparedSheet(session, "new-test", 0, "Sheet1", trace=trace)
-            self.assertEqual(trace.stage, "SHEET_RECHECK" if reason == "RECHECK" else "SHEET_CONTENT_" + reason)
-            self.assertEqual(len(session.calls), 3 if reason == "RECHECK" else 2)
+            expected = "SHEET_" + reason if reason in {"METADATA", "RECHECK"} else "SHEET_CONTENT_" + reason
+            self.assertEqual(trace.stage, expected)
+            self.assertEqual(len(session.calls), 1 if reason == "METADATA" else 3 if reason == "RECHECK" else 2)
 
     def test_whole_runner_single_fake_connection_real_disposable_transaction(self):
         self._whole_runner()
@@ -538,7 +535,7 @@ class OneShotTests(unittest.TestCase):
             if mode == "metadata":
                 session.metadata["spreadsheetId"] = "wrong"
             elif mode == "hidden":
-                session.values["valueRanges"][0]["valueRange"]["values"].append(["hidden"])
+                session.values["values"].append(["hidden"])
             else:
                 session.after["sheets"][0]["properties"]["title"] = "renamed"
             with self.subTest(mode=mode), self.assertRaises(ValueError):

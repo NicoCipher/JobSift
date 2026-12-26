@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 import re
 from types import SimpleNamespace
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from job_scout.delivery_destinations import (
     DELIVERY_FIELDS, ClientSheetDestination, destination_config_sha, spreadsheet_id_from_value,
@@ -38,8 +38,9 @@ STAGES = frozenset({
     "DATABASE_TARGET", "RUNTIME_IMPORT", "TOKEN", "SHEET_METADATA", "SHEET_CONTENT",
     "SHEET_RECHECK", "DATABASE_CONNECT", "DATABASE_PREFLIGHT", "REGISTRATION_TRANSACTION",
     "RECEIPT_PROJECTION", "COMMIT_UNCONFIRMED",
-    "SHEET_CONTENT_TRANSPORT", "SHEET_CONTENT_HTTP", "SHEET_CONTENT_BODY",
-    "SHEET_CONTENT_JSON", "SHEET_CONTENT_FILTER", "SHEET_CONTENT_GRID",
+    "SHEET_CONTENT_TRANSPORT", "SHEET_CONTENT_BODY", "SHEET_CONTENT_JSON",
+    "SHEET_CONTENT_HTTP_400", "SHEET_CONTENT_HTTP_401", "SHEET_CONTENT_HTTP_403",
+    "SHEET_CONTENT_HTTP_404", "SHEET_CONTENT_HTTP_429", "SHEET_CONTENT_HTTP_OTHER",
     "SHEET_CONTENT_RANGE", "SHEET_CONTENT_HEADER",
     "DATABASE_TARGET_AMBIENT_PG", "DATABASE_TARGET_CA",
     "DATABASE_TARGET_DSN_MISSING", "DATABASE_TARGET_DSN_MALFORMED",
@@ -120,7 +121,9 @@ def _content_held(trace, category):
 def _bounded_bytes(response, cap, *, content_trace=None):
     if response.status_code != 200:
         if content_trace is not None:
-            _content_held(content_trace, "HTTP")
+            code = response.status_code
+            category = str(code) if type(code) is int and code in {400, 401, 403, 404, 429} else "OTHER"
+            _content_held(content_trace, "HTTP_" + category)
         raise ValueError("private transport held")
     if response.headers.get("Content-Encoding", "identity") != "identity":
         if content_trace is not None:
@@ -227,37 +230,19 @@ class PreparedSheet:
         metadata()
         if trace is not None:
             trace.mark("SHEET_CONTENT")
-        # Read the exact complete 1000 x 26 numeric grid already confirmed
-        # by metadata, not a title-selected sheet or a narrower row range.
-        bounds = {"startRowIndex": 0, "endRowIndex": 1000,
-                  "startColumnIndex": 0, "endColumnIndex": 26}
-        filt = {"gridRange": {"sheetId": sheet_id, **bounds}}
-        data = _bounded_json(session, "POST", url + "/values:batchGetByDataFilter", content_trace=trace, json={
-            "dataFilters": [filt], "majorDimension": "ROWS", "valueRenderOption": "FORMULA",
-        })
-        if data.get("spreadsheetId") != spreadsheet or not isinstance(data.get("valueRanges"), list) or len(data["valueRanges"]) != 1:
-            _content_held(trace, "FILTER")
-        match = data["valueRanges"][0]
-        if (not isinstance(match, dict) or not isinstance(match.get("dataFilters"), list)
-                or len(match["dataFilters"]) != 1):
-            _content_held(trace, "FILTER")
-        echoed = match["dataFilters"][0]
-        if not isinstance(echoed, dict) or set(echoed) != {"gridRange"}:
-            _content_held(trace, "FILTER")
-        grid = echoed["gridRange"]
-        # Google documents missing GridRange indexes as unbounded. Because
-        # metadata established the complete grid and the returned A1 range
-        # below must independently match it, each omitted bound is equivalent
-        # to the requested whole-grid boundary. Never infer a missing sheet ID.
-        if (not isinstance(grid, dict) or not set(grid) <= {"sheetId", *bounds}
-                or type(grid.get("sheetId")) is not int or grid["sheetId"] != sheet_id
-                or any(key in grid and (type(grid[key]) is not int or grid[key] != bound)
-                       for key, bound in bounds.items())):
-            _content_held(trace, "GRID")
-        values = match.get("valueRange")
+        # The documented read-only GET values endpoint is used instead of
+        # a DataFilter POST (the latter was rejected by the provider). A
+        # ValueRange does not return a numeric sheet ID. Exact single-tab
+        # spreadsheet/ID/title/grid checks bracket this full quoted A1 read.
+        # This is not a CAS against a human who replaces and restores the
+        # tab between reads; do not edit the test workbook during preflight.
         quoted = "'" + title.replace("'", "''") + "'"
-        full_ranges = {v + "!A1:Z1000" for v in (title, quoted)}
-        if (not isinstance(values, dict) or not isinstance(values.get("range"), str)
+        full_range = quoted + "!A1:Z1000"
+        values = _bounded_json(session, "GET", url + "/values/" + quote(full_range, safe=""),
+                               content_trace=trace,
+                               params={"majorDimension": "ROWS", "valueRenderOption": "FORMULA"})
+        full_ranges = {full_range, title + "!A1:Z1000"}
+        if (not set(values) <= {"range", "majorDimension", "values"} or not isinstance(values.get("range"), str)
                 or values["range"] not in full_ranges or values.get("majorDimension") != "ROWS"):
             _content_held(trace, "RANGE")
         # Exact canonical row only. Formula-returned empties, extra cells,
