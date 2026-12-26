@@ -38,6 +38,9 @@ STAGES = frozenset({
     "DATABASE_TARGET", "RUNTIME_IMPORT", "TOKEN", "SHEET_METADATA", "SHEET_CONTENT",
     "SHEET_RECHECK", "DATABASE_CONNECT", "DATABASE_PREFLIGHT", "REGISTRATION_TRANSACTION",
     "RECEIPT_PROJECTION", "COMMIT_UNCONFIRMED",
+    "SHEET_CONTENT_TRANSPORT", "SHEET_CONTENT_HTTP", "SHEET_CONTENT_BODY",
+    "SHEET_CONTENT_JSON", "SHEET_CONTENT_FILTER", "SHEET_CONTENT_GRID",
+    "SHEET_CONTENT_RANGE", "SHEET_CONTENT_HEADER",
     "DATABASE_TARGET_AMBIENT_PG", "DATABASE_TARGET_CA",
     "DATABASE_TARGET_DSN_MISSING", "DATABASE_TARGET_DSN_MALFORMED",
     "DATABASE_TARGET_SCHEME", "DATABASE_TARGET_HOST", "DATABASE_TARGET_PATH",
@@ -108,13 +111,26 @@ def private_envelope(env):
     return value
 
 
-def _bounded_bytes(response, cap):
-    if (response.status_code != 200
-            or response.headers.get("Content-Encoding", "identity") != "identity"):
+def _content_held(trace, category):
+    if trace is not None:
+        trace.mark("SHEET_CONTENT_" + category)
+    raise ValueError("worksheet content unconfirmed") from None
+
+
+def _bounded_bytes(response, cap, *, content_trace=None):
+    if response.status_code != 200:
+        if content_trace is not None:
+            _content_held(content_trace, "HTTP")
+        raise ValueError("private transport held")
+    if response.headers.get("Content-Encoding", "identity") != "identity":
+        if content_trace is not None:
+            _content_held(content_trace, "BODY")
         raise ValueError("private transport held")
     content = bytearray()
     for chunk in response.iter_content(chunk_size=4096):
         if len(content) + len(chunk) > cap:
+            if content_trace is not None:
+                _content_held(content_trace, "BODY")
             raise ValueError("private response too large")
         content.extend(chunk)
     return bytes(content)
@@ -154,13 +170,35 @@ class SingleTokenRequest:
             return SimpleNamespace(status=200, headers=dict(response.headers), data=data)
 
 
-def _bounded_json(session, method, url, **kwargs):
-    with session.request(method, url, timeout=(5, 5), stream=True, allow_redirects=False,
-                         headers={"Accept-Encoding": "identity"}, **kwargs) as response:
-        value = json.loads(_bounded_bytes(response, MAX_BODY))
-        if not isinstance(value, dict):
-            raise ValueError("worksheet response invalid")
-        return value
+def _bounded_json(session, method, url, *, content_trace=None, **kwargs):
+    def unique_pairs(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate worksheet response field")
+            result[key] = value
+        return result
+
+    def reject_constant(_):
+        raise ValueError("invalid worksheet JSON constant")
+
+    try:
+        with session.request(method, url, timeout=(5, 5), stream=True, allow_redirects=False,
+                             headers={"Accept-Encoding": "identity"}, **kwargs) as response:
+            body = _bounded_bytes(response, MAX_BODY, content_trace=content_trace)
+            try:
+                value = json.loads(body, object_pairs_hook=unique_pairs, parse_constant=reject_constant)
+                if not isinstance(value, dict):
+                    raise ValueError("worksheet response invalid")
+                return value
+            except (ValueError, UnicodeError, RecursionError):
+                if content_trace is not None:
+                    _content_held(content_trace, "JSON")
+                raise ValueError("worksheet response invalid") from None
+    except Exception:
+        if content_trace is not None and content_trace.stage == "SHEET_CONTENT":
+            _content_held(content_trace, "TRANSPORT")
+        raise
 
 
 class PreparedSheet:
@@ -189,27 +227,43 @@ class PreparedSheet:
         metadata()
         if trace is not None:
             trace.mark("SHEET_CONTENT")
-        filt = {"gridRange": {"sheetId": sheet_id}}
-        data = _bounded_json(session, "POST", url + "/values:batchGetByDataFilter", json={
+        # Read the exact complete 1000 x 26 numeric grid already confirmed
+        # by metadata, not a title-selected sheet or a narrower row range.
+        bounds = {"startRowIndex": 0, "endRowIndex": 1000,
+                  "startColumnIndex": 0, "endColumnIndex": 26}
+        filt = {"gridRange": {"sheetId": sheet_id, **bounds}}
+        data = _bounded_json(session, "POST", url + "/values:batchGetByDataFilter", content_trace=trace, json={
             "dataFilters": [filt], "majorDimension": "ROWS", "valueRenderOption": "FORMULA",
         })
         if data.get("spreadsheetId") != spreadsheet or not isinstance(data.get("valueRanges"), list) or len(data["valueRanges"]) != 1:
-            raise ValueError("worksheet content unconfirmed")
+            _content_held(trace, "FILTER")
         match = data["valueRanges"][0]
-        if (not isinstance(match, dict) or match.get("dataFilters") != [filt]
-                or type(match["dataFilters"][0]["gridRange"]["sheetId"]) is not int):
-            raise ValueError("worksheet content scope mismatch")
-        values = match["valueRange"]
+        if (not isinstance(match, dict) or not isinstance(match.get("dataFilters"), list)
+                or len(match["dataFilters"]) != 1):
+            _content_held(trace, "FILTER")
+        echoed = match["dataFilters"][0]
+        if not isinstance(echoed, dict) or set(echoed) != {"gridRange"}:
+            _content_held(trace, "FILTER")
+        grid = echoed["gridRange"]
+        # Google documents missing GridRange indexes as unbounded. Because
+        # metadata established the complete grid and the returned A1 range
+        # below must independently match it, each omitted bound is equivalent
+        # to the requested whole-grid boundary. Never infer a missing sheet ID.
+        if (not isinstance(grid, dict) or not set(grid) <= {"sheetId", *bounds}
+                or type(grid.get("sheetId")) is not int or grid["sheetId"] != sheet_id
+                or any(key in grid and (type(grid[key]) is not int or grid[key] != bound)
+                       for key, bound in bounds.items())):
+            _content_held(trace, "GRID")
+        values = match.get("valueRange")
         quoted = "'" + title.replace("'", "''") + "'"
-        full_ranges = {v + suffix for v in (title, quoted) for suffix in (
-            "", "!A1:Z1000", "!A:Z", "!A1:Z", "!1:1000",
-        )}
-        if values.get("range") not in full_ranges or values.get("majorDimension") != "ROWS":
-            raise ValueError("worksheet content scope mismatch")
+        full_ranges = {v + "!A1:Z1000" for v in (title, quoted)}
+        if (not isinstance(values, dict) or not isinstance(values.get("range"), str)
+                or values["range"] not in full_ranges or values.get("majorDimension") != "ROWS"):
+            _content_held(trace, "RANGE")
         # Exact canonical row only. Formula-returned empties, extra cells,
         # unverified/omitted/null values and any later rows all hold.
         if values.get("values") != [list(DELIVERY_FIELDS)]:
-            raise ValueError("test worksheet is not canonical header-only")
+            _content_held(trace, "HEADER")
         if trace is not None:
             trace.mark("SHEET_RECHECK")
         metadata()

@@ -45,14 +45,17 @@ class Response:
 
 
 class Session:
-    def __init__(self):
+    def __init__(self, sheet_id=0, title="Sheet1"):
+        self.sheet_id, self.title = sheet_id, title
+        self.content_response = None
+        self.content_error = False
         self.metadata = {"spreadsheetId": "new-test", "sheets": [{"properties": {
-            "sheetId": 0, "title": "Sheet1", "sheetType": "GRID",
+            "sheetId": sheet_id, "title": title, "sheetType": "GRID",
             "gridProperties": {"rowCount": 1000, "columnCount": 26},
         }}]}
         self.values = {"spreadsheetId": "new-test", "valueRanges": [{
-            "dataFilters": [{"gridRange": {"sheetId": 0}}],
-            "valueRange": {"range": "Sheet1!A1:Z1000", "majorDimension": "ROWS",
+            "dataFilters": [{"gridRange": {"sheetId": sheet_id}}],
+            "valueRange": {"range": title + "!A1:Z1000", "majorDimension": "ROWS",
                            "values": [list(DELIVERY_FIELDS)]},
         }]}
         self.after = deepcopy(self.metadata)
@@ -67,9 +70,12 @@ class Session:
             return Response(self.metadata)
         if len(self.calls) == 2:
             assert method == "POST" and url.endswith("/values:batchGetByDataFilter")
-            assert kwargs["json"] == {"dataFilters": [{"gridRange": {"sheetId": 0}}],
-                                      "majorDimension": "ROWS", "valueRenderOption": "FORMULA"}
-            return Response(self.values)
+            assert kwargs["json"] == {"dataFilters": [{"gridRange": {"sheetId": self.sheet_id,
+                "startRowIndex": 0, "endRowIndex": 1000, "startColumnIndex": 0, "endColumnIndex": 26}}],
+                "majorDimension": "ROWS", "valueRenderOption": "FORMULA"}
+            if self.content_error:
+                raise RuntimeError("synthetic private network error")
+            return self.content_response or Response(self.values)
         assert len(self.calls) == 3 and method == "GET"
         return Response(self.after)
 
@@ -158,22 +164,47 @@ class OneShotTests(unittest.TestCase):
             self.assertEqual(trace.stage, "DATABASE_TARGET_AMBIENT_PG")
 
     def test_exact_full_grid(self):
-        session = Session()
-        prepared = PreparedSheet(session, "new-test", 0, "Sheet1")
-        self.assertEqual(prepared.read_rows("new-test", "Sheet1"), [list(DELIVERY_FIELDS)])
-        self.assertEqual(len(session.calls), 3)
+        # Exact explicit bounds and equivalent omitted unbounded defaults
+        # from provider are accepted only with numeric sheet and full A1 echo.
+        for sheet_id in (0, 173839282):
+            for grid in (
+                {"sheetId": sheet_id},
+                {"sheetId": sheet_id, "startRowIndex": 0, "endRowIndex": 1000,
+                 "startColumnIndex": 0, "endColumnIndex": 26},
+                {"sheetId": sheet_id, "endRowIndex": 1000, "endColumnIndex": 26},
+                {"sheetId": sheet_id, "startRowIndex": 0, "startColumnIndex": 0},
+            ):
+                session = Session(sheet_id)
+                session.values["valueRanges"][0]["dataFilters"] = [{"gridRange": grid}]
+                if sheet_id:
+                    session.values["valueRanges"][0]["valueRange"]["range"] = "'Sheet1'!A1:Z1000"
+                prepared = PreparedSheet(session, "new-test", sheet_id, "Sheet1")
+                self.assertEqual(prepared.read_rows("new-test", "Sheet1"), [list(DELIVERY_FIELDS)])
+                self.assertEqual(len(session.calls), 3)
 
     def test_full_grid_holds_formula_hidden_partial_rename_and_overflow(self):
-        for mode in ("formula", "hidden", "partial", "rename", "overflow", "null", "wrong_id"):
+        from job_scout.manual_test_registration_once import RegistrationTrace
+
+        for mode, reason in (
+            ("formula", "HEADER"), ("hidden", "HEADER"), ("partial", "GRID"), ("rename", "RECHECK"),
+            ("overflow", "BODY"), ("null", "HEADER"), ("wrong_id", "GRID"), ("missing_id", "GRID"),
+            ("bool_id", "GRID"), ("late_row", "GRID"), ("late_col", "GRID"), ("oversize_grid", "GRID"),
+            ("null_bound", "GRID"), ("extra_grid_key", "GRID"), ("alternate_filter", "FILTER"),
+            ("extra_filter", "FILTER"), ("wrong_spreadsheet", "FILTER"), ("wrong_range", "RANGE"),
+            ("unbounded_range", "RANGE"), ("bad_range_type", "RANGE"), ("wrong_dimension", "RANGE"),
+            ("transport", "TRANSPORT"), ("http", "HTTP"), ("encoding", "BODY"),
+            ("json", "JSON"), ("duplicate_json", "JSON"),
+        ):
             session = Session()
             matched = session.values["valueRanges"][0]
             values = matched["valueRange"]
+            grid = matched["dataFilters"][0]["gridRange"]
             if mode == "formula":
                 values["values"].append(['=""'])
             elif mode == "hidden":
                 values["values"].append([""] * 9 + ["hidden J"])
             elif mode == "partial":
-                matched["dataFilters"][0]["gridRange"]["endColumnIndex"] = 9
+                grid["endColumnIndex"] = 9
             elif mode == "rename":
                 session.after["sheets"][0]["properties"]["title"] = "Renamed"
             elif mode == "overflow":
@@ -181,10 +212,53 @@ class OneShotTests(unittest.TestCase):
             elif mode == "null":
                 values["values"] = None
             elif mode == "wrong_id":
-                matched["dataFilters"][0]["gridRange"]["sheetId"] = 1
+                grid["sheetId"] = 1
+            elif mode == "missing_id":
+                del grid["sheetId"]
+            elif mode == "bool_id":
+                grid["sheetId"] = False
+            elif mode == "late_row":
+                grid["startRowIndex"] = 1
+            elif mode == "late_col":
+                grid["startColumnIndex"] = 1
+            elif mode == "oversize_grid":
+                grid["endRowIndex"] = 1001
+            elif mode == "null_bound":
+                grid["endRowIndex"] = None
+            elif mode == "extra_grid_key":
+                grid["other"] = 0
+            elif mode == "alternate_filter":
+                matched["dataFilters"][0]["a1Range"] = "Sheet1!A1:Z1000"
+            elif mode == "extra_filter":
+                matched["dataFilters"].append({"gridRange": {"sheetId": 0}})
+            elif mode == "wrong_spreadsheet":
+                session.values["spreadsheetId"] = "wrong"
+            elif mode == "wrong_range":
+                values["range"] = "Sheet1!A1:I1"
+            elif mode == "unbounded_range":
+                values["range"] = "Sheet1!A:Z"
+            elif mode == "bad_range_type":
+                values["range"] = []
+            elif mode == "wrong_dimension":
+                values["majorDimension"] = "COLUMNS"
+            elif mode == "transport":
+                session.content_error = True
+            else:
+                response = Response(session.values)
+                if mode == "http":
+                    response.status_code = 403
+                elif mode == "encoding":
+                    response.headers = {"Content-Encoding": "gzip"}
+                elif mode == "json":
+                    response.data = b"invalid json"
+                elif mode == "duplicate_json":
+                    response.data = b'{"spreadsheetId":"wrong","spreadsheetId":"new-test","valueRanges":[]}'
+                session.content_response = response
+            trace = RegistrationTrace()
             with self.subTest(mode=mode), self.assertRaises(ValueError):
-                PreparedSheet(session, "new-test", 0, "Sheet1")
-            self.assertLessEqual(len(session.calls), 3)
+                PreparedSheet(session, "new-test", 0, "Sheet1", trace=trace)
+            self.assertEqual(trace.stage, "SHEET_RECHECK" if reason == "RECHECK" else "SHEET_CONTENT_" + reason)
+            self.assertEqual(len(session.calls), 3 if reason == "RECHECK" else 2)
 
     def test_whole_runner_single_fake_connection_real_disposable_transaction(self):
         self._whole_runner()
@@ -457,7 +531,7 @@ class OneShotTests(unittest.TestCase):
 
     def test_real_sheet_trace_distinguishes_metadata_content_and_recheck(self):
         from job_scout.manual_test_registration_once import RegistrationTrace
-        for mode, expected in (("metadata", "SHEET_METADATA"), ("hidden", "SHEET_CONTENT"),
+        for mode, expected in (("metadata", "SHEET_METADATA"), ("hidden", "SHEET_CONTENT_HEADER"),
                                ("rename", "SHEET_RECHECK")):
             session = Session()
             trace = RegistrationTrace()
