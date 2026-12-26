@@ -28,8 +28,8 @@ class GuardedPublicationPreconnectTest(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         root = Path(self.directory.name)
-        self.args = dict(database=root/"disposable.sqlite", base_registry_path=root/"registry.json",
-                         output=root/"report.json", now=NOW, enable_headcountlabs=True)
+        self.args = {"database": root/"disposable.sqlite", "base_registry_path": root/"registry.json",
+                     "output": root/"report.json", "now": NOW, "enable_headcountlabs": True}
         policy = {"version":"publication-preparation-v1", "grant_id":str(uuid4()),
                   "client_id":"synthetic-client", "profile_id":"synthetic-profile",
                   "destination_id":"synthetic-destination", "brief_sha256":"a"*64,
