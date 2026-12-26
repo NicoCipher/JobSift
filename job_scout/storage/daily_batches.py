@@ -1345,6 +1345,18 @@ class DailyBatchStore:
                     preview_gate.check_binding(c, result)
                 elif not confirmed_existing_only:
                     self._assert_ordinary_destination(c, result.request)
+                    if result.request.destination.startswith("client-sheet://"):
+                        # The publisher resolves the worksheet before this lock.
+                        # If a verified rebind won the race before journal creation,
+                        # its newer binding must not be bypassed by that old snapshot.
+                        registration = c.execute(
+                            "SELECT config_sha256,status FROM client_sheet_destinations "
+                            "WHERE client_id=? AND destination_id=?",
+                            (result.request.client_id, result.request.destination_id),
+                        ).fetchone()
+                        if (registration is None or registration["status"] != "ready"
+                                or registration["config_sha256"] != result.request.destination_config_sha256):
+                            raise BatchConflict("client delivery destination changed after batch preparation")
                     pinned_binding = check_locked_scope(
                         c, result.request, batch_id, generation_id=generation_id,
                     )

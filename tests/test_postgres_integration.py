@@ -1879,3 +1879,23 @@ def test_postgres_frozen_row_projection_preserves_lost_append_receipt(migration_
     assert gateway.values == image
     assert DailyBatchStore(repository).export_journal(batch.batch_id) == journal
     assert [entry[:2] for entry in trace] == [("full", 25)]
+
+
+def test_verified_destination_rebind_holds_unresolved_append(migration_database):
+    from test_unresolved_destination_rebind import FakeSheets, register, setup
+
+    from job_scout.delivery_destinations import ClientSheetDestinationStore
+    from job_scout.domain.daily_batch import BatchConflict
+    from job_scout.orchestration.daily_batch import finalize_daily_batch
+    from job_scout.storage.daily_batches import DailyBatchStore
+
+    repo = PostgresRepository(migration_database)
+    gateway = FakeSheets()
+    old, batch, journal = setup(repo, gateway)
+    with pytest.raises(BatchConflict, match="reconcile the unresolved"):
+        register(repo, gateway, "newfixture")
+    assert ClientSheetDestinationStore(repo).get(old.client_id, old.destination_id) == old
+    assert DailyBatchStore(repo).export_journal(batch.batch_id) == journal
+    assert finalize_daily_batch(repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway).status == "delivered"
+    assert gateway.appends == ["oldfixture"]
+    assert register(repo, gateway, "newfixture").config_sha256 != old.config_sha256
