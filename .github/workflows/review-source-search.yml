@@ -13,7 +13,7 @@ on:
           - none
           - standalone_tool_schema_only
       allow_get_job:
-        description: Must remain false: schema-only observation, no tool calls
+        description: "Must remain false: schema-only observation, no tool calls"
         type: boolean
         required: true
         default: false
