@@ -615,6 +615,7 @@ def persist_admitted_verified_leads(
     resume_pending: frozenset[str] | None = None,
     track_retry_leads: bool = False,
     teamtailor_preparation=None,
+    core_remaining_requests: int | None = None,
 ) -> dict[str, Any]:
     """Feed exact, fresh, eligible jobs on authorized boards into shared inventory.
 
@@ -623,6 +624,16 @@ def persist_admitted_verified_leads(
     Share direct_verification_state across pages/briefs in one run; scope
     seen_postings separately per private Review registration.
     """
+    # The ordinary core route needs its own explicit physical GET ceiling,
+    # independent of whether an optional scoped board adapter is enabled.
+    # Absent a new ceiling, preserve the legacy caller's existing behavior.
+    if core_remaining_requests is not None and (
+        type(core_remaining_requests) is not int or core_remaining_requests < 0
+    ):
+        raise ValueError("invalid core employer request allowance")
+    core_limit = core_remaining_requests
+    if teamtailor_preparation is not None:
+        core_limit = ashby_remaining_requests if core_limit is None else min(core_limit, ashby_remaining_requests)
     private_fixture = bool(getattr(teamtailor_preparation, "private_fixture_active", False))
     if private_fixture and (
         repository is not teamtailor_preparation.repository
@@ -971,7 +982,7 @@ def persist_admitted_verified_leads(
             source=source, identity=identity, candidate=candidate,
             provider_posting_id=lead.provider_posting_id, external_path=lead.external_path,
             approved_companies=approved_companies, direct=direct, legacy_direct_seen=legacy_direct_seen,
-            remaining_requests=ashby_remaining_requests if teamtailor_preparation is not None else None,
+            remaining_requests=core_limit,
             counts=counts, retry_lead_keys=retry_lead_keys, lead_key=lead_key,
             brief=brief, brief_fingerprint=brief_fingerprint, now=now, jobs=jobs,
             observe=lambda employer, lead=lead: verify_single_posting(

@@ -3,7 +3,8 @@
     "deploymentEnabled": {
       "codex/owner-auth-p1": false,
       "cipher/jobsift-sentry-maintenance-dec25": false,
-      "cipher/p2-sheet-history-dec26": false
+      "cipher/p2-sheet-history-dec26": false,
+      "cipher/headcount-core-request-cap-dec26": false
     }
   }
 }
