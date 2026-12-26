@@ -1,192 +1,125 @@
-name: Provision Operator Client
-run-name: Provision operator client · ${{ inputs.control_request_id }}
+name: Manual database authority match (isolated)
 
 on:
   workflow_dispatch:
-    inputs:
-      request_id:
-        description: Opaque provisioning request ID
-        required: true
-        type: string
-      operation:
-        description: Provisioning action
-        required: true
-        type: choice
-        options:
-          - inspect_sheet
-          - create_client
-          - update_sheet
-      payload_ciphertext:
-        description: Server-encrypted provisioning payload
-        required: true
-        type: string
-      control_request_id:
-        description: Opaque correlation ID from the operator interface
-        required: true
-        type: string
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
-  group: jobsift-client-delivery-mutation
-  queue: max
+  group: jobsift-db-authority-match-once
   cancel-in-progress: false
 
 jobs:
-  admission-held:
-    permissions: {}
+  match:
+    if: >-
+      github.repository == 'NicoCipher/JobSift' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/diagnostic/db-authority-match-dec27' &&
+      github.actor == 'NicoCipher' &&
+      github.triggering_actor == 'NicoCipher' &&
+      github.run_attempt == 1
+    environment: jobsift-db-authority-match-dec27
     runs-on: ubuntu-latest
-    timeout-minutes: 1
+    timeout-minutes: 2
     steps:
-      - name: Report protected admission hold
-        run: |
-          echo "::error::Hosted provisioning admission is held; no worker or credentials were accessed."
-          exit 1
-
-  provision:
-    # No hosted durable authority; flags do not authorize a connection.
-    if: ${{ false }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    env:
-      JOBSIFT_DATABASE: /tmp/jobsift-provision.sqlite3
-      JOBSIFT_PERSISTENCE_BACKEND: postgres
-      NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
-      GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
-      JOBSIFT_PROVISION_REQUEST_ID: ${{ inputs.request_id }}
-      JOBSIFT_PROVISION_OPERATION: ${{ inputs.operation }}
-      JOBSIFT_OPERATOR_SHEET_UPDATE_ENABLED: ${{ inputs.operation == 'update_sheet' && vars.JOBSIFT_OPERATOR_SHEET_UPDATE_ENABLED || 'false' }}
-      JOBSIFT_PROVISIONING_KEY: ${{ secrets.JOBSIFT_PROVISIONING_KEY }}
-      JOBSIFT_PROVISION_PAYLOAD_CIPHERTEXT: ${{ inputs.payload_ciphertext }}
-      JOBSIFT_CONTROL_REQUEST_ID: ${{ inputs.control_request_id }}
-
-    steps:
-      - uses: actions/checkout@v4
-        id: checkout
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-python@v5
-        id: setup_python
-        with:
-          python-version: "3.12"
-          cache: pip
-
-      - name: Install JobSift
-        id: install
-        run: python -m pip install -e '.[sheets,postgres]'
-
-      - name: Validate persistent runtime
-        id: validate
-        run: |
-          test -n "$NEON_DATABASE_URL" || { echo "Missing NEON_DATABASE_URL secret"; exit 1; }
-          test -n "$GOOGLE_SERVICE_ACCOUNT_JSON" || { echo "Missing GOOGLE_SERVICE_ACCOUNT_JSON secret"; exit 1; }
-          test -n "$JOBSIFT_PROVISIONING_KEY" || { echo "Missing JOBSIFT_PROVISIONING_KEY secret"; exit 1; }
-
-      - name: Configure Google credentials
-        id: configure_google
-        run: |
-          printf '%s' "$GOOGLE_SERVICE_ACCOUNT_JSON" > "$RUNNER_TEMP/google-service-account.json"
-          chmod 600 "$RUNNER_TEMP/google-service-account.json"
-          echo "GOOGLE_APPLICATION_CREDENTIALS=$RUNNER_TEMP/google-service-account.json" >> "$GITHUB_ENV"
-
-      - name: Decrypt operator provisioning payload
-        id: decrypt_payload
-        run: |
-          node <<'NODE'
-          const crypto = require("node:crypto");
-          const fs = require("node:fs");
-          const rawKey = process.env.JOBSIFT_PROVISIONING_KEY || "";
-          const key = Buffer.from(rawKey.trim(), "base64url");
-          if (key.length !== 32) throw new Error("Invalid provisioning key");
-          const parts = (process.env.JOBSIFT_PROVISION_PAYLOAD_CIPHERTEXT || "").split(".");
-          if (parts.length !== 4 || parts[0] !== "v1") {
-            throw new Error("Invalid provisioning envelope");
-          }
-          const iv = Buffer.from(parts[1], "base64url");
-          const ciphertext = Buffer.from(parts[2], "base64url");
-          const tag = Buffer.from(parts[3], "base64url");
-          if (iv.length !== 12 || tag.length !== 16) {
-            throw new Error("Invalid provisioning envelope");
-          }
-          const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
-          decipher.setAuthTag(tag);
-          const plaintext = Buffer.concat([
-            decipher.update(ciphertext),
-            decipher.final(),
-          ]);
-          const target = process.env.RUNNER_TEMP + "/jobsift-provision-payload.json";
-          fs.writeFileSync(target, plaintext, { mode: 0o600 });
-          fs.appendFileSync(process.env.GITHUB_ENV, "JOBSIFT_PROVISION_PAYLOAD_FILE=" + target + "\n");
-          NODE
-
-      - name: Process operator provisioning request
-        id: operation
-        run: |
-          if [ "$JOBSIFT_PROVISION_OPERATION" = update_sheet ]; then
-            export JOBSIFT_NEON_TRANSFER_GUARD=true
-          fi
-          python -m job_scout.operator_provisioning
-
-      - name: Emit authoritative operator state
-        id: operator_snapshot
-        # Never run an independent snapshot after the new operation's admission hold.
-        if: ${{ always() && inputs.operation != 'update_sheet' }}
-        run: python -m job_scout.operator_snapshot
-
-      - name: Emit operation trace
-        if: ${{ always() }}
+      - name: Verify protected invocation
         env:
-          JOBSIFT_WORKFLOW_OUTCOME: ${{ job.status }}
-          JOBSIFT_STEP_CHECKOUT: ${{ steps.checkout.outcome }}
-          JOBSIFT_STEP_SETUP_PYTHON: ${{ steps.setup_python.outcome }}
-          JOBSIFT_STEP_INSTALL: ${{ steps.install.outcome }}
-          JOBSIFT_STEP_VALIDATE: ${{ steps.validate.outcome }}
-          JOBSIFT_STEP_CONFIGURE_GOOGLE: ${{ steps.configure_google.outcome }}
-          JOBSIFT_STEP_DECRYPT_PAYLOAD: ${{ steps.decrypt_payload.outcome }}
-          JOBSIFT_STEP_OPERATION: ${{ steps.operation.outcome }}
-          JOBSIFT_STEP_OPERATOR_SNAPSHOT: ${{ steps.operator_snapshot.outcome }}
+          APPROVED_SHA: ${{ vars.JOBSIFT_DB_AUTHORITY_SHA }}
+          APPROVED_RUN_ID: ${{ vars.JOBSIFT_DB_AUTHORITY_RUN_ID }}
+          TRIGGER_ACTOR: ${{ github.triggering_actor }}
+        shell: bash
         run: |
-          python - <<'PY'
-          import json
+          python3 -I - <<'PY'
           import os
-          from pathlib import Path
+          import re
 
-          step_outcomes = {
-              "checkout": os.environ.get("JOBSIFT_STEP_CHECKOUT", ""),
-              "setup_python": os.environ.get("JOBSIFT_STEP_SETUP_PYTHON", ""),
-              "install": os.environ.get("JOBSIFT_STEP_INSTALL", ""),
-              "validate": os.environ.get("JOBSIFT_STEP_VALIDATE", ""),
-              "configure_google": os.environ.get("JOBSIFT_STEP_CONFIGURE_GOOGLE", ""),
-              "decrypt_payload": os.environ.get("JOBSIFT_STEP_DECRYPT_PAYLOAD", ""),
-              "operation": os.environ.get("JOBSIFT_STEP_OPERATION", ""),
-              "operator_snapshot": os.environ.get("JOBSIFT_STEP_OPERATOR_SNAPSHOT", ""),
-          }
-          failed_stage = next(
-              (name for name, outcome in step_outcomes.items() if outcome == "failure"),
-              "",
+          env = os.environ
+          sha = env.get("GITHUB_SHA", "")
+          run_id = env.get("GITHUB_RUN_ID", "")
+          valid = (
+              bool(re.fullmatch(r"[0-9a-f]{40}", sha))
+              and bool(re.fullmatch(r"[1-9][0-9]*", run_id))
+              and sha == env.get("APPROVED_SHA")
+              and env.get("APPROVED_RUN_ID") == run_id
+              and env.get("GITHUB_WORKFLOW_SHA") == sha
+              and env.get("GITHUB_REPOSITORY") == "NicoCipher/JobSift"
+              and env.get("GITHUB_REPOSITORY_OWNER") == "NicoCipher"
+              and env.get("GITHUB_REPOSITORY_ID") == "1356268330"
+              and env.get("GITHUB_REPOSITORY_OWNER_ID") == "155632225"
+              and env.get("GITHUB_ACTOR_ID") == "155632225"
+              and env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+              and env.get("GITHUB_REF") == "refs/heads/diagnostic/db-authority-match-dec27"
+              and env.get("GITHUB_WORKFLOW_REF") ==
+                  "NicoCipher/JobSift/.github/workflows/operator-client-provision.yml@refs/heads/diagnostic/db-authority-match-dec27"
+              and env.get("GITHUB_RUN_ATTEMPT") == "1"
+              and env.get("GITHUB_ACTOR", "").casefold() == "nicocipher"
+              and env.get("TRIGGER_ACTOR", "").casefold() == "nicocipher"
+              and env.get("GITHUB_JOB") == "match"
           )
-          trace = {
-              "request_id": os.environ.get("JOBSIFT_PROVISION_REQUEST_ID", ""),
-              "control_request_id": os.environ.get("JOBSIFT_CONTROL_REQUEST_ID", ""),
-              "operation": os.environ.get("JOBSIFT_PROVISION_OPERATION", ""),
-              "workflow_run_id": os.environ.get("GITHUB_RUN_ID", ""),
-              "workflow_run_number": os.environ.get("GITHUB_RUN_NUMBER", ""),
-              "workflow_outcome": os.environ.get("JOBSIFT_WORKFLOW_OUTCOME", "unknown"),
-              "failed_stage": failed_stage,
-              "step_outcomes": step_outcomes,
-          }
-          line = "JOBSIFT_OPERATION_TRACE=" + json.dumps(trace, sort_keys=True, separators=(",", ":"))
-          print(line)
-          summary = Path(os.environ["GITHUB_STEP_SUMMARY"])
-          summary.write_text(
-              "## JobSift operation trace\n\n"
-              + f"- Control reference: `{trace['control_request_id']}`\n"
-              + f"- Request ID: `{trace['request_id']}`\n"
-              + f"- Operation: `{trace['operation']}`\n"
-              + f"- Workflow run: `{trace['workflow_run_id']}`\n"
-              + f"- Outcome: `{trace['workflow_outcome']}`\n",
-              encoding="utf-8",
-          )
+          if not valid:
+              print("HELD")
+              raise SystemExit(3)
+          PY
+      - name: Classify ordinary database configuration without connection
+        env:
+          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+          DIRECT_HOST_SHA256: ${{ vars.JOBSIFT_DB_AUTHORITY_DIRECT_HOST_SHA256 }}
+          POOLER_HOST_SHA256: ${{ vars.JOBSIFT_DB_AUTHORITY_POOLER_HOST_SHA256 }}
+        shell: bash
+        run: |
+          python3 -I - <<'PY'
+          import hashlib
+          import hmac
+          import os
+          import re
+          from urllib.parse import parse_qsl, urlsplit
+
+          def classify(raw, direct, pooler):
+              held = "HELD"
+              # Exact approved independent pins, never published host identifiers.
+              if (not re.fullmatch(r"[0-9a-f]{64}", direct)
+                      or not re.fullmatch(r"[0-9a-f]{64}", pooler)
+                      or direct == pooler):
+                  return held
+              if not raw or len(raw) > 4096 or any(ord(c) <= 32 or ord(c) >= 127 for c in raw):
+                  return held
+              if re.search(r"%(?![0-9a-fA-F]{2})", raw) or "#" in raw or "\\" in raw:
+                  return held
+              try:
+                  u = urlsplit(raw)
+                  expected = {"jobsift_owner": ("/jobsift", "ORIGINAL_DB_MATCH"),
+                              "neondb_owner": ("/neondb", "TEST_DB_MATCH")}
+                  pair = expected.get(u.username)
+                  if (u.scheme not in {"postgres", "postgresql"}
+                          or u.netloc.count("@") != 1 or not u.password
+                          or pair is None or u.path != pair[0]
+                          or u.port not in {None, 5432} or u.fragment):
+                      return held
+                  host = u.hostname or ""
+                  if not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", host):
+                      return held
+                  # Prevent ambiguous authority, encoded host/user, port spelling,
+                  # IPv6, multi-host, trailing dot, and alternate endpoint options.
+                  authority = u.netloc.rsplit("@", 1)[1]
+                  if authority not in {host, host + ":5432"}:
+                      return held
+                  digest = hashlib.sha256(host.encode("ascii")).hexdigest()
+                  if not (hmac.compare_digest(digest, direct) or hmac.compare_digest(digest, pooler)):
+                      return held
+                  options = parse_qsl(u.query, strict_parsing=True, keep_blank_values=True, max_num_fields=2)
+                  allowed = {"sslmode": {"require", "verify-full"}, "channel_binding": {"require", "prefer"}}
+                  if len(dict(options)) != len(options) or any(v not in allowed.get(k, ()) for k, v in options):
+                      return held
+                  # No query option may override host, dbname, user, service or backend.
+                  if dict(options).get("sslmode") not in allowed["sslmode"]:
+                      return held
+                  return pair[1]
+              except Exception:
+                  return held
+
+          result = classify(os.environ.get("NEON_DATABASE_URL", ""),
+                            os.environ.get("DIRECT_HOST_SHA256", ""),
+                            os.environ.get("POOLER_HOST_SHA256", ""))
+          print(result)
+          raise SystemExit(3 if result == "HELD" else 0)
           PY
