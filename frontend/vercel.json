@@ -7,7 +7,8 @@
       "cipher/headcount-core-request-cap-dec26": false,
       "cipher/jobsift-google-sheet-onboarding-dec26": false,
       "cipher/google-prepare-only-dec26": false,
-      "cipher/history-exact-detail-dec26": false
+      "cipher/history-exact-detail-dec26": false,
+      "cipher/paused-frontend-registration-dec26": false
     }
   }
 }

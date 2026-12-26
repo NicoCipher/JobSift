@@ -50,3 +50,25 @@ test("configuration mismatch, expired receipt and ambiguous/wrong tab hold befor
   }
   await assert.rejects(prepareGoogleSetup(session(), "fixture", 0, "Jobs", fake([{ access: "writer_confirmed", bindingStatus: "registered" }]).fetcher));
 });
+
+test("client-bound preparation receipt stays opaque in page memory, never authorizes registration", async () => {
+  const s = session();
+  const expiresAt = s.expires_at - 1000;
+  const requestId = "01234567-89ab-4cde-8fab-0123456789ab";
+  const { fetcher, calls } = fake([{ state: "signed-state", config }, {
+    access: "writer_confirmed", headers: ["Job Title", "Company Name", "Job Link"],
+    existingRows: 0, existingLinkCells: 0, initialized: true,
+    bindingStatus: "awaiting_registered_runtime_admission",
+    preparation_witness: "opaque-signed-receipt", preparation_expires_at: expiresAt,
+    registration_request_id: requestId, header_sha256: "a".repeat(64),
+  }]);
+  await startGoogleSetup(url, config, fetcher, "Synthetic client");
+  const result = await prepareGoogleSetup(s, "fixture", 0, "Jobs", fetcher);
+  assert.deepEqual(result, { initialized: true, preparation: {
+    witness: "opaque-signed-receipt", expiresAt, requestId, headerSha256: "a".repeat(64),
+    headers: ["Job Title", "Company Name", "Job Link"],
+  } });
+  assert.deepEqual(calls[0], { action: "start", spreadsheet_url: url, consent: true, client_name: "Synthetic client" });
+  assert.equal(calls.length, 2);
+  assert.equal(JSON.stringify(result).includes(s.access_token), false);
+});

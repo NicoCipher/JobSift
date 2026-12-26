@@ -78,6 +78,8 @@ def _sheet_ciphertext(
     spreadsheet_id: str,
     sheet_id: int,
     binding_sha256: str,
+    client_name: str,
+    destination_name: str,
 ) -> str | None:
     raw_key = os.getenv("JOBSIFT_PROVISIONING_KEY", "").strip()
     if not raw_key:
@@ -96,7 +98,10 @@ def _sheet_ciphertext(
         f"{spreadsheet_id}/edit#gid={sheet_id}"
     )
     payload = json.dumps(
-        {"profile_id": profile_id, "sheet_url": url, "binding_sha256": binding_sha256},
+        {
+            "profile_id": profile_id, "sheet_url": url, "binding_sha256": binding_sha256,
+            "client_name": client_name, "destination_name": destination_name,
+        },
         sort_keys=True,
         separators=(",", ":"),
     ).encode()
@@ -319,17 +324,18 @@ def snapshot(repository) -> dict[str, object]:
                     "timezone": profile.timezone,
                     "sheet_status": destination_row["status"],
                     "operator_managed": operator_row is not None,
-                    "client_name": (
-                        operator_row["display_name"] if operator_row is not None else None
-                    ),
-                    "destination_name": (
-                        operator_row["destination_name"] if operator_row is not None else None
-                    ),
+                    "private_labels": operator_row is not None,
+                    # GitHub workflow logs may be public. Both managed names
+                    # travel only in the existing owner-private AEAD envelope.
+                    "client_name": None,
+                    "destination_name": None,
                     "sheet_ciphertext": (
                         _sheet_ciphertext(
                             profile_id=profile_id,
                             spreadsheet_id=destination_row["spreadsheet_id"],
                             sheet_id=destination_row["sheet_id"],
+                            client_name=operator_row["display_name"],
+                            destination_name=operator_row["destination_name"],
                             binding_sha256=sheet_binding_sha256(
                                 profile_id, destination_row["config_sha256"],
                                 destination_row["updated_at"], destination_row["status"],

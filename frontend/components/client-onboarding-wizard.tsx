@@ -7,7 +7,7 @@ import {
 } from "../lib/onboarding-sheet";
 
 import { chooseExactSpreadsheet, googlePickerFileId, loadGooglePicker, requestGoogleCode, type GooglePickerConfig, type GooglePickerSdk } from "../lib/google-picker-client";
-import { exchangeGoogleSetup, findGoogleSetupTab, getGoogleSetupConfig, prepareGoogleSetup, startGoogleSetup } from "../lib/google-sheet-setup-client";
+import { exchangeGoogleSetup, findGoogleSetupTab, getGoogleSetupConfig, prepareGoogleSetup, startGoogleSetup, type GooglePreparationWitness } from "../lib/google-sheet-setup-client";
 import Link from "next/link";
 import { OperatorNotice } from "@/components/operator-notice";
 import { UiIcon } from "@/components/ui-icon";
@@ -97,11 +97,12 @@ export function ClientOnboardingWizard() {
   const [googleReady, setGoogleReady] = useState(false);
   const [googleNote, setGoogleNote] = useState("");
   const [googlePrepared, setGooglePrepared] = useState<{ state: "prepared"; initialized: boolean } | { state: "unconfirmed" } | null>(null);
-  const googleStart = useRef<{ state: string; config: GooglePickerConfig; sdk: GooglePickerSdk; target: { url: string; tab: string }; version: number; expires: number } | null>(null);
+  const googlePreparation = useRef<GooglePreparationWitness | null>(null);
+  const googleStart = useRef<{ state: string; config: GooglePickerConfig; sdk: GooglePickerSdk; target: { url: string; tab: string; clientName: string }; version: number; expires: number } | null>(null);
   useEffect(() => {
     let active = true;
     void getGoogleSetupConfig(window.location.origin).then((config) => { if (active) setGoogleConfig(config); });
-    return () => { active = false; googleStart.current = null; sheetVersion.current = sheetVersion.current + 1; };
+    return () => { active = false; googleStart.current = null; googlePreparation.current = null; sheetVersion.current = sheetVersion.current + 1; };
   }, []);
 
   const roleTitles = useMemo(() => splitTerms(roles), [roles]);
@@ -316,6 +317,7 @@ export function ClientOnboardingWizard() {
   function clearSheetEvidence() {
     sheetVersion.current = sheetVersion.current + 1;
     googleStart.current = null;
+    googlePreparation.current = null;
     setGoogleReady(false);
     setGoogleNote("");
     setInspection(null);
@@ -354,13 +356,13 @@ export function ClientOnboardingWizard() {
     if (!googleConfig || !clientName.trim() || !googlePickerFileId(sheetUrl) || !sheetTab.trim() || busy || !Number.isFinite(eventTime) || eventTime < 0) return;
     clearSheetEvidence();
     const version = sheetVersion.current;
-    const target = { url: sheetUrl.trim(), tab: sheetTab.trim() };
+    const target = { url: sheetUrl.trim(), tab: sheetTab.trim(), clientName: clientName.trim() };
     // Both form submissions carry the browser event clock; the server independently enforces signed state expiry.
     const expires = eventTime + GOOGLE_CONSENT_WINDOW_MS;
     setBusy(true);
     setMessage("");
     try {
-      const [state, sdk] = await Promise.all([startGoogleSetup(target.url, googleConfig), loadGooglePicker()]);
+      const [state, sdk] = await Promise.all([startGoogleSetup(target.url, googleConfig, fetch, target.clientName), loadGooglePicker()]);
       if (sheetVersion.current !== version) return;
       googleStart.current = { state, config: googleConfig, sdk, target, version, expires };
       setGoogleReady(true);
@@ -377,7 +379,7 @@ export function ClientOnboardingWizard() {
     setGoogleReady(false);
     const { config, sdk, target, version } = pending;
     const id = googlePickerFileId(target.url);
-    if (!id || version !== sheetVersion.current || !Number.isFinite(eventTime) ||
+    if (!id || target.clientName !== clientName.trim() || version !== sheetVersion.current || !Number.isFinite(eventTime) ||
         eventTime < pending.expires - GOOGLE_CONSENT_WINDOW_MS || pending.expires <= eventTime) {
       setMessage("Google access expired. Start the connection again.");
       return;
@@ -408,6 +410,9 @@ export function ClientOnboardingWizard() {
       if (version !== sheetVersion.current) return;
       // Google preparation is intentionally independent of registration. Do not
       // dispatch legacy inspect/provisioning or any database-dependent action.
+      // Keep the opaque owner-bound witness in page memory only. It is not
+      // a registration grant and is deliberately not dispatched.
+      googlePreparation.current = result.preparation ?? null;
       setGooglePrepared({ state: "prepared", initialized: result.initialized });
     } catch {
       if (version === sheetVersion.current) {
@@ -547,7 +552,8 @@ export function ClientOnboardingWizard() {
             <input
               autoFocus
               value={clientName}
-              onChange={(event) => setClientName(event.target.value)}
+              disabled={busy}
+              onChange={(event) => { clearSheetEvidence(); setClientName(event.target.value); }}
               placeholder="Example: Acme Software Search"
               maxLength={120}
             />

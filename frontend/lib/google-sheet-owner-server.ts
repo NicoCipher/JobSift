@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import {
   GOOGLE_OWNER_DRIVE_SCOPE, GoogleSetupHeld, googleOwnerSetupAvailable, parseSheetUrl,
   planGoogleOwnerSheet, type GoogleOwnerConfig, type GoogleRequestPlan, type GoogleResponseFixture,
@@ -8,10 +8,16 @@ const TOKEN_URL = "https://oauth2.googleapis.com/token";
 const MIME = "application/vnd.google-apps.spreadsheet";
 const MAX_RESPONSE = 2 * 1024 * 1024;
 const STATE_TTL = 5 * 60 * 1000;
-type ServerConfig = { public: GoogleOwnerConfig; secret: string; signingKey: Buffer };
+type ProofConfig = { public: GoogleOwnerConfig; signingKey: Buffer };
+type ServerConfig = ProofConfig & { secret: string };
 type OwnerProof = {
-  v: 1; phase: "start" | "picker"; owner: string; url: string; pin: string;
+  v: 1; phase: "start" | "picker" | "prepared"; owner: string; url: string; pin: string;
   nonce: string; expires: number; tokenHash?: string;
+  clientName?: string; registrationRequestId?: string;
+};
+type PreparationProof = OwnerProof & {
+  phase: "prepared"; clientName: string; registrationRequestId: string;
+  sheetId: number; tab: string; headerSha256: string; existingRows: number; existingLinkCells: number;
 };
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 function fail(code: string): never { throw new GoogleSetupHeld(code); }
@@ -27,27 +33,31 @@ function exactKeys(value: Record<string, unknown>, keys: string[]) {
 }
 
 /** Server-only config, no default admission. Do not add NEXT_PUBLIC credentials. */
-export function googleOwnerServerConfig(env: NodeJS.ProcessEnv, origin: string): ServerConfig | null {
+export function googleOwnerProofConfig(env: NodeJS.ProcessEnv, origin: string): ProofConfig | null {
   if (env.JOBSIFT_GOOGLE_OWNER_SETUP_ENABLED !== "true") return null;
   const config = { enabled: true as const, clientId: env.JOBSIFT_GOOGLE_OAUTH_CLIENT_ID,
     pickerApiKey: env.JOBSIFT_GOOGLE_PICKER_API_KEY, projectNumber: env.JOBSIFT_GOOGLE_PROJECT_NUMBER,
     origin: env.JOBSIFT_GOOGLE_OWNER_ORIGIN, serviceAccountEmail: env.JOBSIFT_GOOGLE_DELIVERY_SERVICE_ACCOUNT_EMAIL };
-  const secret = env.JOBSIFT_GOOGLE_OAUTH_CLIENT_SECRET;
   const key = env.JOBSIFT_OWNER_SESSION_SECRET;
-  if (!googleOwnerSetupAvailable(config, origin) || !fixedString(secret, 256) ||
+  if (!googleOwnerSetupAvailable(config, origin) ||
       !key || !/^[A-Za-z0-9_-]{43}$/.test(key)) return null;
   const rootKey = Buffer.from(key, "base64url");
   if (rootKey.length !== 32 || rootKey.toString("base64url") !== key) return null;
   // Domain separation from the existing owner session MAC.
   const signingKey = createHmac("sha256", rootKey).update("jobsift-google-picker-state-v1").digest();
-  return { public: config, secret, signingKey };
+  return { public: config, signingKey };
 }
-const pin = (config: ServerConfig) => digest(JSON.stringify(config.public));
-function sign(config: ServerConfig, proof: OwnerProof) {
+export function googleOwnerServerConfig(env: NodeJS.ProcessEnv, origin: string): ServerConfig | null {
+  const proof = googleOwnerProofConfig(env, origin);
+  const secret = env.JOBSIFT_GOOGLE_OAUTH_CLIENT_SECRET;
+  return proof && fixedString(secret, 256) ? { ...proof, secret } : null;
+}
+const pin = (config: ProofConfig) => digest(JSON.stringify(config.public));
+function sign(config: ProofConfig, proof: OwnerProof | PreparationProof) {
   const value = Buffer.from(JSON.stringify(proof)).toString("base64url");
   return value + "." + createHmac("sha256", config.signingKey).update(value).digest("base64url");
 }
-function verify(config: ServerConfig, raw: unknown, phase: OwnerProof["phase"], ownerCookie: string, now: number): OwnerProof {
+function verify(config: ProofConfig, raw: unknown, phase: OwnerProof["phase"], ownerCookie: string, now: number): OwnerProof {
   if (!fixedString(raw, 4096)) fail("GOOGLE_OWNER_PROOF_UNCONFIRMED");
   const [part, sig, ...extra] = raw.split(".");
   if (extra.length || !part || !sig || !/^[A-Za-z0-9_-]{43}$/.test(sig)) fail("GOOGLE_OWNER_PROOF_UNCONFIRMED");
@@ -61,6 +71,29 @@ function verify(config: ServerConfig, raw: unknown, phase: OwnerProof["phase"], 
       result.expires <= now || result.expires > now + STATE_TTL ||
       !/^[0-9a-f]{48}$/.test(result.nonce)) fail("GOOGLE_OWNER_PROOF_UNCONFIRMED");
   return result;
+}
+
+const registrationUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+export function preparationHeaderSha256(headers: unknown): string | null {
+  if (!Array.isArray(headers) || !headers.length || headers.length > 20 ||
+      headers.some(header => !fixedString(header, 200) || Buffer.from(header, "utf8").toString("utf8") !== header) ||
+      new Set(headers).size !== headers.length) return null;
+  return digest(JSON.stringify(headers));
+}
+/** Only an owner-bound, unexpired observed preparation; not admission or a
+ * durable one-use claim. The admitted worker must recheck current contents. */
+export function verifyPreparationWitness(config: ProofConfig, raw: unknown, ownerCookie: string, now = Date.now()) {
+  const proof = verify(config, raw, "prepared", ownerCookie, now) as PreparationProof;
+  if (!exactKeys(proof as unknown as Record<string, unknown>, [
+    "v", "phase", "owner", "url", "pin", "nonce", "expires", "clientName",
+    "registrationRequestId", "sheetId", "tab", "headerSha256", "existingRows", "existingLinkCells",
+  ]) || !fixedString(proof.clientName, 120) || !registrationUuid.test(proof.registrationRequestId) ||
+      !Number.isSafeInteger(proof.sheetId) || proof.sheetId < 0 || !fixedString(proof.tab, 120) ||
+      !/^[0-9a-f]{64}$/.test(proof.headerSha256) || !Number.isSafeInteger(proof.existingRows) ||
+      !Number.isSafeInteger(proof.existingLinkCells) || proof.existingRows < 0 ||
+      proof.existingLinkCells < 0 || proof.existingLinkCells > proof.existingRows ||
+      parseSheetUrl(proof.url).gid !== proof.sheetId) fail("GOOGLE_PREPARATION_WITNESS_UNCONFIRMED");
+  return proof;
 }
 
 /** Bounded fixed-target Google HTTPS response, no retries, redirects or tokens in URL. */
@@ -121,12 +154,17 @@ export async function handleGoogleOwnerAction(input: {
   const now = clock();
   const data = object(input.value);
   if (data.action === "start") {
-    if (!exactKeys(data, ["action", "spreadsheet_url", "consent"]) || data.consent !== true ||
-        !fixedString(data.spreadsheet_url, 2048)) fail("GOOGLE_CONSENT_UNCONFIRMED");
+    const keys = ["action", "spreadsheet_url", "consent"];
+    if (Object.hasOwn(data, "client_name")) keys.push("client_name");
+    if (!exactKeys(data, keys) || data.consent !== true ||
+        !fixedString(data.spreadsheet_url, 2048) ||
+        (Object.hasOwn(data, "client_name") && !fixedString(data.client_name, 120))) fail("GOOGLE_CONSENT_UNCONFIRMED");
     const { fileId, gid } = parseSheetUrl(data.spreadsheet_url);
     const url = `https://docs.google.com/spreadsheets/d/${fileId}/edit${gid === null ? "" : "#gid=" + gid}`;
     const state = sign(config, { v: 1, phase: "start", owner: digest(ownerCookie), url, pin: pin(config),
-      nonce: randomBytes(24).toString("hex"), expires: now + STATE_TTL });
+      nonce: randomBytes(24).toString("hex"), expires: now + STATE_TTL,
+      ...(typeof data.client_name === "string" ? { clientName: data.client_name, registrationRequestId: randomUUID() } : {}),
+    });
     return { state, config: config.public };
   }
   if (data.action === "exchange") {
@@ -168,6 +206,20 @@ export async function handleGoogleOwnerAction(input: {
   try {
     if (data.action === "inspect") return { worksheets: await plan.worksheets() };
     if (typeof data.sheet_id !== "number" || !fixedString(data.tab, 120)) fail("WORKSHEET_SCOPE_UNCONFIRMED");
-    return await plan.prepare({ sheetId: data.sheet_id, title: data.tab });
+    const prepared = await plan.prepare({ sheetId: data.sheet_id, title: data.tab });
+    const headerSha256 = preparationHeaderSha256(prepared.headers);
+    // Legacy prepare-only sessions remain valid. No witness when a client
+    // was not bound at consent or proof expired during the final read.
+    if (!proof.clientName || !proof.registrationRequestId || !headerSha256 || clock() >= proof.expires) return prepared;
+    const exactUrl = `https://docs.google.com/spreadsheets/d/${data.selected_file_id}/edit#gid=${data.sheet_id}`;
+    const receipt = sign(config, {
+      v: 1, phase: "prepared", owner: digest(ownerCookie), url: exactUrl, pin: pin(config),
+      nonce: randomBytes(24).toString("hex"), expires: proof.expires,
+      clientName: proof.clientName, registrationRequestId: proof.registrationRequestId,
+      sheetId: data.sheet_id, tab: data.tab, headerSha256,
+      existingRows: prepared.existingRows, existingLinkCells: prepared.existingLinkCells,
+    });
+    return { ...prepared, preparation_witness: receipt, preparation_expires_at: proof.expires,
+      registration_request_id: proof.registrationRequestId, header_sha256: headerSha256 };
   } finally { plan.close(); }
 }

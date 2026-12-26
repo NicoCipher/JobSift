@@ -12,10 +12,11 @@ const MAX_RESPONSE = 2 * 1024 * 1024;
 const SERVICE_EMAIL = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,199}@[A-Za-z0-9.-]+\.gserviceaccount\.com$/;
 
 // Exact existing Python DELIVERY_FIELDS / CSV_COLUMNS, no new schema.
-const HEADERS = Object.freeze([
+export const GOOGLE_DELIVERY_FIELDS = Object.freeze([
   "Job Title", "Company Name", "Job Link", "Job Description", "Job Platform",
   "Status", "Batch ID", "Batch Prepared At", "Job ID",
 ]);
+const HEADERS = GOOGLE_DELIVERY_FIELDS;
 
 type ObjectValue = Record<string, unknown>;
 export type GoogleOwnerConfig = Readonly<{

@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { isOwner, ownerAuthConfigured, ownerApiGuard, validOwnerLoginOrigin } from "../../../lib/owner-auth";
+import { OWNER_COOKIE, isOwner, ownerAuthConfigured, ownerApiGuard, validOwnerLoginOrigin } from "../../../lib/owner-auth";
 import { verifyOperatorCapability, operatorCapabilityKey } from "../../../lib/operator-capability";
 import { onboardingCountryCodes } from "../../../lib/onboarding-countries";
+import { googleOwnerProofConfig, preparationHeaderSha256, verifyPreparationWitness } from "../../../lib/google-sheet-owner-server";
+import { GOOGLE_DELIVERY_FIELDS, parseSheetUrl } from "../../../lib/google-sheet-owner-access";
 import {
   decryptProvisioningPayload,
   encryptProvisioningPayload,
@@ -429,7 +431,7 @@ function exactSheetUpdateMarkers(logs: string, requestId: string, controlId: str
 
 export async function POST(request: NextRequest) {
   const controlRequestId = randomUUID();
-  const requestId = randomUUID();
+  let requestId: string = randomUUID();
   let operation = "";
 
   const trace = (stage: string, details: Record<string, unknown> = {}) => {
@@ -513,6 +515,64 @@ export async function POST(request: NextRequest) {
   }
 
   operation = clean(body.operation, 32);
+  if (body.operation === "register_paused_client") {
+    // This branch validates only a prepared immutable request. It cannot
+    // share the legacy active-create dispatch even if that path is later
+    // enabled. The real issuer/worker remains absent.
+    if (!ownerAuthConfigured() || !isOwner(request)) return fail("OWNER_AUTH_REQUIRED",
+      "Sign in as the owner to register a paused client.", 401, "request_validation");
+    if (!exactKeys(body, ["operation", "preparation_witness", "headers", "payload"]) ||
+        !body.payload || typeof body.payload !== "object" || Array.isArray(body.payload)) {
+      return fail("VALIDATION_ERROR", "Invalid paused registration request.", 400, "request_validation");
+    }
+    const config = googleOwnerProofConfig(process.env, request.headers.get("origin") ?? "");
+    if (!config) return fail("PREPARATION_WITNESS_HELD", "Sheet preparation could not be verified.", 503, "request_validation");
+    try {
+      const proof = verifyPreparationWitness(config, body.preparation_witness,
+        request.cookies.get(OWNER_COOKIE)!.value);
+      const candidate = body.payload as Record<string, unknown>;
+      if (!exactKeys(candidate, ["request_id", "operation", "profile_status", "sheet_id", "header_sha256", "payload"]) ||
+          candidate.request_id !== proof.registrationRequestId || candidate.operation !== "create_client" ||
+          candidate.profile_status !== "paused" || candidate.sheet_id !== proof.sheetId ||
+          candidate.header_sha256 !== proof.headerSha256 || preparationHeaderSha256(body.headers) !== proof.headerSha256) {
+        throw new Error("unbound preparation");
+      }
+      const normalized = validatePayload("create_client", candidate.payload);
+      // No silently trimmed/coerced values or ignored extra fields on this
+      // new path. The normalized request is precisely what an admitted worker
+      // can later seal for the same existing paused registration core.
+      const canonical = (value: unknown): unknown => {
+        if (Array.isArray(value)) return value.map(canonical);
+        if (value && typeof value === "object") return Object.fromEntries(
+          Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+            .map(([key, item]) => [key, canonical(item)]));
+        return value;
+      };
+      if (!normalized || JSON.stringify(canonical(normalized)) !== JSON.stringify(canonical(candidate.payload)) ||
+          normalized.client_name !== proof.clientName || normalized.delivery_mode !== "review") {
+        throw new Error("unbound registration criteria");
+      }
+      const sheet = normalized.sheet as Record<string, unknown>;
+      const target = parseSheetUrl(String(sheet.url));
+      const mapping = sheet.column_mapping as Record<string, string>;
+      const headers = body.headers as string[];
+      if (target.fileId !== parseSheetUrl(proof.url).fileId ||
+          (target.gid !== null && target.gid !== proof.sheetId) || sheet.tab !== proof.tab ||
+          !["Job Title", "Company Name", "Job Link"].every(key => Object.hasOwn(mapping, key)) ||
+          Object.entries(mapping).some(([key, value]) => !GOOGLE_DELIVERY_FIELDS.includes(key) || !headers.includes(value)) ||
+          new Set(Object.values(mapping)).size !== Object.keys(mapping).length) {
+        throw new Error("unbound worksheet");
+      }
+      requestId = proof.registrationRequestId;
+      if (proof.existingRows !== 0) return fail("REGISTRATION_HISTORY_HELD",
+        "Existing Sheet rows must be reconciled before registration.", 409, "request_validation");
+    } catch {
+      return fail("PREPARATION_WITNESS_HELD", "The prepared Sheet did not match this paused registration request.", 409, "request_validation");
+    }
+    return fail("PROVISIONING_ADMISSION_HELD",
+      "Sheet preparation is verified. Client registration remains paused until protected database access is available.",
+      503, "admission");
+  }
   if (!allowedOperations.has(operation)) {
     return fail(
       "VALIDATION_ERROR",

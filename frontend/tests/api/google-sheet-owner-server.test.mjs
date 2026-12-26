@@ -5,7 +5,7 @@ registerHooks({ resolve(specifier, context, nextResolve) {
   if (specifier === "./google-sheet-owner-access") return nextResolve(specifier + ".ts", context);
   return nextResolve(specifier, context);
 }});
-const { googleOwnerServerConfig, handleGoogleOwnerAction } = await import("../../lib/google-sheet-owner-server.ts");
+const { googleOwnerServerConfig, googleOwnerProofConfig, handleGoogleOwnerAction, verifyPreparationWitness, preparationHeaderSha256 } = await import("../../lib/google-sheet-owner-server.ts");
 const { GOOGLE_OWNER_DRIVE_SCOPE } = await import("../../lib/google-sheet-owner-access.ts");
 const ORIGIN = "https://owner.example.test", FILE = "synthetic_sheet";
 const NOW = 1800000000000, COOKIE = "fixture-owner-cookie";
@@ -102,7 +102,8 @@ test("broad or missing Google-returned scope cannot issue Picker token receipt",
 });
 
 test("signed server prepare carries one exact file writer claim and header batch, no repeat mutation", async () => {
-  const started = await start(), auth = await exchange(started.state);
+  const started = await action({ action: "start", spreadsheet_url: SHEET_URL, consent: true, client_name: "Synthetic client" });
+  const auth = await exchange(started.state);
   const providerCalls = [], markers = new Map(), rows = [];
   let writer = null;
   const google = async (url, init) => {
@@ -148,11 +149,25 @@ test("signed server prepare carries one exact file writer claim and header batch
   assert.equal(first.access, "writer_confirmed");
   assert.equal(first.bindingStatus, "awaiting_registered_runtime_admission");
   assert.equal(first.initialized, true);
+  const witnessConfig = googleOwnerProofConfig({ ...env, JOBSIFT_GOOGLE_OAUTH_CLIENT_SECRET: undefined }, ORIGIN);
+  assert.ok(witnessConfig); // verification never needs the OAuth secret
+  const proof = verifyPreparationWitness(witnessConfig, first.preparation_witness, COOKIE, NOW);
+  assert.equal(proof.clientName, "Synthetic client");
+  assert.equal(proof.registrationRequestId, first.registration_request_id);
+  assert.equal(proof.headerSha256, preparationHeaderSha256(first.headers));
+  assert.equal(proof.sheetId, 12);
+  assert.equal(proof.tab, "Jobs");
+  assert.equal(proof.existingRows, 0);
+  assert.equal(Object.hasOwn(proof, "tokenHash"), false);
+  assert.throws(() => verifyPreparationWitness(witnessConfig, first.preparation_witness + "x", COOKIE, NOW));
+  assert.throws(() => verifyPreparationWitness(witnessConfig, first.preparation_witness, "other", NOW));
+  assert.throws(() => verifyPreparationWitness(witnessConfig, first.preparation_witness, COOKIE, NOW + 300000));
   assert.equal(rows.length, 1);
   assert.equal(markers.size, 2);
   // New independent server invocation from identical signed token receipt.
   const replay = await action(input, { fetcher: google });
   assert.equal(replay.initialized, false);
+  assert.equal(replay.registration_request_id, first.registration_request_id);
   assert.equal(rows.length, 1);
   assert.equal(providerCalls.filter(c => c.method === "POST" && c.url.endsWith(":batchUpdate")).length, 2);
   assert.equal(providerCalls.filter(c => c.method === "POST" && c.url.includes("/permissions?")).length, 1);
