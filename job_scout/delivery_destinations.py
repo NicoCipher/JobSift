@@ -458,7 +458,7 @@ class ClientSheetDestinationStore:
 
     @staticmethod
     def write_prepared(connection, value: ClientSheetDestination) -> None:
-        """Persist a verified destination using the caller's transaction."""
+        """Persist a verified destination using the caller's transaction and writer lock."""
         existing = connection.execute(
             "SELECT * FROM client_sheet_destinations WHERE client_id=? AND destination_id=?",
             (value.client_id, value.destination_id),
@@ -471,6 +471,19 @@ class ClientSheetDestinationStore:
                 raise BatchConflict("delivery destination purpose is immutable")
             if previous.purpose == "needs_review" and previous.config_sha256 != value.config_sha256:
                 raise BatchConflict("Review preview destination configuration is immutable")
+            if previous.purpose == "verified" and previous.config_sha256 != value.config_sha256:
+                # Both registration callers and the delivery journal use the
+                # existing writer lock. First registration can predate creation
+                # of the daily-batches schema; do not create it for this check.
+                has_batches = connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_batches'"
+                ).fetchone()
+                if has_batches is not None and connection.execute(
+                    "SELECT 1 FROM daily_batches WHERE client_id=? AND destination=? "
+                    "AND status!='delivered' AND export_after_sha256 IS NOT NULL LIMIT 1",
+                    (value.client_id, value.logical_uri),
+                ).fetchone() is not None:
+                    raise BatchConflict("reconcile the unresolved Sheet append before changing the destination")
         if value.purpose == "needs_review":
             from job_scout.domain.review_preview import REVIEW_CLIENTS
 
