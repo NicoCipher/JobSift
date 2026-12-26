@@ -53,7 +53,7 @@ def _direct():
                                limits=httpx.Limits(max_connections=1, max_keepalive_connections=0))
 
 
-def _run(env, *, feed_factory, mcp_factory, mode):
+def _run(env, *, feed_factory, mcp_factory, mode, private_capture=None):
     call = preflight(env)
     with tempfile.TemporaryDirectory(prefix="jeh-combined-", dir="/tmp") as directory:
         path = Path(directory)
@@ -67,7 +67,8 @@ def _run(env, *, feed_factory, mcp_factory, mode):
         with os.fdopen(fd, "wb") as handle:
             handle.write(json.dumps(claim).encode("ascii"))
         result = schema._combined(feed_factory=feed_factory, mcp_factory=mcp_factory,
-                                  claim_dir=path, now=now, mode=mode, call_get_job=call)
+                                  claim_dir=path, now=now, mode=mode, call_get_job=call,
+                                  private_capture=private_capture)
         # The published feed's old private output is intentionally unused.
         schema.require(not (path / feed.RETAINED_FILE).exists())
     return {**result, "operation": env["OPERATION"], "maximum_index_requests": 1,

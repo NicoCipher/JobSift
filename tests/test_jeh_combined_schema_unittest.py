@@ -121,6 +121,46 @@ class Combined(unittest.TestCase):
         self.assertEqual(len(self.mcp_calls),5)
         self.assertEqual(summary["field_type_counts"],{"object":1,"string":1})
 
+    def test_coordinate_observation_exact_identity_and_no_plaintext(self):
+        candidate = "https://jobs.lever.co/synthetic/5f9c09f6-30b6-4b0d-b3ed-76cd01da73bd"
+        for values, expected, count in (
+            ({"unknown-key-one": PAGE, "unknown-key-two": candidate}, "one_literal_candidate_and_listing_echo", 1),
+            ({"x": PAGE, "y": candidate, "z": candidate}, "coordinate_evidence_held", 2),
+            ({"x": PAGE, "y": candidate, "z": "https://job-boards.greenhouse.io/fixture/jobs/111"}, "coordinate_evidence_held", 2),
+            ({"x": PAGE, "y": candidate + "?token=private"}, "coordinate_evidence_held", 0),
+            ({"x": PAGE + "?wrong=1", "y": candidate}, "coordinate_evidence_held", 1),
+            ({"x": SLUG, "y": candidate}, "coordinate_evidence_held", 1),
+            ({"x": PAGE, "y": {"nested": candidate}}, "coordinate_evidence_held", 0),
+            ({"x": PAGE, "y": candidate, "z": ["https://job-boards.greenhouse.io/fixture/jobs/111"]}, "coordinate_evidence_held", 1),
+            ({"x": PAGE, "y": "https://jobs.lever.co@foreign.invalid/synthetic/5f9c09f6-30b6-4b0d-b3ed-76cd01da73bd"}, "coordinate_evidence_held", 0),
+            ({"x": PAGE, "y": candidate.replace("/synthetic/", "/synthetic%2F")}, "coordinate_evidence_held", 0),
+            ({"x": PAGE, "y": candidate, "z": "https://external.invalid/"}, "coordinate_evidence_held", 1),
+            ({"x": PAGE, "y": candidate, "z": "https%3A%2F%2Fjobs.lever.co%2Ffixture%2F00000000-0000-4000-8000-000000000001"}, "coordinate_evidence_held", 1),
+            ({"x": PAGE, "y": candidate, "z": "ftp://foreign.invalid/foo"}, "coordinate_evidence_held", 1),
+            ({"x": PAGE, "y": candidate, "z": "www.foreign.invalid/foo"}, "coordinate_evidence_held", 1),
+            ({"x": PAGE, "y": candidate, "z": "foreign.invalid/foo"}, "coordinate_evidence_held", 1),
+            ({"x": PAGE, "y": candidate, "z": "https&colon;&sol;&sol;foreign.invalid/foo"}, "coordinate_evidence_held", 1),
+            ({"x": PAGE, "y": candidate, "z": "%2568%2574%2574%2570"}, "coordinate_evidence_held", 1),
+        ):
+            with self.subTest(expected=expected, count=count):
+                status, counts = probe.coordinate_shape(values, {"page_url": PAGE})
+                self.assertEqual(status, expected)
+                self.assertEqual(dict(counts).get("supported_candidate_fields", 0), count)
+                public = json.dumps([status, counts])
+                for private in (SLUG, str(candidate), "unknown-key-one", "unknown-key-two", "external.invalid", "token=private"):
+                    self.assertNotIn(private, public)
+
+    def test_actual_get_job_coord_count_only(self):
+        candidate = "https://jobs.smartrecruiters.com/synthetic/1234-engineer"
+        result = self.run_combined(call=True, session=SESSION, bad_step=(4, lambda _: httpx.Response(
+            200, json=rpc(3, {"content": [], "structuredContent": {CANARY: PAGE, "observed-key": candidate}}))))
+        self.assertEqual((result["index_requests"], result["mcp_requests"], result["employer_requests"]), (1, 5, 0))
+        self.assertEqual(result["status"], "structured_observed")
+        self.assertEqual(result["coordinate_status"], "one_literal_candidate_and_listing_echo")
+        self.assertEqual(result["coordinate_shape_counts"]["smartrecruiters_candidate_fields"], 1)
+        self.assertNotIn(candidate, json.dumps(result))
+        self.assertNotIn("observed-key", json.dumps(result))
+
     def test_no_listing_stops_before_mcp(self):
         summary = self.run_combined(rows=[{"id": SLUG, "url": PAGE+"?x=1"}])
         self.assertEqual(summary["status"],"feed_held")

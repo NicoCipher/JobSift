@@ -13,6 +13,8 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
+from uuid import UUID
 
 import httpx
 
@@ -139,6 +141,87 @@ def get_job_schema(result):
                 and ("idempotentHint" not in annotation or annotation["idempotentHint"] is True))
 
 
+# Diagnostic-only, narrow literal public ATS coordinates. This does not
+# normalize arbitrary URLs, infer a provider field, or admit a resolver.
+_BOARD = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z", re.ASCII)
+_GH = re.compile(r"[1-9][0-9]{0,19}\Z", re.ASCII)
+_SR = re.compile(r"[1-9][0-9]{0,29}(?:-[A-Za-z0-9_-]+)?\Z", re.ASCII)
+
+
+def _candidate_provider(value):
+    if (type(value) is not str or not 1 <= len(value) <= 1024 or not value.isascii()
+            or any(ord(c) < 33 or ord(c) == 127 for c in value)
+            or any(c in value for c in "\\%?#")):
+        return None
+    try:
+        p = urlsplit(value)
+        if p.scheme != "https" or p.netloc != p.hostname or not p.hostname or p.path.endswith("/"):
+            return None
+        parts = p.path.removeprefix("/").split("/")
+        if not parts or not _BOARD.fullmatch(parts[0]):
+            return None
+        host = p.hostname
+        if host in {"boards.greenhouse.io", "job-boards.greenhouse.io"}:
+            if len(parts) == 3 and parts[1] == "jobs" and _GH.fullmatch(parts[2]):
+                return "greenhouse"
+        elif host in {"jobs.lever.co", "jobs.eu.lever.co"}:
+            if len(parts) in {2, 3} and (len(parts) == 2 or parts[2] == "apply") and str(UUID(parts[1])) == parts[1]:
+                return "lever"
+        elif host == "jobs.smartrecruiters.com":
+            if len(parts) in {2, 3} and (len(parts) == 2 or parts[2] == "apply") and _SR.fullmatch(parts[1]):
+                return "smartrecruiters"
+    except (ValueError, TypeError, UnicodeError):
+        pass
+    return None
+
+
+# Hold competing URL-shaped strings without normalizing or decoding any
+# provider value. Percent/entity escapes and schemes other than HTTP are
+# evidence of ambiguity, never a new candidate. Detect hostname-like text
+# even when a scheme is missing; conservative false holds are intentional.
+_URL_LIKE = re.compile(
+    r"(?:[A-Za-z][A-Za-z0-9+.-]{0,31}:(?://|[^\s])|//|%[0-9A-Fa-f]{2}"
+    r"|&(?:#(?:x[0-9A-Fa-f]+|[0-9]+)|colon|sol|period);"
+    r"|(?:[A-Za-z0-9-]{1,63}\.)+[A-Za-z]{2,63}(?=$|[^A-Za-z0-9-]))",
+    re.ASCII | re.IGNORECASE,
+)
+
+
+def coordinate_shape(structured, retained):
+    """Only observed top-level string roles, never raw keys, values, URLs or IDs.
+
+    Literal equality to the retained JEH URL is an echo, not proof of a
+    declared output identity field. No employer coordinate ever leaves memory.
+    Nested/unknown values and multiple candidate fields are not resolved.
+    """
+    counts = Counter()
+    candidates = set()
+    for value in structured.values():
+        if type(value) in {dict, list}:
+            counts["unexamined_container_fields"] += 1
+        if type(value) is not str:
+            continue
+        if value == retained["page_url"]:
+            counts["listing_url_echo_fields"] += 1
+            continue
+        provider = _candidate_provider(value)
+        if provider is not None:
+            counts["supported_candidate_fields"] += 1
+            counts[provider + "_candidate_fields"] += 1
+            candidates.add(value)
+        elif _URL_LIKE.search(value):
+            counts["other_url_like_fields"] += 1
+    counts["distinct_supported_candidate_urls"] = len(candidates)
+    # An exact single echo and candidate without any other URL-like field are
+    # necessary for a further private schema observation, never production.
+    status = ("one_literal_candidate_and_listing_echo" if len(candidates) == 1
+              and counts["supported_candidate_fields"] == 1
+              and counts["listing_url_echo_fields"] == 1
+              and counts["other_url_like_fields"] == 0
+              and counts["unexamined_container_fields"] == 0 else "coordinate_evidence_held")
+    return status, tuple(sorted(counts.items()))
+
+
 @dataclass(frozen=True)
 class Contract:
     status: str
@@ -146,6 +229,8 @@ class Contract:
     accepted_bytes: int
     get_job_schema_observed: bool = False
     private_shape_counts: tuple[tuple[str, int], ...] = field(default=(), repr=False)
+    coordinate_status: str | None = None
+    coordinate_counts: tuple[tuple[str, int], ...] = field(default=(), repr=False)
     # No raw result or coordinate is returned or persisted.
 
     def summary(self):
@@ -154,7 +239,10 @@ class Contract:
                 "get_job_schema_observed": self.get_job_schema_observed,
                 "field_type_counts": dict(self.private_shape_counts),
                 "employer_requests": 0, "delivery_authorized": False,
-                "retry_authorized": False}
+                "retry_authorized": False,
+                **({"coordinate_status": self.coordinate_status,
+                    "coordinate_shape_counts": dict(self.coordinate_counts)}
+                   if self.coordinate_status is not None else {})}
 
 
 def probe_fixture(inner, *, retained, enabled=False, call_get_job=False):
@@ -178,11 +266,13 @@ class _BoundedMcpTransport(httpx.BaseTransport):
         self.inner.close()
 
 
-def _probe(inner, *, retained, call_get_job):
+def _probe(inner, *, retained, call_get_job, private_capture=None):
     """Private fixed protocol; caller owns closed direct transport and authority."""
     require(type(call_get_job) is bool and type(inner) in {httpx.HTTPTransport, httpx.MockTransport})
     attempts, accepted, session, ready, proved = 0, 0, None, False, False
     status, counts = "held", ()
+    coordinate_status, coordinate_counts = None, ()
+    private_structure = None
     maximum = 5 if call_get_job else 4
     bounded = _BoundedMcpTransport(inner, maximum)
 
@@ -269,6 +359,9 @@ def _probe(inner, *, retained, call_get_job):
                     kinds = {str: "string", int: "integer", bool: "boolean", float: "number",
                              type(None): "null", list: "array", dict: "object"}
                     counts = tuple(sorted(Counter(kinds[type(v)] for v in result["structuredContent"].values()).items()))
+                    coordinate_status, coordinate_counts = coordinate_shape(result["structuredContent"], retained)
+                    if private_capture is not None and coordinate_status == "one_literal_candidate_and_listing_echo":
+                        private_structure = result["structuredContent"]
                     status = "structured_observed"
                 else:
                     require(bool(result["content"]))
@@ -277,12 +370,17 @@ def _probe(inner, *, retained, call_get_job):
                 send(None, delete=True)
     except Exception:
         status, counts = "held", ()
+        coordinate_status, coordinate_counts = None, ()
     if attempts != bounded.attempts:
         return Contract("held", bounded.attempts, accepted, proved)
-    return Contract(status, attempts, accepted, proved, counts)
+    # The optional private carrier sees raw values only in memory, after the
+    # complete accepted protocol sequence and any required cleanup.
+    if status == "structured_observed" and private_structure is not None:
+        private_capture(private_structure, retained)
+    return Contract(status, attempts, accepted, proved, counts, coordinate_status, coordinate_counts)
 
 
-def _combined(*, feed_factory, mcp_factory, claim_dir, now, mode, call_get_job):
+def _combined(*, feed_factory, mcp_factory, claim_dir, now, mode, call_get_job, private_capture=None):
     retained = []
 
     def keep_one(value):
@@ -311,7 +409,8 @@ def _combined(*, feed_factory, mcp_factory, claim_dir, now, mode, call_get_job):
         return {**prefix, "status": "feed_held", "mcp_requests": 0, "employer_requests": 0,
                 "delivery_authorized": False, "retry_authorized": False}
     try:
-        contract = _probe(mcp_factory(), retained=retained.pop(), call_get_job=call_get_job)
+        contract = _probe(mcp_factory(), retained=retained.pop(), call_get_job=call_get_job,
+                          private_capture=private_capture)
         return {**prefix, **contract.summary()}
     except Exception:
         return {**prefix, "status": "mcp_setup_held", "mcp_requests": 0, "employer_requests": 0,
