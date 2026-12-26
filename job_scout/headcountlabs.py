@@ -1078,6 +1078,19 @@ class HeadcountLabsDiscovery:
             permit = self._shared_index_session.reserve(path, params)
             if permit is None:
                 raise HeadcountLabsStopError("shared_quota_held", "Shared quota reservation unavailable")
+        try:
+            return self._send_reserved_request_json(path, params=params, now=now,
+                expect_records=expect_records, known_used=known_used, permit=permit)
+        finally:
+            if permit is not None:
+                # Any transport, HTTP, parsing or other early exit consumes the
+                # guarded reply opportunity while leaving unknown debit pending.
+                self._shared_index_session.hold_unknown(permit)
+
+    def _send_reserved_request_json(
+        self, path: str, *, params: dict[str, Any] | None, now: datetime,
+        expect_records: bool, known_used: int, permit,
+    ) -> tuple[dict[str, Any], int]:
         self._requests_sent += 1
         url = f"{HEADCOUNTLABS_API_BASE}{path}"
         try:
