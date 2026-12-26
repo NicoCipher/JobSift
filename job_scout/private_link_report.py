@@ -197,22 +197,57 @@ def private_report_url_allowed(provider: str, url: str) -> bool:
         return False
 
 
-def private_report_workflow_context(env: Mapping[str, str]) -> tuple[int, int]:
+def private_report_workflow_context(env: Mapping[str, str], *, us_once: bool = False) -> tuple[int, int]:
     """First manual main attempt only; identifiers come from runner context."""
     run = env.get("GITHUB_RUN_ID", "")
     attempt = env.get("GITHUB_RUN_ATTEMPT", "")
     sha = env.get("GITHUB_SHA", "")
+    ref = "refs/heads/diagnostic/headcount-us-proof-once-dec26" if us_once else "refs/heads/main"
+    if us_once and (env.get("HCL_US_APPROVED_RUN_ID") != run or env.get("HCL_US_EXPECTED_SHA") != sha):
+        _fail()
     if (env.get("GITHUB_ACTIONS") != "true" or env.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
             or env.get("GITHUB_REPOSITORY") != "NicoCipher/JobSift" or env.get("GITHUB_REPOSITORY_ID") != "1356268330"
             or env.get("GITHUB_REPOSITORY_OWNER") != "NicoCipher" or env.get("GITHUB_WORKFLOW") != "Review source search"
-            or env.get("GITHUB_WORKFLOW_REF") != "NicoCipher/JobSift/.github/workflows/review-source-search.yml@refs/heads/main"
-            or env.get("GITHUB_REF") != "refs/heads/main" or type(sha) is not str
+            or env.get("GITHUB_WORKFLOW_REF") != f"NicoCipher/JobSift/.github/workflows/review-source-search.yml@{ref}"
+            or env.get("GITHUB_REF") != ref or type(sha) is not str
             or re.fullmatch(r"[0-9a-f]{40}", sha) is None or sha == "0" * 40 or env.get("GITHUB_WORKFLOW_SHA") != sha
             or type(run) is not str or re.fullmatch(r"[1-9][0-9]{0,18}", run) is None or attempt != "1"
             or env.get("JOBSIFT_PERSISTENCE_BACKEND", "sqlite") != "sqlite"
             or any(env.get(name) for name in _PRIVATE_FORBIDDEN_ENV)):
         _fail()
     return int(run), 1
+
+
+def validate_private_us_summary(report: object) -> None:
+    """Exact enum/count-only summary, independently bound to the physical ceiling."""
+    fields = {"mode", "status", "production_writes", "api_requests_sent", "api_records_consumed",
+              "raw_indexed_records", "provider_records_charged", "list_attempted", "employer_requests_sent",
+              "private_report_rows", "private_report_status"}
+    if (type(report) is not dict or set(report) != fields or report["mode"] != "headcountlabs_private_us_once"
+            or report["status"] not in {"complete", "held"} or report["production_writes"] is not False
+            or type(report["list_attempted"]) is not bool):
+        _fail()
+    for name, maximum in (("api_requests_sent", 3), ("employer_requests_sent", 5), ("private_report_rows", 1)):
+        if type(report[name]) is not int or not 0 <= report[name] <= maximum:
+            _fail()
+    for name in ("api_records_consumed", "raw_indexed_records", "provider_records_charged"):
+        if report[name] is not None and (type(report[name]) is not int or not 0 <= report[name] <= 10):
+            _fail()
+    sent, raw, charged = report["api_requests_sent"], report["raw_indexed_records"], report["provider_records_charged"]
+    spent, rows = report["employer_requests_sent"], report["private_report_rows"]
+    if report["list_attempted"]:
+        if sent != 3 or report["api_records_consumed"] != (max(raw, charged) if raw is not None and charged is not None else None):
+            _fail()
+    elif sent > 2 or raw != 0 or charged != 0 or report["api_records_consumed"] != 0 or spent or rows:
+        _fail()
+    if report["status"] == "complete" and (sent < 2 or raw is None or charged is None or raw != charged):
+        _fail()
+    if spent and (not report["list_attempted"] or raw is None or raw == 0 or raw != charged):
+        _fail()
+    if rows and (report["status"] != "complete" or not report["list_attempted"] or spent < 2 or not raw):
+        _fail()
+    if report["private_report_status"] != ("sealed" if rows else "withheld"):
+        _fail()
 
 
 def validate_private_report_recipient(recipient: str, *, run_id: int, attempt: int) -> None:

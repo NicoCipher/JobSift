@@ -1911,6 +1911,7 @@ def run_live_job_level_check(
     private_report_output: Path | None = None,
     private_report_run_id: int | None = None,
     private_report_attempt: int | None = None,
+    private_us_once: bool = False,
 ) -> dict[str, Any]:
     """Bounded, free-tier live auth/count/job-level check into disposable SQLite Review.
 
@@ -1919,15 +1920,18 @@ def run_live_job_level_check(
     private_requested = any(value is not None for value in (
         private_report_recipient, private_report_output, private_report_run_id, private_report_attempt,
     ))
+    if private_us_once and (not private_requested or max_records != 10 or max_employer_requests != 5
+                            or not check_application_forms or europe_rehearsal_countries is not None):
+        raise ValueError("private link report rejected")
     if private_requested:
         if (private_report_recipient is None or private_report_output is None
                 or private_report_run_id is None or private_report_attempt is None
-                or europe_rehearsal_countries is None or ashby_review_boards or accept_ashby_publication
+                or (europe_rehearsal_countries is None and not private_us_once) or ashby_review_boards or accept_ashby_publication
                 or not private_report_output.parent.is_dir()
                 or private_report_output.exists() or private_report_output.is_symlink()
                 or (output is not None and output.resolve() == private_report_output.resolve())):
             raise ValueError("private link report rejected")
-        if (private_report_run_id, private_report_attempt) != private_report_workflow_context(os.environ):
+        if (private_report_run_id, private_report_attempt) != private_report_workflow_context(os.environ, us_once=private_us_once):
             raise ValueError("private link report rejected")
         validate_private_report_recipient(private_report_recipient, run_id=private_report_run_id, attempt=private_report_attempt)
     current = (now or datetime.now(UTC)).astimezone(UTC)
@@ -1985,6 +1989,34 @@ def run_live_job_level_check(
             timeout=httpx.Timeout(20.0), headers={"User-Agent": _USER_AGENT},
             **({"trust_env": False} if private_requested else {}),
         )
+        # Count physical requests, including redirect hops, before transport.
+        # These fresh private-mode clients have no retry transport configured.
+        physical = {"index": 0, "employer": 0}
+        list_attempted = False
+        raw_records = None
+        provider_charge = None
+
+        def charge(kind, maximum):
+            def check(request):
+                nonlocal list_attempted
+                if request.method != "GET" or physical[kind] >= maximum:
+                    raise httpx.RequestError("isolated request held", request=request)
+                physical[kind] += 1
+                if kind == "index" and request.url.path == "/v1/jobs":
+                    list_attempted = True
+            return check
+
+        def observe_charge(response):
+            nonlocal provider_charge
+            if response.request.url.path == "/v1/jobs":
+                value = response.headers.get("X-Data-Records-Charged", "")
+                if re.fullmatch(r"0|[1-9][0-9]{0,8}", value):
+                    provider_charge = int(value)
+
+        if private_us_once:
+            client_hcl.event_hooks["request"].append(charge("index", 3))
+            client_hcl.event_hooks["response"].append(observe_charge)
+            client_ats.event_hooks["request"].append(charge("employer", 5))
         try:
             if eu_brief is not None:
                 private_rows = [] if private_requested else None
@@ -2026,12 +2058,19 @@ def run_live_job_level_check(
                 enabled=True,
                 monthly_record_cap=MONTHLY_RECORD_CAP,
                 max_records_per_run=safe_max_records,
-                max_requests_per_run=12,
+                max_requests_per_run=3 if private_us_once else 12,
                 us_brief=us_brief,
             )
             try:
                 month_used = discovery._preflight_usage(current)
             except HeadcountLabsStopError as exc:
+                if private_us_once:
+                    return {"mode": "headcountlabs_private_us_once", "status": "held",
+                            "production_writes": False, "api_requests_sent": physical["index"],
+                            "api_records_consumed": 0,
+                            "raw_indexed_records": 0, "provider_records_charged": 0, "list_attempted": False,
+                            "employer_requests_sent": physical["employer"],
+                            "private_report_rows": 0, "private_report_status": "withheld"}
                 return {
                     "mode": "headcountlabs_live_job_check",
                     "status": "stopped",
@@ -2088,6 +2127,10 @@ def run_live_job_level_check(
                             now=current, expect_records=True, known_used=month_used,
                         )
                         items = list_body.get("data")
+                        if private_us_once:
+                            raw_records = len(items) if isinstance(items, list) else None
+                            if raw_records is None or provider_charge != raw_records:
+                                raise HeadcountLabsStopError("malformed_response", "Unconfirmed record accounting")
                         if (not isinstance(items, list) or len(items) > list_limit
                                 or discovery._records_consumed - charged_before > list_limit):
                             raise HeadcountLabsStopError("malformed_response", "Headcount returned a list beyond the reviewed record allowance")
@@ -2101,6 +2144,8 @@ def run_live_job_level_check(
                     stop_http = exc.http_status
                     stop_detail = str(exc)
 
+            private_selected = {}
+            private_negatives = []
             routing = verify_and_route_leads(
                 collected_leads,
                 repository=repo,
@@ -2114,7 +2159,55 @@ def run_live_job_level_check(
                 ashby_review_state=AshbyBoardReviewState() if approved_ashby else None,
                 ashby_review_boards=approved_ashby,
                 accept_ashby_publication=accept_ashby_publication,
+                _capture_private_selected=(lambda candidate: private_selected.__setitem__(candidate.job_id, candidate))
+                    if private_us_once else None,
+                _capture_private_negative=private_negatives.append if private_us_once else None,
+                _capture_private_stale=private_negatives.append if private_us_once else None,
             )
+            if private_us_once:
+                # Separate actual list size from the provider's confirmed charge,
+                # never substitute a fallback estimate for an unknown billed count.
+                accounted = (max(raw_records, provider_charge) if raw_records is not None
+                             and provider_charge is not None else None) if list_attempted else 0
+                # Strictly positive, independently observed exact forms only.
+                # Any unknown provider/transport outcome withholds ciphertext.
+                unknown = bool(stop_reason or any(
+                    job["verification_status"] in {"network_error", "provider_error", "malformed_response", "rate_limited"}
+                    or job["verification_status"].startswith("form_http_") for job in routing["jobs"]
+                ) or any(label in {"form_request_held", "form_rate_limited"} or label.startswith("form_http_")
+                         for label in routing["application_proofs"].values()))
+                private_negatives.extend(
+                    _PrivateNegativeScope(candidate.provider, candidate.board, candidate.posting)
+                    for candidate in private_selected.values() if candidate.form_status == "form_closed_signal"
+                )
+                rows = []
+                if not unknown:
+                    for candidate in private_selected.values():
+                        if any(negative.matches(candidate) for negative in private_negatives):
+                            continue
+                        row = candidate.row("us")
+                        if row is not None and row.application_form_visible and row.disposition == "employer_verified":
+                            rows.append(row)
+                            break
+                if rows:
+                    envelope = seal_private_link_report(private_report_recipient, tuple(rows),
+                        run_id=private_report_run_id, attempt=private_report_attempt)
+                    descriptor = os.open(private_report_output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    with os.fdopen(descriptor, "wb") as stream:
+                        stream.write(envelope)
+                return {
+                    "mode": "headcountlabs_private_us_once",
+                    "status": "held" if unknown else "complete",
+                    "production_writes": False,
+                    "api_requests_sent": physical["index"],
+                    "api_records_consumed": accounted,
+                    "raw_indexed_records": raw_records if list_attempted else 0,
+                    "provider_records_charged": provider_charge if list_attempted else 0,
+                    "list_attempted": list_attempted,
+                    "employer_requests_sent": physical["employer"],
+                    "private_report_rows": len(rows),
+                    "private_report_status": "sealed" if rows else "withheld",
+                }
 
             # Repeat control: replay exact same verified job IDs through a second Review prepare.
             repeat_selected = 0
@@ -2253,6 +2346,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m job_scout.headcountlabs_verify")
     sub = parser.add_subparsers(dest="command", required=True)
     live = sub.add_parser("verify-live")
+    live.add_argument("--private-us-once", action="store_true")
     live.add_argument("--max-records", type=int, default=25)
     live.add_argument("--max-employer-requests", type=int, default=15)
     live.add_argument("--output", type=Path, default=None)
@@ -2333,7 +2427,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     private_context = {}
     if private_requested:
         try:
-            run_id, attempt = private_report_workflow_context(os.environ)
+            run_id, attempt = private_report_workflow_context(os.environ, us_once=args.private_us_once)
             private_context = {"private_report_recipient": args.private_report_recipient,
                                "private_report_output": args.private_report_output,
                                "private_report_run_id": run_id, "private_report_attempt": attempt}
@@ -2342,6 +2436,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
     try:
         report = run_live_job_level_check(
+            private_us_once=args.private_us_once,
             max_records=args.max_records,
             max_employer_requests=args.max_employer_requests,
             output=args.output,
