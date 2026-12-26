@@ -1785,6 +1785,8 @@ test("Add Client wizard inspects Sheet and creates a client without internal IDs
 }) => {
   let operation = "";
   let createPayload: Record<string, unknown> | null = null;
+  const inspectRequestId = "33333333-3333-4333-8333-333333333333";
+  const createRequestId = "44444444-4444-4444-8444-444444444444";
 
   await page.route("**/api/onboarding**", async (route) => {
     const url = new URL(route.request().url());
@@ -1801,6 +1803,7 @@ test("Add Client wizard inspects Sheet and creates a client without internal IDs
         body: JSON.stringify({
           data: {
             state: "queued",
+            request_id: operation === "inspect_sheet" ? inspectRequestId : createRequestId,
             control_request_id:
               operation === "inspect_sheet"
                 ? "11111111-1111-4111-8111-111111111111"
@@ -1818,6 +1821,8 @@ test("Add Client wizard inspects Sheet and creates a client without internal IDs
         body: JSON.stringify({
           data: {
             state: "ready",
+            operation, request_id: inspectRequestId,
+            control_request_id: "11111111-1111-4111-8111-111111111111",
             result: {
               tabs: ["Jobs", "Archive"],
               selected_tab: "Jobs",
@@ -1841,6 +1846,8 @@ test("Add Client wizard inspects Sheet and creates a client without internal IDs
       body: JSON.stringify({
         data: {
           state: "ready",
+          operation, request_id: createRequestId,
+          control_request_id: "22222222-2222-4222-8222-222222222222",
           result: {
             client_name: "Acme Software",
             destination_name: "Acme Software Jobs",
@@ -1856,6 +1863,21 @@ test("Add Client wizard inspects Sheet and creates a client without internal IDs
 
   await page.goto("/clients/new");
   await page.getByLabel("Client name").fill("Acme Software");
+  await expect(page.getByRole("button", { name: "Continue" })).toBeDisabled();
+  await page.getByLabel("Google Sheet URL").fill("https://docs.google.com/spreadsheets/d/sheet123456/edit");
+  await page.getByRole("button", { name: "Inspect Sheet" }).click();
+  await expect(page.getByText("Sheet tab found · 4 headers")).toBeVisible();
+  await page.getByRole("button", { name: "Customize columns" }).click();
+  await expect(page.getByLabel("Job title *")).toHaveValue("Role");
+  await expect(page.getByLabel("Company *")).toHaveValue("Company");
+  await expect(page.getByLabel("Application link *")).toHaveValue("URL");
+  // Editing the selected Sheet invalidates a previously successful receipt.
+  await page.getByLabel("Google Sheet URL").fill("https://docs.google.com/spreadsheets/d/otherfixture/edit");
+  await expect(page.getByRole("button", { name: "Continue" })).toBeDisabled();
+  await expect(page.getByText("Sheet tab found · 4 headers")).toHaveCount(0);
+  await page.getByLabel("Google Sheet URL").fill("https://docs.google.com/spreadsheets/d/sheet123456/edit");
+  await page.getByRole("button", { name: "Inspect Sheet" }).click();
+  await expect(page.getByText(/Required columns recognized/)).toBeVisible();
   await page.getByRole("button", { name: "Continue" }).click();
 
   await page.getByLabel("Role titles").fill("Software Engineer\nBackend Developer");
@@ -1868,17 +1890,6 @@ test("Add Client wizard inspects Sheet and creates a client without internal IDs
   );
   await page.getByLabel("Daily reset timezone").fill("Asia/Kolkata");
   await expect(page.getByText("Review first", { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "Continue" }).click();
-
-  await page
-    .getByLabel("Google Sheet URL")
-    .fill("https://docs.google.com/spreadsheets/d/sheet123456/edit");
-  await page.getByLabel("Tab").fill("Jobs");
-  await page.getByRole("button", { name: "Inspect Sheet" }).click();
-  await expect(page.getByText("Sheet tab found · 4 headers")).toBeVisible();
-  await expect(page.getByLabel("Job title *")).toHaveValue("Role");
-  await expect(page.getByLabel("Company *")).toHaveValue("Company");
-  await expect(page.getByLabel("Application link *")).toHaveValue("URL");
   await page.getByRole("button", { name: "Continue" }).click();
 
   await expect(page.getByText("Software Engineer, Backend Developer")).toBeVisible();
@@ -1917,19 +1928,20 @@ test("Add Client wizard stays usable at 320px", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 800 });
   await page.goto("/clients/new");
   await page.getByLabel("Client name").fill("Mobile Client");
-  await page.getByRole("button", { name: "Continue" }).click();
+  await expect(page.getByRole("button", { name: "Continue" })).toBeDisabled();
+  await expect(page.getByLabel("Google Sheet URL")).toBeVisible();
 
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
   );
   expect(overflow).toBeLessThanOrEqual(1);
-  await expect(page.getByRole("heading", { name: "What jobs should JobSift find?" })).toBeVisible();
-  await expect(page.getByLabel("Role titles")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Connect a Google Sheet" })).toBeVisible();
 });
 
 
 test("onboarding backend control reports worker health with a trace reference", async ({ page }) => {
   const controlRequestId = "44444444-4444-4444-8444-444444444444";
+  const requestId = "66666666-6666-4666-8666-666666666666";
 
   await page.route("**/api/onboarding/health", async (route) => {
     await route.fulfill({
@@ -1955,7 +1967,7 @@ test("onboarding backend control reports worker health with a trace reference", 
       status: 202,
       contentType: "application/json",
       body: JSON.stringify({
-        data: { state: "queued", control_request_id: controlRequestId },
+        data: { state: "queued", request_id: requestId, control_request_id: controlRequestId },
         meta: { trace_id: controlRequestId },
       }),
     });
@@ -1967,6 +1979,7 @@ test("onboarding backend control reports worker health with a trace reference", 
       body: JSON.stringify({
         data: {
           state: "ready",
+          request_id: requestId, operation: "health_check",
           control_request_id: controlRequestId,
           result: {
             database_status: "connected",

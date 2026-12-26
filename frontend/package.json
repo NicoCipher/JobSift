@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start --hostname 127.0.0.1",
     "lint": "eslint . && tsc --noEmit",
-    "test": "playwright test"
+    "test": "node --experimental-transform-types --test tests/api/google-sheet-owner-access.test.mjs tests/api/google-sheet-owner-server.test.mjs && playwright test"
   },
   "dependencies": {
     "libsodium-wrappers": "0.8.4",
