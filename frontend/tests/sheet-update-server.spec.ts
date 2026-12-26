@@ -5,7 +5,7 @@ import { POST, GET as receipt } from "../app/api/onboarding/route";
 import { GET as status } from "../app/api/control/status/route";
 import { issueOwnerSession, OWNER_COOKIE } from "../lib/owner-auth";
 import { issueOperatorCapability } from "../lib/operator-capability";
-import { decryptProvisioningPayload, encryptProvisioningPayload } from "../lib/provisioning-crypto";
+import { encryptProvisioningPayload } from "../lib/provisioning-crypto";
 
 const profile = "0123456789abcdef";
 const binding = "a".repeat(64);
@@ -46,25 +46,11 @@ function launch(value: unknown, signed = true, origin?: string) {
     body: JSON.stringify({ operation: "update_sheet", payload: value }) }));
 }
 
-test("Sheet update default-off, owner and capability gates, exact encrypted mock dispatch only", async () => isolated(async () => {
+test("Sheet update default-off, owner and capability gates, no unadmitted dispatch", async () => isolated(async () => {
   let calls = 0;
-  globalThis.fetch = async (input, init) => {
+  globalThis.fetch = async () => {
     calls++;
-    assert.match(String(input), /\/actions\/workflows\/operator-client-provision.yml\/dispatches$/);
-    assert.equal(init?.method, "POST");
-    const raw = String(init?.body);
-    for (const value of [privateSheet, profile, binding, capabilityKey, provisioning]) assert.ok(!raw.includes(value));
-    const body = JSON.parse(raw);
-    assert.equal(body.ref, "main");
-    assert.equal(body.inputs.operation, "update_sheet");
-    const decoded = JSON.parse(decryptProvisioningPayload(provisioning, body.inputs.payload_ciphertext)!);
-    assert.equal(decoded.request_id, body.inputs.request_id);
-    assert.equal(decoded.control_request_id, body.inputs.control_request_id);
-    assert.equal(decoded.operation, "update_sheet");
-    const { profile_capability: omitted, ...expected } = payload();
-    void omitted;
-    assert.deepEqual(decoded.payload, expected);
-    return new Response(null, { status: 204 });
+    throw Error("unexpected unadmitted request");
   };
   delete process.env.JOBSIFT_OPERATOR_SHEET_UPDATE_ENABLED;
   assert.equal((await launch(payload())).status, 503);
@@ -79,11 +65,42 @@ test("Sheet update default-off, owner and capability gates, exact encrypted mock
   assert.equal((await launch({ ...payload(), sheet: { ...payload().sheet, url: "https://foreign.invalid/secret" } })).status, 400);
   assert.equal(calls, 0);
   const response = await launch(payload());
-  assert.equal(response.status, 202);
+  assert.equal(response.status, 503);
   assert.equal(response.headers.get("Cache-Control"), "no-store");
-  assert.equal(calls, 1);
-  const text = await response.text();
+  assert.equal(calls, 0);
+  const body = await response.json();
+  assert.equal(body.error.code, "PROVISIONING_ADMISSION_HELD");
+  const text = JSON.stringify(body);
   assert.ok(!text.includes(privateSheet) && !text.includes(binding));
+}));
+
+test("signed legacy provisioning operations hold before any credential sync or dispatch", async () => isolated(async () => {
+  let calls = 0;
+  globalThis.fetch = async () => { calls++; throw Error("unexpected request"); };
+  const operations = {
+    inspect_sheet: { sheet_url: privateSheet, tab: "Jobs" },
+    health_check: {},
+    create_client: {
+      client_name: "Synthetic client", criteria: { role_titles: ["Software Engineer"], country: "US",
+        work_modes: ["remote"], freshness_hours: 72 }, daily_limit: 10, delivery_mode: "review", timezone: "UTC",
+      sheet: { url: privateSheet, tab: "Jobs", column_mapping: {} },
+    },
+  };
+  // Prove the hold precedes reading the GitHub/provisioning key configuration.
+  delete process.env.JOBSIFT_GITHUB_TOKEN;
+  delete process.env.JOBSIFT_PROVISIONING_KEY;
+  for (const [operation, value] of Object.entries(operations)) {
+    const result = await POST(new NextRequest("http://localhost:3000/api/onboarding", {
+      method: "POST", headers: signedHeaders(), body: JSON.stringify({ operation, payload: value }),
+    }));
+    assert.equal(result.status, 503);
+    const body = await result.json();
+    assert.equal(body.error.code, "PROVISIONING_ADMISSION_HELD");
+    assert.equal(body.error.stage, "admission");
+    assert.equal(body.data.operation, operation);
+    assert.equal(body.data.state, "failed");
+  }
+  assert.equal(calls, 0);
 }));
 
 test("Sheet receipt uses signed exact request and main first attempt; malformed/foreign receipts held", async () => isolated(async () => {

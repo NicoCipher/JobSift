@@ -34,8 +34,19 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  admission-held:
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Report protected admission hold
+        run: |
+          echo "::error::Hosted provisioning admission is held; no worker or credentials were accessed."
+          exit 1
+
   provision:
-    if: ${{ inputs.operation != 'update_sheet' || (github.ref == 'refs/heads/main' && github.run_attempt == 1 && vars.JOBSIFT_OPERATOR_SHEET_UPDATE_ENABLED == 'true' && vars.JOBSIFT_NEON_TRANSFER_GUARD == 'true') }}
+    # No hosted durable authority; flags do not authorize a connection.
+    if: ${{ false }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:

@@ -313,20 +313,26 @@ class UpdateSheetTests(unittest.TestCase):
                 ("true", "false", "SHEET_UPDATE_HELD"), ("true", "true", "SHEET_UPDATE_ADMISSION_HELD")]:
             with patch.dict(os.environ, {**env,"JOBSIFT_OPERATOR_SHEET_UPDATE_ENABLED":enabled,
                     "JOBSIFT_NEON_TRANSFER_GUARD":guard}), patch("job_scout.operator_provisioning.create_repository") as factory, \
-                    patch("job_scout.operator_provisioning.GoogleSheetsGateway") as gateway, redirect_stdout(StringIO()) as captured:
+                    patch("job_scout.operator_provisioning.GoogleSheetsGateway") as gateway, \
+                    patch("job_scout.operator_provisioning._read_payload") as read_payload, redirect_stdout(StringIO()) as captured:
                 with self.assertRaises(SystemExit): main()
                 factory.assert_not_called()
                 gateway.assert_not_called()
+                read_payload.assert_not_called()
                 assert expected in captured.getvalue()
                 assert "forbidden-fixture" not in captured.getvalue() and "newfixture" not in captured.getvalue()
         for outer in ("create_client", "inspect_sheet", "health_check"):
             with patch.dict(os.environ, {**env, "JOBSIFT_PROVISION_OPERATION":outer}), \
                     patch("job_scout.operator_provisioning.create_repository") as factory, \
-                    patch("job_scout.operator_provisioning.GoogleSheetsGateway") as gateway, redirect_stdout(StringIO()) as captured:
+                    patch("job_scout.operator_provisioning.GoogleSheetsGateway") as gateway, \
+                    patch("job_scout.operator_provisioning._read_payload") as read_payload, \
+                    patch("job_scout.operator_provisioning.health_check") as health, redirect_stdout(StringIO()) as captured:
                 with self.assertRaises(SystemExit): main()
                 factory.assert_not_called()
                 gateway.assert_not_called()
-                assert "REQUEST_ENVELOPE_MISMATCH" in captured.getvalue()
+                read_payload.assert_not_called()
+                health.assert_not_called()
+                assert "PROVISIONING_ADMISSION_HELD" in captured.getvalue()
         with (
             patch.dict(os.environ, {"JOBSIFT_OPERATOR_SHEET_UPDATE_ENABLED":"false"}),
             self.assertRaisesRegex(ProvisioningFailure,"not enabled"),
