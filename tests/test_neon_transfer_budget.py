@@ -26,7 +26,7 @@ EVIDENCE = TransferEvidence(
     outstanding_complete=True,
     other_consumers_accounted=True,
     limit_bytes=5_000_000_000,
-    used_bytes=4_500_000_000,
+    used_bytes=3_800_000_000,
     outstanding_bytes=100_000_000,
 )
 ARGS = {
@@ -44,11 +44,16 @@ def admission(evidence=EVIDENCE, **changes):
 
 def test_exact_decimal_ceiling_is_only_eligible_for_reservation():
     assert TRANSFER_LIMIT_BYTES == 5_000_000_000
-    assert TRANSFER_CEILING_BYTES == 4_700_000_000
-    assert TRANSFER_RESERVE_BYTES == 300_000_000
+    assert TRANSFER_CEILING_BYTES == 4_000_000_000
+    assert TRANSFER_RESERVE_BYTES == 1_000_000_000
     assert admission() == "eligible_for_reservation"
     assert admission(operation_ceiling_bytes=100_000_001) == "hold_transfer_ceiling"
-    assert admission(replace(EVIDENCE, used_bytes=4_500_000_001)) == "hold_transfer_ceiling"
+    assert admission(replace(EVIDENCE, used_bytes=3_800_000_001)) == "hold_transfer_ceiling"
+    # The previous 4.7 GB policy must never admit its old boundary.
+    assert admission(replace(EVIDENCE, used_bytes=4_500_000_000)) == "hold_transfer_ceiling"
+    zero = replace(EVIDENCE, used_bytes=0, outstanding_bytes=0)
+    assert admission(zero, operation_ceiling_bytes=4_000_000_000) == "eligible_for_reservation"
+    assert admission(zero, operation_ceiling_bytes=4_000_000_001) == "hold_transfer_ceiling"
     # Zero outstanding is permitted only with independent completeness proofs.
     assert admission(replace(EVIDENCE, outstanding_bytes=0)) == "eligible_for_reservation"
 

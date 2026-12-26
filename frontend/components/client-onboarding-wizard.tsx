@@ -14,6 +14,8 @@ import { UiIcon } from "@/components/ui-icon";
 import { readOperatorJson } from "@/lib/operator-response";
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 
+const GOOGLE_CONSENT_WINDOW_MS = 5 * 60 * 1000;
+
 type CreatedClient = {
   client_name: string;
   destination_name: string;
@@ -98,7 +100,7 @@ export function ClientOnboardingWizard() {
   useEffect(() => {
     let active = true;
     void getGoogleSetupConfig(window.location.origin).then((config) => { if (active) setGoogleConfig(config); });
-    return () => { active = false; googleStart.current = null; ++sheetVersion.current; };
+    return () => { active = false; googleStart.current = null; sheetVersion.current = sheetVersion.current + 1; };
   }, []);
 
   const roleTitles = useMemo(() => splitTerms(roles), [roles]);
@@ -311,7 +313,7 @@ export function ClientOnboardingWizard() {
   }
 
   function clearSheetEvidence() {
-    ++sheetVersion.current;
+    sheetVersion.current = sheetVersion.current + 1;
     googleStart.current = null;
     setGoogleReady(false);
     setGoogleNote("");
@@ -347,12 +349,13 @@ export function ClientOnboardingWizard() {
     await inspectTarget({ url: sheetUrl.trim(), tab: sheetTab.trim() }, sheetVersion.current);
   }
 
-  async function prepareGoogleConsent() {
-    if (!googleConfig || !clientName.trim() || !googlePickerFileId(sheetUrl) || !sheetTab.trim() || busy) return;
+  async function prepareGoogleConsent(eventTime: number) {
+    if (!googleConfig || !clientName.trim() || !googlePickerFileId(sheetUrl) || !sheetTab.trim() || busy || !Number.isFinite(eventTime) || eventTime < 0) return;
     clearSheetEvidence();
     const version = sheetVersion.current;
     const target = { url: sheetUrl.trim(), tab: sheetTab.trim() };
-    const expires = Date.now() + 300000;
+    // Both form submissions carry the browser event clock; the server independently enforces signed state expiry.
+    const expires = eventTime + GOOGLE_CONSENT_WINDOW_MS;
     setBusy(true);
     setMessage("");
     try {
@@ -366,14 +369,15 @@ export function ClientOnboardingWizard() {
     } finally { if (sheetVersion.current === version) setBusy(false); }
   }
 
-  async function connectGoogleSheet() {
+  async function connectGoogleSheet(eventTime: number) {
     const pending = googleStart.current;
     if (!pending || busy) return;
     googleStart.current = null;
     setGoogleReady(false);
     const { config, sdk, target, version } = pending;
     const id = googlePickerFileId(target.url);
-    if (!id || version !== sheetVersion.current || pending.expires <= Date.now()) {
+    if (!id || version !== sheetVersion.current || !Number.isFinite(eventTime) ||
+        eventTime < pending.expires - GOOGLE_CONSENT_WINDOW_MS || pending.expires <= eventTime) {
       setMessage("Google access expired. Start the connection again.");
       return;
     }
@@ -537,7 +541,7 @@ export function ClientOnboardingWizard() {
           <form className="sheet-inspect-form" onSubmit={(event) => {
             if (!googleConfig) return void inspectSheet(event);
             event.preventDefault();
-            void (googleReady ? connectGoogleSheet() : prepareGoogleConsent());
+            void (googleReady ? connectGoogleSheet(event.timeStamp) : prepareGoogleConsent(event.timeStamp));
           }}>
             <label>
               Google Sheet URL
