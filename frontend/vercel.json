@@ -2,7 +2,8 @@
   "git": {
     "deploymentEnabled": {
       "codex/owner-auth-p1": false,
-      "cipher/jobsift-sentry-maintenance-dec25": false
+      "cipher/jobsift-sentry-maintenance-dec25": false,
+      "diagnostic/jeh-feed-mcp-once-dec25": false
     }
   }
 }

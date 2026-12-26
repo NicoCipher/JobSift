@@ -1,0 +1,313 @@
+"""Prospective combined JEH feed and MCP tool-schema observation.
+
+The actual host wrapper is separately guarded and defaults off. Reuses the
+published one-GET feed carrier, retains one exact intermediary only in
+memory, and proves the bounded MCP schema sequence. Optional get_job is an
+independently approved observation, never guessed application proof.
+"""
+from __future__ import annotations
+
+import json
+import math
+import re
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import httpx
+
+from validation.protected_index_fixture_contract import jeh_feed_once as feed
+
+ENDPOINT = "https://jobseveryhour.com/mcp"
+PROTOCOL = "2025-06-18"
+BODY_CAP = 256 * 1024
+SESSION = re.compile(r"[!-~]{1,256}", re.ASCII)
+NO_LIVE = "authority_held"
+
+
+class Held(ValueError):
+    pass
+
+
+def require(condition):
+    if not condition:
+        raise Held("JEH schema held")
+
+
+def unique(pairs):
+    obj = {}
+    for key, value in pairs:
+        require(key not in obj)
+        obj[key] = value
+    return obj
+
+
+def invalid(_value):
+    raise Held("JEH schema held")
+
+
+def finite_number(value):
+    number = float(value)
+    require(math.isfinite(number))
+    return number
+
+
+def parse_json(text):
+    return json.loads(text, object_pairs_hook=unique, parse_constant=invalid,
+                      parse_float=finite_number)
+
+
+def parse_payload(headers, body):
+    types = headers.get_list("content-type")
+    require(len(types) == 1)
+    parts = [p.strip().lower() for p in types[0].split(";")]
+    require(len(parts) == 1 or parts[1:] in (["charset=utf-8"], ['charset="utf-8"']))
+    text = body.decode("utf-8", "strict")
+    if parts[0] == "application/json":
+        return parse_json(text)
+    require(parts[0] == "text/event-stream")
+    text = text.replace("\r\n", "\n")
+    require("\r" not in text and text.endswith("\n\n"))
+    data, messages, event = [], [], False
+    for line in text.split("\n"):
+        if line.startswith(":"):
+            continue
+        if not line:
+            if data:
+                messages.append("\n".join(data))
+                require(len(messages) == 1)
+                data, event = [], False
+            else:
+                require(not event)
+            continue
+        key, sep, value = line.partition(":")
+        require(sep and not messages)
+        value = value.removeprefix(" ")
+        if key == "data":
+            data.append(value)
+        elif key == "event":
+            require(not event and value == "message")
+            event = True
+        else:
+            require(False)
+    require(len(messages) == 1 and not data and not event)
+    return parse_json(messages[0])
+
+
+def rpc(value, expected):
+    require(type(value) is dict and set(value) == {"jsonrpc", "id", "result"}
+            and value["jsonrpc"] == "2.0" and type(value["id"]) is int
+            and value["id"] == expected and type(value["result"]) is dict)
+    return value["result"]
+
+
+def init_schema(result):
+    require(result.get("protocolVersion") == PROTOCOL
+            and type(result.get("capabilities")) is dict
+            and type(result["capabilities"].get("tools")) is dict
+            and type(result.get("serverInfo")) is dict)
+    for key in ("name", "version"):
+        value = result["serverInfo"].get(key)
+        require(type(value) is str and 0 < len(value) <= 200)
+
+
+def get_job_schema(result):
+    require(set(result) == {"tools"} and type(result["tools"]) is list
+            and 1 <= len(result["tools"]) <= 64)
+    names = []
+    for tool in result["tools"]:
+        require(type(tool) is dict and type(tool.get("name")) is str
+                and 0 < len(tool["name"]) <= 200)
+        names.append(tool["name"])
+    require(len(set(names)) == len(names) and names.count("get_job") == 1)
+    tool = result["tools"][names.index("get_job")]
+    schema = tool.get("inputSchema")
+    require(type(schema) is dict
+            and set(schema) <= {"type", "properties", "required", "additionalProperties"}
+            and schema.get("type") == "object" and schema.get("required") == ["job"]
+            and type(schema.get("properties")) is dict and set(schema["properties"]) == {"job"}
+            and ("additionalProperties" not in schema or type(schema["additionalProperties"]) is bool))
+    prop = schema["properties"]["job"]
+    require(type(prop) is dict and set(prop) <= {"type", "title", "description"}
+            and prop.get("type") == "string")
+    for key in ("title", "description"):
+        require(key not in prop or (type(prop[key]) is str and len(prop[key]) <= 4096))
+    if "annotations" in tool:
+        annotation = tool["annotations"]
+        require(type(annotation) is dict and annotation.get("readOnlyHint") is True
+                and ("destructiveHint" not in annotation or annotation["destructiveHint"] is False)
+                and ("idempotentHint" not in annotation or annotation["idempotentHint"] is True))
+
+
+@dataclass(frozen=True)
+class Contract:
+    status: str
+    mcp_attempts: int
+    accepted_bytes: int
+    get_job_schema_observed: bool = False
+    private_shape_counts: tuple[tuple[str, int], ...] = field(default=(), repr=False)
+    # No raw result or coordinate is returned or persisted.
+
+    def summary(self):
+        return {"status": self.status, "mcp_requests": self.mcp_attempts,
+                "accepted_mcp_body_bytes": self.accepted_bytes,
+                "get_job_schema_observed": self.get_job_schema_observed,
+                "field_type_counts": dict(self.private_shape_counts),
+                "employer_requests": 0, "delivery_authorized": False,
+                "retry_authorized": False}
+
+
+def probe_fixture(inner, *, retained, enabled=False, call_get_job=False):
+    if enabled is not True or type(call_get_job) is not bool or type(inner) is not httpx.MockTransport:
+        return Contract(NO_LIVE, 0, 0)
+    return _probe(inner, retained=retained, call_get_job=call_get_job)
+
+
+class _BoundedMcpTransport(httpx.BaseTransport):
+    def __init__(self, inner, maximum):
+        require(type(inner) in {httpx.HTTPTransport, httpx.MockTransport} and maximum in {4, 5})
+        self.inner, self.maximum, self.attempts = inner, maximum, 0
+
+    def handle_request(self, request):
+        require(self.attempts < self.maximum and request.method in {"POST", "DELETE"}
+                and str(request.url) == ENDPOINT)
+        self.attempts += 1
+        return self.inner.handle_request(request)
+
+    def close(self):
+        self.inner.close()
+
+
+def _probe(inner, *, retained, call_get_job):
+    """Private fixed protocol; caller owns closed direct transport and authority."""
+    require(type(call_get_job) is bool and type(inner) in {httpx.HTTPTransport, httpx.MockTransport})
+    attempts, accepted, session, ready, proved = 0, 0, None, False, False
+    status, counts = "held", ()
+    maximum = 5 if call_get_job else 4
+    bounded = _BoundedMcpTransport(inner, maximum)
+
+    def send(body, *, init=False, notification=False, delete=False):
+        nonlocal attempts, accepted, session
+        require(attempts < maximum and (not delete or session is not None))
+        headers = {"Accept": "application/json, text/event-stream", "Accept-Encoding": "identity"}
+        if not delete:
+            headers["Content-Type"] = "application/json"
+        if not init:
+            headers["MCP-Protocol-Version"] = PROTOCOL
+            if session is not None:
+                headers["Mcp-Session-Id"] = session
+        method = "DELETE" if delete else "POST"
+        request = httpx.Request(method, ENDPOINT, headers=headers, json=body,
+                                extensions={"timeout": {"connect": 5., "read": 5., "write": 5., "pool": 5.}})
+        require(str(request.url) == ENDPOINT and request.method == method)
+        attempts += 1
+        response = client.send(request, stream=True, follow_redirects=False, auth=None)
+        try:
+            require(not response.history and str(response.request.url) == ENDPOINT
+                    and response.request.method == method
+                    and response.status_code in ({200, 204} if delete else {202} if notification else {200})
+                    and not response.headers.get_list("set-cookie") and not client.cookies
+                    and not response.headers.get_list("content-range"))
+            values = response.headers.get_list("mcp-session-id")
+            require(len(values) <= 1)
+            if values:
+                require(SESSION.fullmatch(values[0]) and "," not in values[0])
+                if init:
+                    session = values[0]
+                else:
+                    require(session is not None and values[0] == session)
+            protocol = response.headers.get_list("mcp-protocol-version")
+            require(not protocol or protocol == [PROTOCOL])
+            encoding = response.headers.get_list("content-encoding")
+            require(not encoding or encoding == ["identity"])
+            length = response.headers.get_list("content-length")
+            require(not length or (len(length) == 1 and re.fullmatch(r"0|[1-9][0-9]{0,8}", length[0])
+                      and int(length[0]) <= BODY_CAP and "transfer-encoding" not in response.headers))
+            raw = bytearray()
+            chunks = (response.content,) if response.is_stream_consumed else response.iter_raw(chunk_size=4096)
+            for chunk in chunks:
+                require(len(raw) + len(chunk) <= BODY_CAP)
+                raw.extend(chunk)
+                accepted += len(chunk)
+            require(not length or len(raw) == int(length[0]))
+            if notification or delete:
+                require(not raw)
+                return None
+            return parse_payload(response.headers, raw)
+        finally:
+            response.close()
+
+    try:
+        require(type(retained) is dict and set(retained) == {"job_id", "page_url", "feed"}
+                and retained["feed"] == feed.FEED and type(retained["job_id"]) is str
+                and 1 <= len(retained["job_id"]) <= 200 and feed._SLUG.fullmatch(retained["job_id"])
+                and type(retained["page_url"]) is str
+                and retained["page_url"] == f"https://jobseveryhour.com/job/{retained['job_id']}/")
+        with httpx.Client(transport=bounded, trust_env=False, follow_redirects=False,
+                          auth=None, timeout=5.0) as client:
+            init_schema(rpc(send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                  "params": {"protocolVersion": PROTOCOL, "capabilities": {},
+                                             "clientInfo": {"name": "jobsift-schema", "version": "1"}}},
+                                 init=True), 1))
+            ready = session is not None
+            send({"jsonrpc": "2.0", "method": "notifications/initialized"}, notification=True)
+            get_job_schema(rpc(send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}), 2))
+            proved = True
+            status = "schema_observed"
+            if call_get_job:
+                result = rpc(send({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                                   "params": {"name": "get_job", "arguments": {"job": retained["page_url"]}}}), 3)
+                require(set(result) <= {"content", "structuredContent", "isError", "_meta"}
+                        and ("isError" not in result or result["isError"] is False)
+                        and type(result.get("content")) is list and len(result["content"]) <= 1)
+                if result["content"]:
+                    item = result["content"][0]
+                    require(type(item) is dict and set(item) == {"type", "text"}
+                            and item["type"] == "text" and type(item["text"]) is str)
+                if "structuredContent" in result:
+                    require(type(result["structuredContent"]) is dict)
+                    kinds = {str: "string", int: "integer", bool: "boolean", float: "number",
+                             type(None): "null", list: "array", dict: "object"}
+                    counts = tuple(sorted(Counter(kinds[type(v)] for v in result["structuredContent"].values()).items()))
+                    status = "structured_observed"
+                else:
+                    require(bool(result["content"]))
+                    status = "unstructured_observed"
+            if ready:
+                send(None, delete=True)
+    except Exception:
+        status, counts = "held", ()
+    if attempts != bounded.attempts:
+        return Contract("held", bounded.attempts, accepted, proved)
+    return Contract(status, attempts, accepted, proved, counts)
+
+
+def _combined(*, feed_factory, mcp_factory, claim_dir, now, mode, call_get_job):
+    retained = []
+
+    def keep_one(value):
+        require(not retained)
+        retained.append(value)
+
+    report = feed._run(mode=mode, claim_dir=claim_dir, now=now,
+                       inner_factory=feed_factory, retain=keep_one)
+    prefix = {"index_requests": report["index_requests"], "raw_records": report["raw_records"],
+              "record_cap": None, "response_byte_cap": feed.MAX_RESPONSE_BYTES}
+    if report["status"] != "canonical_listing_retained" or len(retained) != 1:
+        return {**prefix, "status": "feed_held", "mcp_requests": 0, "employer_requests": 0,
+                "delivery_authorized": False, "retry_authorized": False}
+    try:
+        contract = _probe(mcp_factory(), retained=retained.pop(), call_get_job=call_get_job)
+        return {**prefix, **contract.summary()}
+    except Exception:
+        return {**prefix, "status": "mcp_setup_held", "mcp_requests": 0, "employer_requests": 0,
+                "delivery_authorized": False, "retry_authorized": False}
+
+
+def combined_fixture(feed_transport, mcp_transport, *, claim_dir: Path, now,
+                     enabled=False, call_get_job=False):
+    if (enabled is not True or type(call_get_job) is not bool
+            or type(feed_transport) is not httpx.MockTransport or type(mcp_transport) is not httpx.MockTransport):
+        return {"status": NO_LIVE, "index_requests": 0, "mcp_requests": 0, "employer_requests": 0}
+    return _combined(feed_factory=lambda: feed_transport, mcp_factory=lambda: mcp_transport,
+                     claim_dir=claim_dir, now=now, mode="fixture_only", call_get_job=call_get_job)
