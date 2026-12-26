@@ -427,9 +427,12 @@ class _BoundedMcpTransport(httpx.BaseTransport):
         self.inner.close()
 
 
-def _probe(inner, *, retained, call_get_job, private_capture=None, standalone=False):
+def _probe(inner, *, retained, call_get_job, private_capture=None, standalone=False, tool_schema_capture=None):
     """Private fixed protocol; caller owns closed direct transport and authority."""
+    tool_schema_only = tool_schema_capture is not None
     require(type(call_get_job) is bool and type(standalone) is bool
+            and (not tool_schema_only or callable(tool_schema_capture) and not standalone and not call_get_job
+                 and retained is None and private_capture is None)
             and (not standalone or call_get_job and retained is None)
             and type(inner) in {httpx.HTTPTransport, httpx.MockTransport})
     attempts, accepted, session, ready, proved = 0, 0, None, False, False
@@ -492,7 +495,7 @@ def _probe(inner, *, retained, call_get_job, private_capture=None, standalone=Fa
             response.close()
 
     try:
-        require(standalone or (type(retained) is dict and set(retained) == {"job_id", "page_url", "feed"}
+        require(tool_schema_only or standalone or (type(retained) is dict and set(retained) == {"job_id", "page_url", "feed"}
                 and retained["feed"] == feed.FEED and type(retained["job_id"]) is str
                 and 1 <= len(retained["job_id"]) <= 200 and feed._SLUG.fullmatch(retained["job_id"])
                 and type(retained["page_url"]) is str
@@ -504,13 +507,18 @@ def _probe(inner, *, retained, call_get_job, private_capture=None, standalone=Fa
                                              "clientInfo": {"name": "jobsift-schema", "version": "1"}}},
                                  init=True), 1))
             ready = session is not None
-            if standalone and not ready:
-                maximum = bounded.maximum = 5
+            if (standalone or tool_schema_only) and not ready:
+                maximum = bounded.maximum = 5 if standalone else 3
             send({"jsonrpc": "2.0", "method": "notifications/initialized"}, notification=True)
             tools = rpc(send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}), 2)
-            get_job_schema(tools)
-            proved = True
-            status = "schema_observed"
+            if tool_schema_only:
+                # No interpretation or tool invocation here. Only the bounded
+                # declaration is handed to a private codec after cleanup.
+                status = "tool_schema_observed"
+            else:
+                get_job_schema(tools)
+                proved = True
+                status = "schema_observed"
             if standalone:
                 try:
                     args = search_arguments(tools)
@@ -560,6 +568,8 @@ def _probe(inner, *, retained, call_get_job, private_capture=None, standalone=Fa
     # complete accepted protocol sequence and any required cleanup.
     if status == "structured_observed" and private_structure is not None:
         private_capture(private_structure, retained)
+    if tool_schema_only and status == "tool_schema_observed":
+        tool_schema_capture(tools)
     return Contract(status, attempts, accepted, proved, counts, coordinate_status, coordinate_counts,
                     standalone, search_proved, search_attempts, search_raw, search_status, get_attempts)
 
