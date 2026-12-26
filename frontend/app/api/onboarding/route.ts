@@ -431,7 +431,7 @@ function exactSheetUpdateMarkers(logs: string, requestId: string, controlId: str
 
 export async function POST(request: NextRequest) {
   const controlRequestId = randomUUID();
-  let requestId = randomUUID();
+  let requestId: string = randomUUID();
   let operation = "";
 
   const trace = (stage: string, details: Record<string, unknown> = {}) => {
