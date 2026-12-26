@@ -98,12 +98,20 @@ Farro (`#362`) are unchanged.
   retention with 0 employer GETs, and disposable batch replay.
 - **JEH** (`job_scout/jeh_resolver.py`, `job_scout/jeh_admitted_fixture.py`):
   reuses `fetch_jobseveryhour` (persistent 1-hour-per-feed fence in
-  `source_discovery_cursors`), enforces `max_resolutions` and one attempt per
-  job, and routes validated resolver outputs through
-  `persist_admitted_free_index_core_leads(..., expected_source="jobseveryhour")`.
-  It rejects non-HTTPS, intermediary `jobseveryhour.com`, conflicting, prose-only,
-  error, or non-structured responses, keeps `JEH_MCP_OUTPUT_SCHEMA_PROVED = False`,
-  and records `authoritative_publication_date=False`.
+  `source_discovery_cursors`), removes arbitrary `resolver_fn` callables and
+  dict shortcuts, and runs the full JSON-RPC MCP sequence (`initialize` →
+  `notifications/initialized` → `tools/list` → bounded `tools/call`) strictly
+  over `_fixture_client` (`httpx.MockTransport` only, `follow_redirects=False`).
+  No live reviewed MCP transport exists in this repository yet. It enforces
+  JSON-RPC 2.0 envelope and exact integer `id` matching, negotiated handshake
+  contract checks, exact retained JEH listing echo bound to the selected lead
+  (`id`/`slug`/`url`/`company`/`title`), and holds unproved output by default
+  (`allow_unproved_fixture=False`, `JEH_MCP_OUTPUT_SCHEMA_PROVED = False`).
+  Wrong-listing, non-HTTPS, intermediary `jobseveryhour.com`, conflicting,
+  prose-only, error, or non-structured responses never promote a lead or send
+  employer GETs. Routes only via
+  `persist_admitted_free_index_core_leads(..., expected_source="jobseveryhour")`
+  with `authoritative_publication_date=False`.
 - **JEH official MCP `get_job` contract** (metadata-only `initialize` +
   `tools/list` against `https://jobseveryhour.com/mcp`, zero job calls consumed;
   plus `Simba0315/jobseveryhour-mcp` `README.md`/`server.json`):
@@ -133,14 +141,30 @@ Farro (`#362`) are unchanged.
    (exit 28) through the HTTPS proxy with 0 confirmed HTTP responses.
 3. **Production storage & pause:** Neon ≥1 GB reserve after the Jan 1 UTC reset,
    and explicit authorization before live sourcing or delivery.
-4. **Farro:** remains held (`#362`); CC BY 4.0 covers `/v1/stats` only.
+4. **JEH live MCP transport & output schema:** no live reviewed MCP transport
+   exists in the repo yet; `get_job` output schema and rate limits are unproved.
+5. **Farro:** remains held (`#362`); CC BY 4.0 covers `/v1/stats` only.
 
 ### Consolidated bounded live-test proposal (requires approval)
 
-Disposable SQLite only, $0 spend, zero Neon/Sheets writes, no retries
-(**13 requests max total**):
+Disposable SQLite only, $0 spend, zero Neon/Sheets writes, no retries,
+`follow_redirects=False` everywhere (**0 redirect requests followed**; any 3xx
+consumes 1 attempt and stops that target). **Grand total ceiling: 17 HTTP
+requests max** (16 if JEH remains stateless and sends no `Mcp-Session-Id`):
 
-1. **YubHub:** 1 `GET https://api.yubhub.co/search?q=software+engineer&country=US&arrangement=remote&page=1&perPage=12` + max 4 exact employer GETs.
-2. **Pegel:** 1 `GET https://pegel.berlin/api/v1/jobs?market=berlin&role=software-engineering&postedWithin=7d&page=1&pageSize=12` + max 4 exact employer GETs (contingent on network reachability past exit-28 timeout).
-3. **JEH:** 1 `GET https://jobseveryhour.com/api/v1/remote.json` (honoring 1-hr feed limit) + 1 MCP `tools/call` `get_job` for 1 selected lead (to capture `outputSchema` and rate-limit headers) + max 1 exact employer GET.
+1. **YubHub (max 5 requests; 0 redirects, 0 cleanup):**
+   - 1 `GET https://api.yubhub.co/search?q=software+engineer&country=US&arrangement=remote&page=1&perPage=12`
+   - max 4 exact employer `GET`s
+2. **Pegel (max 5 requests; 0 redirects, 0 cleanup; contingent on egress past exit-28 timeout):**
+   - 1 `GET https://pegel.berlin/api/v1/jobs?market=berlin&role=software-engineering&postedWithin=7d&page=1&pageSize=12`
+   - max 4 exact employer `GET`s
+3. **JEH (max 7 requests; 0 redirects, 0–1 conditional cleanup):**
+   - 1 `GET https://jobseveryhour.com/api/v1/remote.json` (1-hr feed limit)
+   - 1 `POST https://jobseveryhour.com/mcp` (`initialize`)
+   - 1 `POST https://jobseveryhour.com/mcp` (`notifications/initialized`)
+   - 1 `POST https://jobseveryhour.com/mcp` (`tools/list`)
+   - 1 `POST https://jobseveryhour.com/mcp` (`tools/call` `get_job` for 1 selected lead)
+   - 0–1 `DELETE https://jobseveryhour.com/mcp` (session cleanup only if server returns a non-empty `Mcp-Session-Id`)
+   - max 1 exact employer `GET` (only if `get_job` proves an explicit canonical employer URL matching the requested listing)
+
 
