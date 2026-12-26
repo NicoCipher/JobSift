@@ -79,3 +79,68 @@ storage and mock responses. Existing default-off behavior is unchanged. This
 coverage is not evidence of a live source, accepting application form,
 production quota authority or delivery. Further live testing requires
 separate trusted approval and independent source and verification evidence.
+
+## YubHub & JEH shared admitted-core parity (fixture-only)
+
+Headcount Labs, Pegel, YubHub, and JEH now share the same offline admitted-core
+path (`persist_admitted_free_index_core_leads` + `DirectVerificationRunState` +
+`approved_companies`), keeping separate source identities, attribution, and
+default-off gating. Existing `job_scout/storage/shared_index_quota.py`,
+`shared_quota_v2_preview.py`, ATS collectors, `daily_batches.py`, workflows, and
+Farro (`#362`) are unchanged.
+
+- **YubHub** (`job_scout/yubhub_admitted_fixture.py`): mirrors
+  `pegel_admitted_fixture.py`, pairing `YubHubFixtureSession` and
+  `FixtureSharedIndexQuotaV2` with `fetch_yubhub` and
+  `persist_admitted_free_index_core_leads(..., expected_source="yubhub")`.
+  Proves shared employer-GET dedupe across HCL/Pegel/YubHub, distinct
+  `yub_*`/`pegel_*` counters, separate `Data by YubHub` attribution, 429/unknown
+  retention with 0 employer GETs, and disposable batch replay.
+- **JEH** (`job_scout/jeh_resolver.py`, `job_scout/jeh_admitted_fixture.py`):
+  reuses `fetch_jobseveryhour` (persistent 1-hour-per-feed fence in
+  `source_discovery_cursors`), enforces `max_resolutions` and one attempt per
+  job, and routes validated resolver outputs through
+  `persist_admitted_free_index_core_leads(..., expected_source="jobseveryhour")`.
+  It rejects non-HTTPS, intermediary `jobseveryhour.com`, conflicting, prose-only,
+  error, or non-structured responses, keeps `JEH_MCP_OUTPUT_SCHEMA_PROVED = False`,
+  and records `authoritative_publication_date=False`.
+- **JEH official MCP `get_job` contract** (metadata-only `initialize` +
+  `tools/list` against `https://jobseveryhour.com/mcp`, zero job calls consumed;
+  plus `Simba0315/jobseveryhour-mcp` `README.md`/`server.json`):
+  - `Simba0315/jobseveryhour-mcp` (`com.jobseveryhour/jobs` v1.0.2) points to the
+    hosted endpoint `https://jobseveryhour.com/mcp` and does not expose `get_job`
+    in its local JSON-feed wrapper.
+  - Hosted server: `name="jobs"`, `title="Jobs Every Hour"`, `version="1.1.0"`,
+    stateless Streamable HTTP (`Mcp-Session-Id: None`), protocol `2025-03-26`, no
+    API key.
+  - Tool `get_job` (`readOnlyHint: true`, `destructiveHint: false`,
+    `openWorldHint: true`): required input schema
+    `{"type": "object", "properties": {"job": {"type": "string", "description": "The job's slug or its page address, as search_jobs gives them"}}, "required": ["job"]}`.
+  - **`outputSchema` is not declared.** The exact JSON field name for the
+    employer apply link and any MCP-specific rate-limit headers remain unproved
+    until one approved `get_job` call.
+- **Saved captures note:** no raw YubHub, Pegel, or JEH job-listing response
+  captures are present inside this workspace VM; all parity tests above use
+  isolated synthetic fixtures grounded in the audited OpenAPI/MCP contracts.
+
+### Remaining operational gates
+
+1. **Production quota v1-to-v2 migration & egress identity:** atomic paused
+   migration with dedicated `yub_*` counters (plus a future `jeh_*` bucket if
+   JEH leaves discovery-only hold), native PostgreSQL proof, and keyless shared
+   egress rate ownership.
+2. **Pegel network path:** prior `curl` attempt to `pegel.berlin` timed out
+   (exit 28) through the HTTPS proxy with 0 confirmed HTTP responses.
+3. **Production storage & pause:** Neon ≥1 GB reserve after the Jan 1 UTC reset,
+   and explicit authorization before live sourcing or delivery.
+4. **Farro:** remains held (`#362`); CC BY 4.0 covers `/v1/stats` only.
+
+### Consolidated bounded live-test proposal (requires approval)
+
+Disposable SQLite only, $0 spend, zero Neon/Sheets writes, no retries
+(**13 requests max total**):
+
+1. **YubHub:** 1 `GET https://api.yubhub.co/search?q=software+engineer&country=US&arrangement=remote&page=1&perPage=12` + max 4 exact employer GETs.
+2. **Pegel:** 1 `GET https://pegel.berlin/api/v1/jobs?market=berlin&role=software-engineering&postedWithin=7d&page=1&pageSize=12` + max 4 exact employer GETs (contingent on network reachability past exit-28 timeout).
+3. **JEH:** 1 `GET https://jobseveryhour.com/api/v1/remote.json` (honoring 1-hr feed limit) + 1 MCP `tools/call` `get_job` for 1 selected lead (to capture `outputSchema` and rate-limit headers) + max 1 exact employer GET.
+
