@@ -48,6 +48,19 @@ STALE_ISO = (NOW - timedelta(hours=120)).isoformat().replace("+00:00", "Z")
 FUTURE_ISO = (NOW + timedelta(hours=6)).isoformat().replace("+00:00", "Z")
 
 
+@pytest.fixture(autouse=True)
+def _fixture_delivery_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Use the fixture's evaluation time at the actual delivery freshness gate."""
+    from job_scout.storage import daily_batches
+
+    class FixtureDeliveryTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.replace(tzinfo=None) if tz is None else NOW.astimezone(tz)
+
+    monkeypatch.setattr(daily_batches, "datetime", FixtureDeliveryTime)
+
+
 def _us_brief() -> SearchBrief:
     return SearchBrief(
         client_id="us_test_client",

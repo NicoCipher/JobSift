@@ -25,6 +25,19 @@ from job_scout.storage.source_discovery import SourceDiscoveryStore
 NOW = datetime(2026, 12, 25, 8, 43, tzinfo=UTC)
 
 
+@pytest.fixture(autouse=True)
+def _fixture_delivery_clock(monkeypatch):
+    """Use the fixture's evaluation time at the actual delivery freshness gate."""
+    from job_scout.storage import daily_batches
+
+    class FixtureDeliveryTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.replace(tzinfo=None) if tz is None else NOW.astimezone(tz)
+
+    monkeypatch.setattr(daily_batches, "datetime", FixtureDeliveryTime)
+
+
 def test_pegel_fixture_with_existing_shared_quota_admission_and_receipt(tmp_path):
     """Preserve source identity and shared allowance using real local stores only."""
     repository = create_repository(tmp_path / "fixture.sqlite")
