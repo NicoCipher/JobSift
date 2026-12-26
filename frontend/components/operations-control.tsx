@@ -12,6 +12,7 @@ import { useOperatorConfirmation } from "@/components/operator-confirmation";
 import { readRememberedFailure, rememberFailedOperation, clearRememberedFailure, type RememberedFailedOperation } from "@/lib/remembered-operator-failure";
 import {
   BudgetGuardrailsPanel,
+  HeroDailyProgress,
   PipelineStrip,
   SourceCoveragePanel,
   type PipelineStage,
@@ -334,7 +335,23 @@ export function OperationsControl({
     latestSnapshot.profiles.every((profile) => typeof profile.daily_quota === "number")
       ? latestSnapshot.profiles.reduce((total, profile) => total + (profile.daily_quota ?? 0), 0)
       : null;
-  const batchesNeedingAttention = verifiedSnapshot ? pendingBatches.length : null;
+  const waitingJobsKnown =
+    verifiedSnapshot &&
+    pendingBatches.length > 0 &&
+    pendingBatches.every((profile) => typeof profile.selected_count === "number");
+  const waitingJobsCount = !verifiedSnapshot
+    ? null
+    : pendingBatches.length === 0
+      ? 0
+      : waitingJobsKnown
+        ? pendingBatches.reduce((sum, profile) => sum + (profile.selected_count ?? 0), 0)
+        : pendingBatches.length;
+  const waitingMetricLabel =
+    pendingBatches.length > 0 && !waitingJobsKnown ? "Batches waiting" : "Jobs waiting";
+  const dailyCapScopeLabel =
+    verifiedSnapshot && latestSnapshot && latestSnapshot.profiles.length > 0
+      ? `${latestSnapshot.profiles.length} reported sheet${latestSnapshot.profiles.length === 1 ? "" : "s"}`
+      : "reported sheets";
   const activeInventoryRun =
     status?.inventory.runs.find((run) => run.status !== "completed") ?? null;
   const activeDeliveryRun =
@@ -380,8 +397,12 @@ export function OperationsControl({
       state: !verifiedSnapshot
         ? "Unknown"
         : pendingBatches.length
-          ? `${pendingBatches.length} batch${pendingBatches.length === 1 ? "" : "es"}`
-          : "72h gate",
+          ? waitingJobsKnown
+            ? `${waitingJobsCount} waiting`
+            : `${pendingBatches.length} batch${pendingBatches.length === 1 ? "" : "es"}`
+          : activeInventoryRun
+            ? "Pending run"
+            : "Idle",
     },
     {
       key: "deliver",
@@ -411,7 +432,7 @@ export function OperationsControl({
                 ? "Paused"
                 : sentToday !== null
                   ? `${sentToday.toLocaleString()} sent`
-                  : "No clients",
+                  : "No sheets",
     },
   ];
   const [showManualControls, setShowManualControls] = useState(false);
@@ -424,22 +445,22 @@ export function OperationsControl({
       return { tone: "neutral", title: "Checking JobSift…", detail: "Reading the last reported state. No sourcing run is being started.", action: "none", label: "" };
     }
     if (statusError) {
-      return { tone: "caution", title: "JobSift status is unavailable", detail: "I cannot safely tell you what has been delivered. Try checking again; no jobs will be sent.", action: "refresh", label: "Check again" };
+      return { tone: "caution", title: "JobSift status is unavailable", detail: "Cannot confirm recent deliveries right now. Check again; no jobs will be sent.", action: "refresh", label: "Check again" };
     }
     if (!status?.control_ready) {
-      return { tone: "caution", title: "Operator controls need attention", detail: "JobSift cannot safely accept commands. Review the connection details before doing anything else.", action: "controls", label: "View connection details" };
+      return { tone: "caution", title: "Operator controls need attention", detail: "Commands are paused until connection details are verified.", action: "controls", label: "View connection details" };
     }
     if (!verifiedSnapshot) {
-      return { tone: "caution", title: "Waiting for a verified update", detail: "Client information is incomplete or a command is still being confirmed. Delivery controls stay locked.", action: "refresh", label: "Check status" };
+      return { tone: "caution", title: "Waiting for a verified update", detail: "Sheet state is incomplete or a command is still confirming. Delivery controls stay locked.", action: "refresh", label: "Check status" };
     }
     if (pendingBatches.some((profile) => profile.recovery_required)) {
-      return { tone: "caution", title: "A delivery needs safe recovery", detail: "JobSift reported an unfinished Sheet delivery. Inspect it before retrying so jobs are not sent twice.", action: "review", label: "Inspect delivery" };
+      return { tone: "caution", title: "A delivery needs safe recovery", detail: "An unfinished Sheet write was reported. Inspect it before retrying so links are not sent twice.", action: "review", label: "Inspect delivery" };
     }
     if (failedCommand) {
       return {
         tone: "caution",
         title: "Your requested operation failed",
-        detail: "JobSift confirmed that your command failed. A newer unrelated successful run does not clear this failure. Check the failed operation and the client state before trying again.",
+        detail: "JobSift confirmed that your command failed. A newer unrelated successful run does not clear this failure. Check the failed operation and Sheet state before trying again.",
         action: "failed-command",
         label: "View failed operation",
       };
@@ -447,22 +468,41 @@ export function OperationsControl({
     if (latestSnapshot?.run?.status === "completed" && latestSnapshot.run.conclusion === "failure") {
       return { tone: "caution", title: "The last reported operation failed", detail: "Open the recorded activity to see what failed before deciding whether to try again.", action: "activity", label: "View last activity" };
     }
+    if (activeRun) {
+      const started = new Date(activeRun.created_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+      return {
+        tone: "running",
+        title: `${activeRunKind} run #${activeRun.run_number} is ${activeRun.status.replaceAll("_", " ")}`,
+        detail: `Started ${started}. ETA is not reported — avoid starting a duplicate run while this finishes.`,
+        action: "link",
+        label: "View sheets",
+        href: "/clients",
+      };
+    }
     if (latestSnapshot?.profiles.some((profile) => profile.sheet_status !== "ready")) {
-      return { tone: "caution", title: "A client's Google Sheet needs attention", detail: "At least one client's Sheet is not confirmed ready. Check that connection before expecting new deliveries.", action: "link", label: "Check client Sheets", href: "/clients" };
+      return { tone: "caution", title: "A Google Sheet needs attention", detail: "At least one connected Sheet is not confirmed ready. Check permissions before expecting deliveries.", action: "link", label: "Check sheets", href: "/clients" };
     }
     if (latestSnapshot?.profiles.some((profile) => profile.profile_status === "paused")) {
-      return { tone: "attention", title: "A client is paused", detail: "At least one client cannot receive new deliveries yet. Check which client is paused before reviewing or sending more jobs.", action: "link", label: "View paused clients", href: "/clients" };
+      return { tone: "attention", title: "A sheet is paused", detail: "At least one connected Sheet is paused and cannot receive new links yet.", action: "link", label: "View paused sheets", href: "/clients" };
     }
     if (pendingBatches.length) {
-      return { tone: "attention", title: "Jobs are waiting for your decision", detail: "Review the prepared jobs below. Only your approval can release a review-mode batch.", action: "review", label: "Review waiting jobs" };
+      return {
+        tone: "attention",
+        title: "Jobs are waiting for your decision",
+        detail: waitingJobsKnown
+          ? `${waitingJobsCount} prepared job${waitingJobsCount === 1 ? "" : "s"} across ${pendingBatches.length} batch${pendingBatches.length === 1 ? "" : "es"}. Review evidence before anything writes to a Sheet.`
+          : "Review the prepared jobs below. Only your approval can release a review-mode batch.",
+        action: "review",
+        label: "Review waiting jobs",
+      };
     }
     if (latestSnapshot?.profiles.length === 0) {
-      return { tone: "neutral", title: "No client delivery state reported yet", detail: "Set up a client or check its status. JobSift will not invent results.", action: "link", label: "Open clients", href: "/clients" };
+      return { tone: "neutral", title: "No client delivery state reported yet", detail: "Connect a Sheet or check its status. JobSift will not invent results.", action: "link", label: "Open sheets", href: "/clients" };
     }
     if (status.inventory.state !== "active") {
-      return { tone: "caution", title: "Automatic sourcing is not confirmed active", detail: "The reported sourcing workflow is not active. Check the schedule before expecting new jobs.", action: "controls", label: "View sourcing controls" };
+      return { tone: "caution", title: "Automatic sourcing is not confirmed active", detail: "The sourcing workflow is not active. Check the schedule before expecting new links.", action: "controls", label: "View sourcing controls" };
     }
-    return { tone: "neutral", title: "No approval is needed right now", detail: "No pending batches were reported and scheduled sourcing is enabled. This does not guarantee that new jobs were found or sent.", action: "link", label: "View clients", href: "/clients" };
+    return { tone: "neutral", title: "All caught up", detail: "No batches are waiting and automatic sourcing is scheduled. Verified links will appear here when found.", action: "link", label: "View sheets", href: "/clients" };
   })();
 
   function profileLabel(profileId: string) {
@@ -888,7 +928,7 @@ export function OperationsControl({
           <h2 id="driving-home-title" aria-live="polite">{nextStep.title}</h2>
           <p className="operator-driving-description">{nextStep.detail}</p>
         </div>
-        {activeRun ? (
+        {activeRun && nextStep.tone !== "running" ? (
           <div className="operator-notice" data-tone="info" role="status">
             <span className="operator-notice-icon"><UiIcon name="clock" size={18} /></span>
             <div className="operator-notice-body">
@@ -902,6 +942,11 @@ export function OperationsControl({
           </div>
         ) : null}
         <PipelineStrip stages={pipelineStages} />
+        <HeroDailyProgress
+          deliveredToday={sentToday}
+          dailyTarget={dailyTarget}
+          scopeLabel={dailyCapScopeLabel}
+        />
         <div className="operator-driving-actions">
           {nextStep.action === "refresh" ? (
             <button type="button" disabled={busy} onClick={() => void loadStatus()}>
@@ -948,10 +993,10 @@ export function OperationsControl({
             </button>
           ) : null}
         </div>
-        <dl className="operator-driving-metrics" aria-label="Verified client summary">
-          <div><dt><UiIcon name="database" size={12} /> Setups</dt><dd>{countLabel(reportedClients)}</dd></div>
+        <dl className="operator-driving-metrics" aria-label="Verified sheets summary">
+          <div><dt><UiIcon name="database" size={12} /> Sheets</dt><dd>{countLabel(reportedClients)}</dd></div>
           <div><dt><UiIcon name="send" size={12} /> Sent today</dt><dd>{countLabel(sentToday)}</dd></div>
-          <div><dt><UiIcon name="review" size={12} /> To review</dt><dd>{countLabel(batchesNeedingAttention)}</dd></div>
+          <div><dt><UiIcon name="review" size={12} /> {waitingMetricLabel}</dt><dd>{countLabel(waitingJobsCount)}</dd></div>
         </dl>
         <OperatorFeedback error={statusError} message={message} messageTone={messageTone} onRetry={() => void loadStatus()} />
         <OperatorTraceNotice trace={latestSnapshot?.control_trace} existingMessage={message} />
@@ -1281,6 +1326,7 @@ export function OperationsControl({
           deliveredToday={sentToday}
           dailyTarget={dailyTarget}
           observedAt={verifiedSnapshot ? latestSnapshot?.observed_at ?? null : null}
+          scopeLabel={dailyCapScopeLabel}
         />
         <SourceCoveragePanel inventoryState={status?.inventory.state ?? null} />
       </aside>

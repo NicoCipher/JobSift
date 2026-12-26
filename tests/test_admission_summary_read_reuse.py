@@ -1,19 +1,18 @@
 """Real disposable SQLite admission snapshot/report read-volume regression."""
 from __future__ import annotations
 
-import __future__
 import ast
 import json
 import socket
 import tempfile
 import unittest
-from collections import Counter
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
-from job_scout.production_registry import ProductionSourceRegistry, ProductionTarget, sha256_json
+from job_scout.production_registry import ProductionSourceRegistry, sha256_json
+from job_scout.source_discovery import overlay_admitted_targets
 from job_scout.storage.source_discovery import SourceDiscoveryStore
 from job_scout.storage.sqlite import SQLiteRepository
 
@@ -40,18 +39,6 @@ def actual_report_expressions():
     if len(result) != 2:
         raise AssertionError("both runtime report expressions required")
     return result
-
-
-def actual_overlay():
-    tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
-    node = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
-                and n.name == "overlay_admitted_targets")
-    namespace = {"ProductionSourceRegistry": ProductionSourceRegistry,
-                 "ProductionTarget": ProductionTarget, "sha256_json": sha256_json,
-                 "Counter": Counter, "Any": object}
-    exec(compile(ast.Module(body=[node], type_ignores=[]), str(SOURCE), "exec",
-                 flags=__future__.annotations.compiler_flag), namespace)
-    return namespace["overlay_admitted_targets"]
 
 
 def logical_bytes(rows):
@@ -149,7 +136,7 @@ class ReadVolume(unittest.TestCase):
 
     def report(self, expression=None):
         admitted, evidence = self.store.admitted_snapshot(now=NOW,max_health_age_hours=48)
-        runtime, overlay = actual_overlay()(self.base, admitted)
+        runtime, overlay = overlay_admitted_targets(self.base, admitted)
         overlay["health_evidence"] = evidence
         overlay["health_evidence_sha256"] = sha256_json(evidence)
         if expression is None:
@@ -166,7 +153,7 @@ class ReadVolume(unittest.TestCase):
         oracle, baseline = self.capture(self.report)
         self.assertEqual((baseline["admission_queries"],baseline["admission_rows"]), (2,600))
         for expression in actual_report_expressions():
-            output, metrics = self.capture(lambda:self.report(expression))
+            output, metrics = self.capture(lambda expression=expression: self.report(expression))
             self.assertEqual(output,oracle)
             self.assertEqual(metrics["connections"],baseline["connections"]-1)
             self.assertEqual(metrics["queries"],baseline["queries"]-1)
@@ -184,7 +171,7 @@ class ReadVolume(unittest.TestCase):
                 self.seed(n)
                 oracle, baseline = self.capture(self.report)
                 for expression in actual_report_expressions():
-                    output, metrics = self.capture(lambda:self.report(expression))
+                    output, metrics = self.capture(lambda expression=expression: self.report(expression))
                     self.assertEqual(output,oracle)
                     self.assertEqual(metrics["admission_rows"],n)
                     self.assertEqual(metrics["queries"],baseline["queries"]-1)
@@ -213,7 +200,7 @@ class ReadVolume(unittest.TestCase):
     def test_runtime_count_always_matches_validated_snapshot_not_later_change(self):
         self.seed(2)
         admitted, evidence = self.store.admitted_snapshot(now=NOW)
-        runtime, overlay = actual_overlay()(self.base, admitted)
+        runtime, overlay = overlay_admitted_targets(self.base, admitted)
         original_digest = sha256_json(runtime.model_dump(mode="json"))
         original_evidence_digest = sha256_json(evidence)
         with self.repository.connect() as connection:
