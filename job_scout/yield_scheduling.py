@@ -143,18 +143,15 @@ def load_target_yield_state(
     last_eligible: dict[str, datetime] = {}
 
     with repository.connect() as connection:
-        observation_rows = connection.execute(
-            "SELECT run_id,target_identity,source,completed_at "
-            "FROM inventory_target_observations "
-            "WHERE status IN ('success','partial') AND completed_at>=? "
-            "ORDER BY completed_at,target_identity",
-            (cutoff.isoformat(),),
-        ).fetchall()
+        # Each membership already carries its observation coordinates. Preserve
+        # zero-job observations with a LEFT JOIN so the separate observation
+        # read is unnecessary. Actual membership order and payload SQL are
+        # unchanged; null job IDs contribute only to the observation count.
         membership_rows = connection.execute(
             "SELECT o.run_id,o.target_identity,o.source,o.completed_at,"
             "r.job_id "
             "FROM inventory_target_observations o "
-            "JOIN inventory_run_jobs r "
+            "LEFT JOIN inventory_run_jobs r "
             "ON r.run_id=o.run_id AND r.target_identity=o.target_identity "
             "WHERE o.status IN ('success','partial') AND o.completed_at>=? "
             "ORDER BY o.completed_at,o.target_identity,r.job_id",
@@ -174,15 +171,11 @@ def load_target_yield_state(
         for row in payload_rows
     }
 
-    for row in observation_rows:
-        target_identity = row["target_identity"]
-        if approved.get(target_identity) == row["source"]:
-            observations[target_identity].add(row["run_id"])
-
     for row in membership_rows:
         target_identity = row["target_identity"]
         if approved.get(target_identity) != row["source"]:
             continue
+        observations[target_identity].add(row["run_id"])
         job = jobs_by_id.get(row["job_id"])
         if job is None:
             continue
