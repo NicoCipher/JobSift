@@ -87,9 +87,9 @@ export function PresentationSettings() {
             savePreferences({ theme: e.target.value as Preferences["theme"] })
           }
         >
+          <option value="dark">Dark (Obsidian)</option>
+          <option value="light">Light (Paper)</option>
           <option value="system">System</option>
-          <option value="light">Light</option>
-          <option value="dark">Dark</option>
         </select>
       </label>
       <label className="settings-field">

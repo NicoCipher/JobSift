@@ -191,7 +191,7 @@ test("operations control fails closed without server command credentials", async
   // Technical controls stay hidden during normal use; open them explicitly
   // for legacy backend-control regression coverage.
   await page.locator("#manual-controls > summary").click();
-  await expect(page.getByRole("heading", { name: "Operations" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Search", exact: true })).toBeVisible();
   await expect(page.locator(".operator-driving-home")).toBeVisible();
   await expect(page.getByRole("heading", { name: "Find Jobs" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Clients & Sheets" })).toBeVisible();
@@ -1405,11 +1405,11 @@ test("Clients page shows operator state without exposing opaque identifiers", as
   });
 
   await page.goto("/clients");
-  await expect(page.getByRole("heading", { name: "Clients", level: 1 })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Sheets", level: 1 })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Example client" })).toBeVisible();
   await expect(page.getByText("Active", { exact: true })).toBeVisible();
   await page.locator(".client-card").getByText("Delivery details", { exact: true }).click();
-  await expect(page.locator(".client-card").getByText("Review first", { exact: true })).toBeVisible();
+  await expect(page.locator(".client-card-details").getByText("Review first", { exact: true })).toBeVisible();
   await expect(page.getByText("17", { exact: true })).toBeVisible();
   await expect(page.getByText("Connected", { exact: true })).toBeVisible();
   await expect(page.getByText("63 jobs", { exact: true })).toBeVisible();

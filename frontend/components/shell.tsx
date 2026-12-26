@@ -20,17 +20,17 @@ const navigation = [
   ["Settings", "/settings"],
 ];
 
+// Three unmistakable primary destinations for the operator experience.
 const operatorNavigation = [
-  ["Home", "/operations"],
-  ["Clients", "/clients"],
+  ["Search", "/operations"],
   ["Review", "/review"],
-  ["Settings", "/settings"],
+  ["Sheets", "/clients"],
 ];
 
 const navIcons: Record<string, IconName> = {
   "/dashboard": "home",
-  "/operations": "home",
-  "/clients": "users",
+  "/operations": "radar",
+  "/clients": "database",
   "/review": "review",
   "/jobs": "briefcase",
   "/briefs": "review",
@@ -62,6 +62,13 @@ export function Shell({
     menu.current?.focus();
   };
 
+  const isCurrent = (path: string) => {
+    if (path === "/clients") {
+      return pathname === "/clients" || pathname.startsWith("/clients/");
+    }
+    return pathname === path;
+  };
+
   const links = (mobile = false) => {
     const items = operatorMode
       ? operatorNavigation
@@ -77,10 +84,10 @@ export function Shell({
           <Link
             key={path}
             href={path}
-            aria-current={pathname === path ? "page" : undefined}
+            aria-current={isCurrent(path) ? "page" : undefined}
             onClick={mobile ? close : undefined}
           >
-            <UiIcon name={navIcons[path] ?? "layers"} size={20} />
+            <UiIcon name={navIcons[path] ?? "layers"} size={19} />
             <span>{name}</span>
           </Link>
         ))}
@@ -89,7 +96,7 @@ export function Shell({
   };
 
   const clientScope = operatorMode
-    ? "Private workspace"
+    ? "Private"
     : `Client: ${client?.display_name ?? "Unavailable"}`;
   const operatorLabel = operatorMode
     ? "Owner only"
@@ -113,20 +120,56 @@ export function Shell({
           </button>
         ) : null}
         <Link href={operatorMode ? "/operations" : liveMode ? "/clients" : "/jobs"} className="wordmark">
-          <span className="brand-symbol"><UiIcon name="layers" size={23} /></span>
+          <span className="brand-symbol"><UiIcon name="layers" size={19} /></span>
           <span className="brand-name">Job<span>Sift</span></span>
         </Link>
-        <span className={operatorMode ? "workspace-chip" : "client-scope"}>{operatorMode ? <UiIcon name="lock" size={15} /> : null}{clientScope}</span>
-        <span className="operator">{operatorLabel}</span>
+        {operatorMode ? (
+          <div className="topbar-actions">
+            <span className="workspace-chip">
+              <UiIcon name="lock" size={12} />
+              <span>{clientScope}</span>
+            </span>
+            <Link
+              href="/settings"
+              className="topbar-settings-link"
+              aria-label="Settings"
+              aria-current={pathname === "/settings" ? "page" : undefined}
+            >
+              <UiIcon name="settings" size={18} />
+            </Link>
+          </div>
+        ) : (
+          <>
+            <span className="client-scope">{clientScope}</span>
+            <span className="operator">{operatorLabel}</span>
+          </>
+        )}
       </header>
       <div className="shell">
         <aside className="sidebar">
-          <p className="sidebar-heading">YOUR WORKSPACE</p>
+          <p className="sidebar-heading">WORKSPACE</p>
           {links()}
+          {operatorMode ? (
+            <nav className="workspace-utility-navigation" aria-label="Workspace settings">
+              <Link
+                href="/clients/new"
+                aria-current={pathname === "/clients/new" ? "page" : undefined}
+              >
+                <UiIcon name="plus" size={18} />
+                <span>Add Sheet</span>
+              </Link>
+              <Link
+                href="/settings"
+                aria-current={pathname === "/settings" ? "page" : undefined}
+              >
+                <UiIcon name="settings" size={18} />
+                <span>Settings</span>
+              </Link>
+            </nav>
+          ) : null}
           <div className="sidebar-foot">
-            <div className="sidebar-foot-icon"><UiIcon name="sparkles" size={20} /></div>
-            <strong>Less noise. More progress.</strong>
-            <p>Focus on what matters today.</p>
+            <strong>Discover → Verify → Deliver</strong>
+            <p>Fresh remote roles verified on official employer pages before Sheet delivery.</p>
           </div>
         </aside>
         <main id="main" tabIndex={-1}>
@@ -149,11 +192,11 @@ export function Shell({
           {children}
         </main>
       </div>
-      {operatorMode ? (
+      {operatorMode && pathname !== "/owner-login" ? (
         <nav className="mobile-dock" aria-label="Mobile primary navigation">
           {operatorNavigation.map(([name, path]) => (
-            <Link key={path} href={path} aria-current={pathname === path ? "page" : undefined}>
-              <UiIcon name={navIcons[path] ?? "home"} size={22} />
+            <Link key={path} href={path} aria-current={isCurrent(path) ? "page" : undefined}>
+              <UiIcon name={navIcons[path] ?? "radar"} size={18} />
               <span>{name}</span>
             </Link>
           ))}

@@ -32,6 +32,19 @@ US_BRIEF = load_us_brief()
 assert US_BRIEF is not None
 
 
+@pytest.fixture(autouse=True)
+def _align_daily_batch_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep pre-append delivery freshness checks on this module's synthetic NOW timeline."""
+    from job_scout.storage import daily_batches
+
+    class FixtureDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.astimezone(tz) if tz is not None else NOW.replace(tzinfo=None)
+
+    monkeypatch.setattr(daily_batches, "datetime", FixtureDateTime)
+
+
 def _hcl_record(
     job_id: str,
     url: str,

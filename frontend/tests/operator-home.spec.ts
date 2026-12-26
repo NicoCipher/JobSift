@@ -16,23 +16,26 @@ test("production operator opens Operations and hides obsolete demo routes", asyn
   await expect(page).toHaveURL(/\/operations\/?$/);
   await expect(page.locator(".operator-driving-home")).toBeVisible();
   await expect(page.locator(".brand-symbol svg")).toHaveCount(1);
-  await expect(page.locator(".page-title-symbol svg")).toHaveCount(1);
+  await expect(page.getByRole("heading", { name: "Search", level: 1 })).toBeVisible();
   await expect(page.locator(".operator-hero-emblem svg")).toHaveCount(1);
   await expect(page.locator(".operator-driving-metrics svg")).toHaveCount(3);
 
   await expect(page.locator("#manual-controls")).not.toHaveAttribute("open", "");
   await expect(page.locator(".operations-primary-action")).toBeHidden();
   const nav = page.getByRole("navigation", { name: "Primary navigation" });
-  await expect(nav.getByRole("link", { name: "Home" })).toHaveAttribute(
+  await expect(nav.getByRole("link", { name: "Search" })).toHaveAttribute(
     "aria-current",
     "page",
   );
   await expect(nav.locator("a")).toHaveText([
-    "Home",
-    "Clients",
+    "Search",
     "Review",
-    "Settings",
+    "Sheets",
   ]);
+  await expect(page.getByRole("link", { name: "Settings" }).first()).toHaveAttribute(
+    "href",
+    "/settings",
+  );
   await expect(page.getByRole("link", { name: "JobSift" })).toHaveAttribute(
     "href",
     "/operations",
@@ -244,8 +247,8 @@ test("private owner navigation stays usable at 360px", async ({ page }) => {
   await page.getByRole("button", { name: "Unlock JobSift" }).click();
   await expect(page).toHaveURL(/\/operations\/?$/);
   await expect(page.locator(".mobile-dock")).toBeVisible();
-  await expect(page.locator(".mobile-dock a")).toHaveCount(4);
-  await expect(page.locator(".mobile-dock a[aria-current=page]")).toContainText("Home");
+  await expect(page.locator(".mobile-dock a")).toHaveCount(3);
+  await expect(page.locator(".mobile-dock a[aria-current=page]")).toContainText("Search");
   await expect(page.locator(".workspace-navigation")).toBeHidden();
   const width = await page.evaluate(() => document.documentElement.scrollWidth);
   expect(width).toBeLessThanOrEqual(360);
@@ -457,5 +460,5 @@ test("a signed-in owner can reach Review when Home has counts but no private pre
   await expect(page.getByRole("link", { name: "Open job" })).toHaveCount(0);
   await page.getByRole("link", { name: "Open full Review" }).click();
   await expect(page).toHaveURL(/\/review\/?$/);
-  await expect(page.getByRole("heading", { name: "Review jobs" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Review", level: 1 })).toBeVisible();
 });
