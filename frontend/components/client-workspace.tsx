@@ -166,13 +166,6 @@ function reasonText(reason: string) {
   return normalized ? normalized.charAt(0).toUpperCase() + normalized.slice(1) : "";
 }
 
-function initialsFor(name: string) {
-  const parts = name.trim().split(/\s+/).filter(Boolean);
-  if (!parts.length) return "JS";
-  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
-  return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
-}
-
 export function ClientWorkspace({
   profiles,
   surface,
@@ -711,26 +704,31 @@ export function ClientWorkspace({
     return (
       <div className="operator-workspace">
         {confirmationDialog}
-        <dl className="operator-driving-metrics" aria-label="Sheets summary">
-          <div>
-            <dt><UiIcon name="send" size={12} /> Sent today</dt>
-            <dd>{totalSent === null ? "—" : totalSent.toLocaleString()}{totalQuota !== null ? <span className="js-metric-denom">/{totalQuota.toLocaleString()}</span> : null}</dd>
-          </div>
-          <div>
-            <dt><UiIcon name="clock" size={12} /> To review</dt>
-            <dd>{count(totalWaiting)}</dd>
-          </div>
-          <div>
-            <dt><UiIcon name="bolt" size={12} /> Auto mode</dt>
-            <dd>{count(autoCount)}</dd>
-          </div>
-        </dl>
+        <div className="js-sheets-summary-wrap">
+          <dl className="operator-driving-metrics js-sheets-metrics" aria-label="Sheets summary">
+            <div>
+              <dt><UiIcon name="send" size={12} /> Sent today</dt>
+              <dd>{totalSent === null ? "—" : totalSent.toLocaleString()}{totalQuota !== null ? <span className="js-metric-denom">/{totalQuota.toLocaleString()}</span> : null}</dd>
+            </div>
+            <div>
+              <dt><UiIcon name="clock" size={12} /> Jobs waiting</dt>
+              <dd>{count(totalWaiting)}</dd>
+            </div>
+            <div>
+              <dt><UiIcon name="bolt" size={12} /> Auto mode</dt>
+              <dd>{count(autoCount)}</dd>
+            </div>
+          </dl>
+          <p className="js-scope-note">
+            Totals across all {configured.length} connected sheet{configured.length === 1 ? "" : "s"} (including paused).
+          </p>
+        </div>
 
         <div className="js-sheets-toolbar">
           <h2>Connected Sheets ({configured.length})</h2>
           <Link href="/clients/new" className="js-add-sheet-btn">
             <UiIcon name="plus" size={16} />
-            <span>Add a client</span>
+            <span>Add a sheet</span>
           </Link>
         </div>
 
@@ -748,7 +746,7 @@ export function ClientWorkspace({
           </div>
         ) : null}
 
-        <section className="client-grid" aria-label="JobSift clients">
+        <section className="client-grid js-sheets-list" aria-label="JobSift clients">
           {configured.length ? (
             configured.map(({ config, state }) => {
               const waiting = !stateVerified || !state
@@ -767,21 +765,28 @@ export function ClientWorkspace({
                 state.daily_quota > 0
                   ? Math.min(100, Math.round((state.delivered_today / state.daily_quota) * 100))
                   : null;
-              const avatarTone =
+              const dotTone =
                 !stateVerified || state?.profile_status === "paused" || state?.sheet_status !== "ready"
                   ? "amber"
                   : waiting !== null && waiting > 0
                     ? "cyan"
                     : "emerald";
+              const sheetStatusLabel = !stateVerified
+                ? "Unverified"
+                : state?.sheet_status === "ready"
+                  ? "Sheet ready"
+                  : state?.sheet_status === "disabled"
+                    ? "Sheet disabled"
+                    : "Sheet unknown";
               return (
                 <article
-                  className="client-card"
+                  className="client-card js-sheet-row"
                   id={clientAnchor(config)}
                   key={config.profile_id}
                 >
                   <div className="client-card-head">
                     <div className="client-card-title">
-                      <span className="client-avatar" data-tone={avatarTone}>{initialsFor(config.client_name)}</span>
+                      <span className="js-sheet-dot" data-tone={dotTone} aria-hidden="true" />
                       <div style={{ minWidth: 0 }}>
                         <h3>{config.client_name}</h3>
                         <p>{config.destination_name}</p>
@@ -800,9 +805,9 @@ export function ClientWorkspace({
 
                   {quotaRatio !== null ? (
                     <div className="js-meter-block" style={{ gap: 6 }}>
-                      <div style={{ display: "flex", justifyContent: "space-between", fontFamily: "var(--mono)", fontSize: "0.75rem", color: "var(--muted)" }}>
+                      <div className="js-sheet-cap-row">
                         <span>{state?.delivery_mode === "auto" ? "Auto delivery" : "Review first"}</span>
-                        <span>{count(state?.delivered_today)} / {count(state?.daily_quota)} daily cap</span>
+                        <span className="js-sheet-cap-nums">{count(state?.delivered_today)} / {count(state?.daily_quota)} daily cap</span>
                       </div>
                       <div className="js-track">
                         <div className="js-fill" data-tone={state?.profile_status === "paused" ? "amber" : quotaRatio >= 90 ? "amber" : "emerald"} style={{ width: `${quotaRatio}%` }} />
@@ -810,19 +815,13 @@ export function ClientWorkspace({
                     </div>
                   ) : null}
 
-                  <div className="client-facts">
-                    <div><span><UiIcon name="send" size={14} /> Jobs sent today</span><strong>{count(stateVerified ? state?.delivered_today : null)}</strong></div>
-                    <div><span><UiIcon name="clock" size={14} /> Waiting for you</span><strong>{count(waiting)}</strong></div>
-                    <div><span><UiIcon name="sheet" size={14} /> Google Sheet</span><strong>{!stateVerified ? "Not verified" : state?.sheet_status === "ready" ? "Connected" : state?.sheet_status === "disabled" ? "Needs attention" : "Unknown"}</strong></div>
-                  </div>
-                  <details className="client-card-details">
-                    <summary>Delivery details</summary>
-                    <div className="client-facts">
-                      <div><span>Delivery mode</span><strong>{!stateVerified ? "—" : state?.delivery_mode === "auto" ? "Automatic" : state?.delivery_mode === "review" ? "Review first" : "—"}</strong></div>
-                      <div><span>Daily job limit</span><strong>{count(stateVerified ? state?.daily_quota : null)}</strong></div>
-                      <div><span>Last matching result</span><strong>{!stateVerified || lastResult === undefined ? "Not verified" : `${lastResult.toLocaleString()} jobs`}</strong></div>
-                    </div>
-                  </details>
+                  <p className="js-sheet-meta-line">
+                    <span><strong>{count(stateVerified ? state?.delivered_today : null)}</strong> sent today</span>
+                    <span aria-hidden="true">·</span>
+                    <span><strong>{count(waiting)}</strong> waiting</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{sheetStatusLabel}</span>
+                  </p>
 
                   {state?.recovery_required ? (
                     <div className="error">
@@ -833,10 +832,10 @@ export function ClientWorkspace({
                     <div className="notice">This client cannot receive new jobs until the Sheet is ready.</div>
                   ) : null}
 
-                  <div className="client-actions">
+                  <div className="client-actions js-sheet-actions">
                     {stateVerified && state?.recovery_required ? (
                       <Link className="client-primary-action" href="/operations#review-queue">
-                        <UiIcon name="shield" size={17} /> Check safe delivery recovery
+                        <UiIcon name="shield" size={16} /> Check safe delivery recovery
                       </Link>
                     ) : stateVerified && state && state.sheet_status !== "ready" ? (
                       <button
@@ -845,7 +844,7 @@ export function ClientWorkspace({
                         disabled={busy || !state}
                         onClick={() => state ? void clientAction(config, state, state.sheet_status === "disabled" ? "sheet-enable" : "sheet-check") : undefined}
                       >
-                        <UiIcon name="sheet" size={17}/> {state?.sheet_status === "disabled" ? "Verify and re-enable Sheet" : "Check Google Sheet"}
+                        <UiIcon name="sheet" size={16}/> {state?.sheet_status === "disabled" ? "Verify and re-enable Sheet" : "Check Google Sheet"}
                       </button>
                     ) : stateVerified && state?.profile_status === "paused" ? (
                       <button
@@ -854,18 +853,29 @@ export function ClientWorkspace({
                         disabled={busy || !state}
                         onClick={() => state ? void clientAction(config, state, "resume") : undefined}
                       >
-                        <UiIcon name="play" size={17}/> Resume deliveries
+                        <UiIcon name="play" size={16}/> Resume deliveries
                       </button>
                     ) : waiting !== null && waiting > 0 ? (
                       <Link className="client-primary-action" href={`/review#${clientAnchor(config)}`}>
-                        <UiIcon name="review" size={17}/> Review {waiting.toLocaleString()} job{waiting === 1 ? "" : "s"}
+                        <UiIcon name="review" size={16}/> Review {waiting.toLocaleString()} job{waiting === 1 ? "" : "s"}
                       </Link>
                     ) : (
                       <span className="client-action-note">
-                        <UiIcon name={waiting === null ? "clock" : "check"} size={17} /> {waiting === null ? "Waiting for a verified update" : "No action needed right now"}
+                        <UiIcon name={waiting === null ? "clock" : "check"} size={15} /> {waiting === null ? "Awaiting verified update" : "No action needed"}
                       </span>
                     )}
-                    <details className="client-card-details client-more-actions">
+                  </div>
+
+                  <div className="js-sheet-disclosures">
+                    <details className="client-card-details js-quiet-disclosure">
+                      <summary>Delivery details</summary>
+                      <div className="client-facts js-inline-facts">
+                        <div><span>Delivery mode</span><strong>{!stateVerified ? "—" : state?.delivery_mode === "auto" ? "Automatic" : state?.delivery_mode === "review" ? "Review first" : "—"}</strong></div>
+                        <div><span>Daily job limit</span><strong>{count(stateVerified ? state?.daily_quota : null)}</strong></div>
+                        <div><span>Last matching result</span><strong>{!stateVerified || lastResult === undefined ? "Not verified" : `${lastResult.toLocaleString()} jobs`}</strong></div>
+                      </div>
+                    </details>
+                    <details className="client-card-details client-more-actions js-quiet-disclosure">
                       <summary>More actions</summary>
                       <div className="client-extra-actions">
                         {state?.profile_status === "active" ? (
@@ -938,10 +948,7 @@ export function ClientWorkspace({
   return (
     <div className="operator-workspace">
       {confirmationDialog}
-      <div className="js-review-topbar">
-        <p className="metadata">
-          Check waiting jobs before anything writes to a client&apos;s Google Sheet.
-        </p>
+      <div className="js-review-topbar js-review-topbar-slim">
         <button type="button" className="secondary-action js-refresh-btn" disabled={busy} onClick={() => void loadStatus()}>
           <UiIcon name="refresh" size={16} />
           <span>Refresh</span>
@@ -999,7 +1006,7 @@ export function ClientWorkspace({
                       {state.selected_count === 1 ? "" : "s"} waiting · {config.destination_name}
                     </p>
                   </div>
-                  <Link className="operator-text-link" href={`/clients#${clientAnchor(config)}`}><UiIcon name="arrow-right" size={16}/> Back to client</Link>
+                  <Link className="operator-text-link js-back-link" href={`/clients#${clientAnchor(config)}`}><UiIcon name="arrow-left" size={15}/> Back to sheets</Link>
                 </div>
 
                 {state.recovery_required ? (
@@ -1024,16 +1031,18 @@ export function ClientWorkspace({
                   </OperatorNotice>
                 ) : review ? (
                   <>
-                    <div className="review-summary">
-                      <div><span>Prepared</span><strong>{review.selected_count.toLocaleString()}</strong></div>
-                      <div><span>Kept</span><strong>{keptCount.toLocaleString()}</strong></div>
-                      <div><span>Removed</span><strong>{removedOrdinals.length.toLocaleString()}</strong></div>
-                      <div><span>Freshness limit</span><strong>{review.freshness_limit_hours ? `${review.freshness_limit_hours}h` : "Not set"}</strong></div>
+                    <div className="review-summary js-review-strip" aria-label="Review batch summary">
+                      <div><strong>{review.selected_count.toLocaleString()}</strong><span>prepared</span></div>
+                      <div><strong>{keptCount.toLocaleString()}</strong><span>kept</span></div>
+                      <div><strong>{removedOrdinals.length.toLocaleString()}</strong><span>removed</span></div>
+                      <div><strong>{review.freshness_limit_hours ? `${review.freshness_limit_hours}h` : "—"}</strong><span>max age</span></div>
                     </div>
 
                     {(() => {
-                      const readyCount = review.items.filter((item) => item.release_ready).length;
-                      const heldCount = review.items.length - readyCount;
+                      const readyItems = review.items.filter((item) => item.release_ready);
+                      const heldItems = review.items.filter((item) => !item.release_ready);
+                      const readyCount = readyItems.length;
+                      const heldCount = heldItems.length;
                       const visibleItems = review.items.filter((item) =>
                         reviewFilter === "ready"
                           ? item.release_ready
@@ -1045,6 +1054,112 @@ export function ClientWorkspace({
                         typeof state.daily_quota === "number" && typeof state.delivered_today === "number"
                           ? Math.max(0, state.daily_quota - state.delivered_today)
                           : null;
+
+                      const renderReviewItem = (item: (typeof review.items)[number]) => {
+                        const isRemoved = removedOrdinals.includes(item.ordinal);
+                        const isCopied = item.application_link !== null && copiedUrl === item.application_link;
+                        const hasHoldInfo = item.review_reasons.length > 0 || item.warnings.length > 0;
+                        const isHeld = !item.release_ready;
+                        const remoteLabel =
+                          item.remote_status === "remote"
+                            ? "Remote"
+                            : item.remote_status === "hybrid"
+                              ? "Hybrid"
+                              : item.remote_status === "onsite"
+                                ? "On-site"
+                                : "Work mode unclear";
+                        const locationMentionsRemote =
+                          item.remote_status === "remote" &&
+                          Boolean(item.location && /remote/i.test(item.location));
+                        return (
+                          <article
+                            className={`review-job js-review-row${isHeld ? " is-held" : ""}${isRemoved ? " removed" : ""}`}
+                            key={item.ordinal}
+                          >
+                            <div className="review-job-head">
+                              <div className="review-job-title-block">
+                                <h4>{item.title || "Untitled job"}</h4>
+                                <p className="review-company">{item.company || "Unknown company"}</p>
+                              </div>
+                              <span className={`status ${item.decision}`}>
+                                {humanDecision(item.decision)}
+                              </span>
+                            </div>
+
+                            <div className="review-evidence">
+                              <span>{postingAge(item)}</span>
+                              <span>{item.source || "Unknown source"}</span>
+                              {!locationMentionsRemote ? <span>{remoteLabel}</span> : null}
+                              {item.location ? <span>{item.location}</span> : null}
+                            </div>
+
+                            {hasHoldInfo ? (
+                              <div className="review-warning js-hold-panel" role="status">
+                                <strong>Held from auto-delivery</strong>
+                                {item.review_reasons.length ? (
+                                  <ul>
+                                    {item.review_reasons.map((reason) => (
+                                      <li key={reason}>{reasonText(reason)}</li>
+                                    ))}
+                                  </ul>
+                                ) : null}
+                                {item.warnings.map((warning) => (
+                                  <p key={warning}>{warning}</p>
+                                ))}
+                              </div>
+                            ) : null}
+
+                            {item.matched_reasons.length ? (
+                              <div className={`review-why${isHeld ? " is-muted" : ""}`}>
+                                <span className="js-why-label">Matched</span>
+                                <span className="js-why-inline">
+                                  {item.matched_reasons.map((reason) => (
+                                    <span key={reason}>{reasonText(reason)}</span>
+                                  ))}
+                                </span>
+                              </div>
+                            ) : null}
+
+                            <div className="review-job-actions-grid">
+                              {item.application_link ? (
+                                <>
+                                  <ExternalLink
+                                    href={item.application_link}
+                                    className={isHeld ? "secondary-action js-held-link" : "secondary-action"}
+                                  >
+                                    Open job
+                                  </ExternalLink>
+                                  <button
+                                    type="button"
+                                    className={`secondary-action${isHeld ? " js-held-link" : ""}`}
+                                    onClick={() => void copyJobLink(item.application_link!)}
+                                  >
+                                    <UiIcon name={isCopied ? "check" : "copy"} size={14} />
+                                    <span>{isCopied ? "Copied" : "Copy link"}</span>
+                                  </button>
+                                </>
+                              ) : null}
+                              <button
+                                type="button"
+                                className={isRemoved ? "js-toggle-keep" : "secondary-action js-toggle-remove"}
+                                aria-pressed={isRemoved}
+                                onClick={() =>
+                                  setRemoved((current) => {
+                                    const values = new Set(current[batchId] ?? []);
+                                    if (values.has(item.ordinal)) values.delete(item.ordinal);
+                                    else values.add(item.ordinal);
+                                    return { ...current, [batchId]: [...values].sort((a, b) => a - b) };
+                                  })
+                                }
+                              >
+                                {isRemoved ? "Keep" : "Remove"}
+                              </button>
+                            </div>
+                            {isRemoved ? <div className="review-removed-label">Excluded — will not be sent</div> : null}
+                          </article>
+                        );
+                      };
+
                       return (
                         <>
                           <div className="js-tab-strip js-tab-strip-3" role="group" aria-label="Filter review jobs">
@@ -1077,7 +1192,8 @@ export function ClientWorkspace({
                           <div className="review-toolbar">
                             <button
                               type="button"
-                              className="secondary-action"
+                              className="secondary-action js-exclude-held-btn"
+                              disabled={heldCount === 0}
                               onClick={() =>
                                 setRemoved((current) => ({
                                   ...current,
@@ -1087,101 +1203,24 @@ export function ClientWorkspace({
                                 }))
                               }
                             >
-                              Approve all eligible
+                              Exclude held jobs
                             </button>
                             <span>
-                              Every kept job is re-checked again immediately before Sheet delivery.
+                              Selection only — nothing is sent until you confirm below. Kept jobs are re-checked immediately before delivery.
                             </span>
                           </div>
 
-                          <div className="review-list">
-                            {visibleItems.length ? visibleItems.map((item) => {
-                              const isRemoved = removedOrdinals.includes(item.ordinal);
-                              const isCopied = item.application_link !== null && copiedUrl === item.application_link;
-                              const hasHoldInfo = item.review_reasons.length > 0 || item.warnings.length > 0;
-                              return (
-                                <article
-                                  className={`review-job${isRemoved ? " removed" : ""}`}
-                                  key={item.ordinal}
-                                >
-                                  <div className="review-job-head">
-                                    <div className="review-job-title-block">
-                                      <h4>{item.title || "Untitled job"}</h4>
-                                      <p className="review-company">{item.company || "Unknown company"}</p>
-                                    </div>
-                                    <span className={`status ${item.decision}`}>
-                                      {humanDecision(item.decision)}
-                                    </span>
-                                  </div>
-
-                                  <div className="review-evidence">
-                                    <span>{postingAge(item)}</span>
-                                    <span>{item.source || "Unknown source"}</span>
-                                    <span>{item.remote_status === "remote" ? "Remote" : item.remote_status === "hybrid" ? "Hybrid" : item.remote_status === "onsite" ? "On-site" : "Work mode unclear"}</span>
-                                    {item.location ? <span>{item.location}</span> : null}
-                                  </div>
-
-                                  {item.matched_reasons.length ? (
-                                    <div className="review-why">
-                                      <strong>Why it matched</strong>
-                                      <ul>
-                                        {item.matched_reasons.map((reason) => (
-                                          <li key={reason}>{reasonText(reason)}</li>
-                                        ))}
-                                      </ul>
-                                    </div>
-                                  ) : null}
-
-                                  {hasHoldInfo ? (
-                                    <div className="review-warning" role="status">
-                                      <strong>Held from auto-delivery</strong>
-                                      {item.review_reasons.length ? (
-                                        <ul>
-                                          {item.review_reasons.map((reason) => (
-                                            <li key={reason}>{reasonText(reason)}</li>
-                                          ))}
-                                        </ul>
-                                      ) : null}
-                                      {item.warnings.map((warning) => (
-                                        <p key={warning}>{warning}</p>
-                                      ))}
-                                    </div>
-                                  ) : null}
-
-                                  <div className="review-job-actions-grid">
-                                    {item.application_link ? (
-                                      <>
-                                        <ExternalLink href={item.application_link}>Open job</ExternalLink>
-                                        <button
-                                          type="button"
-                                          className="secondary-action"
-                                          onClick={() => void copyJobLink(item.application_link!)}
-                                        >
-                                          <UiIcon name={isCopied ? "check" : "copy"} size={15} />
-                                          <span>{isCopied ? "Copied" : "Copy link"}</span>
-                                        </button>
-                                      </>
-                                    ) : null}
-                                    <button
-                                      type="button"
-                                      className={isRemoved ? "js-toggle-keep" : "secondary-action js-toggle-remove"}
-                                      aria-pressed={isRemoved}
-                                      onClick={() =>
-                                        setRemoved((current) => {
-                                          const values = new Set(current[batchId] ?? []);
-                                          if (values.has(item.ordinal)) values.delete(item.ordinal);
-                                          else values.add(item.ordinal);
-                                          return { ...current, [batchId]: [...values].sort((a, b) => a - b) };
-                                        })
-                                      }
-                                    >
-                                      {isRemoved ? "Keep" : "Remove"}
-                                    </button>
-                                  </div>
-                                  {isRemoved ? <div className="review-removed-label">Excluded — will not be sent</div> : null}
-                                </article>
-                              );
-                            }) : (
+                          <div className="review-list js-review-list">
+                            {reviewFilter === "all" && readyCount > 0 && heldCount > 0 ? (
+                              <>
+                                <p className="js-review-group-label" data-tone="emerald">Ready to send ({readyCount})</p>
+                                {readyItems.map(renderReviewItem)}
+                                <p className="js-review-group-label" data-tone="amber">Held — needs inspection ({heldCount})</p>
+                                {heldItems.map(renderReviewItem)}
+                              </>
+                            ) : visibleItems.length ? (
+                              visibleItems.map(renderReviewItem)
+                            ) : (
                               <p className="metadata">No jobs in this filter view.</p>
                             )}
                           </div>

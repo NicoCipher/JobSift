@@ -101,6 +101,14 @@ export function Shell({
   const operatorLabel = operatorMode
     ? "Owner only"
     : `${session?.display_name ?? "Operator"} · ${liveMode ? "trusted local session" : "fixture session"}`;
+  const activeOperatorSection =
+    pathname === "/review"
+      ? "Review"
+      : pathname === "/clients" || pathname.startsWith("/clients/")
+        ? "Sheets"
+        : pathname === "/settings"
+          ? "Settings"
+          : "Search";
 
   return (
     <>
@@ -119,16 +127,20 @@ export function Shell({
             <UiIcon name="menu" />
           </button>
         ) : null}
-        <Link href={operatorMode ? "/operations" : liveMode ? "/clients" : "/jobs"} className="wordmark">
-          <span className="brand-symbol"><UiIcon name="layers" size={19} /></span>
-          <span className="brand-name">Job<span>Sift</span></span>
-        </Link>
+        <div className="js-brand-group">
+          <Link href={operatorMode ? "/operations" : liveMode ? "/clients" : "/jobs"} className="wordmark">
+            <span className="brand-symbol"><UiIcon name="layers" size={18} /></span>
+            <span className="brand-name">Job<span>Sift</span></span>
+          </Link>
+          {operatorMode && pathname !== "/owner-login" ? (
+            <span className="js-topbar-crumb" aria-hidden="true">
+              <span className="js-topbar-slash">/</span>
+              <span className="js-topbar-section">{activeOperatorSection}</span>
+            </span>
+          ) : null}
+        </div>
         {operatorMode ? (
           <div className="topbar-actions">
-            <span className="workspace-chip">
-              <UiIcon name="lock" size={12} />
-              <span>{clientScope}</span>
-            </span>
             <Link
               href="/settings"
               className="topbar-settings-link"
@@ -147,7 +159,7 @@ export function Shell({
       </header>
       <div className="shell">
         <aside className="sidebar">
-          <p className="sidebar-heading">WORKSPACE</p>
+          <p className="sidebar-heading">Workspace</p>
           {links()}
           {operatorMode ? (
             <nav className="workspace-utility-navigation" aria-label="Workspace settings">
@@ -155,21 +167,20 @@ export function Shell({
                 href="/clients/new"
                 aria-current={pathname === "/clients/new" ? "page" : undefined}
               >
-                <UiIcon name="plus" size={18} />
+                <UiIcon name="plus" size={17} />
                 <span>Add Sheet</span>
               </Link>
               <Link
                 href="/settings"
                 aria-current={pathname === "/settings" ? "page" : undefined}
               >
-                <UiIcon name="settings" size={18} />
+                <UiIcon name="settings" size={17} />
                 <span>Settings</span>
               </Link>
             </nav>
           ) : null}
           <div className="sidebar-foot">
-            <strong>Discover → Verify → Deliver</strong>
-            <p>Fresh remote roles verified on official employer pages before Sheet delivery.</p>
+            <p>Verified on official employer pages before Sheet delivery.</p>
           </div>
         </aside>
         <main id="main" tabIndex={-1}>
