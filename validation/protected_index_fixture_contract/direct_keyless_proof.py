@@ -6,6 +6,7 @@ import json
 import re
 import signal
 import time
+from collections import Counter
 from datetime import UTC, datetime
 from urllib.parse import urlsplit
 
@@ -165,6 +166,53 @@ def detail_route(lead):
     return None
 
 
+# Fixed reason enums only; no source-supplied text can be emitted.
+INDEX_REASONS = {
+    "non_object", "nonsoftware_title", "malformed_row", "duplicate",
+    "unmapped_url", "needs_employer_url_resolution", "excluded_provider",
+    "deferred_missing_posting_id", "deferred_unproven_source_surface",
+    "deferred_unproven_source_identity", "non_remote", "wrong_region",
+    "deferred_unproven_publication_contract", "deferred_missing_exact_source_attribution",
+    "expired", "deferred_unknown_index_status", "deferred_remote_hint_unproven",
+    "deferred_conflicting_employer_hint", "unsupported_provider", "strict_route_unproven",
+    "detail_not_sent", "other_index_hold", "detail_cap_unattempted", "unexamined",
+}
+DETAIL_REASONS = {
+    "closed_at_employer", "rate_limited", "network_error", "malformed_response",
+    "provider_error", "other_detail_hold", "unknown_posting_age", "future_timestamp",
+    "stale_over_72h", "strong", "brief_possible_match", "brief_needs_review",
+    "brief_role", "brief_region", "brief_remote", "brief_eligibility",
+    "brief_employment_type", "brief_experience", "brief_keywords", "brief_other",
+    "unclassified",
+}
+FORM_REASONS = {
+    "visible", "closed", "rate_limited", "response_held", "no_controls",
+    "route_unproven", "unsupported_provider", "stale_before", "stale_after",
+    "form_not_sent", "form_cap_unattempted", "unexamined",
+}
+
+
+def brief_disposition(match):
+    if match.decision == MatchDecision.POSSIBLE_MATCH:
+        return "brief_possible_match"
+    if match.decision == MatchDecision.NEEDS_REVIEW:
+        return "brief_needs_review"
+    # Map only the first authoritative rejection to a fixed category, not its data.
+    first = next(iter(match.rejection_reasons), "")
+    for prefixes, category in (
+        (("title does not match", "management/executive", "excluded role:", "seniority "), "brief_role"),
+        (("target market",), "brief_region"),
+        (("work mode", "remote status", "recurring in-person"), "brief_remote"),
+        (("work eligibility", "explicit citizenship"), "brief_eligibility"),
+        (("employment type",), "brief_employment_type"),
+        (("minimum required experience",), "brief_experience"),
+        (("excluded keyword", "must-have term"), "brief_keywords"),
+    ):
+        if first.startswith(prefixes):
+            return category
+    return "brief_other"
+
+
 def run(source, transport, *, clock=lambda: datetime.now(UTC)):
     """Only generated static numeric counts are returned. No raw child JSON."""
     is_yub = source == "yubhub"
@@ -177,13 +225,27 @@ def run(source, transport, *, clock=lambda: datetime.now(UTC)):
     reserved = 0
     eligible = []
     visible = 0
+    index_reasons, detail_reasons, form_reasons = Counter(), Counter(), Counter()
 
     def result(status):
+        # Account for every known raw row, every actual detail GET, and every
+        # initial strong match. Unexamined and unclassified are explicit holds.
+        before = dict(index_reasons)
+        detail_counts = dict(detail_reasons)
+        forms = dict(form_reasons)
+        def fill(counts, key, total):
+            rest = total - sum(counts.values())
+            if rest:
+                counts[key] = rest
+        fill(before, "detail_cap_unattempted" if status == "complete" and transport.counts["detail"] == 4 else "unexamined", rows - transport.counts["detail"])
+        fill(detail_counts, "unclassified", transport.counts["detail"])
+        fill(forms, "form_cap_unattempted" if status == "complete" and transport.counts["form"] == 2 else "unexamined", detail_reasons["strong"])
         return {"source": source, "status": status, "raw_count_known": known, "raw_records": rows,
                 "reserved_records": reserved, "index_requests": transport.counts["index"],
                 "detail_requests": transport.counts["detail"], "form_requests": transport.counts["form"],
                 "strong_detail_matches": len(eligible), "visible_exact_forms": visible,
-                "accepted_body_bytes": transport.body_bytes, "delivery_authorized": False}
+                "accepted_body_bytes": transport.body_bytes, "delivery_authorized": False,
+                "index_dispositions": before, "detail_dispositions": detail_counts, "form_dispositions": forms}
 
     try:
         brief = load_us_brief()
@@ -217,45 +279,97 @@ def run(source, transport, *, clock=lambda: datetime.now(UTC)):
                     return result("index_held")
             leads = []
             for row in raw:
-                if type(row) is not dict or not _software_title_hint(str(row.get("title") or "")):
+                if type(row) is not dict:
+                    index_reasons["non_object"] += 1
+                    continue
+                if not _software_title_hint(str(row.get("title") or "")):
+                    index_reasons["nonsoftware_title"] += 1
                     continue
                 try:
                     lead = normalize_yubhub_row(row, region="us", feed_url=str(YUB.copy_with(query=None))) if is_yub else normalize_pegel_row(row, publication_eligibility_version=1)
                     leads.append(lead)
                 except (ValueError, TypeError, KeyError, OverflowError):
+                    index_reasons["malformed_row"] += 1
                     continue
-            for lead in deduplicate_leads(leads)[0]:
+            unique, duplicates, _ = deduplicate_leads(leads)
+            if duplicates:
+                index_reasons["duplicate"] += duplicates
+            for lead in unique:
                 route = detail_route(lead)
                 if route is None:
+                    if lead.status != "ready_for_verification":
+                        reason = lead.status if lead.status in INDEX_REASONS - {"unexamined"} else "other_index_hold"
+                    elif lead.remote_hint is not True:
+                        reason = "deferred_remote_hint_unproven"
+                    elif lead.ats_candidate and lead.ats_candidate.get("source") not in {"greenhouse", "lever", "smartrecruiters"}:
+                        reason = "unsupported_provider"
+                    else:
+                        reason = "strict_route_unproven"
+                    index_reasons[reason] += 1
                     continue
                 if not transport.arm("detail", route[1]):
                     if transport.held or transport.throttled:
                         return result("employer_held")
                     break
+                before_detail = transport.counts["detail"]
                 observation = observe_exact_core_posting(route[0], origin=DiscoveryOrigin(source, lead.record_id, lead.discovery_evidence), client=client, now=clock())
                 if transport.held or transport.throttled or observation.status in {"network_error", "malformed_response", "provider_error", "rate_limited"}:
+                    if transport.counts["detail"] > before_detail:
+                        reason = observation.status if observation.status in DETAIL_REASONS else "other_detail_hold"
+                        detail_reasons[reason] += 1
                     return result("employer_held")
                 job = observation.job
-                if job is not None and freshness_status(job, now=clock()) == "fresh_72h" and match_job(job, brief).decision == MatchDecision.STRONG_MATCH:
+                if transport.counts["detail"] == before_detail:
+                    index_reasons["detail_not_sent"] += 1
+                    continue
+                if job is None:
+                    reason = observation.status if observation.status in DETAIL_REASONS else "other_detail_hold"
+                    detail_reasons[reason] += 1
+                    continue
+                freshness = freshness_status(job, now=clock())
+                if freshness != "fresh_72h":
+                    detail_reasons[freshness if freshness in DETAIL_REASONS else "other_detail_hold"] += 1
+                    continue
+                match = match_job(job, brief)
+                if match.decision == MatchDecision.STRONG_MATCH:
                     eligible.append(job)
+                    detail_reasons["strong"] += 1
+                else:
+                    detail_reasons[brief_disposition(match)] += 1
             for job in tuple(eligible):
                 url = str(job.apply_url or job.canonical_url)
-                if job.source not in {"lever", "smartrecruiters"} or not _exact(job, url):
+                if job.source not in {"lever", "smartrecruiters"}:
+                    form_reasons["unsupported_provider"] += 1
+                    continue
+                if not _exact(job, url):
+                    form_reasons["route_unproven"] += 1
                     continue
                 if freshness_status(job, now=clock()) != "fresh_72h":
                     eligible.remove(job)
+                    form_reasons["stale_before"] += 1
                     continue
                 if not transport.arm("form", url):
                     if transport.held or transport.throttled:
                         return result("form_held")
                     break
+                before_form = transport.counts["form"]
                 proof = probe_application(job, client, remaining_requests=1)
-                if proof.status == "form_closed_signal":
-                    eligible.remove(job)
                 if transport.held or transport.throttled or proof.status == "form_request_held" or proof.status.startswith("form_http_"):
+                    form_reasons["form_not_sent" if transport.counts["form"] == before_form else
+                                 "rate_limited" if transport.throttled else "response_held"] += 1
                     return result("form_held")
-                if proof.status == "visible_application_controls" and freshness_status(job, now=clock()) == "fresh_72h":
+                if transport.counts["form"] == before_form:
+                    form_reasons["form_not_sent"] += 1
+                elif proof.status == "form_closed_signal":
+                    eligible.remove(job)
+                    form_reasons["closed"] += 1
+                elif proof.status == "visible_application_controls" and freshness_status(job, now=clock()) == "fresh_72h":
                     visible += 1
+                    form_reasons["visible"] += 1
+                elif proof.status == "visible_application_controls":
+                    form_reasons["stale_after"] += 1
+                else:
+                    form_reasons["no_controls"] += 1
             return result("complete")
     except Exception:
         return result("execution_held")
