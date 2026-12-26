@@ -10,8 +10,15 @@ from unittest.mock import patch
 
 import httpx
 
-from job_scout.headcountlabs import HeadcountLabsDiscovery, extract_headcountlabs_lead, load_us_brief
-from job_scout.headcountlabs_verify import DirectVerificationRunState, persist_admitted_verified_leads
+from job_scout.headcountlabs import (
+    HeadcountLabsDiscovery,
+    extract_headcountlabs_lead,
+    load_us_brief,
+)
+from job_scout.headcountlabs_verify import (
+    DirectVerificationRunState,
+    persist_admitted_verified_leads,
+)
 from job_scout.production_registry import ProductionSourceRegistry, ProductionTarget
 from job_scout.source_discovery import candidate_from_url, run_once
 from job_scout.storage.sqlite import SQLiteRepository
