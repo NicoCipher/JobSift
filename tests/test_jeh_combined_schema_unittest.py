@@ -50,12 +50,14 @@ class Combined(unittest.TestCase):
         patch.object(socket, "socket", side_effect=AssertionError("network denied")).start()
         patch.object(socket, "getaddrinfo", side_effect=AssertionError("DNS denied")).start()
 
-    def run_combined(self, *, session=None, call=False, rows=None, bad_step=None, sse=False, enabled=True):
+    def run_combined(self, *, session=None, call=False, rows=None, bad_step=None, sse=False, enabled=True, feed_override=None):
         if rows is None:
             rows = [{"id": SLUG, "url": PAGE, "title": CANARY}]
         def read_feed(request):
             self.feed_calls.append(request)
             self.assertEqual((request.method, str(request.url)), ("GET", feed.FEED))
+            if feed_override is not None:
+                return feed_override(request)
             return httpx.Response(200, json={"jobs": rows})
 
         def mcp(request):
@@ -202,3 +204,52 @@ class Combined(unittest.TestCase):
     def test_in_memory_fixture_does_not_write_retained_file(self):
         self.assertEqual(self.run_combined()["status"],"schema_observed")
         self.assertFalse((self.path / feed.RETAINED_FILE).exists())
+
+
+    def test_feed_rate_limit_preserves_safe_reason_and_exact_count(self):
+        result = self.run_combined(feed_override=lambda _: httpx.Response(
+            429, text=CANARY, headers={"Retry-After": "60"}))
+        self.assertEqual((result["status"], result["feed_status"], result["held_reason"],
+                          result["http_status"]), ("feed_held", "rate_limited", "http_status", 429))
+        self.assertEqual((result["index_requests"], result["raw_records"], result["mcp_requests"]),
+                         (1, None, 0))
+        self.assertFalse(result["retry_authorized"])
+
+    def test_feed_timeout_preserves_only_static_category(self):
+        def fail(request):
+            raise httpx.ReadTimeout(CANARY, request=request)
+        result = self.run_combined(feed_override=fail)
+        self.assertEqual((result["feed_status"], result["held_reason"]),
+                         ("response_held", "transport_timeout"))
+        self.assertEqual((result["index_requests"], result["raw_records"], result["mcp_requests"]),
+                         (1, None, 0))
+        self.assertNotIn("http_status", result)
+
+    def test_feed_malformed_json_preserves_only_static_category(self):
+        result = self.run_combined(feed_override=lambda _: httpx.Response(
+            200, headers={"Content-Type": "application/json"}, content=CANARY.encode()))
+        self.assertEqual((result["feed_status"], result["held_reason"]),
+                         ("response_held", "invalid_json"))
+        self.assertEqual((result["index_requests"], result["raw_records"], result["mcp_requests"]),
+                         (1, None, 0))
+
+    def test_feed_noncanonical_still_keeps_confirmed_count(self):
+        result = self.run_combined(rows=[{"id": SLUG, "url": PAGE+"?x=1"}])
+        self.assertEqual(result["feed_status"], "no_canonical_listing")
+        self.assertEqual((result["index_requests"], result["raw_records"], result["mcp_requests"]),
+                         (1, 1, 0))
+        self.assertNotIn("held_reason", result)
+
+    def test_unknown_fields_and_hostile_reasons_never_public(self):
+        for status, reason, code in ((CANARY, CANARY, 700), ([], {}, True)):
+            with self.subTest(status_type=type(status)):
+                hostile = {"status": status, "held_reason": reason, "http_status": code,
+                           "index_requests": 1, "raw_records": None, "raw": CANARY}
+                with patch.object(feed, "_run", return_value=hostile):
+                    result = probe._combined(feed_factory=lambda:self.fail("feed"),
+                              mcp_factory=lambda:self.fail("mcp"), claim_dir=self.path,
+                              now=NOW, mode="fixture_only", call_get_job=False)
+                self.assertNotIn(CANARY, json.dumps(result))
+                self.assertFalse({"feed_status","held_reason","http_status"} & set(result))
+                self.assertEqual((result["index_requests"], result["raw_records"],
+                                  result["mcp_requests"]), (1, None, 0))

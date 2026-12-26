@@ -294,6 +294,20 @@ def _combined(*, feed_factory, mcp_factory, claim_dir, now, mode, call_get_job):
     prefix = {"index_requests": report["index_requests"], "raw_records": report["raw_records"],
               "record_cap": None, "response_byte_cap": feed.MAX_RESPONSE_BYTES}
     if report["status"] != "canonical_listing_retained" or len(retained) != 1:
+        # Preserve only the previously reviewed feed carrier's fixed safe
+        # categories. Never publish provider exception text or response data.
+        status = report.get("status")
+        if type(status) is str and status in {
+            "canonical_listing_retained", "no_canonical_listing", "held", "rate_limited",
+            "response_held", "contract_held", "retention_held",
+        }:
+            prefix["feed_status"] = status
+        reason = report.get("held_reason")
+        if type(reason) is str and reason in feed._SAFE_REASONS:
+            prefix["held_reason"] = reason
+        http_status = report.get("http_status")
+        if type(http_status) is int and 100 <= http_status <= 599:
+            prefix["http_status"] = http_status
         return {**prefix, "status": "feed_held", "mcp_requests": 0, "employer_requests": 0,
                 "delivery_authorized": False, "retry_authorized": False}
     try:
