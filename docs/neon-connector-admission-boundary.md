@@ -35,7 +35,11 @@ or delayed project-level provider metrics are equal to account-wide billed
 transfer. A lost/uncertain operation must remain conservatively reserved;
 month boundaries, account/connection changes, and restore reconciliation are
 external obligations. The established 1 GB pilot reserve and its check remain
-unchanged; do not change them to the prospective 4.7 GB account ceiling.
+unchanged. The prospective shared accounting ceiling is now 4,000,000,000
+bytes (decimal), retaining 1,000,000,000 bytes of the 5 GB allowance. Existing
+receipts that exceed this ceiling are held, and an oversized operation cannot
+reach reservation authority. This is an admission threshold, not a provider
+cutoff or proof of billed-transfer enforcement.
 
 **Inline diagnostic:** the manually dispatched
 `diagnose-neon-target.yml` contains inline Python and installs only psycopg,
