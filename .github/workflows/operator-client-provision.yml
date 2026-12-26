@@ -1,192 +1,80 @@
-name: Provision Operator Client
-run-name: Provision operator client · ${{ inputs.control_request_id }}
-
+name: One-time protected paused test registration
 on:
   workflow_dispatch:
-    inputs:
-      request_id:
-        description: Opaque provisioning request ID
-        required: true
-        type: string
-      operation:
-        description: Provisioning action
-        required: true
-        type: choice
-        options:
-          - inspect_sheet
-          - create_client
-          - update_sheet
-      payload_ciphertext:
-        description: Server-encrypted provisioning payload
-        required: true
-        type: string
-      control_request_id:
-        description: Opaque correlation ID from the operator interface
-        required: true
-        type: string
-
 permissions:
   contents: read
-
 concurrency:
   group: jobsift-client-delivery-mutation
   queue: max
   cancel-in-progress: false
-
 jobs:
-  admission-held:
-    permissions: {}
+  native-rehearsal:
+    if: ${{ github.repository == 'NicoCipher/JobSift' && github.ref == 'refs/heads/diagnostic/manual-paused-receipt-dec26' && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && github.actor_id == '155632225' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 1
-    steps:
-      - name: Report protected admission hold
-        run: |
-          echo "::error::Hosted provisioning admission is held; no worker or credentials were accessed."
-          exit 1
-
-  provision:
-    # No hosted durable authority; flags do not authorize a connection.
-    if: ${{ false }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 8
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     env:
-      JOBSIFT_DATABASE: /tmp/jobsift-provision.sqlite3
-      JOBSIFT_PERSISTENCE_BACKEND: postgres
-      NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
-      GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
-      JOBSIFT_PROVISION_REQUEST_ID: ${{ inputs.request_id }}
-      JOBSIFT_PROVISION_OPERATION: ${{ inputs.operation }}
-      JOBSIFT_OPERATOR_SHEET_UPDATE_ENABLED: ${{ inputs.operation == 'update_sheet' && vars.JOBSIFT_OPERATOR_SHEET_UPDATE_ENABLED || 'false' }}
-      JOBSIFT_PROVISIONING_KEY: ${{ secrets.JOBSIFT_PROVISIONING_KEY }}
-      JOBSIFT_PROVISION_PAYLOAD_CIPHERTEXT: ${{ inputs.payload_ciphertext }}
-      JOBSIFT_CONTROL_REQUEST_ID: ${{ inputs.control_request_id }}
-
+      JOBSIFT_TEST_POSTGRES_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
+      JOBSIFT_NATIVE_MANUAL_REGISTRATION_TEST: synthetic-local-pg
     steps:
       - uses: actions/checkout@v4
-        id: checkout
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
-
       - uses: actions/setup-python@v5
-        id: setup_python
         with:
           python-version: "3.12"
-          cache: pip
-
-      - name: Install JobSift
-        id: install
+      - name: Install existing synthetic runtime
         run: python -m pip install -e '.[sheets,postgres]'
-
-      - name: Validate persistent runtime
-        id: validate
+      - name: Require all exact native and synthetic cases
         run: |
-          test -n "$NEON_DATABASE_URL" || { echo "Missing NEON_DATABASE_URL secret"; exit 1; }
-          test -n "$GOOGLE_SERVICE_ACCOUNT_JSON" || { echo "Missing GOOGLE_SERVICE_ACCOUNT_JSON secret"; exit 1; }
-          test -n "$JOBSIFT_PROVISIONING_KEY" || { echo "Missing JOBSIFT_PROVISIONING_KEY secret"; exit 1; }
-
-      - name: Configure Google credentials
-        id: configure_google
-        run: |
-          printf '%s' "$GOOGLE_SERVICE_ACCOUNT_JSON" > "$RUNNER_TEMP/google-service-account.json"
-          chmod 600 "$RUNNER_TEMP/google-service-account.json"
-          echo "GOOGLE_APPLICATION_CREDENTIALS=$RUNNER_TEMP/google-service-account.json" >> "$GITHUB_ENV"
-
-      - name: Decrypt operator provisioning payload
-        id: decrypt_payload
-        run: |
-          node <<'NODE'
-          const crypto = require("node:crypto");
-          const fs = require("node:fs");
-          const rawKey = process.env.JOBSIFT_PROVISIONING_KEY || "";
-          const key = Buffer.from(rawKey.trim(), "base64url");
-          if (key.length !== 32) throw new Error("Invalid provisioning key");
-          const parts = (process.env.JOBSIFT_PROVISION_PAYLOAD_CIPHERTEXT || "").split(".");
-          if (parts.length !== 4 || parts[0] !== "v1") {
-            throw new Error("Invalid provisioning envelope");
-          }
-          const iv = Buffer.from(parts[1], "base64url");
-          const ciphertext = Buffer.from(parts[2], "base64url");
-          const tag = Buffer.from(parts[3], "base64url");
-          if (iv.length !== 12 || tag.length !== 16) {
-            throw new Error("Invalid provisioning envelope");
-          }
-          const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
-          decipher.setAuthTag(tag);
-          const plaintext = Buffer.concat([
-            decipher.update(ciphertext),
-            decipher.final(),
-          ]);
-          const target = process.env.RUNNER_TEMP + "/jobsift-provision-payload.json";
-          fs.writeFileSync(target, plaintext, { mode: 0o600 });
-          fs.appendFileSync(process.env.GITHUB_ENV, "JOBSIFT_PROVISION_PAYLOAD_FILE=" + target + "\n");
-          NODE
-
-      - name: Process operator provisioning request
-        id: operation
-        run: |
-          if [ "$JOBSIFT_PROVISION_OPERATION" = update_sheet ]; then
-            export JOBSIFT_NEON_TRANSFER_GUARD=true
-          fi
-          python -m job_scout.operator_provisioning
-
-      - name: Emit authoritative operator state
-        id: operator_snapshot
-        # Never run an independent snapshot after the new operation's admission hold.
-        if: ${{ always() && inputs.operation != 'update_sheet' }}
-        run: python -m job_scout.operator_snapshot
-
-      - name: Emit operation trace
-        if: ${{ always() }}
-        env:
-          JOBSIFT_WORKFLOW_OUTCOME: ${{ job.status }}
-          JOBSIFT_STEP_CHECKOUT: ${{ steps.checkout.outcome }}
-          JOBSIFT_STEP_SETUP_PYTHON: ${{ steps.setup_python.outcome }}
-          JOBSIFT_STEP_INSTALL: ${{ steps.install.outcome }}
-          JOBSIFT_STEP_VALIDATE: ${{ steps.validate.outcome }}
-          JOBSIFT_STEP_CONFIGURE_GOOGLE: ${{ steps.configure_google.outcome }}
-          JOBSIFT_STEP_DECRYPT_PAYLOAD: ${{ steps.decrypt_payload.outcome }}
-          JOBSIFT_STEP_OPERATION: ${{ steps.operation.outcome }}
-          JOBSIFT_STEP_OPERATOR_SNAPSHOT: ${{ steps.operator_snapshot.outcome }}
-        run: |
-          python - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-
-          step_outcomes = {
-              "checkout": os.environ.get("JOBSIFT_STEP_CHECKOUT", ""),
-              "setup_python": os.environ.get("JOBSIFT_STEP_SETUP_PYTHON", ""),
-              "install": os.environ.get("JOBSIFT_STEP_INSTALL", ""),
-              "validate": os.environ.get("JOBSIFT_STEP_VALIDATE", ""),
-              "configure_google": os.environ.get("JOBSIFT_STEP_CONFIGURE_GOOGLE", ""),
-              "decrypt_payload": os.environ.get("JOBSIFT_STEP_DECRYPT_PAYLOAD", ""),
-              "operation": os.environ.get("JOBSIFT_STEP_OPERATION", ""),
-              "operator_snapshot": os.environ.get("JOBSIFT_STEP_OPERATOR_SNAPSHOT", ""),
-          }
-          failed_stage = next(
-              (name for name, outcome in step_outcomes.items() if outcome == "failure"),
-              "",
-          )
-          trace = {
-              "request_id": os.environ.get("JOBSIFT_PROVISION_REQUEST_ID", ""),
-              "control_request_id": os.environ.get("JOBSIFT_CONTROL_REQUEST_ID", ""),
-              "operation": os.environ.get("JOBSIFT_PROVISION_OPERATION", ""),
-              "workflow_run_id": os.environ.get("GITHUB_RUN_ID", ""),
-              "workflow_run_number": os.environ.get("GITHUB_RUN_NUMBER", ""),
-              "workflow_outcome": os.environ.get("JOBSIFT_WORKFLOW_OUTCOME", "unknown"),
-              "failed_stage": failed_stage,
-              "step_outcomes": step_outcomes,
-          }
-          line = "JOBSIFT_OPERATION_TRACE=" + json.dumps(trace, sort_keys=True, separators=(",", ":"))
-          print(line)
-          summary = Path(os.environ["GITHUB_STEP_SUMMARY"])
-          summary.write_text(
-              "## JobSift operation trace\n\n"
-              + f"- Control reference: `{trace['control_request_id']}`\n"
-              + f"- Request ID: `{trace['request_id']}`\n"
-              + f"- Operation: `{trace['operation']}`\n"
-              + f"- Workflow run: `{trace['workflow_run_id']}`\n"
-              + f"- Outcome: `{trace['workflow_outcome']}`\n",
-              encoding="utf-8",
-          )
+          PYTHONPATH="$PWD:$PWD/tests" python - <<'PY'
+          import unittest
+          suite = unittest.defaultTestLoader.loadTestsFromNames([
+              "test_paused_registration_core",
+              "test_manual_test_registration_once",
+              "test_manual_registration_native_pg",
+          ])
+          if suite.countTestCases() != 21:
+              raise SystemExit("Exact rehearsal test catalogue unavailable")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful() or result.skipped or result.testsRun != 21:
+              raise SystemExit("Native rehearsal held")
           PY
+  register-once:
+    needs: native-rehearsal
+    if: ${{ needs.native-rehearsal.result == 'success' && github.repository == 'NicoCipher/JobSift' && github.ref == 'refs/heads/diagnostic/manual-paused-receipt-dec26' && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && github.actor_id == '155632225' }}
+    runs-on: ubuntu-latest
+    environment: jobsift-manual-paused-receipt-dec26
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install existing fixed runtime
+        run: python -m pip install -e '.[sheets,postgres]'
+      - name: Validate pinned scope and perform one registration
+        env:
+          JOBSIFT_MANUAL_REGISTER_PIN_SHA: ${{ vars.JOBSIFT_MANUAL_REGISTER_PIN_SHA }}
+          JOBSIFT_MANUAL_REGISTER_PIN_RUN: ${{ vars.JOBSIFT_MANUAL_REGISTER_PIN_RUN }}
+          JOBSIFT_MANUAL_REGISTER_PIN_DIGEST: ${{ vars.JOBSIFT_MANUAL_REGISTER_PIN_DIGEST }}
+          JOBSIFT_MANUAL_REGISTER_ENVELOPE: ${{ secrets.JOBSIFT_MANUAL_REGISTER_ENVELOPE }}
+          JOBSIFT_PROVISIONING_KEY: ${{ secrets.JOBSIFT_PROVISIONING_KEY }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+        run: timeout --signal=TERM --kill-after=5s 45s python -m job_scout.manual_test_registration_once
