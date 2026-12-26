@@ -10,6 +10,12 @@ import { OperatorFeedback, OperatorNotice, OperatorTraceNotice } from "@/compone
 import { ExternalLink } from "@/components/external-link";
 import { useOperatorConfirmation } from "@/components/operator-confirmation";
 import { readRememberedFailure, rememberFailedOperation, clearRememberedFailure, type RememberedFailedOperation } from "@/lib/remembered-operator-failure";
+import {
+  BudgetGuardrailsPanel,
+  PipelineStrip,
+  SourceCoveragePanel,
+  type PipelineStage,
+} from "@/components/pipeline-overview";
 
 type Run = {
   id: number;
@@ -321,7 +327,93 @@ export function OperationsControl({
     latestSnapshot.profiles.every((profile) => typeof profile.delivered_today === "number")
       ? latestSnapshot.profiles.reduce((total, profile) => total + (profile.delivered_today ?? 0), 0)
       : null;
+  const dailyTarget =
+    verifiedSnapshot &&
+    latestSnapshot &&
+    latestSnapshot.profiles.length > 0 &&
+    latestSnapshot.profiles.every((profile) => typeof profile.daily_quota === "number")
+      ? latestSnapshot.profiles.reduce((total, profile) => total + (profile.daily_quota ?? 0), 0)
+      : null;
   const batchesNeedingAttention = verifiedSnapshot ? pendingBatches.length : null;
+  const activeInventoryRun =
+    status?.inventory.runs.find((run) => run.status !== "completed") ?? null;
+  const activeDeliveryRun =
+    status?.delivery.runs.find((run) => run.status !== "completed") ?? null;
+  const activeRun = activeInventoryRun ?? activeDeliveryRun;
+  const activeRunKind = activeInventoryRun
+    ? "Sourcing"
+    : activeDeliveryRun
+      ? "Delivery"
+      : null;
+
+  const pipelineStages: PipelineStage[] = [
+    {
+      key: "discover",
+      label: "Discover",
+      tone: !status || statusError
+        ? "neutral"
+        : activeInventoryRun
+          ? "cyan"
+          : status.inventory.state === "active"
+            ? "emerald"
+            : "amber",
+      state: !status || statusError
+        ? "Unknown"
+        : activeInventoryRun
+          ? activeInventoryRun.status === "queued"
+            ? "Queued"
+            : "In progress"
+          : status.inventory.state === "active"
+            ? "Scheduled"
+            : "Not active",
+    },
+    {
+      key: "verify",
+      label: "Verify",
+      tone: !verifiedSnapshot
+        ? "neutral"
+        : pendingBatches.some((profile) => (profile.needs_review_postings ?? 0) > 0)
+          ? "amber"
+          : pendingBatches.length
+            ? "emerald"
+            : "neutral",
+      state: !verifiedSnapshot
+        ? "Unknown"
+        : pendingBatches.length
+          ? `${pendingBatches.length} batch${pendingBatches.length === 1 ? "" : "es"}`
+          : "72h gate",
+    },
+    {
+      key: "deliver",
+      label: "Deliver",
+      tone: !verifiedSnapshot
+        ? "neutral"
+        : pendingBatches.some((profile) => profile.recovery_required)
+          ? "crimson"
+          : activeDeliveryRun
+            ? "cyan"
+            : latestSnapshot?.profiles.some((profile) => profile.sheet_status !== "ready")
+              ? "amber"
+              : latestSnapshot?.profiles.some((profile) => profile.profile_status === "paused")
+                ? "amber"
+                : latestSnapshot?.profiles.length
+                  ? "emerald"
+                  : "neutral",
+      state: !verifiedSnapshot
+        ? "Unknown"
+        : pendingBatches.some((profile) => profile.recovery_required)
+          ? "Recovery"
+          : activeDeliveryRun
+            ? "Running"
+            : latestSnapshot?.profiles.some((profile) => profile.sheet_status !== "ready")
+              ? "Sheet issue"
+              : latestSnapshot?.profiles.some((profile) => profile.profile_status === "paused")
+                ? "Paused"
+                : sentToday !== null
+                  ? `${sentToday.toLocaleString()} sent`
+                  : "No clients",
+    },
+  ];
   const [showManualControls, setShowManualControls] = useState(false);
   const [showLastActivity, setShowLastActivity] = useState(false);
 
@@ -761,29 +853,55 @@ export function OperationsControl({
   return (
     <>
       {confirmationDialog}
+      <div className="js-ops-grid">
+      <div className="js-ops-primary">
       <section
         className="section-block operator-driving-home"
-        data-urgency={nextStep.tone}
+        data-urgency={activeRun && nextStep.tone === "neutral" ? "running" : nextStep.tone}
         aria-labelledby="driving-home-title"
       >
         <div className="operator-hero-heading">
-          <span className="operator-hero-emblem">
-            <UiIcon name={nextStep.tone === "caution" ? "alert" : nextStep.tone === "attention" ? "bolt" : "sparkles"} size={27} />
-          </span>
-          <p className="operator-eyebrow">
-            {nextStep.tone === "caution"
-              ? "NEEDS A CHECK"
-              : nextStep.tone === "attention"
-                ? "NEEDS YOUR ATTENTION"
-                : "TODAY AT A GLANCE"}
-          </p>
           <span className="hero-state-badge">
-            <UiIcon name={nextStep.tone === "caution" ? "alert" : "shield"} size={15}/>
-            {nextStep.tone === "caution" ? "Action needed" : nextStep.tone === "attention" ? "Your decision" : "Status overview"}
+            <span className="operator-hero-emblem" aria-hidden="true">
+              <UiIcon name={nextStep.tone === "caution" ? "alert" : nextStep.tone === "attention" ? "bolt" : activeRun ? "activity" : "sparkles"} size={14} />
+            </span>
+            {activeRun ? (
+              <span className="js-pulse-dot" aria-hidden="true" />
+            ) : null}
+            <span>
+              {activeRun
+                ? `${activeRunKind} · ${activeRun.status === "queued" ? "Queued" : "Running"}`
+                : nextStep.tone === "caution"
+                  ? "Action needed"
+                  : nextStep.tone === "attention"
+                    ? "Your decision"
+                    : "Status overview"}
+            </span>
+          </span>
+          <span className="js-hero-updated">
+            {verifiedSnapshot && latestSnapshot?.observed_at && !Number.isNaN(Date.parse(latestSnapshot.observed_at))
+              ? `Updated ${new Date(latestSnapshot.observed_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
+              : "Unverified"}
           </span>
         </div>
-        <h2 id="driving-home-title" aria-live="polite">{nextStep.title}</h2>
-        <p className="operator-driving-description">{nextStep.detail}</p>
+        <div className="js-hero-copy">
+          <h2 id="driving-home-title" aria-live="polite">{nextStep.title}</h2>
+          <p className="operator-driving-description">{nextStep.detail}</p>
+        </div>
+        {activeRun ? (
+          <div className="operator-notice" data-tone="info" role="status">
+            <span className="operator-notice-icon"><UiIcon name="clock" size={18} /></span>
+            <div className="operator-notice-body">
+              <strong>
+                {activeRunKind} run #{activeRun.run_number} is {activeRun.status.replaceAll("_", " ")}
+              </strong>
+              <p className="operator-notice-detail">
+                Started {new Date(activeRun.created_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}. ETA is not reported — avoid starting a duplicate run while this finishes.
+              </p>
+            </div>
+          </div>
+        ) : null}
+        <PipelineStrip stages={pipelineStages} />
         <div className="operator-driving-actions">
           {nextStep.action === "refresh" ? (
             <button type="button" disabled={busy} onClick={() => void loadStatus()}>
@@ -818,22 +936,23 @@ export function OperationsControl({
             <a className="operator-main-link" href={nextStep.href}>{nextStep.label} <UiIcon name="arrow-right" size={17} /></a>
           ) : null}
           {nextStep.action !== "refresh" ? (
-            <button type="button" className="secondary-action" disabled={busy} onClick={() => void loadStatus()}>
-              <UiIcon name="refresh" size={17} /> Refresh status
+            <button
+              type="button"
+              className="secondary-action js-refresh-btn"
+              disabled={busy}
+              aria-label="Refresh status"
+              onClick={() => void loadStatus()}
+            >
+              <UiIcon name="refresh" size={16} />
+              <span className="js-refresh-label">Refresh status</span>
             </button>
           ) : null}
         </div>
         <dl className="operator-driving-metrics" aria-label="Verified client summary">
-          <div><dt><UiIcon name="users" size={17} /> Delivery setups</dt><dd>{countLabel(reportedClients)}</dd></div>
-          <div><dt><UiIcon name="send" size={17} /> Jobs sent today</dt><dd>{countLabel(sentToday)}</dd></div>
-          <div><dt><UiIcon name="review" size={17} /> Reviews to handle</dt><dd>{countLabel(batchesNeedingAttention)}</dd></div>
+          <div><dt><UiIcon name="database" size={12} /> Setups</dt><dd>{countLabel(reportedClients)}</dd></div>
+          <div><dt><UiIcon name="send" size={12} /> Sent today</dt><dd>{countLabel(sentToday)}</dd></div>
+          <div><dt><UiIcon name="review" size={12} /> To review</dt><dd>{countLabel(batchesNeedingAttention)}</dd></div>
         </dl>
-        <p className="metadata">
-          {verifiedSnapshot && latestSnapshot?.observed_at && !Number.isNaN(Date.parse(latestSnapshot.observed_at))
-            ? `Last verified update: ${new Date(latestSnapshot.observed_at).toLocaleString()}.`
-            : "Last verified update: not available."}
-          {" "}A dash means JobSift cannot confirm that figure.
-        </p>
         <OperatorFeedback error={statusError} message={message} messageTone={messageTone} onRetry={() => void loadStatus()} />
         <OperatorTraceNotice trace={latestSnapshot?.control_trace} existingMessage={message} />
       </section>
@@ -1155,6 +1274,18 @@ export function OperationsControl({
         ) : null}
       </section>
 
+      </div>
+
+      <aside className="js-ops-rail" aria-label="Delivery goals and source readiness">
+        <BudgetGuardrailsPanel
+          deliveredToday={sentToday}
+          dailyTarget={dailyTarget}
+          observedAt={verifiedSnapshot ? latestSnapshot?.observed_at ?? null : null}
+        />
+        <SourceCoveragePanel inventoryState={status?.inventory.state ?? null} />
+      </aside>
+      </div>
+
       <details
         className="operator-manual-tools"
         id="manual-controls"
@@ -1184,12 +1315,18 @@ export function OperationsControl({
           <input type="hidden" name="yield_extra_budget" value="100" />
           <button
             type="submit"
-            disabled={busy || !status?.control_ready || !stateVerified}
+            disabled={busy || !status?.control_ready || !stateVerified || Boolean(activeInventoryRun)}
           >
-            {busy ? "Starting…" : "Run sourcing now"}
+            {activeInventoryRun
+              ? "Equivalent search already active"
+              : busy
+                ? "Starting…"
+                : "Run sourcing now"}
           </button>
           <p className="metadata">
-            Small preset, but not quota-free: it can use Neon and GitHub Actions. It does not change the scheduled crawl cursor.
+            {activeInventoryRun
+              ? `Run #${activeInventoryRun.run_number} is currently ${activeInventoryRun.status.replaceAll("_", " ")}. Wait for it to finish rather than starting a duplicate run.`
+              : "Small preset, but not quota-free: it can use Neon and GitHub Actions. It does not change the scheduled crawl cursor."}
           </p>
         </form>
 

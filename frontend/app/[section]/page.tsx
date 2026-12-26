@@ -22,8 +22,8 @@ function deliveryProfileControlId(clientId: string, destinationId: string) {
 
 const titles: Record<string, string> = {
   dashboard: "Dashboard",
-  clients: "Clients",
-  operations: "Operations",
+  clients: "Sheets",
+  operations: "Search",
   review: "Review",
   briefs: "Search Briefs",
   runs: "Runs",
@@ -404,34 +404,36 @@ export default async function SectionPage({
     );
   return (
     <div className="section-content">
-      <header className="page-head">
+      <header className={operatorMode && section === "operations" ? "page-head js-page-head-compact" : "page-head"}>
         <div className="page-title-wrap">
-          <span className="page-title-symbol">
-            <UiIcon
-              name={section === "operations" ? "home" : section === "clients" ? "users" : section === "review" ? "review" : "settings"}
-              size={28}
-            />
-          </span>
+          {operatorMode && section === "operations" ? null : (
+            <span className="page-title-symbol">
+              <UiIcon
+                name={section === "clients" ? "database" : section === "review" ? "review" : "settings"}
+                size={20}
+              />
+            </span>
+          )}
           <div>
             <p className="page-eyebrow">
-              {operatorMode ? "YOUR WORKSPACE" : "JOBSIFT"}
+              {operatorMode ? "DISCOVER → VERIFY → DELIVER" : "JOBSIFT"}
             </p>
-            <h1>{operatorMode && section === "operations" ? "Your JobSift" : titles[section]}</h1>
-            <p className="scope-line">
-              {operatorMode
-                ? section === "operations"
-                  ? "Your progress, your priorities, one clear next step."
-                  : section === "clients"
-                    ? "Keep every client delivery on track."
+            <h1>{operatorMode && section === "operations" ? "Search" : titles[section]}</h1>
+            {operatorMode && section === "operations" ? null : (
+              <p className="scope-line">
+                {operatorMode
+                  ? section === "clients"
+                    ? "Authorized Google Sheets, daily allowances, and delivery modes."
                     : section === "review"
-                      ? "Review with confidence, then choose what to send."
-                      : "Make JobSift feel right for you."
-                : section === "operations"
-                  ? "Production workflows · explicit operator commands"
-                  : liveMode
-                    ? "Registered local-service evidence"
-                    : "Example client · Read-only development evidence"}
-            </p>
+                      ? "Verify evidence before releasing — held roles never bypass checks."
+                      : "Theme, density, and browser preferences."
+                  : section === "operations"
+                    ? "Production workflows · explicit operator commands"
+                    : liveMode
+                      ? "Registered local-service evidence"
+                      : "Example client · Read-only development evidence"}
+              </p>
+            )}
           </div>
         </div>
       </header>
