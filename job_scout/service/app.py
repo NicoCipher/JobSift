@@ -167,7 +167,7 @@ def create_app(config: ServiceConfig | None = None):
             unit = "postings" if q["representation"] == "postings" else "groups"
         elif route == "history":
             catalog.destination(client, q.get("destination_id"))
-            data = store.history(client)
+            data = store.history(client, query=q)
             details = {"history:" + p.history_entry_id: p for p in data}
             unit = "history_entries"
         else:

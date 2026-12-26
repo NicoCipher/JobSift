@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { ownerApiGuard } from "../../../../lib/owner-auth";
+import { isOwner, ownerAuthConfigured, ownerApiGuard } from "../../../../lib/owner-auth";
 import { issueOperatorCapability, operatorCapabilityKey } from "../../../../lib/operator-capability";
 import { decryptProvisioningPayload } from "../../../../lib/provisioning-crypto";
 import { issueSheetHandle } from "../../../../lib/sheet-handle";
@@ -1089,6 +1089,7 @@ export async function GET(request: NextRequest) {
       const pendingItems = privatePreview(profile, provisioningKey);
       void _preview;
       let sheetUrl: string | null = null;
+      let sheetBinding: string | null = null;
       if (profile.operator_managed && provisioningKey && sheetCiphertext) {
         const plaintext = decryptProvisioningPayload(
           provisioningKey,
@@ -1110,14 +1111,20 @@ export async function GET(request: NextRequest) {
               /^https:\/\/docs\.google\.com\/spreadsheets\//i.test(candidate)
             ) {
               sheetUrl = candidate;
+              if (process.env.JOBSIFT_OPERATOR_SHEET_UPDATE_ENABLED === "true" &&
+                  process.env.JOBSIFT_NEON_TRANSFER_GUARD === "true" && ownerAuthConfigured() && isOwner(request) &&
+                  profile.sheet_status === "ready" && typeof parsed.binding_sha256 === "string" &&
+                  /^[0-9a-f]{64}$/.test(parsed.binding_sha256)) sheetBinding = parsed.binding_sha256;
             }
           } catch {
             sheetUrl = null;
+            sheetBinding = null;
           }
         }
       }
       return {
         ...safeProfile,
+        ...(sheetBinding ? { sheet_binding_sha256: sheetBinding } : {}),
         pending_items: pendingItems,
         pending_items_truncated: pendingItems.length > 0 && profile.pending_items_truncated,
         control_capability: profile.operator_managed

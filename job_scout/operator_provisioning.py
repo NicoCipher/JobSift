@@ -34,9 +34,11 @@ from job_scout.operator_clients import (
     OperatorProvisioningStore,
     brief_sha256,
     provisioning_payload_sha256,
+    sheet_binding_sha256,
 )
 from job_scout.storage.factory import create_repository
 from job_scout.storage.postgres_connect import connect_postgres
+from job_scout.storage.sqlite import SQLiteRepository
 
 
 class ProvisioningFailure(ValueError):
@@ -215,6 +217,104 @@ class InspectSheetPayload(BaseModel):
         if not value:
             raise ValueError("Sheet URL and tab are required")
         return value
+
+
+class UpdateSheetPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    profile_id: str = Field(pattern=r"^[0-9a-f]{16}$")
+    expected_binding_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    sheet: SheetPayload
+
+    @model_validator(mode="after")
+    def explicit_mapping(self):
+        if (not set(_REQUIRED_MAPPING) <= set(self.sheet.column_mapping)
+                or len(self.sheet.column_mapping) > 20
+                or len(self.sheet.url) > 2048 or len(self.sheet.tab) > 120
+                or any(not key.strip() or not value.strip() or len(key) > 80 or len(value) > 200
+                       for key, value in self.sheet.column_mapping.items())):
+            raise ValueError("explicit required Sheet mapping is missing")
+        return self
+
+
+def _managed_sheet_binding(connection, profile_id):
+    candidates = [row for row in connection.execute(
+        "SELECT client_id,destination_id,sourcing_plan_id FROM client_delivery_profiles"
+    ) if delivery_profile_control_id(row["client_id"], row["destination_id"]) == profile_id]
+    if len(candidates) != 1:
+        raise BatchConflict("operator profile was not found uniquely")
+    profile = candidates[0]
+    scope = (profile["client_id"], profile["destination_id"])
+    client = connection.execute(
+        "SELECT sourcing_plan_id FROM operator_clients WHERE client_id=? AND destination_id=?", scope
+    ).fetchone()
+    row = connection.execute(
+        "SELECT * FROM client_sheet_destinations WHERE client_id=? AND destination_id=?", scope
+    ).fetchone()
+    if (client is None or row is None or client["sourcing_plan_id"] != profile["sourcing_plan_id"]):
+        raise BatchConflict("operator-managed Sheet profile is not registered")
+    destination = ClientSheetDestinationStore._from_row(row)
+    if destination.purpose != "verified" or destination.status != "ready":
+        raise BatchConflict("operator-managed verified Sheet is not ready")
+    binding = sheet_binding_sha256(profile_id, row["config_sha256"], row["updated_at"], row["status"])
+    return destination, binding
+
+
+def _require_update_sheet_claim(connection, request):
+    row = connection.execute(
+        "SELECT state,operation,request_sha256,updated_at FROM operator_provisioning_requests WHERE request_id=?",
+        (request.request_id,),
+    ).fetchone()
+    if (row is None or row["state"] != "running" or row["operation"] != "update_sheet"
+            or row["request_sha256"] != request.request_sha256
+            or row["updated_at"] != request.updated_at.isoformat()):
+        raise ProvisioningFailure(
+            "The Sheet request changed. Check its status before retrying.", code="REQUEST_STATE_CHANGED"
+        )
+
+
+def _update_operator_sheet(repository, *, request, value: UpdateSheetPayload, gateway):
+    lease = request.updated_at.isoformat()
+    with repository.connect() as connection:
+        _require_update_sheet_claim(connection, request)
+        prior, binding = _managed_sheet_binding(connection, value.profile_id)
+    if binding != value.expected_binding_sha256:
+        raise ProvisioningFailure("The Sheet registration changed. Refresh it before saving.", code="SHEET_BINDING_CHANGED")
+    prepared = ClientSheetDestinationStore(repository).prepare_google_sheet(
+        client_id=prior.client_id, destination_id=prior.destination_id,
+        display_name=prior.display_name, spreadsheet=value.sheet.url,
+        tab_name=value.sheet.tab, column_mapping=value.sheet.column_mapping, gateway=gateway,
+    )
+    with repository.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        _require_update_sheet_claim(connection, request)
+        current, binding = _managed_sheet_binding(connection, value.profile_id)
+        if binding != value.expected_binding_sha256:
+            raise ProvisioningFailure("The Sheet registration changed. Refresh it before saving.", code="SHEET_BINDING_CHANGED")
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(client_sheet_destinations)")}
+        if (prepared.spreadsheet_id != current.spreadsheet_id and {"purpose", "preview_of_destination_id"} <= columns
+                and connection.execute(
+                    "SELECT 1 FROM client_sheet_destinations WHERE client_id=? AND purpose='needs_review' "
+                    "AND preview_of_destination_id=? LIMIT 1", (current.client_id, current.destination_id),
+                ).fetchone() is not None):
+            raise ProvisioningFailure("The associated Review tab must be resolved before changing workbooks.", code="REVIEW_DESTINATION_BOUND")
+        changed = prepared.config_sha256 != current.config_sha256
+        if changed:
+            # Existing shared writer lock and unresolved-append guard; no separate publisher.
+            ClientSheetDestinationStore.write_prepared(connection, prepared)
+            binding = sheet_binding_sha256(value.profile_id, prepared.config_sha256,
+                                           prepared.updated_at.isoformat(), prepared.status)
+        result = {"profile_id": value.profile_id, "sheet_status": "ready",
+                  "binding_sha256": binding, "changed": changed}
+        completed = connection.execute(
+            "UPDATE operator_provisioning_requests SET state='completed',payload_json='{}',result_json=?,"
+            "error_code=NULL,error_message=NULL,updated_at=? WHERE request_id=? AND state='running' AND updated_at=?",
+            (json.dumps(result, sort_keys=True, separators=(",", ":")), datetime.now(UTC).isoformat(),
+             request.request_id, lease),
+        )
+        if completed.rowcount != 1:
+            raise ProvisioningFailure("The Sheet request changed. Check its status before retrying.", code="REQUEST_STATE_CHANGED")
+    return result
 
 
 def _read_payload(path: Path) -> dict[str, object]:
@@ -493,6 +593,25 @@ def _activate_operator_client(
     return result
 
 
+def _require_sheet_update_enabled():
+    if (os.getenv("JOBSIFT_OPERATOR_SHEET_UPDATE_ENABLED") != "true"
+            or os.getenv("JOBSIFT_NEON_TRANSFER_GUARD") != "true"):
+        raise ProvisioningFailure("Sheet updates are not enabled.", code="SHEET_UPDATE_HELD")
+
+
+def _validated_update_envelope(value, request_id, control_request_id):
+    try:
+        if (type(value) is not dict or set(value) != {"operation", "request_id", "control_request_id", "payload"}
+                or value["operation"] != "update_sheet" or value["request_id"] != request_id
+                or value["control_request_id"] != control_request_id
+                or str(UUID(request_id)) != request_id or UUID(request_id).version != 4
+                or str(UUID(control_request_id)) != control_request_id or UUID(control_request_id).version != 4):
+            raise ValueError("wrong envelope")
+        return UpdateSheetPayload.model_validate(value["payload"]).model_dump(mode="json")
+    except (ValueError, TypeError, AttributeError):
+        raise ProvisioningFailure("The encrypted Sheet request did not match its reference.", code="REQUEST_ENVELOPE_MISMATCH") from None
+
+
 def process_request(
     repository,
     *,
@@ -501,6 +620,12 @@ def process_request(
     payload: dict[str, object],
     gateway,
 ) -> dict[str, object]:
+    if operation == "update_sheet":
+        _require_sheet_update_enabled()
+        # The reviewed worker path is disposable local SQLite only; no hosted
+        # admission or raw Postgres fallback is installed.
+        if type(repository) is not SQLiteRepository or repository.remote_url:
+            raise ProvisioningFailure("Sheet update transfer admission is held.", code="SHEET_UPDATE_ADMISSION_HELD")
     requests = OperatorProvisioningStore(repository)
     existing = requests.get(request_id)
     payload_sha = provisioning_payload_sha256(payload)
@@ -574,18 +699,29 @@ def process_request(
                 delivery_mode=value.delivery_mode,
                 timezone=value.timezone,
             )
+        elif operation == "update_sheet":
+            result = _update_operator_sheet(repository, request=current,
+                                            value=UpdateSheetPayload.model_validate(payload), gateway=gateway)
         else:
             raise ValueError("provisioning operation is not implemented yet")
     except Exception as exc:
         code, message = _safe_failure(exc)
-        requests.fail(
-            request_id,
-            code=code,
-            message=message,
-        )
+        if operation == "update_sheet":
+            # A stale worker must not fail the successor's lease or completed receipt.
+            with repository.connect() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute(
+                    "UPDATE operator_provisioning_requests SET state='failed',payload_json='{}',"
+                    "error_code=?,error_message=?,updated_at=? WHERE request_id=? AND state='running' "
+                    "AND operation='update_sheet' AND request_sha256=? AND updated_at=?",
+                    (code[:80], message[:1000], datetime.now(UTC).isoformat(), request_id,
+                     current.request_sha256, current.updated_at.isoformat()),
+                )
+        else:
+            requests.fail(request_id, code=code, message=message)
         raise ProvisioningFailure(message, code=code) from exc
 
-    if operation != "create_client":
+    if operation not in {"create_client", "update_sheet"}:
         requests.complete(request_id, result)
     return result
 
@@ -602,7 +738,16 @@ def main() -> None:
         raise SystemExit("provisioning request ID must be canonical")
 
     try:
+        if operation == "update_sheet":
+            _require_sheet_update_enabled()
+            _validated_update_envelope(_read_payload(Path(payload_file)), request_id, control_request_id)
+            # Hosted durable transfer admission is not installed. No database
+            # or Google gateway construction, even if flags are enabled.
+            raise ProvisioningFailure("Sheet update transfer admission is held.", code="SHEET_UPDATE_ADMISSION_HELD")
         payload = _read_payload(Path(payload_file))
+        # The update envelope cannot be replayed under a legacy outer action.
+        if payload.get("operation") == "update_sheet":
+            raise ProvisioningFailure("The encrypted Sheet request did not match its reference.", code="REQUEST_ENVELOPE_MISMATCH")
         if operation == "health_check":
             if payload:
                 raise ProvisioningFailure(

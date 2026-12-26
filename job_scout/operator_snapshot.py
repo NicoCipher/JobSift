@@ -27,6 +27,7 @@ from job_scout.delivery_profiles import (
     delivery_profile_control_id,
     frozen_delivered_links,
 )
+from job_scout.operator_clients import sheet_binding_sha256
 from job_scout.operator_transport import seal_evidence, transport_key
 from job_scout.storage.daily_batches import DailyBatchStore
 from job_scout.storage.factory import create_repository
@@ -76,6 +77,7 @@ def _sheet_ciphertext(
     profile_id: str,
     spreadsheet_id: str,
     sheet_id: int,
+    binding_sha256: str,
 ) -> str | None:
     raw_key = os.getenv("JOBSIFT_PROVISIONING_KEY", "").strip()
     if not raw_key:
@@ -94,7 +96,7 @@ def _sheet_ciphertext(
         f"{spreadsheet_id}/edit#gid={sheet_id}"
     )
     payload = json.dumps(
-        {"profile_id": profile_id, "sheet_url": url},
+        {"profile_id": profile_id, "sheet_url": url, "binding_sha256": binding_sha256},
         sort_keys=True,
         separators=(",", ":"),
     ).encode()
@@ -290,7 +292,7 @@ def snapshot(repository) -> dict[str, object]:
         for profile_row in profile_rows[:MAX_PROFILE_SNAPSHOTS]:
             profile = _profile_from_row(profile_row)
             destination_row = connection.execute(
-                "SELECT status,spreadsheet_id,sheet_id FROM client_sheet_destinations "
+                "SELECT status,spreadsheet_id,sheet_id,config_sha256,updated_at FROM client_sheet_destinations "
                 "WHERE client_id=? AND destination_id=?",
                 (profile.client_id, profile.destination_id),
             ).fetchone()
@@ -328,6 +330,10 @@ def snapshot(repository) -> dict[str, object]:
                             profile_id=profile_id,
                             spreadsheet_id=destination_row["spreadsheet_id"],
                             sheet_id=destination_row["sheet_id"],
+                            binding_sha256=sheet_binding_sha256(
+                                profile_id, destination_row["config_sha256"],
+                                destination_row["updated_at"], destination_row["status"],
+                            ),
                         )
                         if operator_row is not None
                         else None
