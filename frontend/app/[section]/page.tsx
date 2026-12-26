@@ -404,9 +404,9 @@ export default async function SectionPage({
     );
   return (
     <div className="section-content">
-      <header className={operatorMode && section === "operations" ? "page-head js-page-head-compact" : "page-head"}>
+      <header className={operatorMode && section === "operations" ? "page-head js-page-head-compact" : "page-head js-page-head-editorial"}>
         <div className="page-title-wrap">
-          {operatorMode && section === "operations" ? null : (
+          {operatorMode ? null : (
             <span className="page-title-symbol">
               <UiIcon
                 name={section === "clients" ? "database" : section === "review" ? "review" : "settings"}
@@ -415,18 +415,20 @@ export default async function SectionPage({
             </span>
           )}
           <div>
-            <p className="page-eyebrow">
-              {operatorMode ? "DISCOVER → VERIFY → DELIVER" : "JOBSIFT"}
-            </p>
+            {!operatorMode ? (
+              <p className="page-eyebrow">JOBSIFT</p>
+            ) : section === "operations" ? (
+              <p className="page-eyebrow">Discover → Verify → Deliver</p>
+            ) : null}
             <h1>{operatorMode && section === "operations" ? "Search" : titles[section]}</h1>
             {operatorMode && section === "operations" ? null : (
               <p className="scope-line">
                 {operatorMode
                   ? section === "clients"
-                    ? "Authorized Google Sheets, daily allowances, and delivery modes."
+                    ? "Authorized Google Sheets, daily caps, and delivery modes."
                     : section === "review"
-                      ? "Verify evidence before releasing — held roles never bypass checks."
-                      : "Theme, density, and browser preferences."
+                      ? "Inspect evidence before releasing. Held roles never bypass checks."
+                      : "Theme, density, and session preferences."
                   : section === "operations"
                     ? "Production workflows · explicit operator commands"
                     : liveMode

@@ -9,6 +9,7 @@ export type IconName =
   | "settings"
   | "menu"
   | "close"
+  | "arrow-left"
   | "arrow-right"
   | "arrow-up-right"
   | "refresh"
@@ -46,6 +47,7 @@ const symbols: Record<IconName, ReactNode> = {
   settings: <><path d="M4 7h16M4 17h16M8 4v6M16 14v6"/><circle cx="8" cy="7" r="2"/><circle cx="16" cy="17" r="2"/></>,
   menu: <path d="M4 7h16M4 12h16M4 17h16"/>,
   close: <path d="M5 5l14 14M19 5 5 19"/>,
+  "arrow-left": <><path d="M20 12H4M11 5l-7 7 7 7"/></>,
   "arrow-right": <><path d="M4 12h16M13 5l7 7-7 7"/></>,
   "arrow-up-right": <><path d="M7 17 17 7M7 7h10v10"/></>,
   refresh: <><path d="M20 7v5h-5M4 17v-5h5"/><path d="M5 9a7 7 0 0 1 12-3l3 6M4 12l3 6a7 7 0 0 0 12-3"/></>,

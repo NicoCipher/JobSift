@@ -1411,7 +1411,7 @@ test("Clients page shows operator state without exposing opaque identifiers", as
   await page.locator(".client-card").getByText("Delivery details", { exact: true }).click();
   await expect(page.locator(".client-card-details").getByText("Review first", { exact: true })).toBeVisible();
   await expect(page.getByText("17", { exact: true })).toBeVisible();
-  await expect(page.getByText("Connected", { exact: true })).toBeVisible();
+  await expect(page.getByText("Sheet ready", { exact: true })).toBeVisible();
   await expect(page.getByText("63 jobs", { exact: true })).toBeVisible();
   await expect(page.getByRole("link", { name: "Review 2 jobs" })).toBeVisible();
   await expect(page.getByText("ad763a0336d92204")).toHaveCount(0);
@@ -1709,7 +1709,7 @@ test("Review locks unsafe kept evidence until the operator removes it", async ({
   await expect(send).toBeDisabled();
   await expect(page.getByText(/At least one kept job is no longer safe/)).toBeVisible();
 
-  await page.getByRole("button", { name: "Approve all eligible" }).click();
+  await page.getByRole("button", { name: "Exclude held jobs" }).click();
   await expect(
     page.getByRole("button", { name: "Send 1 job to Example client's Sheet" }),
   ).toBeEnabled();
