@@ -245,14 +245,14 @@ class SharedJournalTests(unittest.TestCase):
                 journal = SharedTransferJournal(SCOPE, KEY, store)
                 calls = []
 
-                def factory(envelope):
+                def factory(envelope, *, store=store, calls=calls):
                     # Verify the full durable debit before first factory call.
                     self.assertEqual(envelope, SCHEDULE)
                     self.assertEqual(len(_decode_state(store.head, SCOPE, KEY, NOW).debits), 1)
                     calls.append(envelope)
                     return guarded
 
-                def invoke():
+                def invoke(*, journal=journal, store=store):
                     return guarded_schedule_prepare(
                         expected=SCHEDULE, clock=lambda: NOW,
                         consume_once=shared_schedule_consumer(expected=SCHEDULE, journal=journal,
@@ -300,7 +300,7 @@ class SharedJournalTests(unittest.TestCase):
                     expected=SCHEDULE, clock=lambda: NOW,
                     consume_once=shared_schedule_consumer(expected=SCHEDULE, journal=journal,
                         predecessor=pin_for(store.head), evidence=high),
-                    repository_factory=lambda *_: calls.append("forbidden"),
+                    repository_factory=lambda *_, calls=calls: calls.append("forbidden"),
                 )
             self.assertEqual(calls, [])
             self.assertEqual((store.creates, store.advances), (1, 1))

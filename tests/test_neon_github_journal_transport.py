@@ -9,7 +9,8 @@ from datetime import timedelta
 from threading import Barrier, Lock
 
 import httpx
-from test_neon_shared_transfer_journal import EVIDENCE, KEY, NOW, SCOPE as ORIGINAL_SCOPE, STATE, claim
+from test_neon_shared_transfer_journal import EVIDENCE, KEY, NOW, STATE, claim
+from test_neon_shared_transfer_journal import SCOPE as ORIGINAL_SCOPE
 
 from job_scout.neon_github_journal_transport import (
     COMMIT_MESSAGE,

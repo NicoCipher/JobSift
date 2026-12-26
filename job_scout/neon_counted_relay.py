@@ -64,7 +64,7 @@ def loopback_tls_parameters(target, *, local_port, ca_file):
         or not _port(local_port)
         or type(ca_file) is not str
         or not ca_file.startswith("/")
-        or not ca_file.strip() == ca_file
+        or ca_file.strip() != ca_file
         or "\x00" in ca_file
     ):
         _hold()
@@ -159,7 +159,7 @@ class CountedOperationRelay:
         if socket is not None:
             try:
                 socket.close()
-            except Exception:
+            except Exception:  # noqa: BLE001, S110 -- cleanup is best effort; no raw socket error logging.
                 pass
 
     def close(self):
@@ -183,7 +183,7 @@ class CountedOperationRelay:
             remote = self._dial(self._target, timeout)
             self._time_left()
             self._pump(local, remote)
-        except BaseException:
+        except BaseException:  # noqa: BLE001 -- all abnormal exits hold; preserve cleanup/redaction.
             self._fail()
         finally:
             self._close(local)

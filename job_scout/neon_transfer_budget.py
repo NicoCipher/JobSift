@@ -295,9 +295,9 @@ def propose_shared_transfer(state, evidence, claim, *, now, reservation_id):
         # existing predicate's ceiling denial is still a trustworthy
         # observation: persist its monotonic high-water mark before stopping.
         # Other denials are malformed/stale/unknown and cannot update state.
-        admission = dict(expected_org_id=claim.org_id, expected_project_id=claim.project_id,
-                         now=now, operation_ceiling_bytes=claim.operation_ceiling_bytes,
-                         operation_deadline=claim.operation_deadline)
+        admission = {"expected_org_id": claim.org_id, "expected_project_id": claim.project_id,
+                     "now": now, "operation_ceiling_bytes": claim.operation_ceiling_bytes,
+                     "operation_deadline": claim.operation_deadline}
         decision = transfer_admission(evidence, **admission)
         if (decision not in {"eligible_for_reservation", "hold_transfer_ceiling"}
                 or evidence.captured_at < state.captured_at or evidence.metadata_updated_at < state.metadata_updated_at):

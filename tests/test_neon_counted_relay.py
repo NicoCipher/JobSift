@@ -134,7 +134,7 @@ class CountedRelayTests(unittest.TestCase):
             (TARGET, time.monotonic() - 1),
         ):
             calls = []
-            operation = self.operation(lambda *args: calls.append(args), deadline=deadline)
+            operation = self.operation(lambda *args, calls=calls: calls.append(args), deadline=deadline)
             with self.assertRaises(RelayHeld):
                 operation.relay(self.pair()[1], target=target)
             self.assertEqual(calls, [])
