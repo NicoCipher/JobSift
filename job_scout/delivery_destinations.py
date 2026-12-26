@@ -130,6 +130,27 @@ def reject_preview_target(connection, client_id: str, destination: str) -> None:
         raise BatchConflict("ordinary verified delivery/history cannot target a Review preview")
 
 
+def paired_legacy_destination(client_id: str, destination) -> str | None:
+    """Exact legacy URI for an independently registered paired worksheet only."""
+    from job_scout.storage.daily_batches import paired_delivery_peer
+
+    if paired_delivery_peer(client_id, destination.logical_uri) is None:
+        return None
+    if destination.client_id != client_id or destination.purpose != "verified":
+        raise BatchConflict("legacy quota requires its exact registered verified destination")
+    return f"gsheet://{destination.spreadsheet_id}/" + quote(destination.tab_name, safe="")
+
+
+def require_no_unresolved_legacy_append(connection, client_id: str, legacy_destination: str) -> None:
+    """Hold an exact legacy journal; never infer that an unknown append is recoverable."""
+    if connection.execute(
+        "SELECT 1 FROM daily_batches WHERE client_id=? AND destination=? "
+        "AND status!='delivered' AND (export_before_sha256 IS NOT NULL OR export_after_sha256 IS NOT NULL) LIMIT 1",
+        (client_id, legacy_destination),
+    ).fetchone() is not None:
+        raise BatchConflict("reconcile the unresolved legacy Sheet append before adoption or delivery")
+
+
 class ClientSheetRegistrationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -471,6 +492,21 @@ class ClientSheetDestinationStore:
                 raise BatchConflict("delivery destination purpose is immutable")
             if previous.purpose == "needs_review" and previous.config_sha256 != value.config_sha256:
                 raise BatchConflict("Review preview destination configuration is immutable")
+            old_alias = paired_legacy_destination(value.client_id, previous) if previous.purpose == "verified" else None
+            if old_alias is not None and (
+                previous.spreadsheet_id, previous.sheet_id, previous.tab_name
+            ) != (value.spreadsheet_id, value.sheet_id, value.tab_name):
+                # Under the existing shared writer lock, never detach a paired
+                # registration from exact legacy history. The legacy URI lacks
+                # a numeric tab identity; even a rename requires reconciliation.
+                for table in ("group_deliveries", "exports", "destination_observed_links", "daily_batches"):
+                    if connection.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+                    ).fetchone() is not None and connection.execute(
+                        f"SELECT 1 FROM {table} WHERE client_id=? AND destination=? LIMIT 1",
+                        (value.client_id, old_alias),
+                    ).fetchone() is not None:
+                        raise BatchConflict("reconcile the exact legacy Sheet history before changing the destination")
             if previous.purpose == "verified" and previous.config_sha256 != value.config_sha256:
                 # Both registration callers and the delivery journal use the
                 # existing writer lock. First registration can predate creation
@@ -557,6 +593,13 @@ class ClientSheetDestinationStore:
             + quote(value.tab_name, safe="")
         )
         logical = value.logical_uri
+        paired_alias = paired_legacy_destination(value.client_id, value)
+        if paired_alias is not None and connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_batches'"
+        ).fetchone() is not None:
+            # Registration and the journal share the existing writer lock. A
+            # first registration may not strand uncertain legacy append evidence.
+            require_no_unresolved_legacy_append(connection, value.client_id, paired_alias)
         connection.execute(
             "INSERT OR IGNORE INTO group_deliveries "
             "(group_id,client_id,destination,job_id,exported_at) "

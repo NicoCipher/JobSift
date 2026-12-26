@@ -24,7 +24,7 @@ function sealPreview(context: string) {
 test("owner status displays authenticated previews while ignoring public plaintext and preserving state", async () => {
   const originalFetch = globalThis.fetch;
   const names = ["JOBSIFT_GITHUB_TOKEN", "JOBSIFT_PROVISIONING_KEY", "JOBSIFT_REQUIRE_OWNER_AUTH",
-    "JOBSIFT_OWNER_SESSION_SECRET", "JOBSIFT_OWNER_ACCESS_KEY_SHA256"] as const;
+    "JOBSIFT_OWNER_SESSION_SECRET", "JOBSIFT_OWNER_ACCESS_KEY_SHA256", "JOBSIFT_OPERATOR_CAPABILITY_SECRET"] as const;
   const previous = names.map((name) => process.env[name]);
   const ownerSecret = Buffer.alloc(32, 43);
   process.env.JOBSIFT_GITHUB_TOKEN = "fixture-github-token";
@@ -32,12 +32,17 @@ test("owner status displays authenticated previews while ignoring public plainte
   process.env.JOBSIFT_REQUIRE_OWNER_AUTH = "1";
   process.env.JOBSIFT_OWNER_SESSION_SECRET = ownerSecret.toString("base64url");
   process.env.JOBSIFT_OWNER_ACCESS_KEY_SHA256 = "0".repeat(64);
+  process.env.JOBSIFT_OPERATOR_CAPABILITY_SECRET = Buffer.alloc(32, 13).toString("base64url");
 
   const oldPrivateLink = "https://example.net/ignored-legacy-preview";
   const sheetUrl = "https://docs.google.com/spreadsheets/d/private-sheet-fixture/edit#gid=7";
-  const sheetCiphertext = encryptProvisioningPayload(key, JSON.stringify({
-    profile_id: profileId, sheet_url: sheetUrl,
+  let sheetCiphertext = encryptProvisioningPayload(key, JSON.stringify({
+    profile_id: profileId, sheet_url: sheetUrl, client_name: "Test client",
+    destination_name: "Test Sheet",
   }));
+  let publicClient: string | null = null;
+  let publicDestination: string | null = null;
+  let privateLabels = true;
   const expectedContext = `jobsift-operator-preview-v1:${profileId}:${batchId}`;
   let previewCiphertext: string | null = sealPreview(expectedContext);
   let runId = 9155;
@@ -59,8 +64,8 @@ test("owner status displays authenticated previews while ignoring public plainte
       return new Response("JOBSIFT_OPERATOR_STATE=" + JSON.stringify({
         schema_version: "operator-state-v1", observed_at: "2026-12-23T10:01:00Z", truncated: false,
         profiles: [{
-          profile_id: profileId, profile_status: "paused", operator_managed: true,
-          client_name: "Test client", destination_name: "Test Sheet", sheet_ciphertext: sheetCiphertext,
+          profile_id: profileId, profile_status: "paused", operator_managed: true, private_labels: privateLabels,
+          client_name: publicClient, destination_name: publicDestination, sheet_ciphertext: sheetCiphertext,
           pending_batch: {
             batch_id: batchId, status: "prepared", selected_count: 1, requested_quota: 10,
             shortfall: 9, recovery_required: false, counts: { match_eligible_postings: 5 },
@@ -100,11 +105,49 @@ test("owner status displays authenticated previews while ignoring public plainte
       });
       expect(profile.pending_items).toEqual(expected);
       expect(profile.sheet_handle).toBeTruthy();
+      expect(profile.control_capability).toBeTruthy();
+      expect(profile.client_name).toBe("Test client");
+      expect(profile.destination_name).toBe("Test Sheet");
       expect(text).not.toContain(oldPrivateLink);
       expect(text).not.toContain("Ignored plaintext");
       expect(text).not.toContain(sheetUrl);
       expect(text).not.toContain("preview_ciphertext");
     }
+    // The same registered paused profile must not become a fictitious empty
+    // client list or receive controls if its private labels cannot be opened.
+    publicClient = "Untrusted public label";
+    publicDestination = "Untrusted public destination";
+    for (const invalid of [
+      null,
+      encryptProvisioningPayload(key, JSON.stringify({ profile_id: "ffffffffffffffff", sheet_url: sheetUrl,
+        client_name: "Wrong scope", destination_name: "Wrong Sheet" })),
+      encryptProvisioningPayload(key, JSON.stringify({ profile_id: profileId, sheet_url: sheetUrl,
+        client_name: "Incomplete" })),
+    ]) {
+      runId += 1;
+      sheetCiphertext = invalid;
+      const response = await GET(signed);
+      expect(response.status).toBe(200);
+      const state = JSON.parse(await response.text()).data.operator_snapshot;
+      expect(state.complete).toBe(false);
+      expect(state.profiles[0]).toMatchObject({
+        profile_id: profileId, profile_status: "paused", client_name: null, destination_name: null,
+        sheet_handle: null, control_capability: null,
+      });
+    }
+    // Legacy successful public labels remain compatible with old envelopes.
+    runId += 1;
+    privateLabels = false;
+    publicClient = "Legacy client";
+    publicDestination = "Legacy Sheet";
+    sheetCiphertext = encryptProvisioningPayload(key, JSON.stringify({ profile_id: profileId, sheet_url: sheetUrl }));
+    const legacyResponse = await GET(signed);
+    const legacyState = JSON.parse(await legacyResponse.text()).data.operator_snapshot;
+    expect(legacyState.complete).toBe(true);
+    expect(legacyState.profiles[0]).toMatchObject({
+      profile_id: profileId, profile_status: "paused", client_name: "Legacy client", destination_name: "Legacy Sheet",
+    });
+    expect(legacyState.profiles[0].control_capability).toBeTruthy();
   } finally {
     globalThis.fetch = originalFetch;
     names.forEach((name, index) => {

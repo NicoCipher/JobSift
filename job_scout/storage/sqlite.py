@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import NAMESPACE_URL, uuid5
 
 from job_scout.dedupe.resolver import delivery_keys, representative_key
@@ -14,6 +15,10 @@ from job_scout.domain.models import Job, JobLifecycle, JobMatch
 from job_scout.domain.review_preview import REVIEW_CLIENTS, REVIEW_PROVIDERS
 from job_scout.incremental_collection import INCREMENTAL_SOURCES
 from job_scout.retention import retention_basis, review_publication_known_stale
+
+
+if TYPE_CHECKING:
+    from job_scout.delivery_destinations import ClientSheetDestination
 
 
 class CompatibleRow:
@@ -953,9 +958,14 @@ class SQLiteRepository:
         destination: str,
         links: Iterable[str],
         before_import: Callable[[object], None] | None = None,
+        legacy_registration: ClientSheetDestination | None = None,
     ) -> tuple[int, int]:
         """Persist links already visible in a client destination as prior surfacing."""
-        from job_scout.delivery_destinations import reject_preview_target
+        from job_scout.delivery_destinations import (
+            ClientSheetDestination, ClientSheetDestinationStore, paired_legacy_destination,
+            reject_preview_target, require_no_unresolved_legacy_append,
+        )
+        from job_scout.domain.daily_batch import BatchConflict
         from job_scout.history import source_identity
         from job_scout.normalization.core import canonicalize_url
 
@@ -978,6 +988,34 @@ class SQLiteRepository:
             reject_preview_target(connection, client_id, destination)
             if before_import is not None:
                 before_import(connection)
+            destinations = (destination,)
+            confirmed_legacy = set()
+            if legacy_registration is not None:
+                # A caller must present the exact verified registry image from
+                # the Sheet read. Recheck it under the existing writer lock;
+                # neither a raw alias string nor a changed binding is authority.
+                if (type(legacy_registration) is not ClientSheetDestination
+                        or legacy_registration.logical_uri != destination):
+                    raise BatchConflict("legacy observation requires the exact registered Sheet")
+                alias = paired_legacy_destination(client_id, legacy_registration)
+                current = connection.execute(
+                    "SELECT * FROM client_sheet_destinations WHERE client_id=? AND destination_id=?",
+                    (client_id, legacy_registration.destination_id),
+                ).fetchone()
+                if (alias is None or current is None
+                        or ClientSheetDestinationStore._from_row(current) != legacy_registration):
+                    raise BatchConflict("legacy observation requires the unchanged registered Sheet")
+                if connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_batches'"
+                ).fetchone() is not None:
+                    require_no_unresolved_legacy_append(connection, client_id, alias)
+                    from job_scout.delivery_profiles import confirmed_legacy_candidates
+
+                    confirmed_legacy = confirmed_legacy_candidates(
+                        connection, client_id=client_id, legacy_destination=alias,
+                        candidates=set(unique),
+                    )
+                destinations += (alias,)
             # A warm reconciliation may repeatedly see thousands of old Sheet
             # links. Send the exact normalized URLs in bounded chunks, returning
             # only missing ordinals instead of a full copy of stored history.
@@ -985,10 +1023,11 @@ class SQLiteRepository:
             ordered = sorted(unique.items())
             # The first import has no existing membership to subtract. Avoid
             # sending every URL twice on that cold path.
+            membership = "destination=?" if len(destinations) == 1 else "destination IN (?,?)"
             has_history = connection.execute(
                 "SELECT 1 FROM destination_observed_links WHERE client_id=? "
-                "AND destination=? LIMIT 1",
-                (client_id, destination),
+                "AND " + membership + " LIMIT 1",
+                (client_id, *destinations),
             ).fetchone() is not None
             for start in range(0, len(ordered), 200):
                 chunk = ordered[start:start + 200]
@@ -999,15 +1038,17 @@ class SQLiteRepository:
                         + values + ") "
                         "SELECT c.ordinal FROM observed_candidate c WHERE NOT EXISTS ("
                         "SELECT 1 FROM destination_observed_links d "
-                        "WHERE d.client_id=? AND d.destination=? "
+                        "WHERE d.client_id=? AND d." + membership + " "
                         "AND d.normalized_url=c.normalized_url) ORDER BY c.ordinal",
-                        (*[normalized for normalized, _ in chunk], client_id, destination),
+                        (*[normalized for normalized, _ in chunk], client_id, *destinations),
                     ).fetchall()
                     ordinals = [row[0] for row in missing]
                 else:
                     ordinals = range(len(chunk))
                 for ordinal in ordinals:
                     normalized, identity = chunk[ordinal]
+                    if normalized in confirmed_legacy:
+                        continue
                     source, board, job_id = identity
                     inserted += connection.execute(
                         "INSERT OR IGNORE INTO destination_observed_links "

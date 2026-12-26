@@ -27,8 +27,9 @@ export async function getGoogleSetupConfig(origin: string, fetcher: typeof fetch
   } catch { return null; }
 }
 
-export async function startGoogleSetup(url: string, config: GooglePickerConfig, fetcher: typeof fetch = fetch): Promise<string> {
-  const response = await post({ action: "start", spreadsheet_url: url, consent: true }, fetcher);
+export async function startGoogleSetup(url: string, config: GooglePickerConfig, fetcher: typeof fetch = fetch, clientName?: string): Promise<string> {
+  const response = await post({ action: "start", spreadsheet_url: url, consent: true,
+    ...(clientName === undefined ? {} : { client_name: clientName }) }, fetcher);
   const observed = readGooglePickerConfig(response.config, config.origin);
   if (!opaque(response.state) || !observed || Object.entries(config).some(([key, value]) => observed[key as keyof GooglePickerConfig] !== value)) throw new Error(genericFailure);
   return response.state;
@@ -58,11 +59,28 @@ export async function findGoogleSetupTab(session: GoogleSession, id: string, tab
   return matched[0].sheetId;
 }
 
+export type GooglePreparationWitness = Readonly<{
+  witness: string; requestId: string; expiresAt: number; headerSha256: string; headers: string[];
+}>;
 export async function prepareGoogleSetup(session: GoogleSession, id: string, sheetId: number, tab: string, fetcher: typeof fetch = fetch) {
   const response = await post({ action: "prepare", ...liveSession(session), selected_file_id: id, sheet_id: sheetId, tab }, fetcher);
   if (response.access !== "writer_confirmed" || response.bindingStatus !== "awaiting_registered_runtime_admission" ||
       !Array.isArray(response.headers) || !response.headers.every((item) => typeof item === "string") ||
       typeof response.initialized !== "boolean" || typeof response.existingRows !== "number" || !Number.isSafeInteger(response.existingRows) || response.existingRows < 0 ||
       typeof response.existingLinkCells !== "number" || !Number.isSafeInteger(response.existingLinkCells) || response.existingLinkCells < 0) throw new Error(genericFailure);
-  return { initialized: response.initialized };
+  const fields = ["preparation_witness", "registration_request_id", "preparation_expires_at", "header_sha256"];
+  if (!fields.some(key => Object.hasOwn(response, key))) return { initialized: response.initialized };
+  if (!opaque(response.preparation_witness) || typeof response.registration_request_id !== "string" ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(response.registration_request_id) ||
+      typeof response.header_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(response.header_sha256) ||
+      typeof response.preparation_expires_at !== "number" || !Number.isSafeInteger(response.preparation_expires_at) ||
+      response.preparation_expires_at <= Date.now() || response.preparation_expires_at > session.expires_at) {
+    throw new Error(genericFailure);
+  }
+  const preparation: GooglePreparationWitness = {
+    witness: response.preparation_witness, requestId: response.registration_request_id,
+    expiresAt: response.preparation_expires_at, headerSha256: response.header_sha256,
+    headers: response.headers as string[],
+  };
+  return { initialized: response.initialized, preparation };
 }

@@ -11,11 +11,17 @@ import json
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import Literal
+from urllib.parse import urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from job_scout.delivery_destinations import ClientSheetDestinationStore, logical_destination
+from job_scout.delivery_destinations import (
+    ClientSheetDestinationStore,
+    logical_destination,
+    paired_legacy_destination,
+    require_no_unresolved_legacy_append,
+)
 from job_scout.domain.daily_batch import BatchConflict, DailyBatchRequest
 from job_scout.normalization.core import canonicalize_url
 
@@ -66,19 +72,86 @@ AND b.delivered_at>=? AND b.delivered_at<?
 
 
 def frozen_delivered_links(connection, *, client_id: str, destination: str,
-                           start: datetime, end: datetime) -> set[str]:
+                           start: datetime, end: datetime,
+                           legacy_destination: str | None = None) -> set[str]:
     """Read frozen canonical link identities without transferring unused descriptions."""
+    sql = (_POSTGRES_DELIVERED_ROWS_SQL
+           if getattr(connection, "is_postgres", False) else _DELIVERED_ROWS_SQL)
+    destinations = (destination,)
+    if legacy_destination is not None:
+        # Both placeholders are bound values. Preserve the ordinary one-scope SQL.
+        sql = sql.replace("b.destination=?", "b.destination IN (?,?)")
+        destinations += (legacy_destination,)
     links = set()
     for row in connection.execute(
-        _POSTGRES_DELIVERED_ROWS_SQL
-        if getattr(connection, "is_postgres", False) else _DELIVERED_ROWS_SQL,
-        (client_id, destination, start.isoformat(), end.isoformat()),
+        sql, (client_id, *destinations, start.isoformat(), end.isoformat()),
     ).fetchall():
         export = json.loads(row["export_row_json"])
         link = str(export.get("Job Link", "")).strip()
         if link:
             links.add(canonicalize_url(link))
     return links
+
+
+def confirmed_legacy_candidates(connection, *, client_id: str, legacy_destination: str,
+                                candidates: set[str], before: datetime | None = None) -> set[str]:
+    """Bounded, exact frozen link membership; no mutable current-job lookup.
+
+    SQL narrows to candidate URL bases; only the original frozen link,
+    canonicalized in Python, is evidence. Invalid JSON that cannot be safely
+    inspected holds rather than silently re-dating an unknown receipt.
+    """
+    if not candidates:
+        return set()
+    pg = getattr(connection, "is_postgres", False)
+    valid = ("pg_input_is_valid(i.export_row_json, 'jsonb')" if pg
+             else "json_valid(i.export_row_json)")
+    link_sql = ("i.export_row_json::jsonb->>'Job Link'" if pg
+                else "json_extract(i.export_row_json,'$.Job Link')")
+    base = (
+        " FROM daily_batch_items i JOIN daily_batches b ON b.batch_id=i.batch_id "
+        "WHERE b.client_id=? AND b.destination=? AND b.status='delivered' "
+        "AND b.delivered_at IS NOT NULL"
+    )
+    params = (client_id, legacy_destination)
+    if before is not None:
+        base += " AND b.delivered_at<?"
+        params += (before.isoformat(),)
+    if connection.execute("SELECT 1" + base + " AND NOT " + valid + " LIMIT 1", params).fetchone():
+        raise BatchConflict("legacy frozen receipt cannot be safely inspected")
+    expression = f"CASE WHEN {valid} THEN {link_sql} END"
+    found = set()
+    ordered = sorted(candidates)
+    for start in range(0, len(ordered), 100):
+        chunk = ordered[start:start + 100]
+        bases = []
+        for candidate in chunk:
+            parts = urlsplit(candidate)
+            bases.append(urlunsplit((parts.scheme, parts.netloc, parts.path.rstrip("/"), "", "")).lower())
+        values = ",".join("(?)" for _ in bases)
+        # Compare URL bases before decoding the candidate suffix. The final
+        # Python canonicalization still distinguishes case-sensitive paths and
+        # all nontracking query values. No broad prefix/LIKE match.
+        raw = "lower(trim(frozen_link))"
+        if pg:
+            base_url = f"rtrim(split_part(split_part({raw},chr(63),1),chr(35),1),'/')"
+        else:
+            before_query = f"substr({raw},1,instr({raw}||char(63),char(63))-1)"
+            base_url = f"rtrim(substr({before_query},1,instr({before_query}||char(35),char(35))-1),'/')"
+        rows = connection.execute(
+            "WITH candidate_base(url_base) AS (VALUES " + values + "), "
+            "frozen AS (SELECT " + expression + " AS frozen_link" + base + ") "
+            "SELECT frozen_link FROM frozen WHERE EXISTS (SELECT 1 FROM candidate_base c "
+            "WHERE " + base_url + "=c.url_base)",
+            (*bases, *params),
+        ).fetchall()
+        for row in rows:
+            raw = row["frozen_link"]
+            if isinstance(raw, str):
+                identity = canonicalize_url(raw)
+                if identity in candidates:
+                    found.add(identity)
+    return found
 
 
 class ClientDeliveryProfile(BaseModel):
@@ -413,33 +486,53 @@ class ClientDeliveryProfileStore:
             profile.client_id, profile.destination_id, require_ready=False
         )
         start, end = self._day_window(profile, now)
+        alias = paired_legacy_destination(profile.client_id, destination)
         with self.repository.connect() as connection:
+            observed_sql = (
+                "SELECT normalized_url FROM destination_observed_links "
+                "WHERE client_id=? AND destination=? "
+                "AND first_observed_at>=? AND first_observed_at<?"
+            )
+            table_exists_sql = (
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_batches'"
+            )
+            dates = (start.isoformat(), end.isoformat())
+            observed_params = (profile.client_id, destination.logical_uri, *dates)
+            if alias is not None:
+                # A prior-day observation of the same canonical link must not
+                # become today's usage merely because it was re-observed after
+                # registration. The bounded current-day rows anti-join exact
+                # earlier membership, not a full history payload.
+                observed_sql = (
+                    "SELECT d.normalized_url FROM destination_observed_links d "
+                    "WHERE d.client_id=? AND d.destination IN (?,?) "
+                    "AND d.first_observed_at>=? AND d.first_observed_at<? "
+                    "AND NOT EXISTS (SELECT 1 FROM destination_observed_links p "
+                    "WHERE p.client_id=d.client_id AND p.destination IN (?,?) "
+                    "AND p.normalized_url=d.normalized_url AND p.first_observed_at<?)"
+                )
+                observed_params = (profile.client_id, destination.logical_uri, alias, *dates,
+                                   destination.logical_uri, alias, dates[0])
+                has_batches = connection.execute(table_exists_sql).fetchone() is not None
+                if has_batches:
+                    require_no_unresolved_legacy_append(connection, profile.client_id, alias)
             links = {
                 row["normalized_url"]
-                for row in connection.execute(
-                    "SELECT normalized_url FROM destination_observed_links "
-                    "WHERE client_id=? AND destination=? "
-                    "AND first_observed_at>=? AND first_observed_at<?",
-                    (
-                        profile.client_id,
-                        destination.logical_uri,
-                        start.isoformat(),
-                        end.isoformat(),
-                    ),
-                ).fetchall()
+                for row in connection.execute(observed_sql, observed_params).fetchall()
             }
-
-            has_batches = (
-                connection.execute(
-                    "SELECT 1 FROM sqlite_master "
-                    "WHERE type='table' AND name='daily_batches'"
-                ).fetchone()
-                is not None
-            )
+            if alias is not None:
+                links = {canonicalize_url(value) for value in links}
+                if has_batches:
+                    links.difference_update(confirmed_legacy_candidates(
+                        connection, client_id=profile.client_id, legacy_destination=alias,
+                        candidates=links, before=start,
+                    ))
+            else:
+                has_batches = connection.execute(table_exists_sql).fetchone() is not None
             if has_batches:
                 links.update(frozen_delivered_links(
                     connection, client_id=profile.client_id, destination=destination.logical_uri,
-                    start=start, end=end,
+                    start=start, end=end, legacy_destination=alias,
                 ))
 
         return len(links)
@@ -510,10 +603,12 @@ class ClientDeliveryProfileStore:
             if value:
                 links.append(value)
 
+        alias = paired_legacy_destination(profile.client_id, destination)
         inserted, observed = self.repository.observe_destination_links(
             client_id=profile.client_id,
             destination=destination.logical_uri,
             links=links,
+            **({"legacy_registration": destination} if alias is not None else {}),
             **({"before_import": before_import} if before_import is not None else {}),
         )
         return {

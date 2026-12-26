@@ -99,6 +99,7 @@ type ProfileSnapshot = {
   recovery_required: boolean;
   client_funnel: FunnelSnapshot | null;
   operator_managed: boolean;
+  private_labels: boolean;
   client_name: string | null;
   destination_name: string | null;
   sheet_ciphertext: string | null;
@@ -325,6 +326,7 @@ function authoritativeProfile(value: unknown): ProfileSnapshot | null {
     recovery_required: pending?.recovery_required === true,
     client_funnel: null,
     operator_managed: source.operator_managed === true,
+    private_labels: source.operator_managed === true && source.private_labels === true,
     client_name: textValue(source.client_name, 120),
     destination_name: textValue(source.destination_name, 120),
     sheet_ciphertext: textValue(source.sheet_ciphertext, 6000),
@@ -1090,6 +1092,10 @@ export async function GET(request: NextRequest) {
       void _preview;
       let sheetUrl: string | null = null;
       let sheetBinding: string | null = null;
+      // Older successful snapshots may carry public labels. Preserve their
+      // compatibility; new snapshots put both names in the private envelope.
+      let clientName = profile.private_labels ? null : profile.client_name;
+      let destinationName = profile.private_labels ? null : profile.destination_name;
       if (profile.operator_managed && provisioningKey && sheetCiphertext) {
         const plaintext = decryptProvisioningPayload(
           provisioningKey,
@@ -1111,6 +1117,20 @@ export async function GET(request: NextRequest) {
               /^https:\/\/docs\.google\.com\/spreadsheets\//i.test(candidate)
             ) {
               sheetUrl = candidate;
+              if (Object.hasOwn(parsed, "client_name") || Object.hasOwn(parsed, "destination_name")) {
+                // New label pairs are all-or-nothing and owner-only, even
+                // when the development API does not require owner login.
+                clientName = null;
+                destinationName = null;
+                if (ownerAuthConfigured() && isOwner(request) &&
+                    typeof parsed.client_name === "string" && parsed.client_name.trim() === parsed.client_name &&
+                    parsed.client_name.length > 0 && parsed.client_name.length <= 120 &&
+                    typeof parsed.destination_name === "string" && parsed.destination_name.trim() === parsed.destination_name &&
+                    parsed.destination_name.length > 0 && parsed.destination_name.length <= 160) {
+                  clientName = parsed.client_name;
+                  destinationName = parsed.destination_name;
+                }
+              }
               if (process.env.JOBSIFT_OPERATOR_SHEET_UPDATE_ENABLED === "true" &&
                   process.env.JOBSIFT_NEON_TRANSFER_GUARD === "true" && ownerAuthConfigured() && isOwner(request) &&
                   profile.sheet_status === "ready" && typeof parsed.binding_sha256 === "string" &&
@@ -1122,20 +1142,25 @@ export async function GET(request: NextRequest) {
           }
         }
       }
+      const managedLabelsVerified = !profile.private_labels || Boolean(clientName && destinationName);
       return {
         ...safeProfile,
-        ...(sheetBinding ? { sheet_binding_sha256: sheetBinding } : {}),
+        client_name: clientName,
+        destination_name: destinationName,
+        ...(sheetBinding && managedLabelsVerified ? { sheet_binding_sha256: sheetBinding } : {}),
         pending_items: pendingItems,
         pending_items_truncated: pendingItems.length > 0 && profile.pending_items_truncated,
-        control_capability: profile.operator_managed
+        control_capability: profile.operator_managed && managedLabelsVerified
           ? issueOperatorCapability(operatorCapabilityKey(), profile.profile_id)
           : null,
         sheet_handle:
-          profile.operator_managed && sheetUrl
+          profile.operator_managed && managedLabelsVerified && sheetUrl
             ? issueSheetHandle(token, profile.profile_id, sheetUrl)
             : null,
       };
     });
+    const managedLabelsUnavailable = profilesWithCapabilities.some(profile =>
+      profile.private_labels && (!profile.client_name || !profile.destination_name));
     return NextResponse.json(
       {
         data: {
@@ -1144,6 +1169,10 @@ export async function GET(request: NextRequest) {
           delivery,
           operator_snapshot: {
             ...operatorSnapshot,
+            complete: operatorSnapshot.complete && !managedLabelsUnavailable,
+            state_error: operatorSnapshot.state_error ?? (managedLabelsUnavailable
+              ? "Registered client details could not be verified privately. Controls stay locked."
+              : null),
             profiles: profilesWithCapabilities,
           },
         },

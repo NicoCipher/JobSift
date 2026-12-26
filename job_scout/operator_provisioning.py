@@ -10,6 +10,7 @@ import os
 import re
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -17,6 +18,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from job_scout.delivery_destinations import (
+    ClientSheetDestination,
     ClientSheetDestinationStore,
     spreadsheet_id_from_value,
 )
@@ -28,7 +30,7 @@ from job_scout.delivery_profiles import (
 )
 from job_scout.domain.daily_batch import BatchConflict
 from job_scout.domain.models import SearchBrief
-from job_scout.export.batch_sheets import GoogleSheetsGateway
+from job_scout.export.batch_sheets import GoogleSheetsGateway, sheet_destination
 from job_scout.normalization.country_codes import country_name
 from job_scout.operator_clients import (
     OperatorProvisioningStore,
@@ -461,7 +463,115 @@ def health_check(
         "checked_at": datetime.now(UTC).isoformat(),
     }
 
-def _activate_operator_client(
+class PausedClientRegistration(BaseModel):
+    """Exact prepared-sheet witness from an independently admitted caller."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    request_id: str
+    operation: Literal["create_client"]
+    profile_status: Literal["paused"]
+    sheet_id: int = Field(strict=True, ge=0)
+    header_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    payload: CreateClientPayload
+
+    @field_validator("request_id")
+    @classmethod
+    def canonical_request_id(cls, value: str) -> str:
+        parsed = UUID(value)
+        if str(parsed) != value or parsed.version != 4:
+            raise ValueError("canonical registration request identity required")
+        return value
+
+
+def register_prepared_paused_client(
+    repository,
+    *,
+    private_request: dict[str, object],
+    expected_request_sha256: str,
+    prepared: ClientSheetDestination,
+) -> dict[str, object]:
+    """Commit a new paused/review client using the existing registration writer.
+
+    The caller must independently authenticate the owner, verify the exact
+    selected worksheet/header (including existing rows/identity), and hold the
+    real operation-scoped resource admission before invoking this core. An
+    expected request digest alone is not authority. No transport, DDL, hosted
+    route, workflow or activation is installed here.
+    """
+    if (getattr(repository, "initialized_only", False) is not True
+            or provisioning_payload_sha256(private_request) != expected_request_sha256):
+        raise BatchConflict("paused registration request scope is invalid")
+    value = PausedClientRegistration.model_validate(private_request)
+    payload = value.payload
+    client_id = _client_id(payload.client_name, value.request_id)
+    plan_id = f"operator-{client_id}"
+    # Revalidate even a copied Pydantic object; copy(update=...) can bypass
+    # its immutable header/config fingerprint and purpose validators.
+    destination = ClientSheetDestination.model_validate(prepared.model_dump())
+    if (
+        payload.delivery_mode != "review"
+        or not set(_REQUIRED_MAPPING) <= payload.sheet.column_mapping.keys()
+        or destination.purpose != "verified"
+        or destination.status != "ready"
+        or destination.client_id != client_id
+        or destination.destination_id != "jobs"
+        or destination.display_name != f"{payload.client_name} Jobs"
+        or destination.spreadsheet_id != spreadsheet_id_from_value(payload.sheet.url)
+        or destination.sheet_id != value.sheet_id
+        or destination.tab_name != payload.sheet.tab
+        or destination.header_sha256 != value.header_sha256
+        or destination.column_mapping != payload.sheet.column_mapping
+    ):
+        raise BatchConflict("prepared worksheet does not match paused registration request")
+    return _write_operator_registration(
+        repository,
+        request_id=value.request_id,
+        client_id=client_id,
+        client_name=payload.client_name,
+        destination=destination,
+        sourcing_plan_id=plan_id,
+        brief=_search_brief(client_id, payload.criteria),
+        daily_limit=payload.daily_limit,
+        delivery_mode=payload.delivery_mode,
+        timezone=payload.timezone,
+        paused_request_sha256=expected_request_sha256,
+    )
+
+
+def _reject_new_registration_conflicts(connection, *, client_id, destination, sourcing_plan_id):
+    """New-only identity and legacy receipt checks under the common writer lock."""
+    for table in ("operator_clients", "client_delivery_profiles"):
+        if connection.execute(
+            f"SELECT 1 FROM {table} WHERE client_id=? OR sourcing_plan_id=? LIMIT 1",
+            (client_id, sourcing_plan_id),
+        ).fetchone():
+            raise BatchConflict("registration client or sourcing identity already exists")
+    if connection.execute(
+        "SELECT 1 FROM client_sheet_destinations WHERE client_id=? OR "
+        "(spreadsheet_id=? AND (sheet_id=? OR tab_name=?)) LIMIT 1",
+        (client_id, destination.spreadsheet_id, destination.sheet_id, destination.tab_name),
+    ).fetchone():
+        raise BatchConflict("registration client or physical worksheet already exists")
+    # A legacy gsheet URI has only a title, not the numeric worksheet ID.
+    # An old title in this workbook can be the same physical sheet renamed.
+    # Without independent historical numeric identity, hold that ambiguity.
+    legacy = sheet_destination(destination.spreadsheet_id, destination.tab_name)
+    legacy_prefix = legacy[:legacy.rindex("/") + 1]
+    for table in ("group_deliveries", "exports", "destination_observed_links", "daily_batches"):
+        if connection.execute(
+            f"SELECT 1 FROM {table} WHERE client_id=? OR substr(destination,1,?)=? LIMIT 1",
+            (client_id, len(legacy_prefix), legacy_prefix),
+        ).fetchone():
+            raise BatchConflict("registration client or worksheet has prior history")
+    for table in ("historical_imports", "historical_job_links"):
+        if connection.execute(
+            f"SELECT 1 FROM {table} WHERE client_id=? LIMIT 1", (client_id,),
+        ).fetchone():
+            raise BatchConflict("registration client has prior imported history")
+
+
+def _write_operator_registration(
     repository,
     *,
     request_id: str,
@@ -473,16 +583,25 @@ def _activate_operator_client(
     daily_limit: int,
     delivery_mode: str,
     timezone: str,
+    paused_request_sha256: str | None = None,
 ) -> dict[str, object]:
     now = datetime.now(UTC)
     digest = brief_sha256(brief)
+    new_paused = paused_request_sha256 is not None
     with repository.connect() as connection:
         connection.execute("BEGIN IMMEDIATE")
         request_row = connection.execute(
             "SELECT state FROM operator_provisioning_requests WHERE request_id=?",
             (request_id,),
         ).fetchone()
-        if request_row is None or request_row["state"] != "running":
+        if new_paused:
+            if request_row is not None:
+                raise BatchConflict("registration request already exists; reconcile without retry")
+            _reject_new_registration_conflicts(
+                connection, client_id=client_id, destination=destination,
+                sourcing_plan_id=sourcing_plan_id,
+            )
+        elif request_row is None or request_row["state"] != "running":
             raise ValueError("provisioning request is not running")
 
         ClientSheetDestinationStore.write_prepared(connection, destination)
@@ -509,12 +628,14 @@ def _activate_operator_client(
             if existing_client is not None
             else 1
         )
-        connection.execute(
+        new_client_sql = (
             "INSERT INTO operator_clients "
             "(client_id,display_name,destination_id,destination_name,sourcing_plan_id,"
             "search_brief_json,brief_sha256,brief_revision,created_at,updated_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?) "
-            "ON CONFLICT(client_id) DO UPDATE SET "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)"
+        )
+        update_client_sql = (
+            " ON CONFLICT(client_id) DO UPDATE SET "
             "display_name=excluded.display_name,"
             "destination_id=excluded.destination_id,"
             "destination_name=excluded.destination_name,"
@@ -522,7 +643,10 @@ def _activate_operator_client(
             "search_brief_json=excluded.search_brief_json,"
             "brief_sha256=excluded.brief_sha256,"
             "brief_revision=excluded.brief_revision,"
-            "updated_at=excluded.updated_at",
+            "updated_at=excluded.updated_at"
+        )
+        connection.execute(
+            new_client_sql if new_paused else new_client_sql + update_client_sql,
             (
                 client_id,
                 client_name,
@@ -552,7 +676,7 @@ def _activate_operator_client(
             destination_id=destination.destination_id,
             sourcing_plan_id=sourcing_plan_id,
             daily_quota=daily_limit,
-            status="active",
+            status="paused" if new_paused else "active",
             delivery_mode=delivery_mode,
             timezone=timezone,
             created_at=profile_created_at,
@@ -572,24 +696,32 @@ def _activate_operator_client(
             "sheet_status": destination.status,
             "brief_revision": brief_revision,
         }
-        completed = connection.execute(
-            "UPDATE operator_provisioning_requests "
-            "SET state='completed',payload_json='{}',result_json=?,"
-            "error_code=NULL,error_message=NULL,"
-            "updated_at=? WHERE request_id=? AND state='running'",
-            (
-                json.dumps(
-                    result,
-                    sort_keys=True,
-                    separators=(",", ":"),
-                    ensure_ascii=False,
+        if new_paused:
+            result["profile_status"] = "paused"
+            # No prior queued/running row or plaintext request. Receipt and
+            # all three registration records commit or roll back together.
+            connection.execute(
+                "INSERT INTO operator_provisioning_requests "
+                "(request_id,operation,state,request_sha256,payload_json,result_json,"
+                "error_code,error_message,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (request_id, "create_client", "completed", paused_request_sha256, "{}",
+                 json.dumps(result, sort_keys=True, separators=(",", ":"), ensure_ascii=False),
+                 None, None, now.isoformat(), now.isoformat()),
+            )
+        else:
+            completed = connection.execute(
+                "UPDATE operator_provisioning_requests "
+                "SET state='completed',payload_json='{}',result_json=?,"
+                "error_code=NULL,error_message=NULL,"
+                "updated_at=? WHERE request_id=? AND state='running'",
+                (
+                    json.dumps(result, sort_keys=True, separators=(",", ":"), ensure_ascii=False),
+                    now.isoformat(),
+                    request_id,
                 ),
-                now.isoformat(),
-                request_id,
-            ),
-        )
-        if completed.rowcount != 1:
-            raise ValueError("provisioning request state changed before activation")
+            )
+            if completed.rowcount != 1:
+                raise ValueError("provisioning request state changed before activation")
     return result
 
 
@@ -687,7 +819,7 @@ def process_request(
                 column_mapping={str(k): str(v) for k, v in mapping.items()},
                 gateway=gateway,
             )
-            result = _activate_operator_client(
+            result = _write_operator_registration(
                 repository,
                 request_id=request_id,
                 client_id=client_id,
