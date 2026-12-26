@@ -111,14 +111,14 @@ export function SourceCoveragePanel({
   );
 }
 
-export function BudgetGuardrailsPanel({
+export function HeroDailyProgress({
   deliveredToday,
   dailyTarget,
-  observedAt,
+  scopeLabel,
 }: {
   deliveredToday: number | null;
   dailyTarget: number | null;
-  observedAt: string | null;
+  scopeLabel: string;
 }) {
   const ratio =
     deliveredToday !== null && dailyTarget !== null && dailyTarget > 0
@@ -126,12 +126,55 @@ export function BudgetGuardrailsPanel({
       : null;
 
   return (
-    <section className="js-card" aria-label="Budget and delivery guardrails">
+    <div className="js-hero-progress">
+      <div className="js-hero-progress-head">
+        <span className="js-hero-progress-label">Delivered today · {scopeLabel}</span>
+        <span className="js-hero-progress-val">
+          {deliveredToday === null ? "—" : deliveredToday.toLocaleString()}
+          <span> / {dailyTarget === null ? "—" : dailyTarget.toLocaleString()}</span>
+        </span>
+      </div>
+      <div
+        className="js-track"
+        role="progressbar"
+        aria-valuemin={0}
+        aria-valuemax={dailyTarget ?? 100}
+        aria-valuenow={deliveredToday ?? 0}
+        aria-label="Daily delivered links"
+      >
+        <div
+          className="js-fill"
+          data-tone={ratio !== null && ratio >= 90 ? "amber" : "emerald"}
+          style={{ width: `${ratio ?? 0}%` }}
+        />
+      </div>
+    </div>
+  );
+}
+
+export function BudgetGuardrailsPanel({
+  deliveredToday,
+  dailyTarget,
+  observedAt,
+  scopeLabel = "reported sheets",
+}: {
+  deliveredToday: number | null;
+  dailyTarget: number | null;
+  observedAt: string | null;
+  scopeLabel?: string;
+}) {
+  const ratio =
+    deliveredToday !== null && dailyTarget !== null && dailyTarget > 0
+      ? Math.min(100, Math.round((deliveredToday / dailyTarget) * 100))
+      : null;
+
+  return (
+    <section className="js-rail-section" aria-label="Budget and delivery guardrails">
       <div className="js-meter-block">
         <div className="js-meter-head">
           <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-            <span className="operator-eyebrow">DAILY GOAL</span>
-            <h3 style={{ fontSize: "0.9375rem", fontWeight: 650 }}>Delivered today</h3>
+            <span className="operator-eyebrow">Daily goal</span>
+            <h3 className="js-rail-title">Delivered today</h3>
           </div>
           <div className="js-meter-val">
             {deliveredToday === null ? "—" : deliveredToday.toLocaleString()}
@@ -155,7 +198,7 @@ export function BudgetGuardrailsPanel({
         <p className="metadata">
           {ratio === null
             ? "Verified delivery total unavailable. A dash means unknown, not zero."
-            : `${ratio}% of combined daily allowance confirmed delivered.`}
+            : `${ratio}% of daily cap confirmed delivered (${scopeLabel}).`}
         </p>
       </div>
 

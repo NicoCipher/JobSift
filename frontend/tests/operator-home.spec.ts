@@ -165,7 +165,7 @@ test("the guided home prioritises a real review batch and keeps tuning hidden", 
   await page.goto("/operations");
   const home = page.locator(".operator-driving-home");
   await expect(home.getByRole("heading", { name: "Jobs are waiting for your decision" })).toBeVisible();
-  await expect(home.locator(".operator-driving-metrics dd")).toHaveText(["1", "7", "1"]);
+  await expect(home.locator(".operator-driving-metrics dd")).toHaveText(["1", "7", "2"]);
   await expect(home.getByRole("link", { name: "Review waiting jobs" })).toHaveAttribute("href", "#review-queue");
   await expect(page.getByRole("heading", { name: "2 jobs are waiting for approval" })).toBeVisible();
   await expect(page.locator("#manual-controls")).not.toHaveAttribute("open", "");
@@ -196,7 +196,7 @@ test("empty client state is not zero jobs delivered", async ({ page }) => {
   const home = page.locator(".operator-driving-home");
   await expect(home.getByRole("heading", { name: "No client delivery state reported yet" })).toBeVisible();
   await expect(home.locator(".operator-driving-metrics dd")).toHaveText(["0", "—", "0"]);
-  await expect(home.getByRole("link", { name: "Open clients" })).toHaveAttribute("href", "/clients");
+  await expect(home.getByRole("link", { name: "Open sheets" })).toHaveAttribute("href", "/clients");
 });
 
 test("failed operation gives one direct link to its recorded activity", async ({ page }) => {
@@ -318,8 +318,8 @@ test("paused delivery is explained before suggesting review of waiting jobs", as
 
   await page.goto("/operations");
   const home = page.locator(".operator-driving-home");
-  await expect(home.getByRole("heading", { name: "A client is paused" })).toBeVisible();
-  await expect(home.getByRole("link", { name: "View paused clients" })).toHaveAttribute("href", "/clients");
+  await expect(home.getByRole("heading", { name: "A sheet is paused" })).toBeVisible();
+  await expect(home.getByRole("link", { name: "View paused sheets" })).toHaveAttribute("href", "/clients");
   await expect(home.getByRole("link", { name: "Review waiting jobs" })).toHaveCount(0);
 });
 
@@ -352,8 +352,8 @@ test("client details and maintenance actions stay closed by default", async ({ p
   await page.goto("/clients");
   const card = page.locator(".client-card").filter({ hasText: "Test Client" });
   await expect(card).toBeVisible();
-  await expect(card.getByText("Jobs sent today")).toBeVisible();
-  await expect(card.getByText("Google Sheet", { exact: true })).toBeVisible();
+  await expect(card.getByText("sent today")).toBeVisible();
+  await expect(card.getByText("Sheet ready", { exact: true })).toBeVisible();
   const actions = card.locator(".client-more-actions");
   await expect(actions).not.toHaveAttribute("open", "");
   await expect(actions.getByRole("button", { name: "Check Google Sheet" })).toBeHidden();

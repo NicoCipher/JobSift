@@ -213,7 +213,7 @@ test("Running workflow guards against redundant manual sourcing dispatch", async
     }),
   );
   await page.goto("/operations");
-  await expect(page.getByText("Sourcing run #42 is in progress")).toBeVisible();
+  await expect(page.locator("#driving-home-title")).toContainText("Sourcing run #42 is in progress");
   await expect(page.getByText(/ETA is not reported/)).toBeVisible();
   await page.locator("#manual-controls > summary").click();
   await expect(page.getByRole("button", { name: "Equivalent search already active" })).toBeDisabled();
@@ -301,12 +301,19 @@ test("Review separates verified-ready from held jobs and supports copying links"
   await page.getByRole("button", { name: "Load jobs to review" }).click();
   await expect(page.getByRole("button", { name: "Ready (1)" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Held (1)" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Exclude held jobs" })).toBeVisible();
   await expect(page.getByText("38 remaining in today's allowance")).toBeVisible();
   await expect(page.getByRole("button", { name: "Copy link" }).first()).toBeVisible();
 
   await page.getByRole("button", { name: "Held (1)" }).click();
   await expect(page.getByText("Platform Engineer")).toBeVisible();
   await expect(page.getByText("Senior Backend Engineer")).toBeHidden();
+  const heldOrder = await page.locator(".js-review-row.is-held").evaluate((el) => {
+    const warn = el.querySelector(".js-hold-panel");
+    const why = el.querySelector(".review-why");
+    return Boolean(warn && why && (warn.compareDocumentPosition(why) & Node.DOCUMENT_POSITION_FOLLOWING));
+  });
+  expect(heldOrder).toBe(true);
 });
 
 test("Sheets summary and cards stay readable without horizontal overflow on 390px and 320px", async ({ page }) => {
