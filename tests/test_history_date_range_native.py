@@ -29,6 +29,11 @@ def test_native_history_date_range(migration_database, monkeypatch):  # noqa: F8
             {f"import-{n}" for n in range(85, 106)} | {"delivery-1", "delivery-2", "delivery-3"}
         )
         assert len(entries) == 24
+        by_id = {entry.history_entry_id: entry for entry in entries}
+        for entry_id in ("import-85", "delivery-2"):
+            assert store.history(fixture.CLIENT, entry_id=entry_id) == [by_id[entry_id]]
+        assert store.history(fixture.CLIENT, entry_id="unknown") == []
+        assert store.history("foreign", entry_id="import-85") == []
         deliveries = store.history(fixture.CLIENT, query={**query, "event_type": ("delivery_event",), "destination_id": "primary"})
         assert {entry.history_entry_id for entry in deliveries} == {"delivery-1", "delivery-2", "delivery-3"}
         with case.repo.connect() as c:
@@ -43,5 +48,15 @@ def test_native_history_date_range(migration_database, monkeypatch):  # noqa: F8
                 c.execute("UPDATE exports SET exported_at=? WHERE job_id='fixture-job-0'", (malformed,))
             with pytest.raises(ServiceError, match="EVIDENCE_SCOPE_UNAVAILABLE"):
                 store.history(fixture.CLIENT, query=query)
+        with case.repo.connect() as c:
+            c.execute("INSERT INTO delivery_groups(id) VALUES (?)", ("fixture-conflicting-group",))
+            c.execute(
+                "INSERT INTO group_deliveries(group_id,client_id,destination,job_id,exported_at) VALUES (?,?,?,?,?)",
+                ("fixture-conflicting-group", fixture.CLIENT, "client-sheet://fixture-primary",
+                 "fixture-job-2", "2027-01-16T00:00:00+00:00"),
+            )
+        with pytest.raises(ServiceError, match="EVIDENCE_SCOPE_UNAVAILABLE"):
+            store.history(fixture.CLIENT, entry_id="delivery-2")
+        assert store.history(fixture.CLIENT, entry_id="delivery-1") == [by_id["delivery-1"]]
     finally:
         case.doCleanups()

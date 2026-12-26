@@ -6,7 +6,8 @@
       "cipher/p2-sheet-history-dec26": false,
       "cipher/headcount-core-request-cap-dec26": false,
       "cipher/jobsift-google-sheet-onboarding-dec26": false,
-      "cipher/google-prepare-only-dec26": false
+      "cipher/google-prepare-only-dec26": false,
+      "cipher/history-exact-detail-dec26": false
     }
   }
 }

@@ -299,7 +299,7 @@ def create_app(config: ServiceConfig | None = None):
                 posts, groups = store.jobs(client, destination)
                 item = (posts if kind == "posting" else groups).get(id)
             elif kind == "history":
-                item = next((v for v in store.history(client) if v.history_entry_id == id), None)
+                item = next((v for v in store.history(client, entry_id=id) if v.history_entry_id == id), None)
             else:
                 item = catalog.briefs.get(id)
                 if item and item.client_id != client:

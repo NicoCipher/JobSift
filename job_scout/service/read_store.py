@@ -356,23 +356,62 @@ class ReadStore:
                 parameters.append(query[name])
         return f" AND ({key} IS NULL OR ({' AND '.join(conditions)}))", tuple(parameters)
 
-    def history(self, client, *, query=None):
+    def history(self, client, *, query=None, entry_id=None):
         query = query or {}
+        exact = None
+        exact_destination = None
+        if entry_id is not None:
+            # Direct detail is pinned by the pre-existing catalogue; it is not
+            # an unbounded history listing or an inferred provider identity.
+            if query:
+                raise ValueError("exact history detail cannot combine listing filters")
+            exact = self.catalog.histories.get(entry_id)
+            if exact is None or exact.client_id != client:
+                return []
+            # The catalogue may assign different logical IDs to the same
+            # physical subject. Direct detail cannot choose an arbitrary alias.
+            if exact.historical_row_id is not None:
+                aliases = sum(
+                    h.client_id == client and h.historical_row_id == exact.historical_row_id
+                    for h in self.config.history
+                )
+            else:
+                exact_destination = self.catalog.destination(client, exact.destination_id)
+                aliases = sum(
+                    h.client_id == client and h.posting_id == exact.posting_id
+                    and self.catalog.destination(client, h.destination_id) == exact_destination
+                    for h in self.config.history
+                )
+            if aliases != 1:
+                raise ServiceError("EVIDENCE_SCOPE_UNAVAILABLE")
         dated = "from" in query or "before" in query
         event_types = query.get("event_type", ("imported_history", "delivery_event"))
-        destination_key = self.catalog.destination(client, query.get("destination_id")) if dated else None
+        destination_key = (
+            exact_destination
+            if exact and exact.posting_id is not None
+            else self.catalog.destination(client, query.get("destination_id")) if dated else None
+        )
         with self.connect() as c:
             rows = []
-            if not dated or ("imported_history" in event_types and destination_key is None):
+            include_imports = exact.historical_row_id is not None if exact else (
+                not dated or ("imported_history" in event_types and destination_key is None)
+            )
+            if include_imports:
                 imported_range, imported_params = self._history_range_sql(c, "h.imported_at", query)
+                imported_identity = " AND h.id=?" if exact else ""
+                identity_params = (exact.historical_row_id,) if exact else ()
                 rows = self.bounded(
                     c,
                     "SELECT h.*,i.workbook_sha256 FROM historical_job_links h JOIN historical_imports i "
-                    f"ON h.import_id=i.id WHERE h.client_id=?{imported_range} ORDER BY h.id",
-                    (client, *imported_params),
+                    f"ON h.import_id=i.id WHERE h.client_id=?{imported_range}{imported_identity} ORDER BY h.id",
+                    (client, *imported_params, *identity_params),
                 )
                 rows = [r for r in rows if history_in_range(r["imported_at"], query)]
             mappings = self.history_map(client)
+            if exact and exact.historical_row_id is not None and (
+                mappings.get(exact.historical_row_id) != entry_id
+            ):
+                return []
             if any(r["id"] not in mappings for r in rows):
                 raise ServiceError("EVIDENCE_SCOPE_UNAVAILABLE")
             entries = []
@@ -405,24 +444,32 @@ class ReadStore:
                         detail_url=url(client, "/history/" + quote(id, safe="")),
                     )
                 )
-            if dated and "delivery_event" not in event_types:
+            if (exact and exact.historical_row_id is not None) or (dated and "delivery_event" not in event_types):
                 return entries
             export_range, export_params = self._history_range_sql(c, "e.exported_at", query)
             group_range, group_params = self._history_range_sql(c, "d.exported_at", query)
             export_destination = " AND e.destination=?" if destination_key is not None else ""
             group_destination = " AND d.destination=?" if destination_key is not None else ""
             destination_params = (destination_key,) if destination_key is not None else ()
+            export_identity = " AND e.job_id=?" if exact else ""
+            group_identity = " AND d.job_id=?" if exact else ""
+            identity_params = (exact.posting_id,) if exact else ()
             exports = self.bounded(
                 c,
                 "SELECT e.job_id,e.destination,e.exported_at,j.payload_json,g.group_id FROM exports e JOIN jobs j ON j.id=e.job_id "
                 "LEFT JOIN group_deliveries g ON g.job_id=e.job_id AND g.client_id=e.client_id AND g.destination=e.destination "
-                f"WHERE e.client_id=?{export_range}{export_destination} "
+                f"WHERE e.client_id=?{export_range}{export_destination}{export_identity} "
                 "UNION ALL SELECT d.job_id,d.destination,d.exported_at,j.payload_json,d.group_id FROM group_deliveries d "
-                f"JOIN jobs j ON j.id=d.job_id WHERE d.client_id=?{group_range}{group_destination} "
+                f"JOIN jobs j ON j.id=d.job_id WHERE d.client_id=?{group_range}{group_destination}{group_identity} "
                 "AND NOT EXISTS (SELECT 1 FROM exports e "
                 "WHERE e.job_id=d.job_id AND e.client_id=d.client_id AND e.destination=d.destination) ORDER BY job_id,destination",
-                (client, *export_params, *destination_params, client, *group_params, *destination_params),
+                (client, *export_params, *destination_params, *identity_params,
+                 client, *group_params, *destination_params, *identity_params),
             )
+            if exact and len(exports) > 1:
+                # A contradictory duplicate group receipt cannot establish one
+                # uniquely registered delivery detail.
+                raise ServiceError("EVIDENCE_SCOPE_UNAVAILABLE")
             for r in exports:
                 if not history_in_range(r["exported_at"], query):
                     continue
@@ -438,6 +485,8 @@ class ReadStore:
                 )
                 if mapping is None:
                     raise ServiceError("EVIDENCE_SCOPE_UNAVAILABLE")
+                if exact and mapping.history_entry_id != entry_id:
+                    return []
                 j = json.loads(r["payload_json"])
                 entries.append(
                     HistoryEntry(

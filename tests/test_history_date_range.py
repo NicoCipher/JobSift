@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from job_scout.domain.models import Job, JobMatch
 from job_scout.history import HistoricalRecord
-from job_scout.service.config import ServiceConfig
+from job_scout.service.config import DestinationRegistration, HistoryRegistration, ServiceConfig
 from job_scout.service.read_store import ReadStore
 from job_scout.storage.sqlite import SQLiteRepository
 
@@ -123,6 +123,87 @@ class HistoryDateRangeTest(unittest.TestCase):
         self.assertFalse(first_ids & second_ids)
         self.assertEqual(first_ids | second_ids, {f"import-{n}" for n in range(85, 106)} | {"delivery-1", "delivery-2", "delivery-3"})
         self.assertEqual(api.get(ROOT, params={"cursor": cursor, "from": "2027-01-02T00:00:00Z"}).status_code, 400)
+
+    def test_exact_history_detail_remains_available_beyond_year_projection_cap(self):
+        api = self.client()
+        self.assertEqual(api.get(ROOT).status_code, 409)
+        month = api.get(ROOT, params={**MONTH, "limit": "80"})
+        self.assertEqual(month.status_code, 200, month.text)
+        by_id = {entry["history_entry_id"]: entry for entry in month.json()["data"]}
+        before = hashlib.sha256(self.path.read_bytes()).hexdigest()
+        counts = []
+        original = ReadStore.bounded
+
+        def bounded(store, c, sql, params=()):
+            rows = original(store, c, sql, params)
+            if "FROM historical_job_links" in sql or "FROM exports e JOIN jobs" in sql:
+                counts.append(len(rows))
+            return rows
+
+        with patch.object(ReadStore, "bounded", bounded):
+            for entry_id in ("import-85", "delivery-2"):
+                result = api.get(f"{ROOT}/{entry_id}")
+                self.assertEqual(result.status_code, 200, result.text)
+                detail = result.json()["data"]
+                expected = by_id[entry_id].copy()
+                expected["detail_url"] = expected["detail_url"].split("?")[0]
+                self.assertEqual(detail, expected)
+            self.assertEqual(api.get(f"{ROOT}/unknown").status_code, 404)
+            self.assertEqual(api.get("/api/v1/clients/foreign/history/import-85").status_code, 404)
+        self.assertEqual(counts, [1, 1])
+        self.assertEqual(hashlib.sha256(self.path.read_bytes()).hexdigest(), before)
+
+    def test_exact_history_detail_holds_contradictory_group_receipts(self):
+        with self.repo.connect() as c:
+            c.execute("INSERT INTO delivery_groups(id) VALUES (?)", ("fixture-conflicting-group",))
+            c.execute(
+                "INSERT INTO group_deliveries(group_id,client_id,destination,job_id,exported_at) VALUES (?,?,?,?,?)",
+                ("fixture-conflicting-group", CLIENT, "client-sheet://fixture-primary",
+                 "fixture-job-2", "2027-01-16T00:00:00+00:00"),
+            )
+        api = self.client()
+        self.assertEqual(api.get(f"{ROOT}/delivery-2").status_code, 409)
+        self.assertEqual(api.get(f"{ROOT}/delivery-1").status_code, 200)
+
+    def test_exact_history_detail_holds_catalogue_physical_aliases(self):
+        imported = next(h for h in self.config.history if h.history_entry_id == "import-85")
+        destination_alias = DestinationRegistration(
+            client_id=CLIENT, destination_id="alias-primary", display_name="Alias",
+            domain_key="client-sheet://fixture-primary",
+        )
+        aliases = (
+            HistoryRegistration(history_entry_id="import-alias", client_id=CLIENT,
+                                historical_row_id=imported.historical_row_id, destination_id="primary"),
+            HistoryRegistration(history_entry_id="delivery-alias", client_id=CLIENT,
+                                posting_id="fixture-job-2", destination_id="alias-primary"),
+        )
+        config = self.config.model_copy(update={
+            "destinations": (*self.config.destinations, destination_alias),
+            "history": (*self.config.history, *aliases),
+        })
+        api = self.client(config)
+        with patch.object(ReadStore, "connect", side_effect=AssertionError("ambiguous alias must not connect")):
+            for entry_id in ("import-85", "import-alias", "delivery-2", "delivery-alias"):
+                with self.subTest(entry_id=entry_id):
+                    self.assertEqual(api.get(f"{ROOT}/{entry_id}").status_code, 409)
+
+    def test_exact_history_detail_keeps_distinct_physical_destinations(self):
+        self.repo.mark_exported("fixture-job-2", CLIENT, "client-sheet://fixture-secondary")
+        secondary = DestinationRegistration(
+            client_id=CLIENT, destination_id="secondary", display_name="Separate",
+            domain_key="client-sheet://fixture-secondary",
+        )
+        entry = HistoryRegistration(history_entry_id="delivery-secondary", client_id=CLIENT,
+                                    posting_id="fixture-job-2", destination_id="secondary")
+        config = self.config.model_copy(update={
+            "destinations": (*self.config.destinations, secondary),
+            "history": (*self.config.history, entry),
+        })
+        api = self.client(config)
+        for entry_id, destination in (("delivery-2", "primary"), ("delivery-secondary", "secondary")):
+            response = api.get(f"{ROOT}/{entry_id}")
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["data"]["destination_id"], destination)
 
     def test_invalid_or_unknown_ranges_fail_closed(self):
         api = self.client()
