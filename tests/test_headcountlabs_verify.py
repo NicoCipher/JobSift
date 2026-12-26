@@ -32,6 +32,36 @@ US_BRIEF = load_us_brief()
 assert US_BRIEF is not None
 
 
+@pytest.fixture(autouse=True)
+def _fixture_delivery_clock(monkeypatch):
+    """Use the fixture's evaluation time at the actual delivery freshness gate."""
+    from job_scout.storage import daily_batches
+
+    class FixtureDeliveryTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.replace(tzinfo=None) if tz is None else NOW.astimezone(tz)
+
+    monkeypatch.setattr(daily_batches, "datetime", FixtureDeliveryTime)
+
+
+@pytest.fixture
+def _assert_internal_delivery_receipt(monkeypatch):
+    from job_scout.orchestration import daily_batch
+
+    # run_live_job_level_check imports this finalizer inside its repeat
+    # control. Verify the real local CSV receipt before that control replays.
+    original_finalize = daily_batch.finalize_daily_batch
+
+    def checked_finalize(**kwargs):
+        result = original_finalize(**kwargs)
+        assert result.status == "delivered", result.error
+        assert result.delivered_at is not None
+        return result
+
+    monkeypatch.setattr(daily_batch, "finalize_daily_batch", checked_finalize)
+
+
 def _hcl_record(
     job_id: str,
     url: str,
@@ -437,7 +467,10 @@ def test_disposable_review_routing_with_repeat_closed_stale_unknown_and_region_c
 
         with repo.connect() as conn:
             batch_id = conn.execute("SELECT batch_id FROM daily_batches LIMIT 1").fetchone()["batch_id"]
-        finalize_daily_batch(repository=repo, batch_id=batch_id)
+        delivered = finalize_daily_batch(repository=repo, batch_id=batch_id)
+        assert delivered.status == "delivered", delivered.error
+        assert delivered.delivered_at is not None
+        assert delivered.selected_count == 1
 
         replay = verify_and_route_leads(
             leads[:1],
@@ -451,7 +484,7 @@ def test_disposable_review_routing_with_repeat_closed_stale_unknown_and_region_c
         assert replay["selected_for_review"] == 0
 
 
-def test_live_check_cli_flow_and_secondary_board_fallback_summary(tmp_path: Path) -> None:
+def test_live_check_cli_flow_and_secondary_board_fallback_summary(tmp_path: Path, _assert_internal_delivery_receipt) -> None:
     fresh_iso = (NOW - timedelta(hours=6)).isoformat()
 
     def hcl_handler(request: httpx.Request) -> httpx.Response:
@@ -642,7 +675,10 @@ def test_automatic_source_discovery_persists_direct_job_into_shared_inventory(
         ))
     batch = prepare("direct-inventory-batch-1")
     assert len(batch.items) == (2 if new_board_admitted else 1)
-    finalize_daily_batch(repository=repository, batch_id=batch.batch_id)
+    delivered = finalize_daily_batch(repository=repository, batch_id=batch.batch_id)
+    assert delivered.status == "delivered", delivered.error
+    assert delivered.delivered_at is not None
+    assert delivered.selected_count == len(batch.items)
     assert not prepare("direct-inventory-batch-2").items
 
 
@@ -878,7 +914,7 @@ _FORM = """<html><body><form action="/AcmeCo/744000151-backend-engineer/apply">
     ("/AcmeCo/744000151-backend-engineer/apply", 429, 3, True, "form_rate_limited", 3),
 ])
 def test_disposable_application_proof_uses_exact_redirect_with_shared_budget(
-    tmp_path, location, body, budget, enabled, expected, expected_calls,
+    tmp_path, location, body, budget, enabled, expected, expected_calls, _assert_internal_delivery_receipt,
 ):
     canonical = "https://jobs.smartrecruiters.com/AcmeCo/744000151-backend-engineer"
     record = _hcl_record("sr-form", canonical, "smartrecruiters")
