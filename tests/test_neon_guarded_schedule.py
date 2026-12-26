@@ -194,6 +194,8 @@ def test_foreign_or_changed_immutable_claim_cannot_connect(changes):
         {"claimed_at": NOW - timedelta(seconds=1)},
         {"claimed_at": NOW + timedelta(seconds=1)},
         {"evidence": replace(EVIDENCE, used_bytes=EVIDENCE.used_bytes + 1)},
+        # A consumed receipt valid only under the former 4.7 GB ceiling.
+        {"evidence": replace(EVIDENCE, used_bytes=4_500_000_000)},
         {
             "evidence": replace(
                 EVIDENCE,
@@ -265,6 +267,8 @@ def test_failed_repository_open_keeps_reservation_and_never_retries():
         {"operation_deadline": SCOPE.period_end},
         {"operation_deadline": NOW},
         {"operation_ceiling_bytes": False},
+        {"operation_ceiling_bytes": 4_000_000_001},
+        {"operation_ceiling_bytes": 4_700_000_000},
         {"check_auto_proof_receipts": "true"},
     ],
 )

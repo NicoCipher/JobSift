@@ -18,7 +18,7 @@ from datetime import UTC, datetime
 from uuid import UUID
 
 from job_scout.neon_transfer_budget import (
-    TRANSFER_LIMIT_BYTES,
+    TRANSFER_CEILING_BYTES,
     TransferEvidence,
     transfer_admission,
 )
@@ -150,7 +150,7 @@ def _valid_envelope(value, now):
         and type(value.operation) is str
         and value.operation == "schedule-prepare"
         and type(value.operation_ceiling_bytes) is int
-        and 0 < value.operation_ceiling_bytes <= TRANSFER_LIMIT_BYTES
+        and 0 < value.operation_ceiling_bytes <= TRANSFER_CEILING_BYTES
         and type(value.max_lag_hours) is int
         and value.max_lag_hours >= 1
         and type(value.check_auto_proof_receipts) is bool
