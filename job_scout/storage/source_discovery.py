@@ -889,6 +889,16 @@ class SourceDiscoveryStore:
             now=now,
             max_health_age_hours=max_health_age_hours,
         )
+        return self._summary_for_admitted_snapshot(now=now, admitted=admitted)
+
+    def _summary_for_admitted_snapshot(
+        self, *, now: datetime, admitted: list[ProductionTarget],
+    ) -> dict[str, Any]:
+        """Report the already-validated runtime snapshot used by the caller.
+
+        Only report aggregation lives here; it does not admit targets. Standalone
+        summary() still loads and validates authoritative admission evidence.
+        """
         current = _aware(now).isoformat()
         with self.repository.connect() as connection:
             total = connection.execute(
