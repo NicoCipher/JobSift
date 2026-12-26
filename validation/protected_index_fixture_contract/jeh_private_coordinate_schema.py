@@ -48,6 +48,7 @@ class Context:
     attempt: int
     branch: str
     head_sha: str
+    operation: str = "schema_and_get_job"
 
 
 @dataclass(frozen=True)
@@ -70,10 +71,11 @@ class Observation:
 def _binding(context):
     require(type(context) is Context and type(context.attempt) is int and context.attempt == 1
             and context.branch == BRANCH and valid_hex(context.head_sha, 40)
-            and context.head_sha != "0" * 40)
+            and context.head_sha != "0" * 40
+            and type(context.operation) is str and context.operation in {"schema_and_get_job", "standalone_search_get_job"})
     return {**_context(context.run_id, context.attempt), "version": VERSION,
-            "purpose": PURPOSE, "source": "jobseveryhour", "operation": "schema_and_get_job",
-            "feed": feed.FEED, "branch": context.branch, "head_sha": context.head_sha}
+            "purpose": PURPOSE, "source": "jobseveryhour", "operation": context.operation,
+            **({"feed":feed.FEED} if context.operation == "schema_and_get_job" else {"origin":schema.SEARCH_ORIGIN}), "branch": context.branch, "head_sha": context.head_sha}
 
 
 def _payload(value):
@@ -90,14 +92,15 @@ def _payload(value):
             "delivery_authorized": False}
 
 
-def observe_fields(structured, retained):
+def observe_fields(structured, retained, *, operation="schema_and_get_job"):
     """Return only the two actual field coordinates, no other job data.
 
     The original listing's raw ID/URL is discarded after literal echo comparison.
     An observed echo is not an authoritative output identity or an employer check.
     """
     require(type(structured) is dict and type(retained) is dict
-            and set(retained) == {"job_id", "page_url", "feed"} and retained["feed"] == feed.FEED
+            and ((operation == "schema_and_get_job" and set(retained) == {"job_id", "page_url", "feed"} and retained["feed"] == feed.FEED)
+                 or (operation == "standalone_search_get_job" and set(retained) == {"job_id", "page_url", "origin"} and retained["origin"] == schema.SEARCH_ORIGIN))
             and type(retained["job_id"]) is str and len(retained["job_id"]) <= 200
             and feed._SLUG.fullmatch(retained["job_id"])
             and retained["page_url"] == f"https://jobseveryhour.com/job/{retained['job_id']}/")

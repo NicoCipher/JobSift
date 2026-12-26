@@ -141,6 +141,157 @@ def get_job_schema(result):
                 and ("idempotentHint" not in annotation or annotation["idempotentHint"] is True))
 
 
+SEARCH_QUERY = "software engineer remote United States"
+SEARCH_CAP = 3
+SEARCH_ORIGIN = "jeh_mcp_search_jobs"
+
+
+def search_arguments(result):
+    """Accept only the currently advertised bounded, read-only input contract.
+
+    No schema key is inferred from data or supplied by provider text. The
+    fixed role-first query and cap are the only allowed argument values.
+    """
+    tools = result["tools"]  # get_job_schema already validated list shape/uniqueness
+    matches = [tool for tool in tools if tool["name"] == "search_jobs"]
+    require(len(matches) == 1)
+    tool = matches[0]
+    ann = tool.get("annotations")
+    require(type(ann) is dict and ann.get("readOnlyHint") is True
+            and ann.get("destructiveHint", False) is False
+            and ann.get("idempotentHint", True) is True)
+    contract = tool.get("inputSchema")
+    require(type(contract) is dict and set(contract) <= {"type", "properties", "required", "additionalProperties"}
+            and contract.get("type") == "object" and type(contract.get("properties")) is dict
+            and type(contract.get("required")) is list and contract["required"] == ["query"]
+            and ("additionalProperties" not in contract or type(contract["additionalProperties"]) is bool))
+    props = contract["properties"]
+    require({"query", "limit"} <= set(props) <= {"query", "limit", "remote_only"})
+    for name,value in props.items():
+        expected = {"query":"string", "limit":"integer", "remote_only":"boolean"}[name]
+        require(type(value) is dict and (value.get("type") == expected
+                or name == "limit" and value.get("type") == "number"))
+        keys = {"type", "title", "description"}
+        if name == "limit": keys |= {"minimum", "maximum", "default"}
+        if name == "remote_only": keys.add("default")
+        require(set(value) <= keys)
+        for key in ("title", "description"):
+            require(key not in value or (type(value[key]) is str and len(value[key]) <= 4096))
+    limit = props["limit"]
+    for name in ("minimum", "maximum", "default"):
+        require(name not in limit or type(limit[name]) in {int,float} and math.isfinite(limit[name]))
+    require(limit.get("minimum", SEARCH_CAP) <= SEARCH_CAP <= limit.get("maximum",SEARCH_CAP))
+    if "remote_only" in props:
+        require("default" not in props["remote_only"] or type(props["remote_only"]["default"]) is bool)
+    return {"query":SEARCH_QUERY,"limit":SEARCH_CAP,
+            **({"remote_only":True} if "remote_only" in props else {})}
+
+
+def validated_tool_result(result):
+    require(set(result) <= {"content", "structuredContent", "isError", "_meta"}
+            and ("isError" not in result or result["isError"] is False)
+            and type(result.get("content")) is list and len(result["content"]) <= 1)
+    if result["content"]:
+        item = result["content"][0]
+        require(type(item) is dict and set(item) == {"type", "text"}
+                and item["type"] == "text" and type(item["text"]) is str)
+    if "structuredContent" in result:
+        require(type(result["structuredContent"]) is dict)
+        return result["structuredContent"]
+    require(bool(result["content"]))
+    return None
+
+
+_NO_DECLARED_OUTPUT = object()
+_MISSING = object()
+
+
+def declared_shape_matches(contract, value=_MISSING, depth=0):
+    """A deliberately small, strict supported JSON-schema subset.
+
+    Validate even absent optional field declarations, and refuse unsupported
+    constraints rather than pretend to enforce them. No input name is inferred.
+    """
+    if depth > 4 or type(contract) is not dict:
+        return False
+    kind = contract.get("type")
+    base = {"type", "title", "description"}
+    if any(key in contract and (type(contract[key]) is not str or len(contract[key]) > 4096)
+           for key in ("title", "description")):
+        return False
+    if kind == "object":
+        if set(contract) - base - {"properties", "required", "additionalProperties"}:
+            return False
+        props = contract.get("properties", {})
+        required = contract.get("required", [])
+        additional = contract.get("additionalProperties", True)
+        if (type(props) is not dict or len(props) > 64 or type(required) is not list
+                or type(additional) is not bool
+                or any(type(key) is not str or not 1 <= len(key) <= 200 for key in props)
+                or any(type(key) is not str or key not in props for key in required)
+                or len(set(required)) != len(required)):
+            return False
+        if value is not _MISSING and (type(value) is not dict or any(key not in value for key in required)
+                or (not additional and set(value) - set(props))):
+            return False
+        return all(declared_shape_matches(child, value.get(key, _MISSING) if value is not _MISSING else _MISSING, depth+1)
+                   for key, child in props.items())
+    if kind == "array":
+        if set(contract) - base - {"items"} or not declared_shape_matches(contract.get("items"), depth=depth+1):
+            return False
+        return value is _MISSING or (type(value) is list and all(
+            declared_shape_matches(contract["items"], item, depth+1) for item in value))
+    scalar_types = {"string":str,"boolean":bool,"integer":int,"null":type(None)}
+    if set(contract) - base or type(kind) is not str:
+        return False
+    if kind == "number":
+        return value is _MISSING or type(value) is int or type(value) is float and math.isfinite(value)
+    return kind in scalar_types and (value is _MISSING or type(value) is scalar_types[kind])
+
+
+def search_listing(structured, declared_output=_NO_DECLARED_OUTPUT):
+    """Only one unambiguous bounded top-level list of exact same-row ID+URL
+    pairs. No field names guessed, no text/HTML or URL normalization.
+    """
+    if type(structured) is not dict:
+        return "search_shape_held", None, None
+    arrays = [(key,value) for key,value in structured.items() if type(value) is list]
+    if len(arrays) != 1 or any(type(value) is dict for value in structured.values()):
+        return "search_shape_held", None, None
+    name, rows = arrays[0]
+    count = len(rows)
+    if count > SEARCH_CAP:
+        return "search_record_overrun", count, None
+    if declared_output is not _NO_DECLARED_OUTPUT:
+        # The physically observed denominator is already charged even if
+        # this strict supported schema subset cannot validate the values.
+        if (not declared_shape_matches(declared_output, structured)
+                or declared_output.get("type") != "object"):
+            return "search_shape_held", count, None
+        props = declared_output.get("properties", {})
+        if ([key for key, v in props.items() if v.get("type") == "array"] != [name]
+                or props[name]["items"].get("type") != "object"):
+            return "search_shape_held", count, None
+    matches = []
+    for row in rows:
+        if type(row) is not dict or any(type(value) in {dict,list} for value in row.values()):
+            return "search_shape_held", count, None
+        pages = [v for v in row.values() if type(v) is str and v.startswith("https://jobseveryhour.com/job/")]
+        if len(pages) != 1:
+            return "search_identity_held", count, None
+        page = pages[0]
+        slug = page.removeprefix("https://jobseveryhour.com/job/").removesuffix("/")
+        if (not 1 <= len(slug) <= 200 or not feed._SLUG.fullmatch(slug) or page != f"https://jobseveryhour.com/job/{slug}/"
+                or sum(type(v) is str and v == slug for v in row.values()) != 1):
+            return "search_identity_held", count, None
+        if any(type(v) is str and v not in {page,slug} and _URL_LIKE.search(v) for v in row.values()):
+            return "search_identity_held", count, None
+        matches.append({"job_id":slug,"page_url":page,"origin":SEARCH_ORIGIN})
+    if len({item["page_url"] for item in matches}) != len(matches):
+        return "search_identity_held", count, None
+    return ("search_listing_retained", count, matches[0]) if matches else ("search_empty",count,None)
+
+
 # Diagnostic-only, narrow literal public ATS coordinates. This does not
 # normalize arbitrary URLs, infer a provider field, or admit a resolver.
 _BOARD = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z", re.ASCII)
@@ -231,6 +382,12 @@ class Contract:
     private_shape_counts: tuple[tuple[str, int], ...] = field(default=(), repr=False)
     coordinate_status: str | None = None
     coordinate_counts: tuple[tuple[str, int], ...] = field(default=(), repr=False)
+    standalone: bool = False
+    search_schema_observed: bool = False
+    search_requests: int = 0
+    search_raw_records: int | None = None
+    search_status: str | None = None
+    get_job_requests: int = 0
     # No raw result or coordinate is returned or persisted.
 
     def summary(self):
@@ -242,7 +399,11 @@ class Contract:
                 "retry_authorized": False,
                 **({"coordinate_status": self.coordinate_status,
                     "coordinate_shape_counts": dict(self.coordinate_counts)}
-                   if self.coordinate_status is not None else {})}
+                   if self.coordinate_status is not None else {}),
+                **({"search_schema_observed":self.search_schema_observed,
+                    "search_requests":self.search_requests,"search_raw_records":self.search_raw_records,
+                    "search_status":self.search_status,"get_job_requests":self.get_job_requests}
+                   if self.standalone else {})}
 
 
 def probe_fixture(inner, *, retained, enabled=False, call_get_job=False):
@@ -253,7 +414,7 @@ def probe_fixture(inner, *, retained, enabled=False, call_get_job=False):
 
 class _BoundedMcpTransport(httpx.BaseTransport):
     def __init__(self, inner, maximum):
-        require(type(inner) in {httpx.HTTPTransport, httpx.MockTransport} and maximum in {4, 5})
+        require(type(inner) in {httpx.HTTPTransport, httpx.MockTransport} and maximum in {4, 5, 6})
         self.inner, self.maximum, self.attempts = inner, maximum, 0
 
     def handle_request(self, request):
@@ -266,14 +427,17 @@ class _BoundedMcpTransport(httpx.BaseTransport):
         self.inner.close()
 
 
-def _probe(inner, *, retained, call_get_job, private_capture=None):
+def _probe(inner, *, retained, call_get_job, private_capture=None, standalone=False):
     """Private fixed protocol; caller owns closed direct transport and authority."""
-    require(type(call_get_job) is bool and type(inner) in {httpx.HTTPTransport, httpx.MockTransport})
+    require(type(call_get_job) is bool and type(standalone) is bool
+            and (not standalone or call_get_job and retained is None)
+            and type(inner) in {httpx.HTTPTransport, httpx.MockTransport})
     attempts, accepted, session, ready, proved = 0, 0, None, False, False
     status, counts = "held", ()
     coordinate_status, coordinate_counts = None, ()
     private_structure = None
-    maximum = 5 if call_get_job else 4
+    search_proved, search_attempts, search_raw, search_status, get_attempts = False, 0, None, None, 0
+    maximum = 6 if standalone else 5 if call_get_job else 4
     bounded = _BoundedMcpTransport(inner, maximum)
 
     def send(body, *, init=False, notification=False, delete=False):
@@ -316,7 +480,7 @@ def _probe(inner, *, retained, call_get_job, private_capture=None):
             raw = bytearray()
             chunks = (response.content,) if response.is_stream_consumed else response.iter_raw(chunk_size=4096)
             for chunk in chunks:
-                require(len(raw) + len(chunk) <= BODY_CAP)
+                require(len(raw) + len(chunk) <= BODY_CAP and accepted + len(chunk) <= maximum * BODY_CAP)
                 raw.extend(chunk)
                 accepted += len(chunk)
             require(not length or len(raw) == int(length[0]))
@@ -328,11 +492,11 @@ def _probe(inner, *, retained, call_get_job, private_capture=None):
             response.close()
 
     try:
-        require(type(retained) is dict and set(retained) == {"job_id", "page_url", "feed"}
+        require(standalone or (type(retained) is dict and set(retained) == {"job_id", "page_url", "feed"}
                 and retained["feed"] == feed.FEED and type(retained["job_id"]) is str
                 and 1 <= len(retained["job_id"]) <= 200 and feed._SLUG.fullmatch(retained["job_id"])
                 and type(retained["page_url"]) is str
-                and retained["page_url"] == f"https://jobseveryhour.com/job/{retained['job_id']}/")
+                and retained["page_url"] == f"https://jobseveryhour.com/job/{retained['job_id']}/"))
         with httpx.Client(transport=bounded, trust_env=False, follow_redirects=False,
                           auth=None, timeout=5.0) as client:
             init_schema(rpc(send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -340,31 +504,48 @@ def _probe(inner, *, retained, call_get_job, private_capture=None):
                                              "clientInfo": {"name": "jobsift-schema", "version": "1"}}},
                                  init=True), 1))
             ready = session is not None
+            if standalone and not ready:
+                maximum = bounded.maximum = 5
             send({"jsonrpc": "2.0", "method": "notifications/initialized"}, notification=True)
-            get_job_schema(rpc(send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}), 2))
+            tools = rpc(send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}), 2)
+            get_job_schema(tools)
             proved = True
             status = "schema_observed"
-            if call_get_job:
-                result = rpc(send({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                                   "params": {"name": "get_job", "arguments": {"job": retained["page_url"]}}}), 3)
-                require(set(result) <= {"content", "structuredContent", "isError", "_meta"}
-                        and ("isError" not in result or result["isError"] is False)
-                        and type(result.get("content")) is list and len(result["content"]) <= 1)
-                if result["content"]:
-                    item = result["content"][0]
-                    require(type(item) is dict and set(item) == {"type", "text"}
-                            and item["type"] == "text" and type(item["text"]) is str)
-                if "structuredContent" in result:
-                    require(type(result["structuredContent"]) is dict)
+            if standalone:
+                try:
+                    args = search_arguments(tools)
+                except Held:
+                    search_status = status = "search_schema_held"
+                else:
+                    search_proved = True
+                    search_attempts = 1
+                    search_result = rpc(send({"jsonrpc":"2.0", "id":3, "method":"tools/call",
+                        "params":{"name":"search_jobs", "arguments":args}}), 3)
+                    search_tool = next(tool for tool in tools["tools"] if tool["name"] == "search_jobs")
+                    search_status, search_raw, retained = search_listing(validated_tool_result(search_result), search_tool.get("outputSchema", _NO_DECLARED_OUTPUT))
+                    status = search_status
+            if call_get_job and retained is not None:
+                get_attempts = 1
+                get_id = 4 if standalone else 3
+                result = rpc(send({"jsonrpc": "2.0", "id": get_id, "method": "tools/call",
+                                   "params": {"name": "get_job", "arguments": {"job": retained["page_url"]}}}), get_id)
+                structured = validated_tool_result(result)
+                # Standalone negotiated output declarations must be consistent
+                # for the GET too. Never seal or emit coordinate evidence from
+                # a contradictory declared schema. Old feed path stays intact.
+                getter = next(tool for tool in tools["tools"] if tool["name"] == "get_job")
+                if standalone and "outputSchema" in getter and (structured is None
+                        or not declared_shape_matches(getter["outputSchema"], structured)):
+                    status = "get_job_shape_held"
+                elif structured is not None:
                     kinds = {str: "string", int: "integer", bool: "boolean", float: "number",
                              type(None): "null", list: "array", dict: "object"}
-                    counts = tuple(sorted(Counter(kinds[type(v)] for v in result["structuredContent"].values()).items()))
-                    coordinate_status, coordinate_counts = coordinate_shape(result["structuredContent"], retained)
+                    counts = tuple(sorted(Counter(kinds[type(v)] for v in structured.values()).items()))
+                    coordinate_status, coordinate_counts = coordinate_shape(structured, retained)
                     if private_capture is not None and coordinate_status == "one_literal_candidate_and_listing_echo":
-                        private_structure = result["structuredContent"]
+                        private_structure = structured
                     status = "structured_observed"
                 else:
-                    require(bool(result["content"]))
                     status = "unstructured_observed"
             if ready:
                 send(None, delete=True)
@@ -372,12 +553,15 @@ def _probe(inner, *, retained, call_get_job, private_capture=None):
         status, counts = "held", ()
         coordinate_status, coordinate_counts = None, ()
     if attempts != bounded.attempts:
-        return Contract("held", bounded.attempts, accepted, proved)
+        return Contract("held", bounded.attempts, accepted, proved, standalone=standalone,
+                        search_schema_observed=search_proved, search_requests=search_attempts,
+                        search_raw_records=search_raw, search_status=search_status, get_job_requests=get_attempts)
     # The optional private carrier sees raw values only in memory, after the
     # complete accepted protocol sequence and any required cleanup.
     if status == "structured_observed" and private_structure is not None:
         private_capture(private_structure, retained)
-    return Contract(status, attempts, accepted, proved, counts, coordinate_status, coordinate_counts)
+    return Contract(status, attempts, accepted, proved, counts, coordinate_status, coordinate_counts,
+                    standalone, search_proved, search_attempts, search_raw, search_status, get_attempts)
 
 
 def _combined(*, feed_factory, mcp_factory, claim_dir, now, mode, call_get_job, private_capture=None):

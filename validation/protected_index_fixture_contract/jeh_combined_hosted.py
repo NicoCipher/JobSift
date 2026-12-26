@@ -30,7 +30,7 @@ _KEYS = frozenset({
 _SUCCESS = frozenset({"schema_observed", "structured_observed", "unstructured_observed"})
 
 
-def preflight(env):
+def preflight(env, *, standalone=False):
     sha, run = env.get("EXPECTED_SHA", ""), env.get("GITHUB_RUN_ID", "")
     schema.require(set(env) == _KEYS and all(env.get(k) == v for k, v in _STERILE_ENV.items())
                    and env["GITHUB_ACTIONS"] == "true" and env["GITHUB_EVENT_NAME"] == "workflow_dispatch"
@@ -42,8 +42,9 @@ def preflight(env):
                    and env["GITHUB_SHA"] == sha == env["GITHUB_WORKFLOW_SHA"]
                    and re.fullmatch(r"[1-9][0-9]{0,18}", run))
     operation, allow = env["OPERATION"], env["ALLOW_GET_JOB"]
-    schema.require((operation, allow) in {("schema_only", "false"), ("schema_and_get_job", "true")})
-    return operation == "schema_and_get_job"
+    schema.require(type(standalone) is bool and ((operation, allow) == ("standalone_search_get_job", "true") if standalone
+                   else (operation, allow) in {("schema_only", "false"), ("schema_and_get_job", "true")}))
+    return operation in {"schema_and_get_job", "standalone_search_get_job"}
 
 
 def _direct():
