@@ -1883,6 +1883,7 @@ def test_postgres_frozen_row_projection_preserves_lost_append_receipt(migration_
 
 def test_verified_destination_rebind_holds_unresolved_append(migration_database):
     from test_unresolved_destination_rebind import FakeSheets, register, setup
+
     from job_scout.delivery_destinations import ClientSheetDestinationStore
     from job_scout.domain.daily_batch import BatchConflict
     from job_scout.orchestration.daily_batch import finalize_daily_batch

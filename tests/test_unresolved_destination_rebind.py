@@ -1,18 +1,18 @@
 """Disposable regression for a verified destination rebind with unresolved append."""
-from datetime import UTC, datetime
-from contextlib import contextmanager
 import os
-from pathlib import Path
 import socket
 import tempfile
 import unittest
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
 from unittest.mock import patch
 
 from job_scout.delivery_destinations import ClientSheetDestinationStore
 from job_scout.domain.daily_batch import BatchConflict, DailyBatchRequest
 from job_scout.domain.models import Job, JobMatch
 from job_scout.normalization.core import content_fingerprint
-from job_scout.orchestration.daily_batch import prepare_daily_batch, finalize_daily_batch
+from job_scout.orchestration.daily_batch import finalize_daily_batch, prepare_daily_batch
 from job_scout.storage.daily_batches import DailyBatchStore
 from job_scout.storage.sqlite import SQLiteRepository
 
