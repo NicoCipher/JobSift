@@ -1654,7 +1654,7 @@ class DailyBatchStore:
             if after_commit is not None:
                 try:
                     after_commit(delivered)
-                except Exception:
+                except Exception:  # noqa: BLE001, S110 - presentation failures never affect committed delivery
                     # Optional post-commit presentation cannot change delivery.
                     pass
             return delivered

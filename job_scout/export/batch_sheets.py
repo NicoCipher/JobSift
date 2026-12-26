@@ -205,7 +205,7 @@ class GoogleSheetsGateway:
                 ) or type(count.get("formulasChanged", 0)) is not int or count.get("formulasChanged", 0) != 0:
                     return False
             return True
-        except Exception:  # cosmetic only; never reappend or expose provider/credential errors
+        except Exception:  # noqa: BLE001 - cosmetic only; never reappend or expose provider errors
             return False
 
     def ensure_client_sheet(self, spreadsheet_id: str, tab: str, headers: list[str]) -> None:
@@ -427,7 +427,7 @@ class ClientSheetPublisher:
                 self.header.index(DELIVERED_ON), markers,
                 committed.delivered_at.astimezone(ZoneInfo("Africa/Lagos")).date().isoformat(),
             ) is True
-        except Exception:  # best effort display cannot affect delivery receipt
+        except Exception:  # noqa: BLE001 - best effort display cannot affect delivery receipt
             return False
 
     def _rows(self, frozen: list[dict[str, str]]) -> list[list[str]]:

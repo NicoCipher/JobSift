@@ -220,6 +220,7 @@ export function ClientWorkspace({
 
   const latestSnapshot = status?.operator_snapshot;
   const targeted = status?.targeted_paused_registration;
+  const targetedProfileId = targeted?.profile.profile_id;
   const stateVerified =
     status !== null &&
     !statusError &&
@@ -246,14 +247,14 @@ export function ClientWorkspace({
         });
       }
     }
-    return [...catalogue.values()].map((profile) => ({
+    return [...catalogue.values()].filter((profile) => profile.profile_id !== targetedProfileId).map((profile) => ({
       config: profile,
       state:
         latestSnapshot?.profiles.find(
           (snapshot) => snapshot.profile_id === profile.profile_id,
         ) ?? null,
     }));
-  }, [profiles, latestSnapshot]);
+  }, [profiles, latestSnapshot, targetedProfileId]);
 
   const pending = stateVerified
     ? configured.filter(

@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import ClassVar
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
@@ -242,7 +243,7 @@ class GatewayProjectionTests(unittest.TestCase):
 
         class Response:
             status_code = 200
-            headers = {}
+            headers: ClassVar[dict[str, str]] = {}
 
             def __enter__(self):
                 return self
@@ -254,7 +255,7 @@ class GatewayProjectionTests(unittest.TestCase):
                 yield json.dumps({"spreadsheetId": "fixture", "replies": receipts}).encode()
 
         class Session:
-            calls = []
+            calls: ClassVar[list[tuple[str, dict]]] = []
 
             def __enter__(self):
                 return self

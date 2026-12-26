@@ -10,7 +10,11 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
-from job_scout.delivery_destinations import DELIVERY_FIELDS, DELIVERY_FIELDS_V2, ClientSheetDestinationStore
+from job_scout.delivery_destinations import (
+    DELIVERY_FIELDS,
+    DELIVERY_FIELDS_V2,
+    ClientSheetDestinationStore,
+)
 from job_scout.delivery_profiles import ClientDeliveryProfileStore
 from job_scout.domain.daily_batch import BatchConflict
 from job_scout.operator_clients import OperatorProvisioningStore, provisioning_payload_sha256
