@@ -9,6 +9,7 @@ from urllib.parse import quote, urlsplit
 
 from job_scout.service.catalog import capabilities, url
 from job_scout.service.errors import ServiceError
+from job_scout.service.queries import HISTORY_TIMESTAMP_PATTERN, history_in_range, history_utc_key
 from job_scout.service.schemas import (
     ApplicationDestination,
     DeliveryState,
@@ -332,14 +333,45 @@ class ReadStore:
                 )
             return posts, groups
 
-    def history(self, client):
+    @staticmethod
+    def _history_range_sql(connection, column, query):
+        if "from" not in query and "before" not in query:
+            return "", ()
+        pg = getattr(connection, "is_postgres", False)
+        if pg:
+            # Invalid/non-ISO evidence must not be silently omitted. Unknown
+            # format stays in the candidate slice; invalid casts fail closed.
+            key = f"CASE WHEN {column} ~ '^{HISTORY_TIMESTAMP_PATTERN}$' THEN {column}::timestamptz END"
+            bound = "CAST(? AS timestamptz)"
+        else:
+            # SQLite's date functions round fractional seconds; use an exact
+            # UTC key instead. This is a read-only deterministic SQL function.
+            connection.create_function("jobsift_history_utc", 1, history_utc_key, deterministic=True)
+            key = f"jobsift_history_utc({column})"
+            bound = "?"
+        conditions, parameters = [], []
+        for name, operator in (("from", ">="), ("before", "<")):
+            if name in query:
+                conditions.append(f"{key} {operator} {bound}")
+                parameters.append(query[name])
+        return f" AND ({key} IS NULL OR ({' AND '.join(conditions)}))", tuple(parameters)
+
+    def history(self, client, *, query=None):
+        query = query or {}
+        dated = "from" in query or "before" in query
+        event_types = query.get("event_type", ("imported_history", "delivery_event"))
+        destination_key = self.catalog.destination(client, query.get("destination_id")) if dated else None
         with self.connect() as c:
-            rows = self.bounded(
-                c,
-                "SELECT h.*,i.workbook_sha256 FROM historical_job_links h JOIN historical_imports i "
-                "ON h.import_id=i.id WHERE h.client_id=? ORDER BY h.id",
-                (client,),
-            )
+            rows = []
+            if not dated or ("imported_history" in event_types and destination_key is None):
+                imported_range, imported_params = self._history_range_sql(c, "h.imported_at", query)
+                rows = self.bounded(
+                    c,
+                    "SELECT h.*,i.workbook_sha256 FROM historical_job_links h JOIN historical_imports i "
+                    f"ON h.import_id=i.id WHERE h.client_id=?{imported_range} ORDER BY h.id",
+                    (client, *imported_params),
+                )
+                rows = [r for r in rows if history_in_range(r["imported_at"], query)]
             mappings = self.history_map(client)
             if any(r["id"] not in mappings for r in rows):
                 raise ServiceError("EVIDENCE_SCOPE_UNAVAILABLE")
@@ -373,16 +405,27 @@ class ReadStore:
                         detail_url=url(client, "/history/" + quote(id, safe="")),
                     )
                 )
+            if dated and "delivery_event" not in event_types:
+                return entries
+            export_range, export_params = self._history_range_sql(c, "e.exported_at", query)
+            group_range, group_params = self._history_range_sql(c, "d.exported_at", query)
+            export_destination = " AND e.destination=?" if destination_key is not None else ""
+            group_destination = " AND d.destination=?" if destination_key is not None else ""
+            destination_params = (destination_key,) if destination_key is not None else ()
             exports = self.bounded(
                 c,
                 "SELECT e.job_id,e.destination,e.exported_at,j.payload_json,g.group_id FROM exports e JOIN jobs j ON j.id=e.job_id "
-                "LEFT JOIN group_deliveries g ON g.job_id=e.job_id AND g.client_id=e.client_id AND g.destination=e.destination WHERE e.client_id=? "
+                "LEFT JOIN group_deliveries g ON g.job_id=e.job_id AND g.client_id=e.client_id AND g.destination=e.destination "
+                f"WHERE e.client_id=?{export_range}{export_destination} "
                 "UNION ALL SELECT d.job_id,d.destination,d.exported_at,j.payload_json,d.group_id FROM group_deliveries d "
-                "JOIN jobs j ON j.id=d.job_id WHERE d.client_id=? AND NOT EXISTS (SELECT 1 FROM exports e "
+                f"JOIN jobs j ON j.id=d.job_id WHERE d.client_id=?{group_range}{group_destination} "
+                "AND NOT EXISTS (SELECT 1 FROM exports e "
                 "WHERE e.job_id=d.job_id AND e.client_id=d.client_id AND e.destination=d.destination) ORDER BY job_id,destination",
-                (client, client),
+                (client, *export_params, *destination_params, client, *group_params, *destination_params),
             )
             for r in exports:
+                if not history_in_range(r["exported_at"], query):
+                    continue
                 mapping = next(
                     (
                         h

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { ownerApiGuard, validOwnerLoginOrigin } from "../../../lib/owner-auth";
+import { isOwner, ownerAuthConfigured, ownerApiGuard, validOwnerLoginOrigin } from "../../../lib/owner-auth";
+import { verifyOperatorCapability, operatorCapabilityKey } from "../../../lib/operator-capability";
 import { onboardingCountryCodes } from "../../../lib/onboarding-countries";
 import {
   decryptProvisioningPayload,
@@ -24,10 +25,13 @@ const workflow = "operator-client-provision.yml";
 const healthWorkflow = "operator-health-check.yml";
 const titlePrefix = "Provision operator client · ";
 const healthTitlePrefix = "JobSift backend health · ";
-const allowedOperations = new Set(["health_check", "inspect_sheet", "create_client"]);
+const allowedOperations = new Set(["health_check", "inspect_sheet", "create_client", "update_sheet"]);
 
 type GithubRun = {
   id: number;
+  event?: string;
+  head_branch?: string;
+  run_attempt?: number;
   status: string;
   conclusion: string | null;
   display_title?: string | null;
@@ -88,6 +92,45 @@ function boundedStrings(value: unknown, maxItems: number, maxLength: number) {
   return strings.length === value.length ? strings : null;
 }
 
+function sheetUpdateEnabled() {
+  return process.env.JOBSIFT_OPERATOR_SHEET_UPDATE_ENABLED === "true" &&
+    process.env.JOBSIFT_NEON_TRANSFER_GUARD === "true";
+}
+
+function exactString(value: unknown, maximum: number): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= maximum && value.trim() === value;
+}
+
+function exactKeys(value: Record<string, unknown>, keys: string[]) {
+  return Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
+}
+
+function validateSheetUpdate(source: Record<string, unknown>): Record<string, unknown> | null {
+  if (!exactKeys(source, ["profile_id", "profile_capability", "expected_binding_sha256", "sheet"]) ||
+      !exactString(source.profile_id, 16) || !/^[0-9a-f]{16}$/.test(source.profile_id) ||
+      !exactString(source.profile_capability, 240) ||
+      !verifyOperatorCapability(operatorCapabilityKey(), source.profile_id, source.profile_capability) ||
+      !exactString(source.expected_binding_sha256, 64) || !/^[0-9a-f]{64}$/.test(source.expected_binding_sha256) ||
+      !source.sheet || typeof source.sheet !== "object" || Array.isArray(source.sheet)) return null;
+  const sheet = source.sheet as Record<string, unknown>;
+  if (!exactKeys(sheet, ["url", "tab", "column_mapping"]) || !exactString(sheet.url, 2048) ||
+      !exactString(sheet.tab, 120) || !sheet.column_mapping || typeof sheet.column_mapping !== "object" ||
+      Array.isArray(sheet.column_mapping)) return null;
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(sheet.url)) {
+    try {
+      const url = new URL(sheet.url);
+      if (url.protocol !== "https:" || !["docs.google.com", "drive.google.com"].includes(url.hostname) ||
+          url.username || url.password || url.port) return null;
+    } catch { return null; }
+  }
+  const mapping = sheet.column_mapping as Record<string, unknown>;
+  if (Object.keys(mapping).length > 20 || !["Job Title", "Company Name", "Job Link"].every((field) => Object.hasOwn(mapping, field)) ||
+      Object.entries(mapping).some(([field, header]) => !exactString(field, 80) || !exactString(header, 200)) ||
+      new Set(Object.values(mapping)).size !== Object.keys(mapping).length) return null;
+  return { profile_id: source.profile_id, expected_binding_sha256: source.expected_binding_sha256,
+    sheet: { url: sheet.url, tab: sheet.tab, column_mapping: mapping } };
+}
+
 function validatePayload(operation: string, raw: unknown): Record<string, unknown> | null {
   if (operation === "health_check") {
     return raw && typeof raw === "object" && !Array.isArray(raw) && Object.keys(raw).length === 0
@@ -96,6 +139,8 @@ function validatePayload(operation: string, raw: unknown): Record<string, unknow
   }
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const source = raw as Record<string, unknown>;
+
+  if (operation === "update_sheet") return validateSheetUpdate(source);
 
   if (operation === "inspect_sheet") {
     const sheetUrl = clean(source.sheet_url, 2048);
@@ -273,9 +318,16 @@ async function syncProvisioningKeyToGitHub() {
   }
 }
 
-function publicResult(value: unknown): Record<string, unknown> | null {
+function publicResult(value: unknown, operation: string): Record<string, unknown> | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const source = value as Record<string, unknown>;
+  if (operation === "update_sheet") {
+    if (!exactKeys(source, ["profile_id", "sheet_status", "binding_sha256", "changed"]) ||
+        !exactString(source.profile_id, 16) || !/^[0-9a-f]{16}$/.test(source.profile_id) ||
+        source.sheet_status !== "ready" || !exactString(source.binding_sha256, 64) ||
+        !/^[0-9a-f]{64}$/.test(source.binding_sha256) || typeof source.changed !== "boolean") return null;
+    return { profile_id: source.profile_id, sheet_status: "ready", binding_sha256: source.binding_sha256, changed: source.changed };
+  }
   if (source.database_status === "connected" || source.google_auth_status === "authenticated") {
     return {
       database_status: clean(source.database_status, 32),
@@ -337,6 +389,36 @@ function parseTextMarker(logs: string, marker: string) {
     .find((candidate) => candidate.includes(marker));
   if (!line) return "";
   return line.slice(line.indexOf(marker) + marker.length).trim();
+}
+
+function exactSheetUpdateMarkers(logs: string, requestId: string, controlId: string) {
+  // GitHub may prefix actual stdout with its UTC timestamp. Do not treat
+  // rendered shell/Python source containing a marker string as a receipt.
+  const markers = ["JOBSIFT_PROVISION_RESULT_CIPHERTEXT=", "JOBSIFT_PROVISION_ERROR=", "JOBSIFT_OPERATION_TRACE="];
+  const found = new Map<string, string>();
+  const ansi = /\u001b\[[0-9;]*m/g;
+  for (const raw of logs.replace(ansi, "").split("\n")) {
+    const line = raw.trim().replace(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z[ \t]+/, "");
+    const marker = markers.find((prefix) => line.startsWith(prefix));
+    if (!marker) continue;
+    if (found.has(marker)) throw new Error("Duplicate Sheet update receipt marker.");
+    found.set(marker, line.slice(marker.length).trim());
+  }
+  const read = (prefix: string): Record<string, unknown> | null => {
+    if (!found.has(prefix)) return null;
+    const value = JSON.parse(found.get(prefix) ?? "") as Record<string, unknown>;
+    if (!value || typeof value !== "object" || Array.isArray(value) ||
+        value.operation !== "update_sheet" || value.request_id !== requestId || value.control_request_id !== controlId) {
+      throw new Error("Conflicting Sheet update receipt identity.");
+    }
+    return value;
+  };
+  const ciphertext = found.get(markers[0]) ?? "";
+  if (found.has(markers[0]) && !ciphertext) throw new Error("Empty Sheet update receipt.");
+  const error = read(markers[1]);
+  const trace = read(markers[2]);
+  if ((ciphertext && error) || (!ciphertext && !error && !trace)) throw new Error("Unconfirmed Sheet update receipt.");
+  return { ciphertext, error, trace };
 }
 
 export async function POST(request: NextRequest) {
@@ -449,6 +531,10 @@ export async function POST(request: NextRequest) {
       "request_validation",
     );
   }
+  if (operation === "update_sheet") {
+    if (!ownerAuthConfigured() || !isOwner(request)) return fail("OWNER_AUTH_REQUIRED", "Sign in as the owner to update a Sheet.", 401, "request_validation");
+    if (!sheetUpdateEnabled()) return fail("SHEET_UPDATE_HELD", "Sheet updates are not enabled.", 503, "configuration");
+  }
   const payload = validatePayload(operation, body.payload);
   if (!payload) {
     return fail(
@@ -459,7 +545,9 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const serialized = JSON.stringify(payload);
+  const serialized = JSON.stringify(operation === "update_sheet"
+    ? { request_id: requestId, control_request_id: controlRequestId, operation, payload }
+    : payload);
   if (Buffer.byteLength(serialized, "utf8") > 20_000) {
     return fail(
       "VALIDATION_ERROR",
@@ -479,7 +567,7 @@ export async function POST(request: NextRequest) {
   }
 
   // A health check verifies already-configured credentials; it never creates or rotates one.
-  if (operation !== "health_check") {
+  if (operation !== "health_check" && operation !== "update_sheet") {
     trace("secret_sync_started");
     try {
       await syncProvisioningKeyToGitHub();
@@ -566,6 +654,8 @@ export async function GET(request: NextRequest) {
   const controlRequestId =
     request.nextUrl.searchParams.get("control_request_id")?.trim().toLowerCase() ?? "";
   const traceId = validRequestId(controlRequestId) ? controlRequestId : randomUUID();
+  const requestedIds = request.nextUrl.searchParams.getAll("request_id");
+  const expectedRequestId = requestedIds[0] ?? "";
   const ownerDenied = ownerApiGuard(request);
   if (ownerDenied) {
     ownerDenied.headers.set("X-JobSift-Trace-Id", traceId);
@@ -573,6 +663,13 @@ export async function GET(request: NextRequest) {
   }
   if (!validRequestId(controlRequestId)) {
     return invalid("A valid onboarding request is required.", traceId);
+  }
+  if (requestedIds.length) {
+    if (requestedIds.length !== 1 || request.nextUrl.searchParams.getAll("control_request_id").length !== 1 ||
+        !validRequestId(expectedRequestId)) return invalid("A valid request reference is required.", traceId);
+    if (!ownerAuthConfigured() || !isOwner(request)) return response({ error: {
+      code: "OWNER_AUTH_REQUIRED", message: "Sign in as the owner to read this request.",
+    } }, 401, traceId);
   }
   if (!token()) {
     return response(
@@ -605,11 +702,12 @@ export async function GET(request: NextRequest) {
       throw new Error("GitHub workflow lookup failed with HTTP " + runsResponse.status);
     }
     const runsBody = (await runsResponse.json()) as { workflow_runs?: GithubRun[] };
-    const run = (runsBody.workflow_runs ?? []).find(
+    const matchingRuns = (runsBody.workflow_runs ?? []).filter(
       (item) =>
         item.display_title === titlePrefix + controlRequestId ||
         item.display_title === healthTitlePrefix + controlRequestId,
     );
+    const run = matchingRuns[0];
     if (!run) {
       return response(
         {
@@ -622,6 +720,11 @@ export async function GET(request: NextRequest) {
         200,
         controlRequestId,
       );
+    }
+    if (expectedRequestId && (matchingRuns.length !== 1 || run.display_title !== titlePrefix + controlRequestId ||
+        run.event !== "workflow_dispatch" || run.head_branch !== "main" || run.run_attempt !== 1 ||
+        !Number.isSafeInteger(run.id) || run.id <= 0)) {
+      throw new Error("Sheet update run identity was not unique and exact.");
     }
     runId = run.id;
 
@@ -688,7 +791,8 @@ export async function GET(request: NextRequest) {
     const logs = await logsResponse.text();
 
     stage = "result_decryption";
-    const ciphertext = parseTextMarker(logs, "JOBSIFT_PROVISION_RESULT_CIPHERTEXT=");
+    const strictMarkers = expectedRequestId ? exactSheetUpdateMarkers(logs, expectedRequestId, controlRequestId) : null;
+    const ciphertext = strictMarkers ? strictMarkers.ciphertext : parseTextMarker(logs, "JOBSIFT_PROVISION_RESULT_CIPHERTEXT=");
     if (ciphertext) {
       const plaintext = decryptProvisioningPayload(provisioningKey(), ciphertext);
       if (!plaintext) throw new Error("The encrypted operation result could not be verified.");
@@ -703,7 +807,17 @@ export async function GET(request: NextRequest) {
       ) {
         throw new Error("The operation result did not match its request reference.");
       }
-      const result = publicResult(marker.result);
+      if (expectedRequestId && (!exactKeys(marker, ["request_id", "control_request_id", "operation", "result"]) ||
+          marker.operation !== "update_sheet" || marker.request_id !== expectedRequestId || marker.control_request_id !== controlRequestId)) {
+        throw new Error("Sheet update receipt does not match the exact requested operation.");
+      }
+      if (operation === "update_sheet" && (!ownerAuthConfigured() || !isOwner(request) ||
+          !validRequestId(expectedRequestId) || resultRequestId !== expectedRequestId || matchingRuns.length !== 1 ||
+          run.display_title !== titlePrefix + controlRequestId || run.event !== "workflow_dispatch" ||
+          run.head_branch !== "main" || run.run_attempt !== 1)) {
+        throw new Error("Sheet update receipt did not match its signed request.");
+      }
+      const result = publicResult(marker.result, operation);
       if (!result) throw new Error("The operation result was invalid.");
       const workflowWarning =
         run.conclusion === "success" ? null : "post_operation_workflow_step_failed";
@@ -737,8 +851,8 @@ export async function GET(request: NextRequest) {
     }
 
     stage = "worker_failure";
-    const error = parseMarker(logs, "JOBSIFT_PROVISION_ERROR=");
-    const workflowTrace = parseMarker(logs, "JOBSIFT_OPERATION_TRACE=");
+    const error = strictMarkers ? strictMarkers.error : parseMarker(logs, "JOBSIFT_PROVISION_ERROR=");
+    const workflowTrace = strictMarkers ? strictMarkers.trace : parseMarker(logs, "JOBSIFT_OPERATION_TRACE=");
     const errorControlId = clean(error?.control_request_id, 36);
     const traceControlId = clean(workflowTrace?.control_request_id, 36);
     if (
@@ -750,6 +864,13 @@ export async function GET(request: NextRequest) {
     const errorRequestId = clean(error?.request_id, 36);
     const traceRequestId = clean(workflowTrace?.request_id, 36);
     const operation = clean(error?.operation, 32) || clean(workflowTrace?.operation, 32);
+    if (expectedRequestId && operation !== "update_sheet") throw new Error("Unconfirmed Sheet update failure identity.");
+    if (operation === "update_sheet" && (!ownerAuthConfigured() || !isOwner(request) ||
+        !validRequestId(expectedRequestId) || (errorRequestId || traceRequestId) !== expectedRequestId ||
+        matchingRuns.length !== 1 || run.display_title !== titlePrefix + controlRequestId ||
+        run.event !== "workflow_dispatch" || run.head_branch !== "main" || run.run_attempt !== 1)) {
+      throw new Error("Sheet update failure did not match its signed request.");
+    }
     const failedStage = clean(workflowTrace?.failed_stage, 64);
     if (healthTimeout && !error && !failedStage) {
       return healthTimeout(
@@ -758,19 +879,33 @@ export async function GET(request: NextRequest) {
           : undefined,
       );
     }
-    const failureStage = error
+    const failureStage = operation === "update_sheet"
+      ? (error ? "worker_execution" : "workflow_setup")
+      : error
       ? "worker_execution"
       : failedStage
         ? "workflow_setup:" + failedStage
         : "worker_execution";
-    const code =
+    let code =
       clean(error?.code, 80) ||
       (failedStage ? "WORKFLOW_SETUP_FAILED" : "PROVISIONING_FAILED");
-    const message =
+    let message =
       clean(error?.message, 500) ||
       (failedStage
         ? "GitHub Actions failed during " + failedStage.replace(/_/g, " ") + " before the worker returned a result."
         : "JobSift could not complete this action. Check the connection and try again.");
+    if (operation === "update_sheet") {
+      const messages: Record<string, string> = {
+        SHEET_UPDATE_HELD: "Sheet updates are not enabled.",
+        SHEET_UPDATE_ADMISSION_HELD: "Sheet update transfer admission is held.",
+        REQUEST_ENVELOPE_MISMATCH: "The encrypted Sheet request did not match its reference.",
+        SHEET_BINDING_CHANGED: "The Sheet registration changed. Refresh it before saving.",
+        REQUEST_STATE_CHANGED: "The Sheet request changed. Check its status before retrying.",
+        REVIEW_DESTINATION_BOUND: "Resolve the associated Review tab before changing workbooks.",
+      };
+      if (!Object.hasOwn(messages, code)) code = "SHEET_UPDATE_UNCONFIRMED";
+      message = messages[code] ?? "The Sheet update could not be confirmed. Check its status before retrying.";
+    }
     const failedRequestId = validRequestId(errorRequestId)
       ? errorRequestId
       : traceRequestId;
