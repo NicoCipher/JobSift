@@ -135,7 +135,7 @@ class UpdateSheetTests(unittest.TestCase):
 
 
     def test_unmanaged_unknown_id_held_before_gateway(self):
-        repo, sheets, client, old, payload = isolated(self.tmp_path)
+        repo, sheets, _client, _old, payload = isolated(self.tmp_path)
         payload["profile_id"] = "0" * 16
         self.enterContext(patch.object(sheets, "sheet_metadata", side_effect=AssertionError("unknown profile queried Sheet")))
         with self.assertRaises(ProvisioningFailure):
@@ -150,8 +150,8 @@ class UpdateSheetTests(unittest.TestCase):
         from job_scout.delivery_profiles import ClientDeliveryProfile, delivery_profile_control_id
         from job_scout.operator_clients import sheet_binding_sha256
         from job_scout.operator_provisioning import CriteriaPayload, _search_brief
-        from job_scout.storage.daily_batches import DailyBatchStore
         from job_scout.orchestration.daily_batch import finalize_daily_batch
+        from job_scout.storage.daily_batches import DailyBatchStore
         now = datetime.now(UTC)
         OperatorClientStore(repo).upsert(client_id=old.client_id, display_name="Fixture",
             destination_id=old.destination_id, destination_name="Fixture", sourcing_plan_id="fixture-plan",
@@ -175,8 +175,9 @@ class UpdateSheetTests(unittest.TestCase):
 
     def test_snapshot_binding_only_in_encrypted_owner_payload(self):
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
         from job_scout.operator_snapshot import snapshot
-        repo, sheets, client, old, payload = isolated(self.tmp_path)
+        repo, _sheets, _client, _old, payload = isolated(self.tmp_path)
         with patch.dict(os.environ, {"JOBSIFT_PROVISIONING_KEY": "A" * 43}):
             result = snapshot(repo)
         assert payload["expected_binding_sha256"] not in json.dumps(result)
@@ -205,7 +206,7 @@ class UpdateSheetTests(unittest.TestCase):
         gateway = ReviewSheets()
         from job_scout.storage.daily_batches import DailyBatchStore
         DailyBatchStore(repo)
-        client_id = sorted(REVIEW_CLIENTS)[0]
+        client_id = min(REVIEW_CLIENTS)
         store = ClientSheetDestinationStore(repo)
         mapping = {"Job Title":"Role", "Company Name":"Company", "Job Link":"URL"}
         old = store.register_google_sheet(client_id=client_id, destination_id="jobs", display_name="Fixture",
@@ -261,11 +262,13 @@ class UpdateSheetTests(unittest.TestCase):
                 takeover.append(None)
                 takeover[0] = store.claim(request_id, now=datetime.now(UTC) + timedelta(minutes=16))
 
-        with patch.object(repo, "connect", connect):
-            with patch.object(sheets, "sheet_metadata", side_effect=AssertionError("stale worker read Sheet")) as gateway:
-                with self.assertRaisesRegex(ProvisioningFailure, "request changed"):
-                    update(repo, sheets, payload, request_id)
-                gateway.assert_not_called()
+        with (
+            patch.object(repo, "connect", connect),
+            patch.object(sheets, "sheet_metadata", side_effect=AssertionError("stale worker read Sheet")) as gateway,
+        ):
+            with self.assertRaisesRegex(ProvisioningFailure, "request changed"):
+                update(repo, sheets, payload, request_id)
+            gateway.assert_not_called()
         assert len(takeover) == 1 and takeover[0] is not None
         assert store.get(request_id) == takeover[0]
         assert store.get(request_id).state == "running"
@@ -295,6 +298,7 @@ class UpdateSheetTests(unittest.TestCase):
     def test_new_worker_default_off_and_hosted_admission_hold(self):
         from contextlib import redirect_stdout
         from io import StringIO
+
         from job_scout.operator_provisioning import main
         repo, sheets, client, old, payload = isolated(self.tmp_path)
         request_id = str(uuid4())
@@ -323,9 +327,11 @@ class UpdateSheetTests(unittest.TestCase):
                 factory.assert_not_called()
                 gateway.assert_not_called()
                 assert "REQUEST_ENVELOPE_MISMATCH" in captured.getvalue()
-        with patch.dict(os.environ, {"JOBSIFT_OPERATOR_SHEET_UPDATE_ENABLED":"false"}):
-            with self.assertRaisesRegex(ProvisioningFailure,"not enabled"):
-                update(repo, sheets, payload, request_id)
+        with (
+            patch.dict(os.environ, {"JOBSIFT_OPERATOR_SHEET_UPDATE_ENABLED":"false"}),
+            self.assertRaisesRegex(ProvisioningFailure,"not enabled"),
+        ):
+            update(repo, sheets, payload, request_id)
         assert OperatorProvisioningStore(repo).get(request_id) is None
         with self.assertRaisesRegex(ProvisioningFailure,"admission is held"):
             update(object(), sheets, payload, request_id)
@@ -333,7 +339,7 @@ class UpdateSheetTests(unittest.TestCase):
 
     def test_encrypted_update_envelope_is_bound_to_exact_identity(self):
         from job_scout.operator_provisioning import _validated_update_envelope
-        repo, sheets, client, old, payload = isolated(self.tmp_path)
+        _repo, _sheets, _client, _old, payload = isolated(self.tmp_path)
         request_id, control_id = str(uuid4()), str(uuid4())
         envelope = {"operation":"update_sheet", "request_id":request_id, "control_request_id":control_id, "payload":payload}
         assert _validated_update_envelope(envelope, request_id, control_id) == payload
