@@ -2,7 +2,9 @@ import { UiIcon } from "@/components/ui-icon";
 import {
   ATS_PROVIDERS,
   DISCOVERY_INDEXES,
+  NEON_MONTHLY_ALLOWANCE_GB,
   NEON_MONTHLY_CEILING_GB,
+  NEON_MONTHLY_RESERVE_GB,
   REQUIRED_BACKEND_CONTRACTS,
   type SourceEntry,
 } from "@/lib/sources-catalog";
@@ -217,7 +219,7 @@ export function BudgetGuardrailsPanel({
           <div className="js-row-main">
             <span className="js-row-title">Monthly Neon transfer</span>
             <span className="js-row-sub">
-              {NEON_MONTHLY_CEILING_GB} GB ceiling · not live-measured here
+              {NEON_MONTHLY_CEILING_GB.toFixed(1)} GB ceiling · {NEON_MONTHLY_RESERVE_GB.toFixed(1)} GB reserve of {NEON_MONTHLY_ALLOWANCE_GB} GB · not live-measured here
             </span>
           </div>
           <span className="js-pill">

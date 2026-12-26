@@ -157,7 +157,9 @@ export const ATS_PROVIDERS: SourceEntry[] = [
   },
 ];
 
-export const NEON_MONTHLY_CEILING_GB = 4.7;
+export const NEON_MONTHLY_ALLOWANCE_GB = 5;
+export const NEON_MONTHLY_CEILING_GB = 4;
+export const NEON_MONTHLY_RESERVE_GB = 1;
 
 export const REQUIRED_BACKEND_CONTRACTS = [
   "Per-provider runtime state (active / paused / cooldown / blocked / pending authority) with real recovery timestamps.",
