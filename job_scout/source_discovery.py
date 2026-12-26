@@ -749,6 +749,16 @@ def run_once(
         or not 1 <= admission_max_age_hours <= MAX_ADMISSION_HEALTH_AGE_HOURS
     ):
         raise ValueError("source discovery cannot increase health budget or evidence age, or use nonpositive limits")
+    # Explicit scoped publication must not claim a grant, connect, or fall
+    # through to its independent board collector while shared authority is
+    # held. Ordinary discovery retains its existing Common Crawl/health path.
+    if any(grant is not None for grant in (
+        teamtailor_publication_grant, pinpoint_publication_grant, publication_preparation_grant,
+    )):
+        from job_scout.headcountlabs import shared_index_guard_requested
+
+        if shared_index_guard_requested():
+            raise PrivateReviewUnavailable()
     current = (now or utc_now()).astimezone(UTC)
     try:
         database.parent.mkdir(parents=True, exist_ok=True)
@@ -1410,6 +1420,13 @@ def main() -> None:
     if args.command == "run":
         if not 1 <= args.max_health_checks <= MAX_HEALTH_CHECKS:
             parser.error(f"--max-health-checks must be between 1 and {MAX_HEALTH_CHECKS}")
+        if args.publication_preparation_policy is not None or args.publication_preparation_sha256 is not None:
+            from job_scout.headcountlabs import shared_index_guard_requested
+
+            # The direct CLI has no live trusted shared-authority issuer.
+            # Hold before reading the private policy or constructing a store.
+            if shared_index_guard_requested():
+                parser.error("shared quota trusted publication authority unavailable")
         review_binding = None
         if args.private_deferred_review_client is not None or args.private_deferred_review_profile is not None:
             from job_scout.operator_transport import transport_key
