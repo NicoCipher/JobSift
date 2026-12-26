@@ -1346,10 +1346,7 @@ def run_once(
             "newly_admitted": newly_admitted,
             "reactivated": reactivated,
         },
-        "store": store.summary(
-            now=current,
-            max_health_age_hours=admission_max_age_hours,
-        ),
+        "store": store._summary_for_admitted_snapshot(now=current, admitted=admitted),
         "runtime_overlay": overlay,
         "runtime_registry_sha256": sha256_json(runtime.model_dump(mode="json")),
     }
@@ -1493,10 +1490,7 @@ def main() -> None:
         admission_health_evidence
     )
     payload = {
-        "store": store.summary(
-            now=current,
-            max_health_age_hours=args.admission_max_age_hours,
-        ),
+        "store": store._summary_for_admitted_snapshot(now=current, admitted=admitted),
         "runtime_overlay": overlay,
         "runtime_registry_sha256": sha256_json(runtime.model_dump(mode="json")),
     }
