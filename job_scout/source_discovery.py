@@ -874,6 +874,7 @@ def run_once(
     headcountlabs_active = hcl_is_enabled(enable_headcountlabs) and not skip_discovery
     headcountlabs_report: dict[str, Any] | None = None
     direct_limit = 0
+    direct_requests = 0
     pending_direct = []
     private_seen_postings: dict[str, set[tuple[str, str, str]]] = {}
     direct_verification_state = None
@@ -916,7 +917,6 @@ def run_once(
                 from job_scout.ashby_board_review import AshbyBoardReviewState
 
                 ashby_review_state = AshbyBoardReviewState() if enable_ashby_board_review else None
-                direct_requests = 0
                 ashby_review_counts: Counter[str] = Counter()
                 board_publication_counts: Counter[str] = Counter()
 
@@ -977,6 +977,7 @@ def run_once(
                         deferred_review_store=(deferred_review_stores or {}).get(brief.client_id) if brief else None,
                         ashby_review_state=ashby_review_state,
                         ashby_remaining_requests=remaining_direct - board_reserve,
+                        core_remaining_requests=remaining_direct - board_reserve,
                         resume_pending=resume_pending, track_retry_leads=True,
                         teamtailor_preparation=teamtailor_preparation,
                     )
@@ -1103,6 +1104,10 @@ def run_once(
                     base_target_identities=set(approved),
                     observed_at=current,
                 )
+                # A region may have routed leads before malformed cursor
+                # metadata stops it. The handler's counted requests remain
+                # authoritative even when its regional summary is discarded.
+                headcountlabs_report["employer_requests_sent"] = direct_requests
                 if (teamtailor_preparation is not None
                         and getattr(teamtailor_preparation, "board_budget", 0)
                         and not teamtailor_preparation.board_attempted):
@@ -1306,22 +1311,24 @@ def run_once(
                               if brief.client_id == brief_id and lead.ats_candidate["target_identity"] in now_approved]
                 if not candidates:
                     continue
+                remaining_direct = max(0, direct_limit - direct_requests)
                 report = persist_admitted_verified_leads(
                     [lead for lead, _ in candidates], repository=repository,
                     brief=candidates[0][1], now=current if now is not None else utc_now(),
                     client=client, approved_companies=now_approved,
                     direct_verification_state=direct_verification_state,
+                    core_remaining_requests=remaining_direct,
                     **({
                         "teamtailor_preparation": teamtailor_preparation,
-                        "ashby_remaining_requests": max(
-                            0, direct_limit - headcountlabs_report.get("employer_requests_sent", 0)
-                        ),
+                        "ashby_remaining_requests": remaining_direct,
                     } if teamtailor_preparation is not None else {}),
                 )
                 post_admission = headcountlabs_report.setdefault("post_admission_verification", {})
                 for key, value in report.items():
                     post_admission[key] = post_admission.get(key, 0) + value
-                for key in ("verified_jobs", "persisted_jobs", "employer_requests_sent"):
+                direct_requests += report["employer_requests_sent"]
+                headcountlabs_report["employer_requests_sent"] = direct_requests
+                for key in ("verified_jobs", "persisted_jobs"):
                     headcountlabs_report[key] = headcountlabs_report.get(key, 0) + report.get(key, 0)
                 if report.get("retry_required"):
                     headcountlabs_report["status"] = "partial"
