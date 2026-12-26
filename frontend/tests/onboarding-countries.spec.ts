@@ -53,11 +53,13 @@ test("onboarding route accepts both country shapes without truncation or broaden
 
     for (const scope of [{ country: " us " }, { countries: [" pl ", "DE"] }]) {
       const result = await launch(scope);
-      // Accepted by input checks but stopped by the mocked GitHub key failure.
+      // Accepted by input checks, then held before any credentials or dispatch.
       expect(result.status).toBe(503);
-      expect((await result.json()).error.stage).toBe("public_key_fetch");
+      const body = await result.json();
+      expect(body.error.code).toBe("PROVISIONING_ADMISSION_HELD");
+      expect(body.error.stage).toBe("admission");
     }
-    expect(calls).toHaveLength(2);
+    expect(calls).toEqual([]);
   } finally {
     globalThis.fetch = savedFetch;
     if (savedToken === undefined) delete process.env.JOBSIFT_GITHUB_TOKEN;

@@ -13,7 +13,6 @@ import { GET as onboardingHealth } from "../app/api/onboarding/health/route";
 import { GET as onboardingStatus, POST as onboardingLaunch } from "../app/api/onboarding/route";
 import { NextRequest } from "next/server";
 import { OWNER_COOKIE, issueOwnerSession } from "../lib/owner-auth";
-import sodium from "libsodium-wrappers";
 import { encryptProvisioningPayload } from "../lib/provisioning-crypto";
 import type { ApiError } from "../lib/contracts/service";
 import { canonicalTimeZone, validBatchId } from "../lib/control-validation";
@@ -351,7 +350,7 @@ test("backend health preflight reports a missing worker key without fixing setti
 });
 
 
-test("onboarding launch failures include a trace ID and exact GitHub stage", async () => {
+test("legacy Sheet inspection is held before key sync or dispatch, with exact trace", async () => {
   const originalFetch = globalThis.fetch;
   const previousToken = process.env.JOBSIFT_GITHUB_TOKEN;
   const previousKey = process.env.JOBSIFT_PROVISIONING_KEY;
@@ -383,16 +382,14 @@ test("onboarding launch failures include a trace ID and exact GitHub stage", asy
 
     expect(response.status).toBe(503);
     expect(body.error).toMatchObject({
-      code: "GITHUB_PUBLIC_KEY_REQUEST_FAILED",
-      stage: "public_key_fetch",
-      http_status: 403,
+      code: "PROVISIONING_ADMISSION_HELD",
+      stage: "admission",
     });
     expect(body.data.state).toBe("failed");
     expect(body.data.operation).toBe("inspect_sheet");
     expect(body.data.control_request_id).toBe(body.meta.trace_id);
     expect(response.headers.get("X-JobSift-Trace-Id")).toBe(body.meta.trace_id);
-    expect(calls).toHaveLength(1);
-    expect(calls[0]).toContain("/actions/secrets/public-key");
+    expect(calls).toHaveLength(0);
   } finally {
     globalThis.fetch = originalFetch;
     if (previousToken === undefined) delete process.env.JOBSIFT_GITHUB_TOKEN;
@@ -403,8 +400,7 @@ test("onboarding launch failures include a trace ID and exact GitHub stage", asy
 });
 
 
-test("signed health launch and terminal result never change GitHub settings", async () => {
-  await sodium.ready;
+test("signed health launch is held and historical receipt remains readable", async () => {
   const originalFetch = globalThis.fetch;
   const previousToken = process.env.JOBSIFT_GITHUB_TOKEN;
   const previousKey = process.env.JOBSIFT_PROVISIONING_KEY;
@@ -418,11 +414,6 @@ test("signed health launch and terminal result never change GitHub settings", as
   process.env.JOBSIFT_OWNER_ACCESS_KEY_SHA256 = "a".repeat(64);
   let reference: { request_id: string; control_request_id: string } | null = null;
   const calls: Array<{ url: string; method: string; body?: string }> = [];
-  const keyPair = sodium.crypto_box_keypair();
-  const publicKey = sodium.to_base64(
-    keyPair.publicKey,
-    sodium.base64_variants.ORIGINAL,
-  );
   process.env.JOBSIFT_GITHUB_TOKEN = "test-github-token";
   process.env.JOBSIFT_PROVISIONING_KEY = Buffer.alloc(32, 10).toString("base64url");
 
@@ -434,9 +425,6 @@ test("signed health launch and terminal result never change GitHub settings", as
       method,
       body: typeof init?.body === "string" ? init.body : undefined,
     });
-    if (url.endsWith("/actions/secrets/public-key")) {
-      return Response.json({ key: publicKey, key_id: "test-key" });
-    }
     if (url.endsWith("/actions/secrets/JOBSIFT_PROVISIONING_KEY") && method === "PUT") {
       return new Response(null, { status: 201 });
     }
@@ -484,28 +472,15 @@ test("signed health launch and terminal result never change GitHub settings", as
     expect(calls).toHaveLength(0);
     const response = await launch(cookie);
     const body = await response.json();
-    const dispatch = calls.find((call) => call.url.endsWith("/dispatches"));
-    const dispatchBody = dispatch?.body ? JSON.parse(dispatch.body) : null;
-
-    expect(response.status).toBe(202);
-    expect(body.data).toMatchObject({
-      state: "queued",
-      operation: "health_check",
-    });
+    expect(response.status).toBe(503);
+    expect(body.error).toMatchObject({ code: "PROVISIONING_ADMISSION_HELD", stage: "admission" });
+    expect(body.data).toMatchObject({ state: "failed", operation: "health_check" });
     expect(body.data.control_request_id).toBe(body.meta.trace_id);
-    expect(body.data.request_id).toMatch(
-      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
-    );
-    expect(dispatch?.url).toContain("/operator-health-check.yml/dispatches");
-    expect(dispatchBody?.inputs).toMatchObject({
-      operation: "health_check",
-      request_id: body.data.request_id,
-      control_request_id: body.data.control_request_id,
-    });
-    expect(dispatchBody?.inputs?.payload_ciphertext).not.toBe("{}");
-    expect(calls.map((call) => call.method)).toEqual(["POST"]);
+    expect(calls).toHaveLength(0);
 
-    reference = { request_id: body.data.request_id, control_request_id: body.data.control_request_id };
+    // Independent historical receipt: never fabricate a run for the held request.
+    reference = { request_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      control_request_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" };
     const status = await onboardingStatus(new NextRequest(
       "http://localhost:3000/api/onboarding?control_request_id=" + reference.control_request_id,
       { headers: { Cookie: cookie } },
@@ -519,7 +494,7 @@ test("signed health launch and terminal result never change GitHub settings", as
       operation: "health_check",
       result: { database_status: "connected", google_auth_status: "authenticated" },
     });
-    expect(calls.map((call) => call.method)).toEqual(["POST", "GET", "GET", "GET"]);
+    expect(calls.map((call) => call.method)).toEqual(["GET", "GET", "GET"]);
   } finally {
     globalThis.fetch = originalFetch;
     authNames.forEach((name, index) => {

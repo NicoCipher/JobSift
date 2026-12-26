@@ -547,11 +547,10 @@ def test_multi_country_onboarding_collects_and_prepares_exact_named_greenhouse_j
     assert prepared.counts.unknown_age_suppressed_groups == 1
 
 
-def test_worker_cannot_relabel_completed_inspection_as_create_client(tmp_path, monkeypatch, capsys):
-    import json
+def test_completed_inspection_cannot_relabel_as_create_client(tmp_path, monkeypatch):
     import socket
 
-    from job_scout import operator_provisioning as worker
+    from job_scout.operator_provisioning import ProvisioningFailure
 
     def deny(*args, **kwargs):
         raise AssertionError("real network forbidden")
@@ -560,23 +559,9 @@ def test_worker_cannot_relabel_completed_inspection_as_create_client(tmp_path, m
     monkeypatch.setattr(socket.socket, "connect_ex", deny)
     monkeypatch.setattr(socket, "create_connection", deny)
     repo = SQLiteRepository(tmp_path / "operation-binding.sqlite3")
-    request_id, control_id = str(uuid4()), str(uuid4())
-    payload = tmp_path / "fixture-payload.json"
-    payload.write_text(json.dumps({
-        "sheet_url": "https://docs.google.com/spreadsheets/d/sheet123456/edit",
-        "tab": "Jobs",
-    }))
-    monkeypatch.setenv("JOBSIFT_PROVISION_REQUEST_ID", request_id)
-    monkeypatch.setenv("JOBSIFT_CONTROL_REQUEST_ID", control_id)
-    monkeypatch.setenv("JOBSIFT_PROVISION_OPERATION", "inspect_sheet")
-    monkeypatch.setenv("JOBSIFT_PROVISION_PAYLOAD_FILE", str(payload))
-    monkeypatch.setenv("JOBSIFT_PROVISIONING_KEY", base64.urlsafe_b64encode(b"s" * 32).decode())
-    monkeypatch.setattr(worker, "create_repository", lambda _: repo)
-    monkeypatch.setattr(worker, "GoogleSheetsGateway", FakeSheet)
-    worker.main()
-    first = capsys.readouterr().out
-    assert first.startswith("JOBSIFT_PROVISION_RESULT_CIPHERTEXT=")
-    assert "sheet123456" not in first
+    request_id = str(uuid4())
+    payload = {"sheet_url": "https://docs.google.com/spreadsheets/d/sheet123456/edit", "tab": "Jobs"}
+    result = process_request(repo, request_id=request_id, operation="inspect_sheet", payload=payload, gateway=FakeSheet())
     completed = OperatorProvisioningStore(repo).get(request_id)
     assert completed.operation == "inspect_sheet" and completed.state == "completed"
 
@@ -584,21 +569,12 @@ def test_worker_cannot_relabel_completed_inspection_as_create_client(tmp_path, m
         def __getattr__(self, name):
             raise AssertionError("a completed request must not contact the Sheet again")
 
-    monkeypatch.setattr(worker, "GoogleSheetsGateway", NoRepeatSheet)
-    worker.main()
-    assert capsys.readouterr().out.startswith("JOBSIFT_PROVISION_RESULT_CIPHERTEXT=")
-    monkeypatch.setenv("JOBSIFT_PROVISION_OPERATION", "create_client")
-    with pytest.raises(SystemExit) as conflict:
-        worker.main()
-    assert conflict.value.code == 1
-    output = capsys.readouterr().out.strip()
-    marker = "JOBSIFT_PROVISION_ERROR="
-    assert output.startswith(marker) and "JOBSIFT_PROVISION_RESULT_CIPHERTEXT=" not in output
-    result = json.loads(output.removeprefix(marker))
-    assert result["code"] == "REQUEST_OPERATION_CONFLICT"
-    assert result["request_id"] == request_id and result["control_request_id"] == control_id
-    assert result["operation"] == "create_client"
-    assert "sheet123456" not in output
+    assert process_request(
+        repo, request_id=request_id, operation="inspect_sheet", payload=payload, gateway=NoRepeatSheet()
+    ) == result
+    with pytest.raises(ProvisioningFailure) as conflict:
+        process_request(repo, request_id=request_id, operation="create_client", payload=payload, gateway=NoRepeatSheet())
+    assert conflict.value.code == "REQUEST_OPERATION_CONFLICT"
     assert OperatorProvisioningStore(repo).get(request_id) == completed
     assert not OperatorClientStore(repo).list()
 

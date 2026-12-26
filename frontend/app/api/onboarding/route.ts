@@ -92,6 +92,12 @@ function boundedStrings(value: unknown, maxItems: number, maxLength: number) {
   return strings.length === value.length ? strings : null;
 }
 
+function hostedProvisioningAdmissionAvailable(): boolean {
+  // This is intentionally not an environment feature flag. The real hosted
+  // operation authority and reservation/connector wiring do not exist yet.
+  return false;
+}
+
 function sheetUpdateEnabled() {
   return process.env.JOBSIFT_OPERATOR_SHEET_UPDATE_ENABLED === "true" &&
     process.env.JOBSIFT_NEON_TRANSFER_GUARD === "true";
@@ -476,22 +482,6 @@ export async function POST(request: NextRequest) {
       "request_validation",
     );
   }
-  if (!token()) {
-    return fail(
-      "CONTROL_NOT_CONFIGURED",
-      "Production onboarding is not configured.",
-      503,
-      "configuration",
-    );
-  }
-  if (!validProvisioningKey(provisioningKey())) {
-    return fail(
-      "PROVISIONING_NOT_CONFIGURED",
-      "Secure client onboarding is not configured on this deployment.",
-      503,
-      "configuration",
-    );
-  }
   if (!request.headers.get("content-type")?.startsWith("application/json")) {
     return fail(
       "VALIDATION_ERROR",
@@ -545,6 +535,32 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  // No trusted hosted transfer admission is currently installed for these
+  // worker operations. Neither flags nor an authenticated browser request are
+  // a durable per-operation reservation. Stop before credential reads, key
+  // sync, encryption or dispatch; historical receipt GET remains available.
+  if (!hostedProvisioningAdmissionAvailable()) {
+    return fail("PROVISIONING_ADMISSION_HELD",
+      "Client registration and backend health checks are paused until protected database access is available.",
+      503, "admission");
+  }
+
+  if (!token()) {
+    return fail(
+      "CONTROL_NOT_CONFIGURED",
+      "Production onboarding is not configured.",
+      503,
+      "configuration",
+    );
+  }
+  if (!validProvisioningKey(provisioningKey())) {
+    return fail(
+      "PROVISIONING_NOT_CONFIGURED",
+      "Secure client onboarding is not configured on this deployment.",
+      503,
+      "configuration",
+    );
+  }
   const serialized = JSON.stringify(operation === "update_sheet"
     ? { request_id: requestId, control_request_id: controlRequestId, operation, payload }
     : payload);

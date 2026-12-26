@@ -96,6 +96,7 @@ export function ClientOnboardingWizard() {
   const [googleConfig, setGoogleConfig] = useState<GooglePickerConfig | null>(null);
   const [googleReady, setGoogleReady] = useState(false);
   const [googleNote, setGoogleNote] = useState("");
+  const [googlePrepared, setGooglePrepared] = useState<{ state: "prepared"; initialized: boolean } | { state: "unconfirmed" } | null>(null);
   const googleStart = useRef<{ state: string; config: GooglePickerConfig; sdk: GooglePickerSdk; target: { url: string; tab: string }; version: number; expires: number } | null>(null);
   useEffect(() => {
     let active = true;
@@ -384,7 +385,7 @@ export function ClientOnboardingWizard() {
     setBusy(true);
     setMessage("");
     setGoogleNote("Waiting for your Google consent…");
-    let checkingRegistration = false;
+    let preparationAttempted = false;
     try {
       // The code popup must be opened directly from this button gesture.
       const code = await requestGoogleCode(sdk, config, pending.state);
@@ -402,14 +403,18 @@ export function ClientOnboardingWizard() {
       const sheetId = await findGoogleSetupTab(session, id, target.tab);
       if (version !== sheetVersion.current) return;
       setGoogleNote("Checking existing rows and preparing the selected tab…");
+      preparationAttempted = true;
       const result = await prepareGoogleSetup(session, id, sheetId, target.tab);
       if (version !== sheetVersion.current) return;
-      setGoogleNote(result.initialized ? "Writer access verified and standard headers prepared. Checking registration separately; no delivery has been registered." : "Writer access verified; existing rows retained. Checking registration separately; no delivery has been registered.");
-      checkingRegistration = true;
-      await inspectTarget(target, version);
+      // Google preparation is intentionally independent of registration. Do not
+      // dispatch legacy inspect/provisioning or any database-dependent action.
+      setGooglePrepared({ state: "prepared", initialized: result.initialized });
     } catch {
-      if (version === sheetVersion.current) setMessage("Google setup could not be confirmed. Do not assume the Sheet was registered; check the existing access before retrying.");
-    } finally { if (version === sheetVersion.current && !checkingRegistration) setBusy(false); }
+      if (version === sheetVersion.current) {
+        if (preparationAttempted) setGooglePrepared({ state: "unconfirmed" });
+        else setMessage("Google setup could not be confirmed. No delivery has been registered.");
+      }
+    } finally { if (version === sheetVersion.current) setBusy(false); }
   }
 
   async function createClient() {
@@ -445,6 +450,20 @@ export function ClientOnboardingWizard() {
         }
         setCreated(value as unknown as CreatedClient);
       },
+    );
+  }
+
+  if (googlePrepared) {
+    const confirmed = googlePrepared.state === "prepared";
+    return (
+      <section className="section-block onboarding-complete" aria-live="polite">
+        {confirmed ? <div className="completion-mark" aria-hidden="true">✓</div> : null}
+        <h2>{confirmed ? "Sheet prepared" : "Sheet preparation needs confirmation"}</h2>
+        {confirmed ? <p>{googlePrepared.initialized ? "Writer access verified and standard headers prepared." : "Writer access verified; existing rows retained."}</p>
+          : <p>Google may already have granted writer access or added headers. Check the original spreadsheet and its sharing permissions. Do not repeat setup until the outcome is confirmed.</p>}
+        <p>Registration and delivery are paused. No client was registered, no jobs were sent, and no registration check was started.</p>
+        <p className="metadata">You can close this page. JobSift will need a separately authorized registration step before using this Sheet.</p>
+      </section>
     );
   }
 

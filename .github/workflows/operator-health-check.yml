@@ -32,7 +32,19 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  admission-held:
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Report protected admission hold
+        run: |
+          echo "::error::Hosted provisioning admission is held; no worker or credentials were accessed."
+          exit 1
+
   provision:
+    # No hosted durable authority; flags do not authorize a connection.
+    if: ${{ false }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:

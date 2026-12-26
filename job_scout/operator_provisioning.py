@@ -740,10 +740,18 @@ def main() -> None:
     try:
         if operation == "update_sheet":
             _require_sheet_update_enabled()
-            _validated_update_envelope(_read_payload(Path(payload_file)), request_id, control_request_id)
-            # Hosted durable transfer admission is not installed. No database
-            # or Google gateway construction, even if flags are enabled.
+            # Hosted durable transfer admission is not installed. Stop before
+            # opening the encrypted request's plaintext payload or constructing
+            # database/Google gateways, even if both flags are enabled.
             raise ProvisioningFailure("Sheet update transfer admission is held.", code="SHEET_UPDATE_ADMISSION_HELD")
+        if operation in {"health_check", "inspect_sheet", "create_client"}:
+            # These hosted operations can read Neon or write provisioning state.
+            # No genuine transfer reservation/connector exists yet. Hold before
+            # reading the payload, constructing Google credentials or a repository.
+            raise ProvisioningFailure(
+                "Hosted client provisioning and backend health admission is held.",
+                code="PROVISIONING_ADMISSION_HELD",
+            )
         payload = _read_payload(Path(payload_file))
         # The update envelope cannot be replayed under a legacy outer action.
         if payload.get("operation") == "update_sheet":
