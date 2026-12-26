@@ -16,7 +16,6 @@ from job_scout.domain.review_preview import REVIEW_CLIENTS, REVIEW_PROVIDERS
 from job_scout.incremental_collection import INCREMENTAL_SOURCES
 from job_scout.retention import retention_basis, review_publication_known_stale
 
-
 if TYPE_CHECKING:
     from job_scout.delivery_destinations import ClientSheetDestination
 
@@ -962,8 +961,11 @@ class SQLiteRepository:
     ) -> tuple[int, int]:
         """Persist links already visible in a client destination as prior surfacing."""
         from job_scout.delivery_destinations import (
-            ClientSheetDestination, ClientSheetDestinationStore, paired_legacy_destination,
-            reject_preview_target, require_no_unresolved_legacy_append,
+            ClientSheetDestination,
+            ClientSheetDestinationStore,
+            paired_legacy_destination,
+            reject_preview_target,
+            require_no_unresolved_legacy_append,
         )
         from job_scout.domain.daily_batch import BatchConflict
         from job_scout.history import source_identity

@@ -1,9 +1,9 @@
 """Disposable integration coverage of the common paused registration writer."""
-from contextlib import contextmanager
-from copy import deepcopy
 import json
 import tempfile
 import unittest
+from contextlib import contextmanager
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
@@ -211,9 +211,11 @@ class PausedRegistrationTests(unittest.TestCase):
         self.assertEqual(self.counts(), [2, 2, 2, 2, 0, 0, 0])
 
     def test_profile_failure_rolls_back_all_three_records_and_receipt(self):
-        with patch.object(ClientDeliveryProfileStore, "write_prepared", side_effect=BatchConflict("fixture failure")):
-            with self.assertRaises(BatchConflict):
-                self.register()
+        with (
+            patch.object(ClientDeliveryProfileStore, "write_prepared", side_effect=BatchConflict("fixture failure")),
+            self.assertRaises(BatchConflict),
+        ):
+            self.register()
         self.assertEqual(self.counts(), [0] * 7)
 
     def test_legacy_destination_schema_without_purpose(self):
