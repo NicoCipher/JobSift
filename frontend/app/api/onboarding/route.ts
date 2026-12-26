@@ -3,7 +3,7 @@ import { OWNER_COOKIE, isOwner, ownerAuthConfigured, ownerApiGuard, validOwnerLo
 import { verifyOperatorCapability, operatorCapabilityKey } from "../../../lib/operator-capability";
 import { onboardingCountryCodes } from "../../../lib/onboarding-countries";
 import { googleOwnerProofConfig, preparationHeaderSha256, verifyPreparationWitness } from "../../../lib/google-sheet-owner-server";
-import { GOOGLE_DELIVERY_FIELDS, parseSheetUrl } from "../../../lib/google-sheet-owner-access";
+import { GOOGLE_DELIVERY_FIELDS, exactV2DeliveryLayout, hasDeliveredOnHeader, parseSheetUrl } from "../../../lib/google-sheet-owner-access";
 import {
   decryptProvisioningPayload,
   encryptProvisioningPayload,
@@ -559,7 +559,9 @@ export async function POST(request: NextRequest) {
       if (target.fileId !== parseSheetUrl(proof.url).fileId ||
           (target.gid !== null && target.gid !== proof.sheetId) || sheet.tab !== proof.tab ||
           !["Job Title", "Company Name", "Job Link"].every(key => Object.hasOwn(mapping, key)) ||
-          Object.entries(mapping).some(([key, value]) => !GOOGLE_DELIVERY_FIELDS.includes(key) || !headers.includes(value)) ||
+          (proof.headerVersion === "v2" ? !exactV2DeliveryLayout(headers, mapping) :
+            hasDeliveredOnHeader(headers) || Object.entries(mapping).some(([key, value]) =>
+              !GOOGLE_DELIVERY_FIELDS.includes(key) || !headers.includes(value))) ||
           new Set(Object.values(mapping)).size !== Object.keys(mapping).length) {
         throw new Error("unbound worksheet");
       }

@@ -13,7 +13,7 @@ type ServerConfig = ProofConfig & { secret: string };
 type OwnerProof = {
   v: 1; phase: "start" | "picker" | "prepared"; owner: string; url: string; pin: string;
   nonce: string; expires: number; tokenHash?: string;
-  clientName?: string; registrationRequestId?: string;
+  clientName?: string; registrationRequestId?: string; headerVersion?: "v2";
 };
 type PreparationProof = OwnerProof & {
   phase: "prepared"; clientName: string; registrationRequestId: string;
@@ -37,7 +37,8 @@ export function googleOwnerProofConfig(env: NodeJS.ProcessEnv, origin: string): 
   if (env.JOBSIFT_GOOGLE_OWNER_SETUP_ENABLED !== "true") return null;
   const config = { enabled: true as const, clientId: env.JOBSIFT_GOOGLE_OAUTH_CLIENT_ID,
     pickerApiKey: env.JOBSIFT_GOOGLE_PICKER_API_KEY, projectNumber: env.JOBSIFT_GOOGLE_PROJECT_NUMBER,
-    origin: env.JOBSIFT_GOOGLE_OWNER_ORIGIN, serviceAccountEmail: env.JOBSIFT_GOOGLE_DELIVERY_SERVICE_ACCOUNT_EMAIL };
+    origin: env.JOBSIFT_GOOGLE_OWNER_ORIGIN, serviceAccountEmail: env.JOBSIFT_GOOGLE_DELIVERY_SERVICE_ACCOUNT_EMAIL,
+    ...(env.JOBSIFT_GOOGLE_SHEET_V2_ENABLED === "true" ? { headerVersion: "v2" as const } : {}) };
   const key = env.JOBSIFT_OWNER_SESSION_SECRET;
   if (!googleOwnerSetupAvailable(config, origin) ||
       !key || !/^[A-Za-z0-9_-]{43}$/.test(key)) return null;
@@ -69,6 +70,7 @@ function verify(config: ProofConfig, raw: unknown, phase: OwnerProof["phase"], o
   if (result.v !== 1 || result.phase !== phase || result.owner !== digest(ownerCookie) ||
       result.pin !== pin(config) || !Number.isSafeInteger(result.expires) ||
       result.expires <= now || result.expires > now + STATE_TTL ||
+      (Object.hasOwn(result, "headerVersion") && (result.headerVersion !== "v2" || config.public.headerVersion !== "v2")) ||
       !/^[0-9a-f]{48}$/.test(result.nonce)) fail("GOOGLE_OWNER_PROOF_UNCONFIRMED");
   return result;
 }
@@ -87,6 +89,7 @@ export function verifyPreparationWitness(config: ProofConfig, raw: unknown, owne
   if (!exactKeys(proof as unknown as Record<string, unknown>, [
     "v", "phase", "owner", "url", "pin", "nonce", "expires", "clientName",
     "registrationRequestId", "sheetId", "tab", "headerSha256", "existingRows", "existingLinkCells",
+    ...(proof.headerVersion === "v2" ? ["headerVersion"] : []),
   ]) || !fixedString(proof.clientName, 120) || !registrationUuid.test(proof.registrationRequestId) ||
       !Number.isSafeInteger(proof.sheetId) || proof.sheetId < 0 || !fixedString(proof.tab, 120) ||
       !/^[0-9a-f]{64}$/.test(proof.headerSha256) || !Number.isSafeInteger(proof.existingRows) ||
@@ -156,7 +159,9 @@ export async function handleGoogleOwnerAction(input: {
   if (data.action === "start") {
     const keys = ["action", "spreadsheet_url", "consent"];
     if (Object.hasOwn(data, "client_name")) keys.push("client_name");
+    if (Object.hasOwn(data, "header_version")) keys.push("header_version");
     if (!exactKeys(data, keys) || data.consent !== true ||
+        (Object.hasOwn(data, "header_version") && (data.header_version !== "v2" || config.public.headerVersion !== "v2")) ||
         !fixedString(data.spreadsheet_url, 2048) ||
         (Object.hasOwn(data, "client_name") && !fixedString(data.client_name, 120))) fail("GOOGLE_CONSENT_UNCONFIRMED");
     const { fileId, gid } = parseSheetUrl(data.spreadsheet_url);
@@ -164,6 +169,7 @@ export async function handleGoogleOwnerAction(input: {
     const state = sign(config, { v: 1, phase: "start", owner: digest(ownerCookie), url, pin: pin(config),
       nonce: randomBytes(24).toString("hex"), expires: now + STATE_TTL,
       ...(typeof data.client_name === "string" ? { clientName: data.client_name, registrationRequestId: randomUUID() } : {}),
+      ...(data.header_version === "v2" ? { headerVersion: "v2" as const } : {}),
     });
     return { state, config: config.public };
   }
@@ -200,6 +206,7 @@ export async function handleGoogleOwnerAction(input: {
   }
   const plan = planGoogleOwnerSheet({ config: config.public, origin: config.public.origin,
     ownerConfirmed: true, pastedUrl: proof.url, grantedScope: GOOGLE_OWNER_DRIVE_SCOPE,
+    headerVersion: proof.headerVersion,
     selectedFile: { id: data.selected_file_id, mimeType: MIME },
     respond: secureTransport(fetcher, data.access_token, proof.url, proof.expires, clock),
   });
@@ -216,6 +223,7 @@ export async function handleGoogleOwnerAction(input: {
       v: 1, phase: "prepared", owner: digest(ownerCookie), url: exactUrl, pin: pin(config),
       nonce: randomBytes(24).toString("hex"), expires: proof.expires,
       clientName: proof.clientName, registrationRequestId: proof.registrationRequestId,
+      ...(prepared.headerVersion === "v2" ? { headerVersion: "v2" as const } : {}),
       sheetId: data.sheet_id, tab: data.tab, headerSha256,
       existingRows: prepared.existingRows, existingLinkCells: prepared.existingLinkCells,
     });

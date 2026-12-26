@@ -561,6 +561,7 @@ export function ClientOnboardingWizard() {
           <p className="metadata">Use the name you recognize. JobSift generates internal IDs itself.</p>
           {googleConfig ? <div className="sheet-inspection">
             <p>Google may also authorize files you previously connected to JobSift. JobSift uses temporary access in memory and acts only on the exact spreadsheet you paste and select. All writes happen on the server: JobSift checks existing links, grants writer access, adds a nonsecret setup marker to prevent duplicate setup, and adds standard headers only when the selected tab is empty. Existing rows are not overwritten; a conflicting edit stops setup. JobSift’s delivery account receives edit access to the entire spreadsheet and keeps it after the temporary access token expires; JobSift writes only to the selected tab. Use a dedicated file if other tabs are private.</p>
+            {googleConfig.headerVersion === "v2" ? <p className="metadata">New empty tabs also include Delivered On and automatic day highlighting. Existing tabs keep their layout.</p> : null}
             <p className="metadata">Writer account: {googleConfig.serviceAccountEmail}</p>
           </div> : null}
           <form className="sheet-inspect-form" onSubmit={(event) => {

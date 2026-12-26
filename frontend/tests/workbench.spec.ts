@@ -2008,3 +2008,29 @@ test("onboarding backend control reports worker health with a trace reference", 
   ).toBeVisible();
   await expect(page.getByText(controlRequestId)).toBeVisible();
 });
+
+test("one confirmed paused registration displays separately while all client controls stay locked", async ({ page }) => {
+  await page.route("**/api/control/status*", async route => route.fulfill({ json: {
+    data: { control_ready: false, inventory: { state: "active" },
+      targeted_paused_registration: { kind: "targeted_paused_registration",
+        request_id: "01234567-89ab-4cde-8fab-0123456789ab", catalogue_complete: false, controls_available: false,
+        profile: { profile_id: "0123456789abcdef", client_name: "Synthetic newly registered client",
+          destination_name: "Synthetic Sheet", profile_status: "paused", delivery_mode: "review",
+          daily_quota: 1, sheet_status: "ready" },
+      },
+      operator_snapshot: { complete: false, observed_at: null, confirmed_control_request_id: null,
+        state_error: "Full client state not verified", run: null, profiles: [], truncated: false },
+    },
+  }}));
+  await page.goto("/clients");
+  const targeted = page.getByRole("region", { name: "Confirmed paused registration" });
+  await expect(targeted.getByRole("heading", { name: "Synthetic newly registered client" })).toBeVisible();
+  await expect(targeted.getByText("Paused", { exact: true })).toBeVisible();
+  await expect(targeted.getByText(/Registration confirmed · Sheet ready · Review first/)).toBeVisible();
+  await expect(targeted.getByText(/Full client state and controls remain unverified/)).toBeVisible();
+  await expect(targeted.getByRole("button")).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Connected Sheets (total unverified)" })).toBeVisible();
+  await page.getByText("Manual sourcing", { exact: true }).click();
+  await expect(page.getByRole("button", { name: "Find jobs now" })).toBeDisabled();
+  await expect(page.getByText("0123456789abcdef")).toHaveCount(0);
+});

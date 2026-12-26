@@ -16,20 +16,58 @@ export const GOOGLE_DELIVERY_FIELDS = Object.freeze([
   "Job Title", "Company Name", "Job Link", "Job Description", "Job Platform",
   "Status", "Batch ID", "Batch Prepared At", "Job ID",
 ]);
-const HEADERS = GOOGLE_DELIVERY_FIELDS;
+export const GOOGLE_DELIVERY_FIELDS_V2 = Object.freeze([...GOOGLE_DELIVERY_FIELDS, "Delivered On"]);
+type HeaderVersion = "v1" | "v2";
+type HeaderMarker = "v1" | "v2" | "v3";
+const sameHeaders = (left: readonly unknown[], right: readonly unknown[]) =>
+  left.length === right.length && left.every((value, index) => value === right[index]);
+export function exactV2DeliveryLayout(headers: unknown, mapping?: Record<string, unknown>): boolean {
+  return Array.isArray(headers) && sameHeaders(headers, GOOGLE_DELIVERY_FIELDS_V2) &&
+    (mapping === undefined || (Object.keys(mapping).length === GOOGLE_DELIVERY_FIELDS_V2.length &&
+      GOOGLE_DELIVERY_FIELDS_V2.every(field => Object.hasOwn(mapping, field) && mapping[field] === field)));
+}
+export function hasDeliveredOnHeader(headers: readonly unknown[]): boolean {
+  return headers.some(header => typeof header === "string" &&
+    header.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim() === "delivered on");
+}
+const DAY_TRANSITION = '=IFERROR(AND(REGEXMATCH(TO_TEXT($J2),"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"),$J2<>$J1),FALSE)';
+const DAY_COLOR = Object.freeze({ red: 0.88, green: 0.96, blue: 0.91 });
+function dayRule(sheetId: number) {
+  return {
+    ranges: [{ sheetId, startRowIndex: 1, endColumnIndex: 10 }],
+    booleanRule: {
+      condition: { type: "CUSTOM_FORMULA", values: [{ userEnteredValue: DAY_TRANSITION }] },
+      format: { backgroundColorStyle: { rgbColor: DAY_COLOR }, textFormat: { bold: true } },
+    },
+  };
+}
+function exactDayRule(rules: unknown[], sheetId: number): boolean {
+  if (rules.length !== 1) return false;
+  const canonical = (value: unknown): unknown => Array.isArray(value) ? value.map(canonical) :
+    value && typeof value === "object" ? Object.fromEntries(Object.entries(value)
+      .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([key, item]) => [key, canonical(item)])) : value;
+  const rule = rules[0];
+  if (!rule || typeof rule !== "object") return false;
+  const value = structuredClone(rule) as ObjectValue;
+  // GridRange can echo zero as explicit or omit the default start column.
+  if (Array.isArray(value.ranges) && value.ranges.length === 1 &&
+      value.ranges[0] && typeof value.ranges[0] === "object" &&
+      value.ranges[0].startColumnIndex === 0) delete value.ranges[0].startColumnIndex;
+  return JSON.stringify(canonical(value)) === JSON.stringify(canonical(dayRule(sheetId)));
+}
 
 type ObjectValue = Record<string, unknown>;
 export type GoogleOwnerConfig = Readonly<{
   enabled: true; clientId: string; pickerApiKey: string; projectNumber: string;
-  origin: string; serviceAccountEmail: string;
+  origin: string; serviceAccountEmail: string; headerVersion?: "v2";
 }>;
 export type WorksheetChoice = Readonly<{ sheetId: number; title: string }>;
-type WorksheetGrid = WorksheetChoice & { rowCount: number; columnCount: number };
+type WorksheetGrid = WorksheetChoice & { rowCount: number; columnCount: number; conditionalFormats: unknown[] };
 export type OwnerGooglePlan = {
   worksheets(): Promise<WorksheetChoice[]>;
   prepare(choice: WorksheetChoice): Promise<{
     access: "writer_confirmed"; headers: string[]; existingRows: number; existingLinkCells: number;
-    initialized: boolean; bindingStatus: "awaiting_registered_runtime_admission";
+    initialized: boolean; bindingStatus: "awaiting_registered_runtime_admission"; headerVersion?: "v2";
   }>;
   close(): void;
 };
@@ -52,7 +90,7 @@ export function googleOwnerSetupAvailable(config: unknown, origin: string): conf
   if (!config || typeof config !== "object") return false;
   const c = config as Partial<GoogleOwnerConfig>;
   try {
-    return c.enabled === true && c.origin === origin && new URL(origin).origin === origin &&
+    return c.enabled === true && (!Object.hasOwn(c, "headerVersion") || c.headerVersion === "v2") && c.origin === origin && new URL(origin).origin === origin &&
       new URL(origin).protocol === "https:" &&
       typeof c.clientId === "string" && /^[A-Za-z0-9.-]+\.apps\.googleusercontent\.com$/.test(c.clientId) &&
       typeof c.pickerApiKey === "string" && /^[A-Za-z0-9_-]{20,128}$/.test(c.pickerApiKey) &&
@@ -88,7 +126,7 @@ export type GoogleRequestPlan = Readonly<{ url: string; method: string; body?: u
 export type GoogleResponseFixture = Readonly<{ status: number; data?: unknown }>;
 
 export function planGoogleOwnerSheet(input: {
-  config: unknown; origin: string; pastedUrl: string; ownerConfirmed: boolean;
+  config: unknown; origin: string; pastedUrl: string; ownerConfirmed: boolean; headerVersion?: HeaderVersion;
   selectedFile: { id: string; mimeType: string }; grantedScope: string;
   // Only the guarded server may provide a network responder; tests mock it.
   respond: (plan: GoogleRequestPlan) => Promise<GoogleResponseFixture>;
@@ -97,6 +135,10 @@ export function planGoogleOwnerSheet(input: {
       !googleOwnerSetupAvailable(input.config, input.origin)) {
     hold("GOOGLE_OWNER_SETUP_UNAVAILABLE");
   }
+  const version = input.headerVersion ?? "v1";
+  if (version !== "v1" && version !== "v2") hold("WORKSHEET_LAYOUT_UNCONFIRMED");
+  const headers = version === "v2" ? GOOGLE_DELIVERY_FIELDS_V2 : GOOGLE_DELIVERY_FIELDS;
+  const newMarker = version === "v2" ? "v3" : "v2";
   const config = Object.freeze({ ...input.config });
   const scope = parseSheetUrl(input.pastedUrl);
   if (input.selectedFile.id !== scope.fileId || input.selectedFile.mimeType !== MIME) {
@@ -127,24 +169,27 @@ export function planGoogleOwnerSheet(input: {
     return result;
   }
   async function metadata(): Promise<WorksheetGrid[]> {
-    const result = await getObject(sheets + "?fields=spreadsheetId,sheets(properties(sheetId,title,sheetType,gridProperties(rowCount,columnCount)))");
+    const result = await getObject(sheets + "?fields=spreadsheetId,sheets(properties(sheetId,title,sheetType,gridProperties(rowCount,columnCount))" +
+      (version === "v2" ? ",conditionalFormats(ranges,booleanRule(condition(type,values(userEnteredValue)),format(backgroundColorStyle,textFormat(bold)))" + ")" : "") + ")");
     if (result.spreadsheetId !== scope.fileId || !Array.isArray(result.sheets)) hold("WORKSHEET_SCOPE_UNCONFIRMED");
     const choices = result.sheets.map(raw => {
-      const p = record(record(raw).properties);
+      const item = record(raw), p = record(item.properties);
+      const conditionalFormats = version === "v2" && Object.hasOwn(item, "conditionalFormats") ? item.conditionalFormats : [];
+      if (!Array.isArray(conditionalFormats)) hold("WORKSHEET_LAYOUT_UNCONFIRMED");
       if (!integer(p.sheetId) || !text(p.title) || !p.title || p.title.length > 120) hold("WORKSHEET_SCOPE_UNCONFIRMED");
       if (p.sheetType === "GRID") {
         const grid = record(p.gridProperties);
         if (!integer(grid.rowCount) || grid.rowCount === 0 ||
             !integer(grid.columnCount) || grid.columnCount === 0) hold("WORKSHEET_SCOPE_UNCONFIRMED");
         return { sheetId: p.sheetId, title: p.title, type: p.sheetType,
-          rowCount: grid.rowCount, columnCount: grid.columnCount };
+          rowCount: grid.rowCount, columnCount: grid.columnCount, conditionalFormats };
       }
-      return { sheetId: p.sheetId, title: p.title, type: p.sheetType, rowCount: 0, columnCount: 0 };
+      return { sheetId: p.sheetId, title: p.title, type: p.sheetType, rowCount: 0, columnCount: 0, conditionalFormats };
     });
     if (new Set(choices.map(c => c.sheetId)).size !== choices.length ||
         new Set(choices.map(c => c.title)).size !== choices.length) hold("WORKSHEET_SCOPE_UNCONFIRMED");
     return choices.filter(c => c.type === "GRID" && (scope.gid === null || c.sheetId === scope.gid))
-      .map(c => Object.freeze({ sheetId: c.sheetId, title: c.title, rowCount: c.rowCount, columnCount: c.columnCount }));
+      .map(c => Object.freeze({ sheetId: c.sheetId, title: c.title, rowCount: c.rowCount, columnCount: c.columnCount, conditionalFormats: c.conditionalFormats }));
   }
   async function ensureFile() {
     const file = await getObject(drive + "?fields=id,mimeType,trashed,isAppAuthorized,capabilities(canShare)&supportsAllDrives=true");
@@ -277,8 +322,8 @@ export function planGoogleOwnerSheet(input: {
     for (const char of key + ":" + suffix) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619);
     return (hash >>> 0) % 2147483647 + 1;
   }
-  function markerFor(sheetId: number) {
-    return { metadataId: markerId(MARKER_KEY, String(sheetId)), metadataKey: MARKER_KEY, metadataValue: "v1",
+  function markerFor(sheetId: number, version: HeaderMarker = newMarker) {
+    return { metadataId: markerId(MARKER_KEY, String(sheetId)), metadataKey: MARKER_KEY, metadataValue: version,
       visibility: "PROJECT", location: { sheetId } };
   }
   function fileMarkerFor() {
@@ -289,7 +334,7 @@ export function planGoogleOwnerSheet(input: {
     const result = record(raw), location = record(result.location);
     const target = record(expected.location);
     return result.metadataId === expected.metadataId && result.metadataKey === expected.metadataKey &&
-      result.metadataValue === "v1" && result.visibility === "PROJECT" && location.locationType === type &&
+      result.metadataValue === expected.metadataValue && result.visibility === "PROJECT" && location.locationType === type &&
       (type === "SHEET" ? location.sheetId === target.sheetId : location.spreadsheet === true);
   }
   async function fileMarker(): Promise<boolean> {
@@ -299,12 +344,14 @@ export function planGoogleOwnerSheet(input: {
     if (!validMarker(result, expected, "SPREADSHEET")) hold("WRITER_MARKER_CONFLICT");
     return true;
   }
-  async function marker(sheetId: number): Promise<boolean> {
+  async function marker(sheetId: number): Promise<HeaderMarker | null> {
     const expected = markerFor(sheetId);
     const result = await request(sheets + "/developerMetadata/" + expected.metadataId, "GET", undefined, true);
-    if (!result) return false;
-    if (!validMarker(result, expected, "SHEET")) hold("HEADER_MARKER_CONFLICT");
-    return true;
+    if (!result) return null;
+    for (const version of ["v1", "v2", "v3"] as const) {
+      if (validMarker(result, markerFor(sheetId, version), "SHEET")) return version;
+    }
+    hold("HEADER_MARKER_CONFLICT");
   }
 
   return {
@@ -320,36 +367,72 @@ export function planGoogleOwnerSheet(input: {
       running = true;
       try {
         await ensureFile();
-        const before = await rows(await assertWorksheet(choice));
+        const beforeGrid = await assertWorksheet(choice);
+        const before = await rows(beforeGrid);
         const priorMarker = await marker(choice.sheetId);
-        if (priorMarker && !equal(before[0], HEADERS)) hold("HEADER_MARKER_CONFLICT");
-        const header = before.length ? headerOf(before) : [...HEADERS];
+        // Match marker/layout before interpreting the existing header. This
+        // also recognizes mixed-deployment races without another mutation.
+        if (priorMarker && !equal(before[0], priorMarker === "v3" ? GOOGLE_DELIVERY_FIELDS_V2 : GOOGLE_DELIVERY_FIELDS)) {
+          hold("HEADER_MARKER_CONFLICT");
+        }
+        const header = before.length ? headerOf(before) : [...headers];
+        const actualV2 = exactV2DeliveryLayout(header);
+        // V2 is a preference only for a new empty tab; an existing V1/legacy
+        // header remains V1 and is not upgraded.
+        if (hasDeliveredOnHeader(header) && (version !== "v2" || !actualV2)) hold("WORKSHEET_LAYOUT_UNCONFIRMED");
+        if (version === "v2" && ((!before.length && beforeGrid.conditionalFormats.length) ||
+            (priorMarker === "v3" && !exactDayRule(beforeGrid.conditionalFormats, choice.sheetId)))) {
+          hold("WORKSHEET_LAYOUT_UNCONFIRMED");
+        }
         await writer();
-        if (!equal(await rows(await assertWorksheet(choice)), before)) hold("WORKSHEET_CHANGED_DURING_SETUP");
+        const currentGrid = await assertWorksheet(choice);
+        if (!equal(await rows(currentGrid), before)) hold("WORKSHEET_CHANGED_DURING_SETUP");
+        if (!before.length && version === "v2" && currentGrid.conditionalFormats.length) hold("WORKSHEET_LAYOUT_UNCONFIRMED");
         if (!before.length) {
           // Explicit deterministic metadata ID duplicate causes the *whole*
           // batch (including appendCells) to fail atomically. Not a human-edit CAS.
           try {
             await getObject(sheets + ":batchUpdate", "POST", { requests: [
               { createDeveloperMetadata: { developerMetadata: markerFor(choice.sheetId) } },
-              { appendCells: { sheetId: choice.sheetId, fields: "userEnteredValue",
-                rows: [{ values: HEADERS.map(h => ({ userEnteredValue: { stringValue: h } })) }] } },
+              { appendCells: { sheetId: choice.sheetId, fields: "userEnteredValue,userEnteredFormat",
+                // Format only the newly appended headers, never a fixed
+                // existing row. No formulas, sheet/column property changes
+                // or legacy restyling.
+                rows: [{ values: headers.map(h => ({
+                  userEnteredValue: { stringValue: h },
+                  userEnteredFormat: {
+                    backgroundColorStyle: { rgbColor: { red: 0.08, green: 0.31, blue: 0.22 } },
+                    textFormat: { bold: true, fontSize: 11, foregroundColorStyle: { rgbColor: { red: 1, green: 1, blue: 1 } } },
+                    verticalAlignment: "MIDDLE", wrapStrategy: "WRAP",
+                  },
+                })) }] } },
+              ...(version === "v2" ? [{ addConditionalFormatRule: { rule: dayRule(choice.sheetId), index: 0 } }] : []),
             ] });
           } catch {
             // Lost ack or concurrent same marker: do not resend. Reconcile
             // only exact marker+header, no arbitrary retry or wider write.
-            if (!(await marker(choice.sheetId))) hold("HEADER_INITIALIZATION_UNCONFIRMED");
+            if (await marker(choice.sheetId) !== newMarker) hold("HEADER_INITIALIZATION_UNCONFIRMED");
           }
-          if (!(await marker(choice.sheetId))) hold("HEADER_INITIALIZATION_UNCONFIRMED");
+          if (await marker(choice.sheetId) !== newMarker) hold("HEADER_INITIALIZATION_UNCONFIRMED");
         }
-        const after = await rows(await assertWorksheet(choice));
+        const afterGrid = await assertWorksheet(choice);
+        if (!before.length && version === "v2") {
+          // A concurrent human conditional rule is never deleted or replaced.
+          // A single exact rule in the existing metadata read is required;
+          // ambiguous outcomes hold, not another mutation.
+          if (!exactDayRule(afterGrid.conditionalFormats, choice.sheetId)) {
+            hold("HEADER_INITIALIZATION_UNCONFIRMED");
+          }
+        }
+        const after = await rows(afterGrid);
         if (!equal(after, before.length ? before : [header])) hold("WORKSHEET_CHANGED_DURING_SETUP");
         const exactHeader = headerOf(after);
         const linkIndex = exactHeader.findIndex(c => ["job link", "link", "url", "application link", "apply link"]
           .includes(c.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim()));
         return { access: "writer_confirmed", headers: exactHeader, existingRows: after.length - 1,
           existingLinkCells: after.slice(1).filter(row => Boolean(row[linkIndex])).length,
-          initialized: !before.length, bindingStatus: "awaiting_registered_runtime_admission" };
+          initialized: !before.length, bindingStatus: "awaiting_registered_runtime_admission",
+          ...(actualV2 ? { headerVersion: "v2" as const } : {}) };
       } finally { running = false; close(); }
     },
   };

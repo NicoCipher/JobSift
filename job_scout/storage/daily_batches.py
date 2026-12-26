@@ -1284,6 +1284,7 @@ class DailyBatchStore:
         confirmed_existing_only: bool = False,
         publish_checked=None,
         preview_gate=None,
+        after_commit=None,
     ):
         """Journal and deliver only the exact generation that was guarded."""
         if confirmed_existing_only and (not reconcile_only or expected_generation_id is None):
@@ -1291,6 +1292,8 @@ class DailyBatchStore:
         from job_scout.strict_release_guard import _scope_errors, check_locked_scope
 
         preview = preview_gate is not None
+        if after_commit is not None and (preview or reconcile_only or not callable(after_commit)):
+            raise ValueError("post-commit presentation requires ordinary verified delivery")
         if preview and (confirmed_existing_only or publish_checked is None):
             raise ValueError("Review preview requires its explicit append-time gate")
 
@@ -1618,7 +1621,7 @@ class DailyBatchStore:
                     "WHERE batch_id=?",
                     (now, batch_id),
                 )
-                return self._load(c, batch_id, preview=preview)
+                delivered = self._load(c, batch_id, preview=preview)
         except Exception as error:
             if pre_send_refusal is not None:
                 if isinstance(error, RetryableDestinationConflict):
@@ -1644,3 +1647,14 @@ class DailyBatchStore:
                 batch_id, "Review preview append outcome uncertain; reconcile" if preview else error,
                 expected_generation_id=generation_id, preview=preview,
             )
+        else:
+            # Only this invocation made the delivered transition and completed
+            # the repository context (including commit). Early already-delivered
+            # returns and uncertain commit acknowledgements never invoke this.
+            if after_commit is not None:
+                try:
+                    after_commit(delivered)
+                except Exception:
+                    # Optional post-commit presentation cannot change delivery.
+                    pass
+            return delivered

@@ -72,3 +72,15 @@ test("client-bound preparation receipt stays opaque in page memory, never author
   assert.equal(calls.length, 2);
   assert.equal(JSON.stringify(result).includes(s.access_token), false);
 });
+
+
+test("automatic V2 request only follows explicit signed server capability, never a browser default", async () => {
+  const v2Config = { ...config, headerVersion: "v2" as const };
+  const enabled = fake([{ available: true, config: v2Config }, { state: "signed-v2", config: v2Config }]);
+  const observed = await getGoogleSetupConfig(config.origin, enabled.fetcher);
+  assert.deepEqual(observed, v2Config);
+  await startGoogleSetup(url, observed!, enabled.fetcher, "Synthetic client");
+  assert.deepEqual(enabled.calls[1], { action: "start", spreadsheet_url: url, consent: true,
+    client_name: "Synthetic client", header_version: "v2" });
+  await assert.rejects(startGoogleSetup(url, config, fake([{ state: "unexpected", config: v2Config }]).fetcher));
+});

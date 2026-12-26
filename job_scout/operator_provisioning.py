@@ -18,6 +18,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from job_scout.delivery_destinations import (
+    DELIVERY_FIELDS_V2,
     ClientSheetDestination,
     ClientSheetDestinationStore,
     spreadsheet_id_from_value,
@@ -509,6 +510,17 @@ def register_prepared_paused_client(
     # Revalidate even a copied Pydantic object; copy(update=...) can bypass
     # its immutable header/config fingerprint and purpose validators.
     destination = ClientSheetDestination.model_validate(prepared.model_dump())
+    # A V2 physical header cannot be registered using a nine-column mapping
+    # (or a partial/aliased date column) and silently enter the V1 publisher.
+    has_delivered_on = any(
+        re.sub(r"[^a-z0-9]+", " ", header.casefold()).strip() == "delivered on"
+        for header in destination.header
+    )
+    if has_delivered_on and (
+        destination.header != DELIVERY_FIELDS_V2
+        or destination.column_mapping != {field: field for field in DELIVERY_FIELDS_V2}
+    ):
+        raise BatchConflict("prepared worksheet layout does not match paused registration request")
     if (
         payload.delivery_mode != "review"
         or not set(_REQUIRED_MAPPING) <= payload.sheet.column_mapping.keys()

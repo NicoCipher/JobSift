@@ -364,6 +364,8 @@ def finalize_daily_batch(
                 reconcile_only=reconcile_only,
                 publish_checked=publisher.publish,
                 **({"confirmed_existing_only": True} if confirmed_existing_only else {}),
+                **({"after_commit": publisher.project_confirmed_dates}
+                   if not reconcile_only and publisher.project_date else {}),
             )
         except RetryableDestinationConflict:
             raise

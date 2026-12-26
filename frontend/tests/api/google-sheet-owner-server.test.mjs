@@ -101,10 +101,20 @@ test("broad or missing Google-returned scope cannot issue Picker token receipt",
   }
 });
 
-test("signed server prepare carries one exact file writer claim and header batch, no repeat mutation", async () => {
-  const started = await action({ action: "start", spreadsheet_url: SHEET_URL, consent: true, client_name: "Synthetic client" });
-  const auth = await exchange(started.state);
-  const providerCalls = [], markers = new Map(), rows = [];
+async function signedPrepare(version, existingV1 = false) {
+  const versionEnv = { ...env, ...(version === "v2" ? { JOBSIFT_GOOGLE_SHEET_V2_ENABLED: "true" } : {}) };
+  const versionConfig = googleOwnerServerConfig(versionEnv, ORIGIN);
+  assert.ok(versionConfig);
+  const opts = { config: versionConfig };
+  const startInput = { action: "start", spreadsheet_url: SHEET_URL, consent: true,
+    client_name: "Synthetic client", ...(version === "v2" ? { header_version: "v2" } : {}) };
+  if (version === "v2") await assert.rejects(action(startInput), /GOOGLE_CONSENT_UNCONFIRMED/);
+  const started = await action(startInput, opts);
+  const auth = await action({ action: "exchange", state: started.state, code: "fixture-code" }, opts);
+  const providerCalls = [], markers = new Map(), rows = existingV1 ? [[
+    "Job Title", "Company Name", "Job Link", "Job Description", "Job Platform",
+    "Status", "Batch ID", "Batch Prepared At", "Job ID",
+  ]] : [], conditionalFormats = [];
   let writer = null;
   const google = async (url, init) => {
     providerCalls.push({ url, method: init.method });
@@ -131,25 +141,34 @@ test("signed server prepare carries one exact file writer claim and header batch
       return markers.has(id) ? json(markers.get(id)) : json({}, 404);
     }
     if (path.endsWith(":batchUpdate")) {
-      const [mark, append] = body.requests;
+      const [mark, append, conditional] = body.requests;
       const value = mark.createDeveloperMetadata.developerMetadata;
       if (markers.has(value.metadataId)) return json({}, 400);
       const record = { ...value, location: { ...value.location,
         locationType: value.location.spreadsheet ? "SPREADSHEET" : "SHEET" } };
       markers.set(value.metadataId, record);
-      if (append) rows.push(append.appendCells.rows[0].values.map(v => v.userEnteredValue.stringValue));
+      if (append) {
+        assert.equal(append.appendCells.fields, "userEnteredValue,userEnteredFormat");
+        assert.equal(value.metadataValue, version === "v2" ? "v3" : "v2");
+        assert.ok(append.appendCells.rows[0].values.every(v => v.userEnteredFormat.textFormat.bold === true));
+        assert.equal(body.requests.length, version === "v2" ? 3 : 2);
+        assert.equal(body.requests.some(r => r.updateSheetProperties), false);
+        rows.push(append.appendCells.rows[0].values.map(v => v.userEnteredValue.stringValue));
+        if (version === "v2") conditionalFormats.push(conditional.addConditionalFormatRule.rule);
+      }
       return json({ spreadsheetId: FILE, replies: [{ createDeveloperMetadata: { developerMetadata: record } }] });
     }
     assert.equal(path, `/v4/spreadsheets/${FILE}`);
-    return json({ spreadsheetId: FILE, sheets: [{ properties: { sheetId: 12, title: "Jobs", sheetType: "GRID", gridProperties: { rowCount: 1000, columnCount: 26 } } }] });
+    return json({ spreadsheetId: FILE, sheets: [{ properties: { sheetId: 12, title: "Jobs", sheetType: "GRID", gridProperties: { rowCount: 1000, columnCount: 26 } },
+      ...(version === "v2" ? { conditionalFormats } : {}) }] });
   };
   const input = { action: "prepare", picker_receipt: auth.picker_receipt, access_token: auth.access_token,
     selected_file_id: FILE, sheet_id: 12, tab: "Jobs" };
-  const first = await action(input, { fetcher: google });
+  const first = await action(input, { ...opts, fetcher: google });
   assert.equal(first.access, "writer_confirmed");
   assert.equal(first.bindingStatus, "awaiting_registered_runtime_admission");
-  assert.equal(first.initialized, true);
-  const witnessConfig = googleOwnerProofConfig({ ...env, JOBSIFT_GOOGLE_OAUTH_CLIENT_SECRET: undefined }, ORIGIN);
+  assert.equal(first.initialized, !existingV1);
+  const witnessConfig = googleOwnerProofConfig({ ...versionEnv, JOBSIFT_GOOGLE_OAUTH_CLIENT_SECRET: undefined }, ORIGIN);
   assert.ok(witnessConfig); // verification never needs the OAuth secret
   const proof = verifyPreparationWitness(witnessConfig, first.preparation_witness, COOKIE, NOW);
   assert.equal(proof.clientName, "Synthetic client");
@@ -158,18 +177,26 @@ test("signed server prepare carries one exact file writer claim and header batch
   assert.equal(proof.sheetId, 12);
   assert.equal(proof.tab, "Jobs");
   assert.equal(proof.existingRows, 0);
+  const actualV2 = version === "v2" && !existingV1;
+  assert.equal(proof.headerVersion, actualV2 ? "v2" : undefined);
+  assert.equal(first.headers.length, actualV2 ? 10 : 9);
+  assert.equal(first.headers.at(-1), actualV2 ? "Delivered On" : "Job ID");
+  assert.equal(conditionalFormats.length, actualV2 ? 1 : 0);
   assert.equal(Object.hasOwn(proof, "tokenHash"), false);
   assert.throws(() => verifyPreparationWitness(witnessConfig, first.preparation_witness + "x", COOKIE, NOW));
   assert.throws(() => verifyPreparationWitness(witnessConfig, first.preparation_witness, "other", NOW));
   assert.throws(() => verifyPreparationWitness(witnessConfig, first.preparation_witness, COOKIE, NOW + 300000));
   assert.equal(rows.length, 1);
-  assert.equal(markers.size, 2);
+  assert.equal(markers.size, existingV1 ? 1 : 2);
   // New independent server invocation from identical signed token receipt.
-  const replay = await action(input, { fetcher: google });
+  const replay = await action(input, { ...opts, fetcher: google });
   assert.equal(replay.initialized, false);
   assert.equal(replay.registration_request_id, first.registration_request_id);
   assert.equal(rows.length, 1);
-  assert.equal(providerCalls.filter(c => c.method === "POST" && c.url.endsWith(":batchUpdate")).length, 2);
+  assert.equal(providerCalls.filter(c => c.method === "POST" && c.url.endsWith(":batchUpdate")).length, existingV1 ? 1 : 2);
   assert.equal(providerCalls.filter(c => c.method === "POST" && c.url.includes("/permissions?")).length, 1);
   assert.equal(JSON.stringify(first).includes("fixture-user-token"), false);
-});
+}
+test("signed server V1 prepare carries one claim and header batch, no repeat mutation", async () => signedPrepare("v1"));
+test("signed server explicit V2 prepare binds ten-column witness and one conditional rule, no repeat", async () => signedPrepare("v2"));
+test("enabled V2 capability still signs actual existing V1 as V1 without restyling", async () => signedPrepare("v2", true));
