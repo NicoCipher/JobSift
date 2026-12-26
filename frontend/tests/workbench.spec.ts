@@ -1788,7 +1788,13 @@ test("Add Client wizard inspects Sheet and creates a client without internal IDs
   const inspectRequestId = "33333333-3333-4333-8333-333333333333";
   const createRequestId = "44444444-4444-4444-8444-444444444444";
 
-  await page.route("**/api/onboarding**", async (route) => {
+  // The capability check is read-only and deliberately unavailable in this fixture.
+  // It must never be mistaken for an onboarding operation or receipt poll.
+  await page.route("**/api/onboarding/google", async (route) => {
+    expect(route.request().method()).toBe("GET");
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ available: false }) });
+  });
+  await page.route(/\/api\/onboarding(?:\?.*)?$/, async (route) => {
     const url = new URL(route.request().url());
     if (route.request().method() === "POST") {
       const body = route.request().postDataJSON() as {
@@ -1813,7 +1819,10 @@ test("Add Client wizard inspects Sheet and creates a client without internal IDs
       });
       return;
     }
-    expect(url.searchParams.get("control_request_id")).toBeTruthy();
+    expect(route.request().method()).toBe("GET");
+    expect(url.searchParams.get("control_request_id")).toBe(
+      operation === "inspect_sheet" ? "11111111-1111-4111-8111-111111111111" : "22222222-2222-4222-8222-222222222222",
+    );
     if (operation === "inspect_sheet") {
       await route.fulfill({
         status: 200,
