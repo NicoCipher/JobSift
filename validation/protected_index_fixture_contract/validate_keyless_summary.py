@@ -9,7 +9,7 @@ INDEX_REASONS = {
     "deferred_unproven_source_identity", "non_remote", "wrong_region",
     "deferred_unproven_publication_contract", "deferred_missing_exact_source_attribution",
     "expired", "deferred_unknown_index_status", "deferred_remote_hint_unproven",
-    "deferred_conflicting_employer_hint", "unsupported_provider", "strict_route_unproven",
+    "deferred_conflicting_employer_hint", "deferred_conflicting_remote_hint", "unsupported_provider", "strict_route_unproven",
     "detail_not_sent", "other_index_hold", "detail_cap_unattempted", "unexamined",
 }
 DETAIL_REASONS = {
@@ -27,28 +27,38 @@ FORM_REASONS = {
 }
 
 
-FIELDS = {"source", "status", "raw_count_known", "raw_records", "reserved_records",
+FIELDS = {"source", "mode", "status", "raw_count_known", "raw_records", "reserved_records",
           "index_requests", "detail_requests", "form_requests", "strong_detail_matches",
           "visible_exact_forms", "accepted_body_bytes", "delivery_authorized",
-          "index_dispositions", "detail_dispositions", "form_dispositions"}
+          "index_dispositions", "detail_dispositions", "form_dispositions",
+          "ambiguous_detail_attempts", "ambiguous_visible_forms"}
 STATUSES = {"brief_held", "index_held", "record_overrun", "employer_held", "form_held",
             "execution_held", "complete"}
 
 
-def validate(source, rc, value):
-    if (source not in {"yubhub", "pegel"} or type(value) is not dict or set(value) != FIELDS
+def validate(source, rc, value, *, expected_mode=None):
+    if expected_mode is None:
+        expected_mode = "pegel_ambiguous_proof" if source == "pegel_ambiguous_proof" else "standard"
+    if (source not in {"yubhub", "yubhub_gb", "pegel", "pegel_ambiguous_proof"} or type(value) is not dict or set(value) != FIELDS
             or value["source"] != source or value["status"] not in STATUSES
+            or expected_mode not in {"standard", "pegel_ambiguous_fixture", "pegel_ambiguous_proof"} or value["mode"] != expected_mode
+            or (expected_mode == "pegel_ambiguous_fixture" and source != "pegel")
+            or ((expected_mode == "pegel_ambiguous_proof") != (source == "pegel_ambiguous_proof"))
             or value["delivery_authorized"] is not False or type(value["raw_count_known"]) is not bool):
         raise ValueError("held")
-    keys = FIELDS - {"source", "status", "delivery_authorized", "raw_count_known",
+    keys = FIELDS - {"source", "mode", "status", "delivery_authorized", "raw_count_known",
                      "index_dispositions", "detail_dispositions", "form_dispositions"}
     if any(type(value[k]) is not int or value[k] < 0 for k in keys):
         raise ValueError("held")
     index, detail, form = (value[k] for k in ("index_requests", "detail_requests", "form_requests"))
     strong, visible = (value[k] for k in ("strong_detail_matches", "visible_exact_forms"))
     raw, reserve, known = value["raw_records"], value["reserved_records"], value["raw_count_known"]
-    cap = 10 if source == "yubhub" else 12
+    cap = 10 if source in {"yubhub", "yubhub_gb"} else 12
     status = value["status"]
+    ambiguous, ambiguous_visible = value["ambiguous_detail_attempts"], value["ambiguous_visible_forms"]
+    if (ambiguous > detail or ambiguous_visible > min(ambiguous, visible)
+            or expected_mode == "standard" and (ambiguous or ambiguous_visible)):
+        raise ValueError("held")
     if (index > 1 or detail > 4 or form > 2 or strong > detail or visible > min(form, strong)
             or reserve not in {0, cap} or index and reserve != cap or (not known and raw)
             or value["accepted_body_bytes"] > 8_000_000

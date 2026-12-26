@@ -7,6 +7,7 @@ import re
 import signal
 import time
 from collections import Counter
+from dataclasses import replace
 from datetime import UTC, datetime
 from urllib.parse import urlsplit
 
@@ -20,7 +21,7 @@ from job_scout.exact_core_posting import (
     observe_exact_core_posting, source_target,
 )
 from job_scout.free_job_indexes import (
-    deduplicate_leads, normalize_pegel_row, normalize_yubhub_row, _software_title_hint,
+    deduplicate_leads, normalize_pegel_row, normalize_yubhub_row, _software_title_hint, _fixture_request_key,
 )
 from job_scout.headcountlabs import load_us_brief
 from job_scout.headcountlabs_verify import _europe_rehearsal_brief
@@ -28,6 +29,10 @@ from job_scout.matching.matcher import match_job
 
 YUB = httpx.URL("https://api.yubhub.co/search", params={
     "q": "software engineer", "arrangement": "remote", "country": "US", "page": 1, "perPage": 10})
+# Official country filter example: https://yubhub.co/api/
+# Country is a discovery hint; employer-native GB proof is mandatory.
+YUB_GB = httpx.URL("https://api.yubhub.co/search", params={
+    "q": "software engineer", "arrangement": "remote", "country": "GB", "page": 1, "perPage": 10})
 PEGEL = httpx.URL("https://pegel.berlin/api/v1/jobs", params={
     "market": "berlin", "role": "software-engineering", "postedWithin": "7d", "page": 1, "pageSize": 12})
 COORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
@@ -137,8 +142,17 @@ class OnceTransport(httpx.BaseTransport):
         self.inner.close()
 
 
-def detail_route(lead):
-    if lead.status != "ready_for_verification" or lead.remote_hint is not True:
+def ambiguous_pegel(lead, allowed):
+    # The normalizer sets this exact status ONLY after proving the active
+    # versioned record, credit, mapped ATS identity and non-explicit-negative hint.
+    return (id(lead) in allowed and lead.origin_source == "pegel" and lead.remote_hint is None
+            and lead.status == "deferred_remote_hint_unproven")
+
+
+def detail_route(lead, *, allow_ambiguous=False):
+    if not (lead.status == "ready_for_verification" and lead.remote_hint is True
+            or allow_ambiguous and lead.origin_source == "pegel" and lead.remote_hint is None
+            and lead.status == "deferred_remote_hint_unproven"):
         return None
     if not strict_url(lead.official_url) or not lead.ats_candidate:
         return None
@@ -174,7 +188,7 @@ INDEX_REASONS = {
     "deferred_unproven_source_identity", "non_remote", "wrong_region",
     "deferred_unproven_publication_contract", "deferred_missing_exact_source_attribution",
     "expired", "deferred_unknown_index_status", "deferred_remote_hint_unproven",
-    "deferred_conflicting_employer_hint", "unsupported_provider", "strict_route_unproven",
+    "deferred_conflicting_employer_hint", "deferred_conflicting_remote_hint", "unsupported_provider", "strict_route_unproven",
     "detail_not_sent", "other_index_hold", "detail_cap_unattempted", "unexamined",
 }
 DETAIL_REASONS = {
@@ -213,18 +227,31 @@ def brief_disposition(match):
     return "brief_other"
 
 
-def run(source, transport, *, clock=lambda: datetime.now(UTC)):
+def run(source, transport, *, clock=lambda: datetime.now(UTC), allow_ambiguous_pegel=False):
     """Only generated static numeric counts are returned. No raw child JSON."""
-    is_yub = source == "yubhub"
-    if not is_yub and source != "pegel":
+    is_gb = source == "yubhub_gb"
+    is_yub = source in {"yubhub", "yubhub_gb"}
+    hosted_ambiguous = source == "pegel_ambiguous_proof"
+    if not is_yub and source not in {"pegel", "pegel_ambiguous_proof"}:
         raise ValueError("invalid operation")
+    if (type(allow_ambiguous_pegel) is not bool
+            or allow_ambiguous_pegel and (source != "pegel" or type(transport.inner) is not httpx.MockTransport)):
+        raise ValueError("disposable scope only")
+    if hosted_ambiguous and type(transport.inner) not in {httpx.HTTPTransport, httpx.MockTransport}:
+        raise ValueError("isolated scope only")
+    # The new fixed operation is externally approved and branch-gated. The
+    # legacy optional argument above remains strictly mock-only.
+    mode = "pegel_ambiguous_proof" if hosted_ambiguous else "pegel_ambiguous_fixture" if allow_ambiguous_pegel else "standard"
+    allow_ambiguous_pegel = allow_ambiguous_pegel or hosted_ambiguous
     cap = 10 if is_yub else 12
-    index_url = YUB if is_yub else PEGEL
+    index_url = YUB_GB if is_gb else YUB if is_yub else PEGEL
     rows = 0
     known = False
     reserved = 0
     eligible = []
     visible = 0
+    ambiguous_attempts = ambiguous_visible = 0
+    ambiguous_jobs = set()
     index_reasons, detail_reasons, form_reasons = Counter(), Counter(), Counter()
 
     def result(status):
@@ -240,18 +267,22 @@ def run(source, transport, *, clock=lambda: datetime.now(UTC)):
         fill(before, "detail_cap_unattempted" if status == "complete" and transport.counts["detail"] == 4 else "unexamined", rows - transport.counts["detail"])
         fill(detail_counts, "unclassified", transport.counts["detail"])
         fill(forms, "form_cap_unattempted" if status == "complete" and transport.counts["form"] == 2 else "unexamined", detail_reasons["strong"])
-        return {"source": source, "status": status, "raw_count_known": known, "raw_records": rows,
+        return {"source": source, "mode": mode,
+                "status": status, "raw_count_known": known, "raw_records": rows,
                 "reserved_records": reserved, "index_requests": transport.counts["index"],
                 "detail_requests": transport.counts["detail"], "form_requests": transport.counts["form"],
                 "strong_detail_matches": len(eligible), "visible_exact_forms": visible,
                 "accepted_body_bytes": transport.body_bytes, "delivery_authorized": False,
-                "index_dispositions": before, "detail_dispositions": detail_counts, "form_dispositions": forms}
+                "index_dispositions": before, "detail_dispositions": detail_counts, "form_dispositions": forms,
+                "ambiguous_detail_attempts": ambiguous_attempts, "ambiguous_visible_forms": ambiguous_visible}
 
     try:
         brief = load_us_brief()
         if brief is None:
             return result("brief_held")
-        if not is_yub:
+        if is_gb:
+            brief = _europe_rehearsal_brief(brief, ("GB",))
+        elif not is_yub:
             brief = _europe_rehearsal_brief(brief, ("DE",))
         with httpx.Client(transport=transport, trust_env=False, follow_redirects=False, auth=None, timeout=8) as client:
             if not transport.arm("index", index_url):
@@ -278,6 +309,8 @@ def run(source, transport, *, clock=lambda: datetime.now(UTC)):
                         or page["totalCount"] < rows or page["totalPages"] < int(rows > 0)):
                     return result("index_held")
             leads = []
+            allowed_ambiguous = set()
+            unsupported_remote = set()
             for row in raw:
                 if type(row) is not dict:
                     index_reasons["non_object"] += 1
@@ -286,16 +319,45 @@ def run(source, transport, *, clock=lambda: datetime.now(UTC)):
                     index_reasons["nonsoftware_title"] += 1
                     continue
                 try:
-                    lead = normalize_yubhub_row(row, region="us", feed_url=str(YUB.copy_with(query=None))) if is_yub else normalize_pegel_row(row, publication_eligibility_version=1)
+                    lead = normalize_yubhub_row(row, region="europe" if is_gb else "us", feed_url=str(index_url.copy_with(query=None))) if is_yub else normalize_pegel_row(row, publication_eligibility_version=1)
                     leads.append(lead)
+                    if allow_ambiguous_pegel:
+                        # Only the saved vendor enum's explicit ambiguity or null/missing.
+                        # Unknown strings, aliases, case variants, nested values and
+                        # every explicit negative are left in the existing hold path.
+                        hint = row.get("remoteModeTier")
+                        if hint is None or (type(hint) is str and hint == "berlin-or-remote"):
+                            allowed_ambiguous.add(id(lead))
+                        elif type(hint) is not str or hint != "remote-only":
+                            unsupported_remote.add(id(lead))
                 except (ValueError, TypeError, KeyError, OverflowError):
                     index_reasons["malformed_row"] += 1
                     continue
+            if allow_ambiguous_pegel:
+                # Hold conflicting index employer labels for the expanded
+                # candidate set, without altering the normal deduplication path.
+                # An exact vacancy with a contradictory remote mode is not
+                # eligible merely because the permissive copy occurred first.
+                good_keys = {_fixture_request_key(lead) for lead in leads
+                             if lead.status == "ready_for_verification" or ambiguous_pegel(lead, allowed_ambiguous)}
+                bad_keys = {_fixture_request_key(lead) for lead in leads if id(lead) in unsupported_remote}
+                remote_conflicts = (good_keys & bad_keys) - {None}
+                leads = [replace(lead, status="deferred_conflicting_remote_hint")
+                         if _fixture_request_key(lead) in remote_conflicts else lead for lead in leads]
+                labels = {}
+                for lead in leads:
+                    if lead.status == "ready_for_verification" or ambiguous_pegel(lead, allowed_ambiguous):
+                        labels.setdefault(_fixture_request_key(lead), set()).add(lead.employer)
+                conflicts = {key for key, values in labels.items() if len(values) > 1}
+                leads = [replace(lead, status="deferred_conflicting_employer_hint")
+                         if _fixture_request_key(lead) in conflicts and
+                         (lead.status == "ready_for_verification" or ambiguous_pegel(lead, allowed_ambiguous))
+                         else lead for lead in leads]
             unique, duplicates, _ = deduplicate_leads(leads)
             if duplicates:
                 index_reasons["duplicate"] += duplicates
             for lead in unique:
-                route = detail_route(lead)
+                route = detail_route(lead, allow_ambiguous=ambiguous_pegel(lead, allowed_ambiguous))
                 if route is None:
                     if lead.status != "ready_for_verification":
                         reason = lead.status if lead.status in INDEX_REASONS - {"unexamined"} else "other_index_hold"
@@ -312,7 +374,11 @@ def run(source, transport, *, clock=lambda: datetime.now(UTC)):
                         return result("employer_held")
                     break
                 before_detail = transport.counts["detail"]
-                observation = observe_exact_core_posting(route[0], origin=DiscoveryOrigin(source, lead.record_id, lead.discovery_evidence), client=client, now=clock())
+                try:
+                    observation = observe_exact_core_posting(route[0], origin=DiscoveryOrigin("yubhub" if is_yub else "pegel", lead.record_id, lead.discovery_evidence), client=client, now=clock())
+                finally:
+                    if ambiguous_pegel(lead, allowed_ambiguous):
+                        ambiguous_attempts += transport.counts["detail"] - before_detail
                 if transport.held or transport.throttled or observation.status in {"network_error", "malformed_response", "provider_error", "rate_limited"}:
                     if transport.counts["detail"] > before_detail:
                         reason = observation.status if observation.status in DETAIL_REASONS else "other_detail_hold"
@@ -333,6 +399,8 @@ def run(source, transport, *, clock=lambda: datetime.now(UTC)):
                 match = match_job(job, brief)
                 if match.decision == MatchDecision.STRONG_MATCH:
                     eligible.append(job)
+                    if ambiguous_pegel(lead, allowed_ambiguous):
+                        ambiguous_jobs.add(id(job))
                     detail_reasons["strong"] += 1
                 else:
                     detail_reasons[brief_disposition(match)] += 1
@@ -365,6 +433,8 @@ def run(source, transport, *, clock=lambda: datetime.now(UTC)):
                     form_reasons["closed"] += 1
                 elif proof.status == "visible_application_controls" and freshness_status(job, now=clock()) == "fresh_72h":
                     visible += 1
+                    if id(job) in ambiguous_jobs:
+                        ambiguous_visible += 1
                     form_reasons["visible"] += 1
                 elif proof.status == "visible_application_controls":
                     form_reasons["stale_after"] += 1
@@ -377,7 +447,7 @@ def run(source, transport, *, clock=lambda: datetime.now(UTC)):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("source", choices=("yubhub", "pegel"))
+    parser.add_argument("source", choices=("yubhub", "yubhub_gb", "pegel", "pegel_ambiguous_proof"))
     parser.add_argument("--approved-exact-one-shot", action="store_true")
     args = parser.parse_args()
     if not args.approved_exact_one_shot:

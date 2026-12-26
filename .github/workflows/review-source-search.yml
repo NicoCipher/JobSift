@@ -12,7 +12,9 @@ on:
         options:
           - none
           - yubhub
+          - yubhub_gb
           - pegel
+          - pegel_ambiguous_proof
         default: none
         required: true
 permissions:
@@ -22,7 +24,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   proof:
-    if: ${{ github.repository == 'NicoCipher/JobSift' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/diagnostic/keyless-employer-proof-once-dec25' && github.run_attempt == 1 && (inputs.proof_source == 'yubhub' || inputs.proof_source == 'pegel') }}
+    if: ${{ github.repository == 'NicoCipher/JobSift' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/diagnostic/keyless-employer-proof-once-dec25' && github.run_attempt == 1 && (inputs.proof_source == 'yubhub' || inputs.proof_source == 'yubhub_gb' || inputs.proof_source == 'pegel' || inputs.proof_source == 'pegel_ambiguous_proof') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -35,7 +37,7 @@ jobs:
           [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REPOSITORY" == NicoCipher/JobSift && "$GITHUB_REF" == refs/heads/diagnostic/keyless-employer-proof-once-dec25 && "$GITHUB_RUN_ATTEMPT" == 1 ]]
           [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$GITHUB_SHA" != 0000000000000000000000000000000000000000 && "$GITHUB_SHA" == "$GITHUB_WORKFLOW_SHA" && "$EXPECTED_SHA" == "$GITHUB_SHA" ]]
           [[ "$GITHUB_WORKFLOW_REF" == 'NicoCipher/JobSift/.github/workflows/review-source-search.yml@refs/heads/diagnostic/keyless-employer-proof-once-dec25' ]]
-          [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ && "$SOURCE" =~ ^(yubhub|pegel)$ ]]
+          [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ && "$SOURCE" =~ ^(yubhub|yubhub_gb|pegel|pegel_ambiguous_proof)$ ]]
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -51,7 +53,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REPOSITORY" == NicoCipher/JobSift && "$GITHUB_REF" == refs/heads/diagnostic/keyless-employer-proof-once-dec25 && "$GITHUB_RUN_ATTEMPT" == 1 ]]
-          [[ "$GITHUB_SHA" == "$(git rev-parse HEAD)" && "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" && "$EXPECTED_SHA" == "$GITHUB_SHA" && "$SOURCE" =~ ^(yubhub|pegel)$ ]]
+          [[ "$GITHUB_SHA" == "$(git rev-parse HEAD)" && "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" && "$EXPECTED_SHA" == "$GITHUB_SHA" && "$SOURCE" =~ ^(yubhub|yubhub_gb|pegel|pegel_ambiguous_proof)$ ]]
           python_bin="$(command -v python)"
           report="$(mktemp)"
           trap 'rm -f "$report"' EXIT
