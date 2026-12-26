@@ -1,0 +1,52 @@
+import assert from "node:assert/strict";
+import { test } from "@playwright/test";
+import { exchangeGoogleSetup, findGoogleSetupTab, getGoogleSetupConfig, prepareGoogleSetup, startGoogleSetup } from "../lib/google-sheet-setup-client";
+import type { GooglePickerConfig } from "../lib/google-picker-client";
+
+const config: GooglePickerConfig = { enabled: true, clientId: "fixture.apps.googleusercontent.com", pickerApiKey: "synthetic_fixture_browser_key",
+  projectNumber: "1234567", origin: "https://fixture.invalid", serviceAccountEmail: "fixture@fixture-project.iam.gserviceaccount.com" };
+const url = "https://docs.google.com/spreadsheets/d/fixture/edit";
+function fake(responses: unknown[]) {
+  const calls: Array<Record<string, unknown>> = [];
+  const fetcher: typeof fetch = async (input, options) => {
+    assert.equal(input, "/api/onboarding/google");
+    assert.equal(options?.credentials, "same-origin");
+    assert.equal(options?.cache, "no-store");
+    assert.equal(options?.redirect, "error");
+    if (options?.method === "POST") {
+      assert.equal(new Headers(options.headers).get("X-Requested-With"), "XMLHttpRequest");
+      calls.push(JSON.parse(String(options.body)) as Record<string, unknown>);
+    } else calls.push({ action: "GET" });
+    return Response.json(responses.shift());
+  };
+  return { fetcher, calls };
+}
+const session = () => ({ access_token: "synthetic-ephemeral-token", picker_receipt: "synthetic-signed-receipt", expires_at: Date.now() + 60000 });
+test("exact same-origin setup stages do not imply registered delivery", async () => {
+  const s = session();
+  const { fetcher, calls } = fake([{ available: true, config }, { state: "signed-state", config }, s,
+    { worksheets: [{ sheetId: 0, title: "Jobs" }, { sheetId: 8, title: "Archive" }] },
+    { access: "writer_confirmed", headers: ["Job Title"], existingRows: 0, existingLinkCells: 0, initialized: true, bindingStatus: "awaiting_registered_runtime_admission" }]);
+  assert.deepEqual(await getGoogleSetupConfig(config.origin, fetcher), config);
+  const signed = await startGoogleSetup(url, config, fetcher);
+  const observed = await exchangeGoogleSetup(signed, "synthetic-code", fetcher);
+  const sheetId = await findGoogleSetupTab(observed, "fixture", "Jobs", fetcher);
+  assert.equal(sheetId, 0);
+  assert.deepEqual(await prepareGoogleSetup(observed, "fixture", sheetId, "Jobs", fetcher), { initialized: true });
+  assert.deepEqual(calls, [{ action: "GET" }, { action: "start", spreadsheet_url: url, consent: true },
+    { action: "exchange", state: "signed-state", code: "synthetic-code" },
+    { action: "inspect", access_token: s.access_token, picker_receipt: s.picker_receipt, selected_file_id: "fixture" },
+    { action: "prepare", access_token: s.access_token, picker_receipt: s.picker_receipt, selected_file_id: "fixture", sheet_id: 0, tab: "Jobs" }]);
+});
+test("configuration mismatch, expired receipt and ambiguous/wrong tab hold before further operations", async () => {
+  assert.equal(await getGoogleSetupConfig(config.origin, fake([{ available: false }]).fetcher), null);
+  await assert.rejects(startGoogleSetup(url, config, fake([{ state: "signed", config: { ...config, projectNumber: "9" } }]).fetcher));
+  await assert.rejects(exchangeGoogleSetup("state", "code", fake([{ ...session(), expires_at: Date.now() - 1 }]).fetcher));
+  const expired = fake([]);
+  await assert.rejects(findGoogleSetupTab({ ...session(), expires_at: 0 }, "fixture", "Jobs", expired.fetcher));
+  assert.deepEqual(expired.calls, []);
+  for (const worksheets of [[{ sheetId: 1, title: "Archive" }], [{ sheetId: 1, title: "Jobs" }, { sheetId: 2, title: "Jobs" }], [{ sheetId: 0, title: "Jobs" }, { sheetId: 0, title: "Archive" }]]) {
+    await assert.rejects(findGoogleSetupTab(session(), "fixture", "Jobs", fake([{ worksheets }]).fetcher));
+  }
+  await assert.rejects(prepareGoogleSetup(session(), "fixture", 0, "Jobs", fake([{ access: "writer_confirmed", bindingStatus: "registered" }]).fetcher));
+});

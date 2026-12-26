@@ -1444,7 +1444,7 @@ summary {
 .onboarding-steps {
   list-style: none;
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   gap: var(--s4);
   margin: 0;
   padding: 0;

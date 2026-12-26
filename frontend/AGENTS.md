@@ -8,7 +8,7 @@ For any user-facing design changes, follow `.agents/skills/jobsift-guided-operat
 
 ## Boundaries
 
-- Never expose GitHub, Neon/Postgres, Google, provider, or service credentials to the browser.
+- Never expose GitHub, Neon/Postgres, Google, provider, or service credentials to the browser. Narrow exception: the explicitly owner-consented Google Picker may receive a temporary `drive.file` user access token in browser memory only. Never persist, log, or reuse it outside the identical selected-file setup; all Google mutations remain on guarded same-origin server routes. No service keys, client secrets, refresh tokens, or other credentials may reach the browser.
 - Production mutations go through the existing guarded server routes and allowlisted GitHub Actions; do not add direct browser writes to Neon, Sheets, or ATS providers.
 - Preserve Vercel Authentication and same-origin/fail-closed controls on production operations.
 - Do not synthesize backend facts the service does not report. Unknown stays unknown.

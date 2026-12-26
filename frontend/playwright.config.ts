@@ -1,6 +1,8 @@
 import { defineConfig } from "@playwright/test";
 export default defineConfig({
   testDir: "./tests",
+  // These two files run with Node’s native test runner before Playwright.
+  testIgnore: ["**/tests/api/google-sheet-owner-access.test.mjs", "**/tests/api/google-sheet-owner-server.test.mjs"],
   fullyParallel: false,
   workers: 1,
   reporter: "list",
