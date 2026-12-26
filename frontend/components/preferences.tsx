@@ -121,16 +121,18 @@ export function PresentationSettings() {
           <option value="disabled">Disabled</option>
         </select>
       </label>
-      <p className="secondary">
+      <p className="secondary js-settings-note">
         Saved on this browser. No account or sourcing rules are changed.
       </p>
-      <details>
+      <details className="js-hairline-disclosure">
         <summary>Keyboard shortcuts</summary>
-        <p>
-          / focuses Jobs search. In the Jobs list, j/k move between records;
-          Enter inspects a record; Esc closes detail and restores focus. These
-          keys do not operate while typing.
-        </p>
+        <div className="js-hairline-disclosure-body">
+          <p className="metadata">
+            / focuses Jobs search. In the Jobs list, j/k move between records;
+            Enter inspects a record; Esc closes detail and restores focus. These
+            keys do not operate while typing.
+          </p>
+        </div>
       </details>
     </>
   );

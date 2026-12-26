@@ -3823,6 +3823,635 @@ html[data-jobsift-operator="true"] .review-job.js-review-row .review-evidence sp
   color: var(--border-strong);
 }
 
+/* ---------- 9. Onboarding, Settings & Owner Login (Editorial Obsidian v3) ---------- */
+
+/* Onboarding (/clients/new): calm single surface, hairline rhythm, zero box-soup */
+html[data-jobsift-operator="true"] .onboarding-wizard {
+  display: grid;
+  gap: 20px;
+  max-width: 780px;
+}
+
+html[data-jobsift-operator="true"] .onboarding-head {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  padding: 0 0 14px;
+  box-shadow: none;
+}
+
+html[data-jobsift-operator="true"] .onboarding-head h2 {
+  font-family: var(--font-display);
+  font-size: 1.25rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+  margin: 0;
+  color: var(--text);
+}
+
+html[data-jobsift-operator="true"] .onboarding-head .eyebrow {
+  font-family: var(--mono);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin: 0 0 4px;
+}
+
+html[data-jobsift-operator="true"] .onboarding-head .operator-text-link,
+html[data-jobsift-operator="true"] .page-head .operator-text-link {
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  box-shadow: none;
+  color: var(--secondary);
+  font-size: 0.875rem;
+  font-weight: 500;
+  text-decoration: none;
+}
+
+html[data-jobsift-operator="true"] .onboarding-head .operator-text-link:hover,
+html[data-jobsift-operator="true"] .page-head .operator-text-link:hover {
+  background: transparent;
+  border: 0;
+  color: var(--text);
+}
+
+html[data-jobsift-operator="true"] .backend-health-check {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+  padding: 0 0 16px;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  font-size: 0.875rem;
+  color: var(--secondary);
+}
+
+html[data-jobsift-operator="true"] .backend-health-check > button {
+  min-height: 44px;
+  flex-shrink: 0;
+}
+
+html[data-jobsift-operator="true"] .backend-health-check > span {
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+html[data-jobsift-operator="true"] .onboarding-steps {
+  list-style: none;
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0;
+  margin: 0;
+  padding: 0;
+}
+
+html[data-jobsift-operator="true"] .onboarding-steps li {
+  display: none;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 10px 0;
+  border-bottom: 2px solid var(--border);
+  color: var(--muted);
+  font-family: var(--font-display);
+  font-size: 0.8125rem;
+  font-weight: 500;
+}
+
+html[data-jobsift-operator="true"] .onboarding-steps li span {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+html[data-jobsift-operator="true"] .onboarding-steps li.current {
+  display: flex;
+  color: var(--text);
+  border-bottom-color: var(--emerald);
+  font-weight: 600;
+}
+
+html[data-jobsift-operator="true"] .onboarding-steps li.current span {
+  background: var(--emerald-soft);
+  border-color: var(--emerald-border);
+  color: var(--emerald-bright);
+}
+
+html[data-jobsift-operator="true"] .onboarding-steps li.done {
+  color: var(--secondary);
+  border-bottom-color: var(--emerald-border);
+}
+
+html[data-jobsift-operator="true"] .onboarding-steps li.done span {
+  background: var(--emerald);
+  border-color: var(--emerald);
+  color: var(--on-emerald);
+}
+
+html[data-jobsift-operator="true"] .onboarding-panel {
+  display: grid;
+  gap: 20px;
+  background: var(--base);
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  padding: 20px 18px;
+  box-shadow: var(--shadow-sm);
+}
+
+html[data-jobsift-operator="true"] .onboarding-panel > p.metadata,
+html[data-jobsift-operator="true"] .onboarding-wizard > p.metadata {
+  margin: -8px 0 0;
+  overflow-wrap: anywhere;
+}
+
+html[data-jobsift-operator="true"] .onboarding-panel input,
+html[data-jobsift-operator="true"] .onboarding-panel textarea,
+html[data-jobsift-operator="true"] .onboarding-panel select,
+html[data-jobsift-operator="true"] .sheet-inspect-form input,
+html[data-jobsift-operator="true"] .mapping-grid select {
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border-strong);
+  background: var(--subtle);
+  color: var(--text);
+  font-size: 0.9375rem;
+}
+
+html[data-jobsift-operator="true"] .onboarding-panel input:focus-visible,
+html[data-jobsift-operator="true"] .onboarding-panel textarea:focus-visible,
+html[data-jobsift-operator="true"] .onboarding-panel select:focus-visible,
+html[data-jobsift-operator="true"] .sheet-inspect-form input:focus-visible,
+html[data-jobsift-operator="true"] .mapping-grid select:focus-visible {
+  outline: 2px solid var(--emerald);
+  outline-offset: -1px;
+  border-color: var(--emerald);
+}
+
+html[data-jobsift-operator="true"] .onboarding-panel textarea {
+  min-height: 92px;
+  resize: vertical;
+  line-height: 1.5;
+}
+
+html[data-jobsift-operator="true"] .onboarding-panel fieldset {
+  margin: 0;
+  padding: 14px 0 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+}
+
+html[data-jobsift-operator="true"] .onboarding-panel legend {
+  padding: 0 8px 0 0;
+  font-family: var(--font-display);
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+html[data-jobsift-operator="true"] .choice-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+html[data-jobsift-operator="true"] .check-choice,
+html[data-jobsift-operator="true"] .radio-choice {
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: flex-start;
+  gap: 10px !important;
+  min-height: 44px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--subtle);
+  font-weight: 500 !important;
+  color: var(--text);
+  cursor: pointer;
+}
+
+html[data-jobsift-operator="true"] .check-choice:has(input:checked),
+html[data-jobsift-operator="true"] .radio-choice:has(input:checked) {
+  border-color: var(--emerald-border);
+  background: var(--emerald-soft);
+}
+
+html[data-jobsift-operator="true"] .check-choice input[type="checkbox"],
+html[data-jobsift-operator="true"] .radio-choice input[type="radio"] {
+  width: 18px;
+  height: 18px;
+  min-height: 0;
+  margin-top: 2px;
+  flex-shrink: 0;
+  accent-color: var(--emerald);
+}
+
+html[data-jobsift-operator="true"] .radio-choice span {
+  display: grid;
+  gap: 3px;
+}
+
+html[data-jobsift-operator="true"] .radio-choice small {
+  color: var(--secondary);
+  font-size: 0.8125rem;
+  font-weight: 400;
+  line-height: 1.4;
+}
+
+html[data-jobsift-operator="true"] .sheet-inspect-form {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: 1fr;
+  align-items: end;
+}
+
+html[data-jobsift-operator="true"] .sheet-inspect-form button {
+  min-height: 44px;
+  width: 100%;
+  justify-content: center;
+}
+
+html[data-jobsift-operator="true"] .sheet-inspection {
+  display: grid;
+  gap: 12px;
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+  padding: 16px 0 0;
+  background: transparent;
+}
+
+html[data-jobsift-operator="true"] .sheet-inspection p {
+  font-size: 0.875rem;
+  line-height: 1.55;
+  color: var(--secondary);
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+html[data-jobsift-operator="true"] .sheet-inspection .metadata {
+  font-size: 0.8125rem;
+  color: var(--muted);
+}
+
+html[data-jobsift-operator="true"] .header-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+html[data-jobsift-operator="true"] .header-chips span {
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--subtle);
+  padding: 4px 10px;
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  color: var(--secondary);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+html[data-jobsift-operator="true"] .confirm-client,
+html[data-jobsift-operator="true"] .onboarding-summary {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0;
+}
+
+html[data-jobsift-operator="true"] .confirm-client > div,
+html[data-jobsift-operator="true"] .onboarding-summary > div {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 4px;
+  background: transparent;
+  border-radius: 0;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+html[data-jobsift-operator="true"] .confirm-client > div:last-child,
+html[data-jobsift-operator="true"] .onboarding-summary > div:last-child {
+  border-bottom: 0;
+}
+
+html[data-jobsift-operator="true"] .confirm-client span,
+html[data-jobsift-operator="true"] .onboarding-summary span {
+  font-family: var(--mono);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+html[data-jobsift-operator="true"] .confirm-client strong,
+html[data-jobsift-operator="true"] .onboarding-summary strong {
+  font-size: 0.9375rem;
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+html[data-jobsift-operator="true"] .onboarding-nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border-top: 1px solid var(--border);
+  padding-top: 16px;
+  margin-top: 4px;
+}
+
+html[data-jobsift-operator="true"] .onboarding-nav button {
+  min-width: 112px;
+  min-height: 44px;
+}
+
+html[data-jobsift-operator="true"] .onboarding-complete {
+  display: grid;
+  gap: 16px;
+  max-width: 680px;
+  background: var(--base);
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  padding: 28px 22px;
+  box-shadow: var(--shadow-sm);
+}
+
+html[data-jobsift-operator="true"] .onboarding-complete h2 {
+  font-family: var(--font-display);
+  font-size: 1.375rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  margin: 0;
+  color: var(--text);
+}
+
+html[data-jobsift-operator="true"] .onboarding-complete p {
+  margin: 0;
+  line-height: 1.55;
+  color: var(--secondary);
+  overflow-wrap: anywhere;
+}
+
+html[data-jobsift-operator="true"] .completion-mark {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 999px;
+  background: var(--emerald-soft);
+  border: 1px solid var(--emerald-border);
+  color: var(--emerald-bright);
+  font-size: 1.25rem;
+  font-weight: 700;
+}
+
+html[data-jobsift-operator="true"] .onboarding-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  gap: 10px;
+  padding-top: 4px;
+}
+
+html[data-jobsift-operator="true"] .onboarding-actions a {
+  min-height: 44px;
+  width: 100%;
+  justify-content: center;
+}
+
+html[data-jobsift-operator="true"] .onboarding-wizard .notice {
+  border-left: 3px solid var(--amber);
+  border-top: 0;
+  border-right: 0;
+  border-bottom: 0;
+  border-radius: 0;
+  background: var(--amber-soft);
+  padding: 10px 14px;
+  font-size: 0.875rem;
+  line-height: 1.5;
+  color: var(--text);
+}
+
+html[data-jobsift-operator="true"] .onboarding-wizard .control-ready {
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--emerald-bright);
+}
+
+html[data-jobsift-operator="true"] .onboarding-wizard .secondary-action {
+  min-height: 44px;
+}
+
+/* Settings (/settings): flat hairline editorial column */
+html[data-jobsift-operator="true"] .section-block.reading {
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  box-shadow: none;
+  max-width: 600px;
+}
+
+html[data-jobsift-operator="true"] .section-block.reading > h2 {
+  font-family: var(--font-display);
+  font-size: 1rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text);
+  margin: 0 0 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+html[data-jobsift-operator="true"] .settings-field {
+  max-width: 100%;
+  gap: 8px;
+  margin: 0;
+  padding: 14px 0;
+  border-bottom: 1px solid var(--border);
+  font-family: var(--font-display);
+  font-size: 0.9375rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+html[data-jobsift-operator="true"] .settings-field select {
+  width: 100%;
+  max-width: 340px;
+  min-height: 44px;
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border-strong);
+  background: var(--base);
+  color: var(--text);
+  font-family: var(--font);
+  font-size: 0.9375rem;
+  font-weight: 500;
+}
+
+html[data-jobsift-operator="true"] .settings-field select:focus-visible {
+  outline: 2px solid var(--emerald);
+  outline-offset: -1px;
+  border-color: var(--emerald);
+}
+
+html[data-jobsift-operator="true"] .js-settings-note {
+  margin: 14px 0 8px;
+  font-size: 0.8125rem;
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+/* Owner Login (/owner-login): restrained single vault card */
+html[data-jobsift-operator="true"] .owner-entry {
+  max-width: 400px;
+  margin: 24px auto;
+  padding: 32px 24px;
+  border-radius: var(--r-xl);
+  border: 1px solid var(--border);
+  background: var(--base);
+  box-shadow: var(--shadow);
+  gap: 14px;
+}
+
+html[data-jobsift-operator="true"] .owner-entry .page-eyebrow {
+  font-family: var(--mono);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  color: var(--muted);
+  margin: 4px 0 0;
+}
+
+html[data-jobsift-operator="true"] .owner-entry h1 {
+  font-family: var(--font-display);
+  font-size: 1.5rem;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  margin: 0;
+  color: var(--text);
+}
+
+html[data-jobsift-operator="true"] .owner-entry input[type="password"] {
+  min-height: 46px;
+  padding: 10px 14px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border-strong);
+  background: var(--subtle);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 0.875rem;
+}
+
+html[data-jobsift-operator="true"] .owner-entry input[type="password"]:focus-visible {
+  outline: 2px solid var(--emerald);
+  outline-offset: 2px;
+  border-color: var(--emerald);
+}
+
+html[data-jobsift-operator="true"] .owner-entry button[type="submit"] {
+  min-height: 46px;
+  margin-top: 4px;
+  width: 100%;
+  justify-content: center;
+}
+
+@media (min-width: 768px) {
+  html[data-jobsift-operator="true"] .onboarding-head {
+    flex-direction: row;
+    align-items: flex-end;
+  }
+
+  html[data-jobsift-operator="true"] .backend-health-check {
+    flex-direction: row;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 14px;
+  }
+
+  html[data-jobsift-operator="true"] .onboarding-steps {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+  }
+
+  html[data-jobsift-operator="true"] .onboarding-steps li {
+    display: flex;
+  }
+
+  html[data-jobsift-operator="true"] .onboarding-panel {
+    padding: 26px 28px;
+  }
+
+  html[data-jobsift-operator="true"] .sheet-inspect-form {
+    grid-template-columns: minmax(0, 2fr) minmax(120px, 1fr) auto;
+  }
+
+  html[data-jobsift-operator="true"] .sheet-inspect-form button {
+    width: auto;
+    min-width: 164px;
+  }
+
+  html[data-jobsift-operator="true"] .confirm-client > div,
+  html[data-jobsift-operator="true"] .onboarding-summary > div {
+    flex-direction: row;
+    align-items: baseline;
+    gap: 16px;
+  }
+
+  html[data-jobsift-operator="true"] .confirm-client strong,
+  html[data-jobsift-operator="true"] .onboarding-summary strong {
+    text-align: right;
+  }
+
+  html[data-jobsift-operator="true"] .onboarding-actions a {
+    width: auto;
+  }
+
+  html[data-jobsift-operator="true"] .owner-entry {
+    margin: 56px auto;
+    padding: 36px 28px;
+  }
+}
+
 /* ---------- Reduced motion ---------- */
 @media (prefers-reduced-motion: reduce) {
   html[data-jobsift-operator="true"] *,

@@ -162,7 +162,7 @@ function sampleProfiles() {
   ];
 }
 
-test("Search shows honest pipeline, 4 indexes + 12 ATSs, and 4.7 GB Neon ceiling unknown state", async ({ page }) => {
+test("Search shows honest pipeline, 4 indexes + 12 ATSs, and 4.0 GB Neon ceiling unknown state", async ({ page }) => {
   test.skip(process.env.NEXT_PUBLIC_JOBSIFT_OPERATOR === "1", "Runs in isolated fixture mode.");
   await page.route("**/api/control/status**", (route) =>
     route.fulfill({
@@ -174,7 +174,7 @@ test("Search shows honest pipeline, 4 indexes + 12 ATSs, and 4.7 GB Neon ceiling
   await page.goto("/operations");
   await expect(page.getByLabel("JobSift sourcing pipeline")).toBeVisible();
   await expect(page.getByText("Monthly Neon transfer", { exact: true })).toBeVisible();
-  await expect(page.getByText(/4\.7 GB/)).toBeVisible();
+  await expect(page.getByText(/4\.0 GB ceiling · 1\.0 GB reserve of 5 GB/)).toBeVisible();
   await expect(page.getByText("Unknown").first()).toBeVisible();
 
   const sources = page.locator(".js-source-disclosure");

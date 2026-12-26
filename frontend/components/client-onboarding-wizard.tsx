@@ -489,7 +489,7 @@ export function ClientOnboardingWizard() {
         {traceId ? <p className="metadata">Operation reference: <code>{traceId}</code></p> : null}
         {operationWarning ? <p className="metadata">{operationWarning}</p> : null}
         <div className="onboarding-actions">
-          <Link href="/clients" className="client-primary-action"><UiIcon name="users" size={17}/> View clients</Link>
+          <Link href="/clients" className="client-primary-action"><UiIcon name="sheet" size={17}/> View sheets</Link>
         </div>
       </section>
     );
@@ -510,7 +510,7 @@ export function ClientOnboardingWizard() {
                   : "Confirm this client"}
           </h2>
         </div>
-        <Link href="/clients" className="operator-text-link"><UiIcon name="arrow-right" size={16}/> Cancel setup</Link>
+        <Link href="/clients" className="operator-text-link"><UiIcon name="arrow-left" size={16}/> Cancel setup</Link>
       </section>
 
       <div className="backend-health-check" aria-live="polite">
