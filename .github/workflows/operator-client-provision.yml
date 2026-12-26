@@ -75,51 +75,66 @@ jobs:
           from urllib.parse import parse_qsl, urlsplit
 
           def classify(raw, direct, pooler):
-              held = "HELD"
-              # Exact approved independent pins, never published host identifiers.
+              # The ordinary storage factory strips leading/trailing whitespace
+              # from NEON_DATABASE_URL; classify that same configured value.
+              raw = raw.strip()
+              if not raw:
+                  return "HELD_CONFIG_ABSENT"
+              if not direct or not pooler:
+                  return "HELD_PIN_ABSENT"
               if (not re.fullmatch(r"[0-9a-f]{64}", direct)
                       or not re.fullmatch(r"[0-9a-f]{64}", pooler)
                       or direct == pooler):
-                  return held
-              if not raw or len(raw) > 4096 or any(ord(c) <= 32 or ord(c) >= 127 for c in raw):
-                  return held
+                  return "HELD_PIN_INVALID"
+              if len(raw) > 4096 or any(ord(c) <= 32 or ord(c) >= 127 for c in raw):
+                  return "HELD_URI_SYNTAX"
               if re.search(r"%(?![0-9a-fA-F]{2})", raw) or "#" in raw or "\\" in raw:
-                  return held
+                  return "HELD_URI_SYNTAX"
               try:
                   u = urlsplit(raw)
+                  if (u.scheme not in {"postgres", "postgresql"}
+                          or u.netloc.count("@") != 1 or not u.username or not u.password
+                          or not u.path or u.fragment or u.port not in {None, 5432}):
+                      return "HELD_URI_SYNTAX"
                   expected = {"jobsift_owner": ("/jobsift", "ORIGINAL_DB_MATCH"),
                               "neondb_owner": ("/neondb", "TEST_DB_MATCH")}
                   pair = expected.get(u.username)
-                  if (u.scheme not in {"postgres", "postgresql"}
-                          or u.netloc.count("@") != 1 or not u.password
-                          or pair is None or u.path != pair[0]
-                          or u.port not in {None, 5432} or u.fragment):
-                      return held
+                  if pair is None or u.path != pair[0]:
+                      return "HELD_DATABASE_ROLE_PAIR"
                   host = u.hostname or ""
                   if not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", host):
-                      return held
+                      return "HELD_URI_SYNTAX"
                   # Prevent ambiguous authority, encoded host/user, port spelling,
                   # IPv6, multi-host, trailing dot, and alternate endpoint options.
                   authority = u.netloc.rsplit("@", 1)[1]
                   if authority not in {host, host + ":5432"}:
-                      return held
+                      return "HELD_URI_SYNTAX"
                   digest = hashlib.sha256(host.encode("ascii")).hexdigest()
                   if not (hmac.compare_digest(digest, direct) or hmac.compare_digest(digest, pooler)):
-                      return held
+                      return "HELD_HOST_MISMATCH"
+              except (ValueError, UnicodeError):
+                  return "HELD_URI_SYNTAX"
+              except Exception:
+                  return "HELD_UNKNOWN"
+              try:
                   options = parse_qsl(u.query, strict_parsing=True, keep_blank_values=True, max_num_fields=2)
                   allowed = {"sslmode": {"require", "verify-full"}, "channel_binding": {"require", "prefer"}}
-                  if len(dict(options)) != len(options) or any(v not in allowed.get(k, ()) for k, v in options):
-                      return held
                   # No query option may override host, dbname, user, service or backend.
+                  if len(dict(options)) != len(options) or any(k not in allowed for k, _ in options):
+                      return "HELD_OPTIONS"
                   if dict(options).get("sslmode") not in allowed["sslmode"]:
-                      return held
+                      return "HELD_TLS"
+                  if any(v not in allowed[k] for k, v in options):
+                      return "HELD_OPTIONS"
                   return pair[1]
+              except (ValueError, UnicodeError):
+                  return "HELD_OPTIONS"
               except Exception:
-                  return held
+                  return "HELD_UNKNOWN"
 
           result = classify(os.environ.get("NEON_DATABASE_URL", ""),
                             os.environ.get("DIRECT_HOST_SHA256", ""),
                             os.environ.get("POOLER_HOST_SHA256", ""))
           print(result)
-          raise SystemExit(3 if result == "HELD" else 0)
+          raise SystemExit(0 if result in {"ORIGINAL_DB_MATCH", "TEST_DB_MATCH"} else 3)
           PY

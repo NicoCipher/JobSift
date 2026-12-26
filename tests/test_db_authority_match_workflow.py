@@ -36,7 +36,7 @@ GUARD = {
 }
 
 
-def execute(index, env):
+def execute(index, env, *, fault=False):
     # No inherited credentials, proxies, Python paths, or shared state.
     guard = (
         "import sys\n"
@@ -45,6 +45,13 @@ def execute(index, env):
         "        raise AssertionError('network/process denied')\n"
         "sys.addaudithook(deny_network)\n"
     )
+    if fault:
+        guard += (
+            "import urllib.parse\n"
+            "def injected_fault(*args, **kwargs):\n"
+            "    raise RuntimeError('synthetic-private-canary')\n"
+            "urllib.parse.urlsplit = injected_fault\n"
+        )
     return subprocess.run(
         [sys.executable, "-I", "-c", guard + SCRIPTS[index]], env=env,
         capture_output=True, text=True, check=False, timeout=5,
@@ -67,7 +74,7 @@ class AuthorityMatchWorkflowTests(unittest.TestCase):
     def check_uri(self, uri, expected, **pins):
         result = execute(1, {**PINS, **pins, "NEON_DATABASE_URL": uri})
         assert (result.returncode, result.stdout, result.stderr) == (
-            3 if expected == "HELD" else 0, expected + "\n", "",
+            0 if expected in {"ORIGINAL_DB_MATCH", "TEST_DB_MATCH"} else 3, expected + "\n", "",
         )
 
     def test_exact_direct_and_pooler_pairs(self):
@@ -81,26 +88,39 @@ class AuthorityMatchWorkflowTests(unittest.TestCase):
 
     def test_unknown_mismatch_and_credential_options_held(self):
         prefix = f"postgresql://jobsift_owner:synthetic-marker@{DIRECT}"
-        for uri in (
-            "", f"{prefix}/neondb?sslmode=require",
-            f"postgresql://neondb_owner:synthetic-marker@{DIRECT}/jobsift?sslmode=require",
-            f"{prefix}/jobsift?sslmode=require&host=foreign.fixture.invalid",
-            f"{prefix}/jobsift?sslmode=require&dbname=neondb",
-            f"{prefix}/jobsift?sslmode=require&user=neondb_owner",
-            f"{prefix}/jobsift?sslmode=require&sslmode=require",
-            f"{prefix}/jobsift?sslmode=require#hidden",
-            f"{prefix}:5433/jobsift?sslmode=require", f"{prefix}/jobsift",
-            f"{prefix}/jobsift?sslmode=disable", f"{prefix}/jobsift?sslmode=require&options=secret",
-            f"{prefix}/%6aobsift?sslmode=require", f"{prefix}/jobsift?sslmode=require ",
-            f"{prefix.replace(DIRECT, DIRECT + '.foreign.invalid')}/jobsift?sslmode=require",
-            f"{prefix.replace(DIRECT, DIRECT + ',foreign.invalid')}/jobsift?sslmode=require",
-            f"{prefix.replace('synthetic-marker','bad%XX')}/jobsift?sslmode=require",
-            f"{prefix.replace('synthetic-marker','bad@identity')}/jobsift?sslmode=require",
+        for uri, expected in (
+            ("", "HELD_CONFIG_ABSENT"),
+            ("   \n", "HELD_CONFIG_ABSENT"),
+            (f"{prefix}/neondb?sslmode=require", "HELD_DATABASE_ROLE_PAIR"),
+            (f"postgresql://neondb_owner:synthetic-marker@{DIRECT}/jobsift?sslmode=require", "HELD_DATABASE_ROLE_PAIR"),
+            (f"{prefix}/jobsift?sslmode=require&host=foreign.fixture.invalid", "HELD_OPTIONS"),
+            (f"{prefix}/jobsift?sslmode=require&dbname=neondb", "HELD_OPTIONS"),
+            (f"{prefix}/jobsift?sslmode=require&user=neondb_owner", "HELD_OPTIONS"),
+            (f"{prefix}/jobsift?sslmode=require&sslmode=require", "HELD_OPTIONS"),
+            (f"{prefix}/jobsift?sslmode=require#hidden", "HELD_URI_SYNTAX"),
+            (f"{prefix}:5433/jobsift?sslmode=require", "HELD_URI_SYNTAX"),
+            (f"{prefix}/jobsift", "HELD_TLS"),
+            (f"{prefix}/jobsift?sslmode=disable", "HELD_TLS"),
+            (f"{prefix}/jobsift?sslmode=require&options=secret", "HELD_OPTIONS"),
+            (f"{prefix}/%6aobsift?sslmode=require", "HELD_DATABASE_ROLE_PAIR"),
+            (f"{prefix}/jobsift?sslmode= require", "HELD_URI_SYNTAX"),
+            (f"{prefix.replace(DIRECT, DIRECT + '.foreign.invalid')}/jobsift?sslmode=require", "HELD_HOST_MISMATCH"),
+            (f"{prefix.replace(DIRECT, DIRECT + ',foreign.invalid')}/jobsift?sslmode=require", "HELD_URI_SYNTAX"),
+            (f"{prefix.replace('synthetic-marker','bad%XX')}/jobsift?sslmode=require", "HELD_URI_SYNTAX"),
+            (f"{prefix.replace('synthetic-marker','bad@identity')}/jobsift?sslmode=require", "HELD_URI_SYNTAX"),
         ):
-            self.check_uri(uri, "HELD")
-        self.check_uri(f"{prefix}/jobsift?sslmode=require", "HELD", DIRECT_HOST_SHA256="")
-        self.check_uri(f"{prefix}/jobsift?sslmode=require", "HELD",
-                       POOLER_HOST_SHA256=PINS["DIRECT_HOST_SHA256"])
+            self.check_uri(uri, expected)
+        valid = f"{prefix}/jobsift?sslmode=require"
+        self.check_uri(valid, "HELD_PIN_ABSENT", DIRECT_HOST_SHA256="")
+        self.check_uri(valid, "HELD_PIN_INVALID", POOLER_HOST_SHA256=PINS["DIRECT_HOST_SHA256"])
+        self.check_uri(valid, "HELD_PIN_INVALID", POOLER_HOST_SHA256="synthetic-marker")
+        self.check_uri("  \r\n" + valid + "\n\t", "ORIGINAL_DB_MATCH")
+
+    def test_unknown_exception_is_static_and_has_no_leak(self):
+        result = execute(1, {**PINS, "NEON_DATABASE_URL":
+                              f"postgresql://jobsift_owner:synthetic-marker@{DIRECT}/jobsift?sslmode=require"},
+                         fault=True)
+        assert (result.returncode, result.stdout, result.stderr) == (3, "HELD_UNKNOWN\n", "")
 
     def test_workflow_is_sterile_manual_and_branch_scoped(self):
         assert len(SCRIPTS) == 2
