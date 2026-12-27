@@ -3,6 +3,7 @@ import os
 import socket
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,6 +18,7 @@ from job_scout.headcountlabs import (
 )
 from job_scout.headcountlabs_verify import (
     DirectVerificationRunState,
+    _prioritize_admitted_core_hints,
     persist_admitted_verified_leads,
 )
 from job_scout.production_registry import ProductionSourceRegistry, ProductionTarget
@@ -127,6 +129,64 @@ class CoreCap(unittest.TestCase):
                                 direct_verification_state=state)
         self.assertEqual((result["employer_requests_sent"], result["persisted_jobs"]), (1, 1))
         self.assertEqual(self.calls, ["/v1/boards/fictional/jobs/3", "/v1/boards/fictional/jobs/4"])
+
+    def test_freshness_priority_uses_same_core_cap_and_native_proof(self):
+        combined = index_record(1)
+        old_date = (NOW - timedelta(hours=80)).isoformat()
+        combined["job_updated_at"] = NOW.isoformat()
+        combined["postings"][0]["source_posted_at"] = old_date
+        # A new sibling's publication hint and a recent combined update
+        # must not raise the priority of the exact selected older posting.
+        combined["postings"].append(index_record(99, "otherboard")["postings"][0])
+        old = extract_headcountlabs_lead(combined, region="us", allowed_countries={"US"}, brief=BRIEF)
+        recent = lead(2)
+        self.assertEqual(old.provider_posting_id, "1")
+        self.assertEqual(old.source_posting_evidence["source_posted_at"], old_date)
+        repo = SQLiteRepository(self.path / "rank.sqlite")
+        with httpx.Client(transport=httpx.MockTransport(self.wire), trust_env=False) as client:
+            result = self.route(client, repo, [old, recent], core_remaining_requests=1)
+        self.assertEqual(self.calls, ["/v1/boards/fictional/jobs/2"])
+        self.assertEqual((result["employer_requests_sent"], result["persisted_jobs"], result["retry_required"]), (1, 1, 1))
+        self.calls.clear()
+        def stale_wire(request):
+            self.calls.append(request.url.path)
+            r = employer_response(2).json()
+            r["first_published"] = (NOW - timedelta(hours=80)).isoformat()
+            return httpx.Response(200, json=r)
+        repo = SQLiteRepository(self.path / "rank-stale.sqlite")
+        with httpx.Client(transport=httpx.MockTransport(stale_wire), trust_env=False) as client:
+            result = self.route(client, repo, [old, recent], core_remaining_requests=1)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(result["persisted_jobs"], 0)
+
+    def test_priority_keeps_duplicate_and_other_route_order(self):
+        first, duplicate, fresh = lead(1), lead(1, record_id="duplicate"), lead(2)
+        old = replace(duplicate, source_posting_evidence={**duplicate.source_posting_evidence,
+                      "source_posted_at": (NOW - timedelta(hours=80)).isoformat()})
+        unadmitted = lead(3, "otherboard")
+        unknown = replace(lead(4), source_posting_evidence={})
+        rows = _prioritize_admitted_core_hints([first, unadmitted, old, unknown, fresh], NOW, APPROVED)
+        self.assertEqual([row.job_id for row in rows], [fresh.job_id, unadmitted.job_id, unknown.job_id, first.job_id, old.job_id])
+        self.assertIs(rows[1], unadmitted)
+        self.assertEqual(len(rows), 5)
+
+    def test_workday_priority_binds_exact_path_not_requisition(self):
+        base = lead(1)
+        target = "workday:synthetic"
+        def workday(record_id, req_id, path, hint):
+            return replace(base, job_id=record_id, source_platform="workday", provider_posting_id=req_id,
+                external_path=path, ats_candidate={"source": "workday", "target_identity": target,
+                    "coordinates": {"tenant": "synthetic", "site": "External"}},
+                source_posting_evidence={"source_posted_at": hint})
+        old = (NOW - timedelta(hours=80)).isoformat()
+        first = workday("first", "R1", "/job/a", FRESH)
+        duplicate = workday("duplicate", "R2", "/job/a", old)
+        new_path = workday("new_path", "R1", "/job/b", FRESH)
+        omitted_req = workday("omitted", None, "/job/a", FRESH)
+        missing_path = workday("missing_path", "R9", None, FRESH)
+        ordered = _prioritize_admitted_core_hints([first, missing_path, duplicate, new_path, omitted_req], NOW, {target: "Synthetic"})
+        self.assertEqual([row.job_id for row in ordered], ["new_path", "missing_path", "first", "duplicate", "omitted"])
+        self.assertIs(ordered[1], missing_path)
 
     def test_existing_scoped_core_limit_still_wins(self):
         # Core-only call exercises the old scoped limit without constructing

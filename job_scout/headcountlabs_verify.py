@@ -378,6 +378,14 @@ class DirectVerificationRunState:
     accepted_identities: set[tuple[str, str, str]] = field(default_factory=set)
 
 
+def _direct_request_key(source, identity, candidate, provider_posting_id, external_path) -> _DirectRequestKey | None:
+    request_posting = external_path if source == "workday" else provider_posting_id
+    if not request_posting:
+        return None
+    return (source, identity, request_posting,
+            json.dumps(candidate["coordinates"], sort_keys=True, separators=(",", ":")))
+
+
 def _route_admitted_core(
     *, source, identity, candidate, provider_posting_id, external_path, approved_companies,
     direct, legacy_direct_seen, remaining_requests, counts, retry_lead_keys, lead_key,
@@ -394,14 +402,10 @@ def _route_admitted_core(
     key = (source, identity, posting)
     # Workday detail requests are keyed by external path, not the
     # advertised requisition number, which may repeat or be omitted.
-    request_posting = external_path if source == "workday" else provider_posting_id
-    if not request_posting:
+    request_key = _direct_request_key(source, identity, candidate, provider_posting_id, external_path)
+    if request_key is None:
         counts["deferred_missing_posting_id"] += 1
         return
-    request_key = (
-        source, identity, request_posting,
-        json.dumps(candidate["coordinates"], sort_keys=True, separators=(",", ":")),
-    )
     scoped_key = (request_key, brief_fingerprint)
     observation = direct.observations.get(request_key)
     if observation is None:
@@ -597,6 +601,72 @@ def persist_admitted_free_index_core_leads(
             "employer_requests_sent": counts["employer_requests_sent"], "persisted_jobs": persisted}
 
 
+def _index_posting_hint_time(value: object) -> datetime | None:
+    """Parse only timezone-bearing discovery timestamps; never freshness evidence."""
+    if type(value) is not str or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+        r"(?:\.[0-9]{1,9})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])", value,
+    ):
+        return None
+    try:
+        return datetime.fromisoformat(value).astimezone(UTC)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _headcount_freshness_hint_key(lead: HeadcountLabsLead, now: datetime) -> tuple[int, float]:
+    """Prefer likely recent exact postings within the existing request budget.
+
+    A date from the index is neither authoritative publication nor admission.
+    Unknown and old hints remain in the candidate list, in their original order
+    within their respective buckets. A conflicting older first-seen hint cannot
+    make a purportedly new posting leapfrog native evidence checks.
+    """
+    evidence = lead.source_posting_evidence
+    posted = _index_posting_hint_time(evidence.get("source_posted_at"))
+    seen = _index_posting_hint_time(evidence.get("first_seen_at"))
+    threshold = now - timedelta(hours=MAX_AGE_HOURS)
+    if any(value is not None and (value < threshold or value > now) for value in (posted, seen)):
+        return (2, 0.0)
+    if posted is None:
+        return (1, 0.0)
+    return (0, -(posted - threshold).total_seconds())
+
+
+def _prioritize_admitted_core_hints(
+    leads: Sequence[HeadcountLabsLead], now: datetime, approved_companies: dict[str, str],
+) -> list[HeadcountLabsLead]:
+    """Reorder only eligible core lead positions; leave all other routes in place.
+
+    Keep same-coordinate observations in original relative order even when their
+    discovery timestamps disagree. The least promising hint for that identity
+    determines priority, not an employer acceptance or publication decision.
+    """
+    slots = []
+    priorities = {}
+    for index, lead in enumerate(leads):
+        candidate = lead.ats_candidate
+        if (lead.rejection_reason is not None or lead.source_platform not in CORE_DETAIL_PROVIDERS
+                or not isinstance(candidate, dict) or candidate.get("source") != lead.source_platform
+                or not isinstance(target := candidate.get("target_identity"), str) or target not in approved_companies):
+            continue
+        try:
+            identity = _direct_request_key(lead.source_platform, target, candidate,
+                                           lead.provider_posting_id, lead.external_path)
+        except (KeyError, TypeError, ValueError):
+            continue  # Never reorder malformed coordinates or missing request keys.
+        if identity is None or any(type(part) is not str for part in identity):
+            continue
+        hint = _headcount_freshness_hint_key(lead, now)
+        priorities[identity] = max(priorities.get(identity, hint), hint)
+        slots.append((index, identity, lead))
+    ordered = sorted(slots, key=lambda slot: priorities[slot[1]])
+    result = list(leads)
+    for (index, _, _), (_, _, lead) in zip(slots, ordered, strict=True):
+        result[index] = lead
+    return result
+
+
 def persist_admitted_verified_leads(
     leads: Sequence[HeadcountLabsLead],
     *,
@@ -782,7 +852,12 @@ def persist_admitted_verified_leads(
         if exact_negatives and authorize_exact_review_store():
             withdrawals.update(exact_negatives)
 
-    for lead in leads:
+    # Only the explicitly bounded ordinary core call opts in to better
+    # discovery-hint ordering. The page, existing resume identities, and all
+    # noncore/negative positions remain unchanged.
+    ranked_leads = (_prioritize_admitted_core_hints(leads, now.astimezone(UTC), approved_companies)
+                    if core_limit is not None and legacy_direct_seen is None else leads)
+    for lead in ranked_leads:
         lead_key = _lead_resume_key(lead) if track_retry_leads else ""
         if resume_pending is not None and lead_key not in resume_pending:
             continue
