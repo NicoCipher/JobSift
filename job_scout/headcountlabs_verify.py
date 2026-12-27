@@ -86,6 +86,10 @@ from job_scout.orchestration.daily_batch import prepare_daily_batch
 from job_scout.posting_freshness import AshbyPublicationProof
 from job_scout.private_link_report import (
     PrivateLinkRow,
+    PRIVATE_US_RECORD_CAP,
+    PRIVATE_US_PREFILTER_KEYS,
+    PRIVATE_US_DETAIL_KEYS,
+    PRIVATE_US_FORM_KEYS,
     private_report_url_allowed,
     private_report_workflow_context,
     seal_private_link_report,
@@ -1186,17 +1190,30 @@ def _capture_delivery_evidence(*, job: Job, match: JobMatch, brief: SearchBrief,
         return None
 
 
-def _private_form_capable_leads(leads: Sequence[HeadcountLabsLead]) -> list[HeadcountLabsLead]:
+def _private_form_capable_leads(
+    leads: Sequence[HeadcountLabsLead], counts: dict[str, int] | None = None,
+) -> list[HeadcountLabsLead]:
     """Exact local prefilter for this one private US proof; no employer I/O."""
     selected: dict[tuple[str, str, str], HeadcountLabsLead] = {}
     ambiguous: set[tuple[str, str, str]] = set()
+    identity_seen = 0
+
+    def record(key: str) -> None:
+        if counts is not None:
+            counts[key] += 1
+
     for lead in leads:
         candidate = lead.ats_candidate
         source = lead.source_platform
         url = lead.discovered_url
-        if (lead.rejection_reason is not None or lead.region != "us" or candidate is None
-                or source not in {"lever", "smartrecruiters"} or candidate.get("source") != source
-                or not lead.provider_posting_id or not private_report_url_allowed(source, url)):
+        if source not in {"lever", "smartrecruiters"}:
+            record("outside_private_provider_scope")
+            continue
+        if lead.rejection_reason is not None or lead.region != "us" or candidate is None:
+            record("index_prefilter_rejected")
+            continue
+        if candidate.get("source") != source or not lead.provider_posting_id or not private_report_url_allowed(source, url):
+            record("coordinate_unproved")
             continue
         try:
             target = _source_target(lead)
@@ -1207,23 +1224,94 @@ def _private_form_capable_leads(leads: Sequence[HeadcountLabsLead]) -> list[Head
                 instance, _, site = board.partition(":")
                 host = {"global": "jobs.lever.co", "eu": "jobs.eu.lever.co"}.get(instance)
                 if urlsplit(url).hostname != host or parts[0] != site:
+                    record("coordinate_unproved")
                     continue
             elif parts[0].casefold() != board.casefold():
+                record("coordinate_unproved")
                 continue
             if posting != lead.provider_posting_id:
+                record("coordinate_unproved")
                 continue
             evidence_id = lead.source_posting_evidence.get("source_posting_id")
-            if evidence_id is not None and (type(evidence_id) is not str or evidence_id != posting):
-                ambiguous.add((source, board.casefold() if source == "smartrecruiters" else board, posting))
-                continue
             key = (source, board.casefold() if source == "smartrecruiters" else board, posting)
+            identity_seen += 1
+            if evidence_id is not None and (type(evidence_id) is not str or evidence_id != posting):
+                ambiguous.add(key)
+                continue
             if key in selected:
                 ambiguous.add(key)  # Don't select conflicting or repeated observations.
             else:
                 selected[key] = lead
         except (ValueError, KeyError, TypeError, IndexError):
+            record("coordinate_unproved")
             continue
-    return [lead for key, lead in selected.items() if key not in ambiguous]
+    eligible = [lead for key, lead in selected.items() if key not in ambiguous]
+    if counts is not None:
+        counts["eligible"] = len(eligible)
+        counts["identity_ambiguous"] = identity_seen - len(eligible)
+    return eligible
+
+
+def _private_detail_partition(routing: dict[str, Any]) -> dict[str, int]:
+    counts = dict.fromkeys(PRIVATE_US_DETAIL_KEYS, 0)
+    for row in routing["jobs"]:
+        requests = row["employer_requests"]
+        if type(requests) is not int or requests not in {0, 1}:
+            raise ValueError("private summary rejected")
+        if not requests:
+            continue
+        verification = row["verification_status"]
+        disposition = row["review_disposition"]
+        if verification == "closed_at_employer":
+            label = "closed"
+        elif disposition == "rejected_stale":
+            label = "stale"
+        elif disposition == "rejected_unknown_age":
+            label = "unknown_age"
+        elif disposition == "rejected_brief":
+            reasons = row["match_reasons"]
+            if any(r == "title does not match a configured target role" or r.startswith(("excluded role:", "management/executive title", "seniority ")) for r in reasons):
+                label = "role_rejected"
+            elif any(r.startswith(("target market", "work eligibility", "explicit citizenship or work authorization")) for r in reasons):
+                label = "region_rejected"
+            elif any(r.startswith(("work mode", "remote status", "recurring in-person attendance")) for r in reasons):
+                label = "work_mode_rejected"
+            else:
+                label = "other_brief_rejected"
+        elif disposition == "selected_for_review":
+            label = "selected_for_review"
+        elif disposition == "suppressed_by_batch_gate":
+            label = "batch_suppressed"
+        elif verification in {"network_error", "provider_error", "malformed_response", "rate_limited"}:
+            label = "provider_or_transport_held"
+        else:
+            label = "other_unconfirmed"
+        counts[label] += 1
+    return counts
+
+
+def _private_form_partition(routing: dict[str, Any], physical_requests: int) -> dict[str, int]:
+    counts = dict.fromkeys(PRIVATE_US_FORM_KEYS, 0)
+    proof_requests = routing["application_proof_requests"]
+    proofs = routing["application_proofs"]
+    if set(proof_requests) != set(proofs):
+        raise ValueError("private summary rejected")
+    total_requests = 0
+    for job, requests in proof_requests.items():
+        if type(requests) is not int or not 0 <= requests <= 2:
+            raise ValueError("private summary rejected")
+        if not requests:
+            continue
+        total_requests += requests
+        status = proofs[job]
+        label = ("visible" if status == "visible_application_controls" else
+                 "closed" if status == "form_closed_signal" else
+                 "held_unknown" if status in {"form_request_held", "form_rate_limited", "form_body_held"}
+                 or status.startswith("form_http_") else "unproved")
+        counts[label] += 1
+    if total_requests != physical_requests or sum(counts.values()) > 1:
+        raise ValueError("private summary rejected")
+    return counts
 
 
 def verify_and_route_leads(
@@ -2046,7 +2134,7 @@ def run_live_job_level_check(
                                 and private_delivery_evidence_output.resolve() == private_report_output.resolve())
                             or (output is not None and private_delivery_evidence_output.resolve() == output.resolve())):
         raise ValueError("private delivery evidence rejected")
-    if private_us_once and (not private_requested or max_records != 10 or max_employer_requests != 5
+    if private_us_once and (not private_requested or max_records != PRIVATE_US_RECORD_CAP or max_employer_requests != 5
                             or not check_application_forms or europe_rehearsal_countries is not None):
         raise ValueError("private link report rejected")
     if private_requested:
@@ -2207,6 +2295,9 @@ def run_live_job_level_check(
                             "employer_requests_sent": physical["employer"],
                             "detail_requests_sent": 0, "form_requests_sent": 0,
                             "form_capable_leads": 0,
+                            "prefilter_counts": dict.fromkeys(PRIVATE_US_PREFILTER_KEYS, 0),
+                            "detail_counts": dict.fromkeys(PRIVATE_US_DETAIL_KEYS, 0),
+                            "form_outcomes": dict.fromkeys(PRIVATE_US_FORM_KEYS, 0),
                             "private_report_rows": 0, "private_report_status": "withheld"}
                 return {
                     "mode": "headcountlabs_live_job_check",
@@ -2286,8 +2377,16 @@ def run_live_job_level_check(
 
             private_selected = {}
             private_negatives = []
-            eligible_private_leads = (_private_form_capable_leads(collected_leads)
-                                      if private_us_once and not stop_reason else [])
+            prefilter_counts = dict.fromkeys(PRIVATE_US_PREFILTER_KEYS, 0)
+            eligible_private_leads = []
+            if private_us_once:
+                if stop_reason:
+                    prefilter_counts = None if list_attempted and raw_records is None else prefilter_counts
+                    if prefilter_counts is not None:
+                        prefilter_counts["unprocessed"] = raw_records if list_attempted else 0
+                else:
+                    prefilter_counts["malformed_row"] = (raw_records if list_attempted else 0) - len(collected_leads)
+                    eligible_private_leads = _private_form_capable_leads(collected_leads, prefilter_counts)
             routing = verify_and_route_leads(
                 eligible_private_leads if private_us_once else collected_leads,
                 repository=repo,
@@ -2369,6 +2468,9 @@ def run_live_job_level_check(
                     "detail_requests_sent": employer_steps["detail"],
                     "form_requests_sent": employer_steps["form"],
                     "form_capable_leads": len(eligible_private_leads),
+                    "prefilter_counts": prefilter_counts,
+                    "detail_counts": _private_detail_partition(routing),
+                    "form_outcomes": _private_form_partition(routing, employer_steps["form"]),
                     "private_report_rows": len(rows),
                     "private_report_status": "sealed" if rows else "withheld",
                 }

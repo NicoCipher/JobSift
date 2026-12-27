@@ -11,11 +11,11 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: jobsift-headcount-us-form-proof-once-dec27
+  group: jobsift-headcount-us-wide-proof-once-dec27
   cancel-in-progress: false
 jobs:
   preflight:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/diagnostic/headcount-us-form-proof-once-dec27' && github.run_attempt == 1 && github.sha == inputs.expected_sha && github.actor == 'NicoCipher' && github.triggering_actor == 'NicoCipher'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/diagnostic/headcount-us-wide-proof-once-dec27' && github.run_attempt == 1 && github.sha == inputs.expected_sha && github.actor == 'NicoCipher' && github.triggering_actor == 'NicoCipher'
     permissions: {}
     runs-on: ubuntu-latest
     timeout-minutes: 3
@@ -36,7 +36,7 @@ jobs:
           sha = env.get("GITHUB_SHA", "")
           run_id = env.get("GITHUB_RUN_ID", "")
           recipient = env.get("PRIVATE_RECIPIENT", "")
-          ref = "refs/heads/diagnostic/headcount-us-form-proof-once-dec27"
+          ref = "refs/heads/diagnostic/headcount-us-wide-proof-once-dec27"
           valid = (
               bool(re.fullmatch(r"[0-9a-f]{40}", sha)) and sha != "0" * 40
               and bool(re.fullmatch(r"[1-9][0-9]{0,18}", run_id))
@@ -75,7 +75,7 @@ jobs:
           PY
   proof:
     needs: preflight
-    if: needs.preflight.result == 'success' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/diagnostic/headcount-us-form-proof-once-dec27' && github.run_attempt == 1 && github.sha == inputs.expected_sha && github.actor == 'NicoCipher' && github.triggering_actor == 'NicoCipher'
+    if: needs.preflight.result == 'success' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/diagnostic/headcount-us-wide-proof-once-dec27' && github.run_attempt == 1 && github.sha == inputs.expected_sha && github.actor == 'NicoCipher' && github.triggering_actor == 'NicoCipher'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     environment: jobsift-headcount-us-form-proof-once-dec27
@@ -124,7 +124,7 @@ jobs:
           report="$(mktemp)"
           trap 'rm -f "$report"' EXIT
           timeout --signal=TERM 100s python -m job_scout.headcountlabs_verify verify-live \
-            --private-us-once --max-records 10 --max-employer-requests 5 --check-application-forms \
+            --private-us-once --max-records 50 --max-employer-requests 5 --check-application-forms \
             --private-report-recipient="$PRIVATE_RECIPIENT" \
             --private-report-output "$RUNNER_TEMP/private-link.enc" \
             --private-delivery-evidence-output "$RUNNER_TEMP/private-delivery-evidence.enc" > "$report" 2>/dev/null || { echo "Bounded proof held."; exit 1; }
@@ -159,6 +159,8 @@ jobs:
           print("Data discovered via Headcount Labs (ODbL 1.0). No delivery.")
           for key in bounds:
               print(f"{key}: {r[key] if r[key] is not None else 'unknown'}")
+          for field in ("prefilter_counts", "detail_counts", "form_outcomes"):
+              print(f"{field}: {json.dumps(r[field], sort_keys=True, separators=(',', ':'))}")
           print(f"status: {r['status']}")
           PY
       - name: Ciphertext only

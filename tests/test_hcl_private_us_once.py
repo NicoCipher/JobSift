@@ -15,7 +15,7 @@ from job_scout import private_link_report as crypto
 from job_scout.private_delivery_evidence import open_private_delivery_evidence, seal_private_delivery_evidence
 
 RUN = 12345
-REF = "refs/heads/diagnostic/headcount-us-form-proof-once-dec27"
+REF = "refs/heads/diagnostic/headcount-us-wide-proof-once-dec27"
 ENV = {
     "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "workflow_dispatch",
     "GITHUB_REPOSITORY": "NicoCipher/JobSift", "GITHUB_REPOSITORY_ID": "1356268330",
@@ -48,9 +48,9 @@ class USOnce(unittest.TestCase):
                     # this posting-only page; no list request for zero count.
                     count = 0 if request.url.params.get("has_application_url") == "true" else 3
                     return httpx.Response(200, json={"count": count})
-                return httpx.Response(200, json={"count": 10})
+                return httpx.Response(200, json={"count": 0 if mode == "zero_count" else 500})
             assert request.url.path == "/v1/jobs"
-            limit = 3 if mode in {"posting_only", "posting_only_stale"} else 10
+            limit = 3 if mode in {"posting_only", "posting_only_stale"} else 50
             assert request.url.params["limit"] == str(limit)
             # Build original provider-shaped records, not pre-verified jobs.
             data = []
@@ -69,7 +69,7 @@ class USOnce(unittest.TestCase):
                 })
             if mode in {"mixed", "unsupported", "lever"}:
                 for i, record in enumerate(data):
-                    if mode == "unsupported" or mode == "mixed" and i < 7:
+                    if mode == "unsupported" or mode == "mixed" and i < 47:
                         url = f"https://job-boards.greenhouse.io/example{i}/jobs/{7000000000+i}"
                         record["postings"] = [{"source": "greenhouse", "posting_status": "listed",
                                                "posting_url": {"state": "known", "value": url},
@@ -86,6 +86,10 @@ class USOnce(unittest.TestCase):
                     record["postings"][0]["source_posted_at"] = (now - timedelta(hours=1)).isoformat()
                 data[1]["postings"][0].pop("posting_url")  # URL-less record
                 data[2]["postings"][0]["posting_url"] = {"state": "known", "value": "https://example.invalid/unmapped"}
+            if mode == "duplicate":
+                data = [data[0]] * limit
+            if mode == "bad_shape":
+                return httpx.Response(200, json={"data": {"unknown": True}}, headers={"X-Data-Records-Charged": "0"})
             if mode == "ambiguous":
                 for record in data:
                     record["postings"][0]["source_posting_id"] = "contradictory fixture"
@@ -138,7 +142,7 @@ class USOnce(unittest.TestCase):
                 httpx.Client(transport=httpx.MockTransport(employer), trust_env=False) as ac:
             path = Path(tmp)/"private.enc"
             evidence_path = Path(tmp)/"delivery.enc"
-            kwargs = dict(private_us_once=True, max_records=10, max_employer_requests=5,
+            kwargs = dict(private_us_once=True, max_records=50, max_employer_requests=5,
                           check_application_forms=True, api_key="jc_live_synthetic", now=now,
                           hcl_client=hc, ats_client=ac,
                           private_report_recipient=crypto.recipient_public_key(key), private_report_output=path,
@@ -185,9 +189,9 @@ class USOnce(unittest.TestCase):
         result, index, employer, rows = self.run_case()
         self.assertEqual(index, ["/v1/usage/analytics", "/v1/jobs/count", "/v1/jobs"])
         crypto.validate_private_us_summary(result)
-        self.assertEqual(result["api_records_consumed"], 10)
-        self.assertEqual(result["raw_indexed_records"], 10)
-        self.assertEqual(result["provider_records_charged"], 10)
+        self.assertEqual(result["api_records_consumed"], 50)
+        self.assertEqual(result["raw_indexed_records"], 50)
+        self.assertEqual(result["provider_records_charged"], 50)
         self.assertEqual(len(employer), 4)
         self.assertEqual(result["employer_requests_sent"], 4)
         self.assertEqual(result["detail_requests_sent"], 3)
@@ -195,6 +199,10 @@ class USOnce(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0].region, "us")
         self.assertTrue(rows[0].application_form_visible)
+        self.assertEqual(result["prefilter_counts"]["eligible"], 50)
+        self.assertEqual(sum(result["detail_counts"].values()), 3)
+        self.assertEqual(result["detail_counts"]["selected_for_review"], 3)
+        self.assertEqual(result["form_outcomes"]["visible"], 1)
         self.assertNotIn("Example", str(result))
 
     def test_negative_evidence(self):
@@ -205,18 +213,26 @@ class USOnce(unittest.TestCase):
                 self.assertLessEqual(len(employer), 5)
                 self.assertFalse(rows)
                 self.assertEqual(result["private_report_rows"], 0)
+                crypto.validate_private_us_summary(result)
+                self.assertEqual(sum(result["detail_counts"].values()), result["detail_requests_sent"])
+                self.assertEqual(sum(result["form_outcomes"].values()), int(result["form_requests_sent"] > 0))
 
     def test_form_scope_prefilters_and_caps_physical_calls(self):
         for mode, expected_details, expected_forms, expected_rows in (
             ("mixed", 3, 1, 1), ("unsupported", 0, 0, 0),
-            ("lever", 3, 1, 1), ("ambiguous", 0, 0, 0),
+            ("lever", 3, 1, 1), ("ambiguous", 0, 0, 0), ("duplicate", 0, 0, 0),
             ("redirect", 3, 2, 1), ("throttled", 1, 0, 0),
         ):
             with self.subTest(mode=mode):
                 result, index, employer, rows = self.run_case(mode=mode)
                 crypto.validate_private_us_summary(result)
                 self.assertEqual(len(index), 3)
-                self.assertEqual(result["provider_records_charged"], 10)
+                self.assertEqual(result["provider_records_charged"], 50)
+                if mode == "mixed":
+                    self.assertEqual(result["prefilter_counts"]["outside_private_provider_scope"], 47)
+                    self.assertEqual(result["prefilter_counts"]["eligible"], 3)
+                if mode in {"ambiguous", "duplicate"}:
+                    self.assertEqual(result["prefilter_counts"]["identity_ambiguous"], 50)
                 self.assertEqual(result["detail_requests_sent"], expected_details)
                 self.assertEqual(result["form_requests_sent"], expected_forms)
                 self.assertEqual(len(employer), expected_details + expected_forms)
@@ -244,19 +260,19 @@ class USOnce(unittest.TestCase):
                     {"HCL_US_EXPECTED_SHA": "b"*40}, {"NEON_DATABASE_URL": "synthetic"}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.run_case(env={**ENV, **bad})
-        for bad in ({"max_records": 11}, {"max_employer_requests": 6},
+        for bad in ({"max_records": 51}, {"max_records": 10}, {"max_employer_requests": 6},
                     {"europe_rehearsal_countries": ["DE"]}, {"check_application_forms": False}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.run_case(**bad)
 
     def test_charge_contradictions_and_raw_rows(self):
         for mode, expected in (("zero_charge", 0), ("missing_charge", None), ("unknown_charge", None),
-                               ("overreturn", 10)):
+                               ("overreturn", 50)):
             with self.subTest(mode=mode):
                 result, index, employer, rows = self.run_case(mode=mode)
                 self.assertEqual(len(index), 3)
                 self.assertEqual(result["provider_records_charged"], expected)
-                self.assertEqual(result["raw_indexed_records"], 11 if mode == "overreturn" else 10)
+                self.assertEqual(result["raw_indexed_records"], 51 if mode == "overreturn" else 50)
                 self.assertEqual(result["status"], "held")
                 self.assertFalse(employer)
                 self.assertFalse(rows)
@@ -266,16 +282,44 @@ class USOnce(unittest.TestCase):
                 else:
                     crypto.validate_private_us_summary(result)
         result, _, _, _ = self.run_case(mode="malformed_row")
-        self.assertEqual(result["raw_indexed_records"], 10)
+        self.assertEqual(result["raw_indexed_records"], 50)
+        self.assertEqual(result["prefilter_counts"]["malformed_row"], 1)
         crypto.validate_private_us_summary(result)
+
+    def test_unknown_and_empty_partition(self):
+        result, index, employer, rows = self.run_case(mode="zero_count")
+        crypto.validate_private_us_summary(result)
+        self.assertEqual(len(index), 2)
+        self.assertEqual(sum(result["prefilter_counts"].values()), 0)
+        self.assertFalse(employer or rows)
+        result, index, employer, rows = self.run_case(mode="bad_shape")
+        crypto.validate_private_us_summary(result)
+        self.assertIsNone(result["raw_indexed_records"])
+        self.assertIsNone(result["prefilter_counts"])
+        self.assertFalse(employer or rows)
+
+    def test_form_partition_physical_count(self):
+        r = {"application_proofs": {"synthetic": "form_body_held"}, "application_proof_requests": {"synthetic": 1}}
+        self.assertEqual(verify._private_form_partition(r, 1)["held_unknown"], 1)
+        for routing, physical in ((r, 2), ({**r, "application_proofs": {}}, 1),
+                                  ({**r, "application_proof_requests": {"synthetic": True}}, 1),
+                                  ({"application_proofs": {"a": "visible_application_controls", "b": "visible_application_controls"},
+                                    "application_proof_requests": {"a": 1, "b": 1}}, 2)):
+            with self.assertRaises(ValueError):
+                verify._private_form_partition(routing, physical)
 
     def test_forged_summary(self):
         result, _, _, _ = self.run_case()
-        for bad in ({"status": "held"}, {"api_requests_sent": 0}, {"raw_indexed_records": 0},
+        for bad in ({"prefilter_counts": {**result["prefilter_counts"], "eligible": True}},
+                    {"detail_counts": {**result["detail_counts"], "selected_for_review": 2}},
+                    {"detail_counts": {**result["detail_counts"], "selected_for_review": 0, "stale": 3}},
+                    {"form_outcomes": {**result["form_outcomes"], "visible": 0}},
+                    {"prefilter_counts": {**result["prefilter_counts"], "raw_title": 0}},
+                    {"status": "held"}, {"api_requests_sent": 0}, {"raw_indexed_records": 0},
                     {"provider_records_charged": 0}, {"list_attempted": False},
                     {"employer_requests_sent": 0}, {"api_records_consumed": 0},
                     {"detail_requests_sent": 4}, {"form_requests_sent": 3},
-                    {"form_capable_leads": 11}, {"form_capable_leads": 0},
+                    {"form_capable_leads": 51}, {"form_capable_leads": 0},
                     {"raw_indexed_records": "synthetic"}, {"form_requests_sent": 0}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 crypto.validate_private_us_summary({**result, **bad})

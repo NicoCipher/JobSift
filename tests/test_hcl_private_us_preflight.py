@@ -12,7 +12,7 @@ WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/review-sourc
 TEXT = WORKFLOW.read_text()
 SCRIPTS = tuple("\n".join(line[10:] for line in body.splitlines())
                 for body in re.findall(r"          python3 -I - <<'PY'\n(.*?)\n          PY", TEXT, re.S))
-REF = "refs/heads/diagnostic/headcount-us-form-proof-once-dec27"
+REF = "refs/heads/diagnostic/headcount-us-wide-proof-once-dec27"
 SHA = "a" * 40
 ENV = {
     "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "workflow_dispatch",
@@ -82,4 +82,4 @@ class ProtectedPreflightTests(unittest.TestCase):
         assert proof.index("Verify exact saved protected run pin") < proof.index("actions/checkout")
         assert proof.index("Verify exact saved protected run pin") < proof.index("HEADCOUNTLABS_API_KEY")
         assert proof.count("HEADCOUNTLABS_API_KEY:") == 1
-        assert "--max-records 10 --max-employer-requests 5" in proof
+        assert "--max-records 50 --max-employer-requests 5" in proof

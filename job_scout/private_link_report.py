@@ -202,7 +202,7 @@ def private_report_workflow_context(env: Mapping[str, str], *, us_once: bool = F
     run = env.get("GITHUB_RUN_ID", "")
     attempt = env.get("GITHUB_RUN_ATTEMPT", "")
     sha = env.get("GITHUB_SHA", "")
-    ref = "refs/heads/diagnostic/headcount-us-form-proof-once-dec27" if us_once else "refs/heads/main"
+    ref = "refs/heads/diagnostic/headcount-us-wide-proof-once-dec27" if us_once else "refs/heads/main"
     if us_once and (env.get("HCL_US_APPROVED_RUN_ID") != run or env.get("HCL_US_EXPECTED_SHA") != sha
                     or env.get("GITHUB_REPOSITORY_OWNER_ID") != "155632225"
                     or env.get("GITHUB_ACTOR_ID") != "155632225"
@@ -222,23 +222,43 @@ def private_report_workflow_context(env: Mapping[str, str], *, us_once: bool = F
     return int(run), 1
 
 
+PRIVATE_US_RECORD_CAP = 50
+PRIVATE_US_PREFILTER_KEYS = (
+    "malformed_row", "outside_private_provider_scope", "index_prefilter_rejected",
+    "coordinate_unproved", "identity_ambiguous", "eligible", "unprocessed",
+)
+PRIVATE_US_DETAIL_KEYS = (
+    "closed", "stale", "unknown_age", "role_rejected", "region_rejected",
+    "work_mode_rejected", "other_brief_rejected", "selected_for_review",
+    "batch_suppressed", "provider_or_transport_held", "other_unconfirmed",
+)
+PRIVATE_US_FORM_KEYS = ("visible", "closed", "unproved", "held_unknown")
+
+
+def _validate_partition(value: object, keys: tuple[str, ...], total: int) -> None:
+    if (type(value) is not dict or set(value) != set(keys)
+            or any(type(n) is not int or not 0 <= n <= total for n in value.values())
+            or sum(value.values()) != total):
+        _fail()
+
+
 def validate_private_us_summary(report: object) -> None:
     """Exact enum/count-only summary, independently bound to the physical ceiling."""
     fields = {"mode", "status", "production_writes", "api_requests_sent", "api_records_consumed",
               "raw_indexed_records", "provider_records_charged", "list_attempted", "employer_requests_sent",
               "private_report_rows", "private_report_status", "detail_requests_sent",
-              "form_requests_sent", "form_capable_leads"}
+              "form_requests_sent", "form_capable_leads", "prefilter_counts", "detail_counts", "form_outcomes"}
     if (type(report) is not dict or set(report) != fields or report["mode"] != "headcountlabs_private_us_form_once"
             or report["status"] not in {"complete", "held"} or report["production_writes"] is not False
             or type(report["list_attempted"]) is not bool):
         _fail()
     for name, maximum in (("api_requests_sent", 3), ("employer_requests_sent", 5),
                           ("detail_requests_sent", 3), ("form_requests_sent", 2),
-                          ("form_capable_leads", 10), ("private_report_rows", 1)):
+                          ("form_capable_leads", PRIVATE_US_RECORD_CAP), ("private_report_rows", 1)):
         if type(report[name]) is not int or not 0 <= report[name] <= maximum:
             _fail()
     for name in ("api_records_consumed", "raw_indexed_records", "provider_records_charged"):
-        if report[name] is not None and (type(report[name]) is not int or not 0 <= report[name] <= 10):
+        if report[name] is not None and (type(report[name]) is not int or not 0 <= report[name] <= PRIVATE_US_RECORD_CAP):
             _fail()
     if (report["employer_requests_sent"] != report["detail_requests_sent"] + report["form_requests_sent"]
             or report["detail_requests_sent"] > report["form_capable_leads"]
@@ -247,6 +267,20 @@ def validate_private_us_summary(report: object) -> None:
             or report["form_capable_leads"] > (report["raw_indexed_records"] or 0)):
         _fail()
     sent, raw, charged = report["api_requests_sent"], report["raw_indexed_records"], report["provider_records_charged"]
+    if raw is None:
+        if report["prefilter_counts"] is not None or report["form_capable_leads"]:
+            _fail()
+    else:
+        _validate_partition(report["prefilter_counts"], PRIVATE_US_PREFILTER_KEYS, raw)
+        if (report["prefilter_counts"]["eligible"] != report["form_capable_leads"]
+                or (report["status"] == "complete" and report["prefilter_counts"]["unprocessed"])):
+            _fail()
+    _validate_partition(report["detail_counts"], PRIVATE_US_DETAIL_KEYS, report["detail_requests_sent"])
+    _validate_partition(report["form_outcomes"], PRIVATE_US_FORM_KEYS, int(report["form_requests_sent"] > 0))
+    if (report["form_outcomes"]["visible"] < report["private_report_rows"]
+            or (report["form_requests_sent"] and not report["detail_counts"]["selected_for_review"])):
+        _fail()
+
     spent, rows = report["employer_requests_sent"], report["private_report_rows"]
     if report["list_attempted"]:
         if sent != 3 or report["api_records_consumed"] != (max(raw, charged) if raw is not None and charged is not None else None):
