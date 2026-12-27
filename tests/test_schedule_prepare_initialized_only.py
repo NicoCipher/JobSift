@@ -1,7 +1,10 @@
 """The hourly preflight only needs schedule/receipt state, never legacy group repair."""
 
 import json
+import os
+import socket
 import sys
+import time
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -155,3 +158,111 @@ def test_native_postgres_schedule_prepare_skips_only_legacy_repair(
     # Other ordinary repository consumers retain the legacy repair path.
     assert not create_repository(path).initialized_only
     assert repairs == [True]
+
+
+@pytest.mark.skipif(
+    os.getenv("JOBSIFT_TEST_POSTGRES_URL")
+    != "postgresql://postgres:postgres@127.0.0.1:5432/postgres"
+    or not (
+        os.getenv("GITHUB_ACTIONS") == "true"
+        or os.getenv("JOBSIFT_COUNTABLE_LOCAL_TEST") == "1"
+    )
+    or any(
+        name.startswith("PG")
+        or name in {
+            "NEON_DATABASE_URL", "DATABASE_URL", "TURSO_DATABASE_URL",
+            "TURSO_AUTH_TOKEN", "GOOGLE_SERVICE_ACCOUNT_JSON",
+        }
+        for name in os.environ
+    ),
+    reason="requires explicitly authorized sterile disposable loopback PostgreSQL CI service",
+)
+@pytest.mark.parametrize("scenario", ["idle", "due", "stale", "blocked"])
+def test_native_schedule_prepare_reuses_one_physical_session(
+    migration_database, monkeypatch, scenario
+):
+    """Actual PostgreSQL transactions over one lease session; no hosted authority."""
+    import psycopg
+    from psycopg.rows import dict_row
+
+    from job_scout.storage.countable_repository_session import (
+        SequentialCountedRepositorySession,
+    )
+    from job_scout.storage.postgres import PostgresRepository
+    from job_scout.storage.refresh_schedule import ScheduleRecoveryBlocked
+
+    assert migration_database == (
+        "postgresql://postgres:postgres@127.0.0.1:5432/jobsift_migration_ci"
+    )
+    monkeypatch.delenv("JOBSIFT_NEON_TRANSFER_GUARD", raising=False)
+    repository = PostgresRepository(migration_database, initialized_only=True)
+    schedule = InventoryRefreshScheduleStore(repository)
+    anchor = (
+        NOW if scenario == "idle"
+        else NOW - timedelta(hours=30 if scenario in {"stale", "blocked"} else 1)
+    )
+    first = schedule.next_due(now=anchor)
+    assert schedule.mark_completed(cohort=first.cohort, completed_at=anchor)
+    if scenario == "blocked":
+        InventoryRunStore(repository).create(
+            run_id="synthetic-blocked", plan_id="synthetic-plan", started_at=anchor,
+        )
+
+    def deny_python_transport(*_args, **_kwargs):
+        raise AssertionError("Python network forbidden in native schedule test")
+
+    monkeypatch.setattr(socket.socket, "connect", deny_python_transport)
+    monkeypatch.setattr(socket, "getaddrinfo", deny_python_transport)
+    monkeypatch.setenv("JOBSIFT_NEON_TRANSFER_GUARD", "true")
+    physical = []
+
+    def controlled(*, site, database_url, **kwargs):
+        assert site == "repository" and database_url == migration_database
+        raw = psycopg.connect(migration_database, **kwargs)
+        physical.append(raw)
+        return raw
+
+    session = SequentialCountedRepositorySession(
+        controlled_connector=controlled, database_url=migration_database,
+        row_factory=dict_row, clock=time.monotonic,
+        deadline=time.monotonic() + 30, max_leases=8,
+    )
+
+    def prepare():
+        with session:
+            return inventory_refresh.prepare_scheduled_cohort(
+                repository=PostgresRepository(migration_database, initialized_only=True),
+                now=NOW, check_auto_proof_receipts=True,
+            )
+
+    if scenario == "blocked":
+        with pytest.raises(ScheduleRecoveryBlocked) as blocked:
+            prepare()
+        assert (blocked.value.active_count, blocked.value.lag_hours) == (1, 30)
+    else:
+        result = prepare()
+        assert result["should_run"] is (scenario != "idle")
+        assert result["cohort"] == (
+            None if scenario == "idle" else schedule.cohort_for(NOW)
+        )
+        assert result["proof_receipt_due"] is False
+        assert result["recovery"]["recovered"] is (scenario == "stale")
+        assert result["recovery"]["skipped_cohorts"] == (29 if scenario == "stale" else 0)
+
+    assert len(physical) == 1 and physical[0].closed
+    assert session._leases == {"idle": 5, "due": 4, "stale": 4, "blocked": 3}[scenario]
+    # Independent fixture readback after the single counted session closed.
+    monkeypatch.delenv("JOBSIFT_NEON_TRANSFER_GUARD")
+    with repository.connect() as connection:
+        count = connection.execute(
+            "SELECT COUNT(*) FROM inventory_refresh_schedule_recovery_audit"
+        ).fetchone()[0]
+        assert count == (1 if scenario == "stale" else 0)
+        completed = connection.execute(
+            "SELECT last_completed_cohort FROM inventory_refresh_schedule_state"
+        ).fetchone()[0]
+        assert completed == (
+            schedule.cohort_for(NOW) - 1 if scenario == "stale" else first.cohort
+        )
+        if scenario == "blocked":
+            assert connection.execute("SELECT status FROM inventory_runs").fetchone()[0] == "running"

@@ -41,6 +41,18 @@ class NativeConnection:
     def __init__(self, pq, pointer):
         self.pq, self.pointer = pq, pointer
 
+    @property
+    def closed(self):
+        return self.pointer is None
+
+    @property
+    def broken(self):
+        return self.closed or self.pq.PQstatus(self.pointer) != 0
+
+    @property
+    def info(self):
+        return types.SimpleNamespace(transaction_status=self.pq.PQtransactionStatus(self.pointer))
+
     def close(self):
         self.pq.PQfinish(self.pointer)
         self.pointer = None
@@ -50,6 +62,8 @@ class CountedConnectorTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         native.NativeLoopbackRelayTests.setUpClass.__func__(cls)
+        cls.pq.PQtransactionStatus.argtypes = [ctypes.c_void_p]
+        cls.pq.PQtransactionStatus.restype = ctypes.c_int
 
     def setUp(self):
         native.NativeLoopbackRelayTests.setUp(self)
@@ -136,7 +150,7 @@ class CountedConnectorTests(unittest.TestCase):
                                         deadline=time.monotonic() + 15,
                                         dial=dial or denied, driver=self.driver)
 
-    def execute(self, connector_factory, *, receipt=True, repository_factory):
+    def execute(self, connector_factory, *, receipt=True, repository_factory, clock=lambda: NOW):
         # Use real scheduler CLI admission and existing repository connector.
         # Local runner has no psycopg package, so only its rows import is shimmed;
         # the driver itself is actual libpq. Nothing calls psycopg.connect.
@@ -144,7 +158,7 @@ class CountedConnectorTests(unittest.TestCase):
         rows.dict_row = row_factory
         package = types.ModuleType("psycopg")
         package.rows = rows
-        launcher = GuardedScheduleLauncher(self.scope, DSN, lambda: NOW,
+        launcher = GuardedScheduleLauncher(self.scope, DSN, clock,
                                            lambda *_: self.reservation if receipt else None,
                                            connector_factory)
         with patch.dict(sys.modules, {"psycopg": package, "psycopg.rows": rows}):
@@ -153,23 +167,81 @@ class CountedConnectorTests(unittest.TestCase):
                                                 repository_factory=repository_factory)
 
     def test_actual_scheduler_guard_to_native_tls_adapter(self):
+        dial, peer = self.backend()
+        adapter = self.connector(dial=dial)
+        with TemporaryDirectory() as temp:
+            repo = SQLiteRepository(Path(temp) / "fixture.db")
+
+            def factory(_scope):
+                for _ in range(5):
+                    logical = connect_postgres("repository", DSN, row_factory=row_factory,
+                                               autocommit=False, connect_timeout=5)
+                    logical.close()
+                return repo
+
+            self.execute(lambda *_: adapter, repository_factory=factory)
+        peer.join(5)
+        self.assertEqual(self.events, ["startup", "finished"])
+        self.assertEqual(len(self.dials), 1)
+        self.assertEqual(len(self.driver_calls), 1)
+        self.assertEqual(adapter.counters[0], 1)
+        self.assertGreater(sum(adapter.counters[1:]), 1000)
+        with self.assertRaises(NeonTransferAdmissionHeld):
+            connect_postgres("repository", DSN, legacy_connect=lambda *_: self.fail("direct bypass"))
+        self.assertEqual(len(self.dials), 1)
+
+    def test_scheduler_ninth_lease_holds_without_reconnect(self):
+        dial, peer = self.backend()
+        adapter = self.connector(dial=dial)
+
+        def factory(_scope):
+            for _ in range(9):
+                logical = connect_postgres("repository", DSN, row_factory=row_factory,
+                                           autocommit=False, connect_timeout=5)
+                logical.close()
+            self.fail("ninth lease should hold")
+
+        with self.assertRaises(ScheduleAdmissionHeld):
+            self.execute(lambda *_: adapter, repository_factory=factory)
+        peer.join(5)
+        self.assertEqual(len(self.dials), 1)
+        self.assertEqual(len(self.driver_calls), 1)
+        self.assertEqual(self.events, ["startup", "finished"])
+
+    def test_scheduler_regressed_clock_holds_reused_session(self):
+        dial, peer = self.backend()
+        adapter = self.connector(dial=dial)
+        moment = [NOW]
+
+        def factory(_scope):
+            logical = connect_postgres("repository", DSN, row_factory=row_factory,
+                                       autocommit=False, connect_timeout=5)
+            logical.close()
+            moment[0] = NOW - timedelta(seconds=1)
+            connect_postgres("repository", DSN, row_factory=row_factory,
+                             autocommit=False, connect_timeout=5)
+            self.fail("clock regression should hold")
+
+        with self.assertRaises(ScheduleAdmissionHeld):
+            self.execute(lambda *_: adapter, repository_factory=factory, clock=lambda: moment[0])
+        peer.join(5)
+        self.assertEqual(len(self.dials), 1)
+        self.assertEqual(len(self.driver_calls), 1)
+        self.assertEqual(self.events, ["startup", "finished"])
+
+    def test_direct_adapter_aggregates_two_native_connections(self):
         first_dial, first_peer = self.backend()
         second_dial, second_peer = self.backend()
         dialers = iter((first_dial, second_dial))
         adapter = self.connector(dial=lambda *args: next(dialers)(*args))
         counts = []
-        with TemporaryDirectory() as temp:
-            repo = SQLiteRepository(Path(temp) / "fixture.db")
-
-            def factory(_scope):
-                for _ in range(2):
-                    raw = connect_postgres("repository", DSN, row_factory=row_factory,
-                                           autocommit=False, connect_timeout=5)
-                    raw.close()
-                    counts.append(adapter.counters)
-                return repo
-
-            self.execute(lambda *_: adapter, repository_factory=factory)
+        adapter.bind(self.scope, self.reservation, NOW)
+        with adapter:
+            for _ in range(2):
+                raw = adapter(site="repository", database_url=DSN, row_factory=row_factory,
+                              autocommit=False, connect_timeout=5)
+                raw.close()
+                counts.append(adapter.counters)
         first_peer.join(5)
         second_peer.join(5)
         self.assertEqual(self.events, ["startup", "finished", "startup", "finished"])
@@ -178,9 +250,6 @@ class CountedConnectorTests(unittest.TestCase):
         self.assertEqual(adapter.counters[0], 2)
         self.assertGreater(sum(adapter.counters[1:]), sum(counts[0][1:]))
         self.assertGreater(sum(adapter.counters[1:]), 1000)
-        with self.assertRaises(NeonTransferAdmissionHeld):
-            connect_postgres("repository", DSN, legacy_connect=lambda *_: self.fail("direct bypass"))
-        self.assertEqual(len(self.dials), 2)
 
     def test_unknown_receipt_never_constructs_or_dials(self):
         def denied(*_):
