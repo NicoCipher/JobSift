@@ -13,7 +13,11 @@ from test_postgres_integration import migration_database  # noqa: F401
 from test_private_delivery_receiver import BOARD, CANONICAL, FORM, POST, Gateway
 
 from job_scout.application_proof import probe_application
-from job_scout.delivery_destinations import ClientSheetDestinationStore
+from job_scout.delivery_destinations import (
+    DELIVERY_FIELDS,
+    DELIVERY_FIELDS_V2,
+    ClientSheetDestinationStore,
+)
 from job_scout.delivery_profiles import ClientDeliveryProfileStore, delivery_profile_control_id
 from job_scout.domain.models import Job, SearchBrief
 from job_scout.exact_core_posting import (
@@ -58,7 +62,7 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.mark.parametrize("case", [
-    "manual", "primary", "baseline", "success", "lost", "delayed", "revoked", "wrong_tab", "duplicate", "changed",
+    "manual", "primary", "date_scope", "baseline", "success", "lost", "delayed", "revoked", "wrong_tab", "duplicate", "changed",
 ])
 def test_native_counted_compact_stage_and_release(migration_database, monkeypatch, case):  # noqa: F811
     """Exercise the existing native stage and writer, not a hosted receiver."""
@@ -108,6 +112,11 @@ def test_native_counted_compact_stage_and_release(migration_database, monkeypatc
         return psycopg.connect(_LOCAL_DB, **kwargs)
 
     gateway = Gateway()
+    mapping = {"Job Title": "Role", "Company Name": "Company", "Job Link": "URL"}
+    if case in {"manual", "primary", "date_scope"}:
+        fields = DELIVERY_FIELDS_V2 if case == "date_scope" else DELIVERY_FIELDS
+        mapping = {name: name for name in fields}
+        gateway.rows = [list(fields)]
     def admitted_session():
         return SequentialCountedRepositorySession(
             controlled_connector=controlled, database_url=_LOCAL_DB, row_factory=dict_row,
@@ -120,7 +129,7 @@ def test_native_counted_compact_stage_and_release(migration_database, monkeypatc
         destination = ClientSheetDestinationStore(repo).register_google_sheet(
             client_id=brief.client_id, destination_id="fixture-dest", display_name="Fixture",
             spreadsheet="fixture-sheet", tab_name="Jobs",
-            column_mapping={"Job Title": "Role", "Company Name": "Company", "Job Link": "URL"},
+            column_mapping=mapping,
             gateway=gateway,
         )
         profiles = ClientDeliveryProfileStore(repo)
@@ -291,6 +300,14 @@ def _exercise_approved_release(case, repo, batch, scope, expiry, gateway, monkey
         return release_managed_receipt(repository=repo, approval=pin, authorize=authorize,
                                        clock=lambda: datetime.now(UTC))
 
+    if case == "date_scope":
+        with pytest.raises(ManagedReleaseHeld):
+            invoke()
+        assert not calls and not writes
+        result = invoke(replace(approval, action="append_one_with_date"))
+        assert result == {"confirmed_rows": 1, "append_attempts": 1, "replay_appends": 0}
+        assert len(writes) == 1 and writes[0][-1].startswith("Pending:")
+        return
     if preparation is not None:
         with pytest.raises(ManagedReleaseHeld):
             invoke(replace(approval, generation_id="not-this-generation"))
@@ -327,7 +344,11 @@ def _exercise_approved_release(case, repo, batch, scope, expiry, gateway, monkey
         result = invoke()
     assert result == {"confirmed_rows": 1, "append_attempts": int(case != "delayed"), "replay_appends": 0}
     assert len(writes) == 1 and len(after_reads) >= 2
-    assert writes[0] == ["Senior Software Engineer", "Fictional", CANONICAL + "/apply"]
+    assert writes[0][:3] == ["Senior Software Engineer", "Fictional", CANONICAL + "/apply"]
+    if preparation is not None:
+        assert len(writes[0]) == len(DELIVERY_FIELDS)
+        assert writes[0][3] == "" and writes[0][6] == batch.batch_id
+        assert writes[0][8] == batch.items[0].representative_job_id
     assert invoke() == {"confirmed_rows": 1, "append_attempts": 0, "replay_appends": 0}
     assert len(writes) == 1
 

@@ -14,6 +14,7 @@ from hashlib import sha256
 import httpx
 
 from job_scout.ashby_board_review import AshbyBoardReviewState
+from job_scout.compact_core_proof import SOURCES as COMPACT_SOURCES
 from job_scout.delivery_destinations import ClientSheetDestinationStore
 from job_scout.delivery_profiles import ClientDeliveryProfileStore, delivery_profile_control_id
 from job_scout.headcount_recurring_registry import RecurringRegistrySnapshot
@@ -247,6 +248,11 @@ def _route_native(page, scope, *, preparation, approved_companies, brief, client
                                 and not _authorized(lead,approved_companies,preparation,brief)}
     core_holds = _core_negative_holds(page.leads)
     eligible = tuple(lead for lead in admitted if lead.job_id not in unsupported_negative_ids and not _core_held(lead,core_holds))
+    if prepare_native:
+        # A native preparation grant does not authorize the compact form path.
+        # Writing these to inventory now would make a later compact grant
+        # reject its own candidate as an existing full-body observation.
+        eligible = tuple(lead for lead in eligible if lead.source_platform not in COMPACT_SOURCES)
     page._claim.take()
     if not SourceDiscoveryStore(preparation.repository).claim_publication_grant(
             grant_id=grant.reservation_id, policy_sha256=grant.reservation_sha256,
@@ -435,6 +441,16 @@ def _prepare_core_receipt(page, scope, eligible, *, repository, grant, approved_
             continue
         if not _core_current_matches(repository,grant,scope,clock()):
             raise IndexJournalHeld('recurring compact preparation held')
+        # Skip known history before spending a form slot. The compact stage
+        # still rechecks identity and dedupe under the writer lock.
+        with repository.connect() as connection:
+            if connection.execute(
+                "SELECT 1 FROM jobs WHERE id=? OR (source=? AND source_board_id=? AND source_job_id=?)",
+                (job.id, job.source, job.source_board_id, job.source_job_id),
+            ).fetchone() or repository._is_historically_surfaced(
+                connection, job, grant.client_id, destination.logical_uri,
+            ):
+                continue
         before=physical['accepted']
         form=probe_application(job,client,remaining_requests=min(form_cap-forms,grant.max_requests-before),
                                retain_observed_form_url=True)

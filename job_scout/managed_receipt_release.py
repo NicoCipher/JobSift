@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal
 
-from job_scout.delivery_destinations import ClientSheetDestinationStore
+from job_scout.delivery_destinations import DELIVERED_ON, ClientSheetDestinationStore
 from job_scout.delivery_profiles import ClientDeliveryProfileStore, delivery_profile_control_id
 from job_scout.domain.daily_batch import RetryableDestinationConflict
 from job_scout.export.batch_sheets import ClientSheetPublisher, GoogleSheetsGateway
@@ -42,7 +42,7 @@ class ManagedReleaseApproval:
     generation_id: str
     evaluation_id: str
     expires_at: datetime
-    action: Literal["append_one", "reconcile_only"]
+    action: Literal["append_one", "append_one_with_date", "reconcile_only"]
 
 
 def release_managed_receipt(*, repository, approval, authorize, clock):
@@ -61,7 +61,7 @@ def release_managed_receipt(*, repository, approval, authorize, clock):
 def _release(repository, approval, authorize, clock):
     session = _adapter.get()
     if (type(approval) is not ManagedReleaseApproval
-            or approval.action not in ("append_one", "reconcile_only")
+            or approval.action not in ("append_one", "append_one_with_date", "reconcile_only")
             or type(approval.sheet_id) is not int
             or not approval.generation_id
             or type(approval.expires_at) is not datetime or approval.expires_at.tzinfo is not UTC
@@ -118,7 +118,10 @@ def _release(repository, approval, authorize, clock):
         # readback and replay. Never start it on a depleted verification session.
         if session._max_leases - session._leases < 19:
             _hold()
-        if approval.action != "append_one" or batch.status != "prepared":
+        # V2 uses a separate post-commit date projection. A one-append
+        # approval alone must not authorize a second Google mutation.
+        action = "append_one_with_date" if DELIVERED_ON in destination.column_mapping else "append_one"
+        if approval.action != action or batch.status != "prepared":
             _hold()
         profiles = ClientDeliveryProfileStore(repository)
         profile = profiles.get(approval.client_id, approval.destination_id)
@@ -128,7 +131,7 @@ def _release(repository, approval, authorize, clock):
         _hold()
 
     def authorize_write():
-        if not fresh or approval.action != "append_one":
+        if not fresh or approval.action != action:
             _hold()
         check_authority()
 

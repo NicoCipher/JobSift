@@ -37,6 +37,12 @@ from job_scout.teamtailor_discovery_preparation import TeamtailorDiscoveryPrepar
 
 
 def _records(case):
+    if case == "compact":
+        from test_private_delivery_receiver import CANONICAL
+        from test_private_delivery_receiver import POST as SMART_ID
+        item = _hcl_record("compact", CANONICAL, "smartrecruiters", country="US", source_posting_id=SMART_ID)
+        item["postings"][0]["application_url"]["value"] = CANONICAL + "/apply"
+        return [item]
     if case == "core":
         return [_hcl_record(f"core-{n}", f"https://job-boards.greenhouse.io/fixture/jobs/{90000+n}",
                             "greenhouse", country="US", source_posting_id=str(90000+n)) for n in range(5)]
@@ -57,6 +63,7 @@ def _records(case):
 
 
 @pytest.mark.parametrize(("case", "cap", "expected", "selected"), [
+    ("compact", 5, [FEED, URL, APPLY], 1),
     ("empty", 5, [FEED, URL, APPLY], 1),
     ("same", 5, [URL, APPLY, FEED], 1),
     ("soft", 5, [FEED, URL, APPLY], 1),
@@ -81,6 +88,9 @@ def test_recurring_scoped_board_reuses_same_page_budget_and_receipt(
     prep = TeamtailorDiscoveryPreparation(repo, grant, store, database=Path(repo.path), clock=lambda: NOW)
     profile = ClientDeliveryProfileStore(repo).get(brief.client_id, dest.destination_id)
     approved = {"greenhouse:fixture": "Synthetic"}
+    if case == "compact":
+        from test_private_delivery_receiver import BOARD as SMART_BOARD
+        approved[f"smartrecruiters:{SMART_BOARD}"] = "Synthetic"
     digest = provisioning_payload_sha256(approved)
     snapshot = RecurringRegistrySnapshot(tuple(approved.items()), "a"*64, None, digest, "mixed", False, NOW)
     run = VerifiedRecurringRun(1, "b"*40, NOW, "manual" if case == "empty" else "primary", NOW)
