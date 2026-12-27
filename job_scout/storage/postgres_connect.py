@@ -7,8 +7,10 @@ provider meter, wire cutoff or automatic policy/credential loader here.
 """
 
 import os
+import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
+from datetime import UTC, datetime, timedelta
 
 _GUARD = "JOBSIFT_NEON_TRANSFER_GUARD"
 _SITES = frozenset({
@@ -16,6 +18,9 @@ _SITES = frozenset({
     "operator_health", "pilot_attribution",
 })
 _adapter = ContextVar("job_scout_guarded_postgres_adapter", default=None)
+_MANUAL_DISPLAY_SITE = "canonical_profile_display"
+_manual_display_lock = threading.Lock()
+_manual_display_consumed = threading.Event()
 
 
 class NeonTransferAdmissionHeld(RuntimeError):
@@ -45,11 +50,61 @@ def guarded_postgres_scope(controlled_connector):
         _adapter.reset(token)
 
 
-def connect_postgres(site, database_url, *, legacy_connect=None, **kwargs):
+def _validate_manual_display(database_url, manual_env, manual_clock, legacy_connect, kwargs):
+    """Protected, one-shot read-only exception; no routine guard authorization.
+
+    The real driver is reachable only from the pinned protected worker process
+    environment. The already approved manual exception is not a durable
+    account reservation; test-only injected connectors cannot select the
+    raw driver through this path.
+    """
+    if database_url != "" or os.getenv(_GUARD) is not None or _adapter.get() is not None:
+        _held()
+    actual = legacy_connect is None
+    if (actual and manual_env is not os.environ) or (not actual and manual_env is os.environ):
+        _held()
+    try:
+        # Revalidate independently immediately before the sole native driver
+        # boundary. Never trust a runner's previously assembled TLS kwargs.
+        from job_scout.canonical_profile_once import _pin, _target
+        from job_scout.canonical_profile_readonly import _validate
+        from job_scout.operator_transport import transport_key
+
+        now = datetime.now(UTC) if actual else manual_clock()
+        hosts, scope, deadline = _pin(manual_env, now)
+        _validate(scope)
+        expected = _target(hosts, manual_env.get("JOBSIFT_CANONICAL_DATABASE_DSN"))
+        if transport_key(manual_env.get("JOBSIFT_PROVISIONING_KEY", "")) is None:
+            _held()
+        if actual:
+            from psycopg.rows import dict_row
+
+            expected["row_factory"] = dict_row
+        if expected != kwargs or now + timedelta(seconds=15) >= deadline:
+            _held()
+    except Exception:  # noqa: BLE001 - no private target/credential/authority error
+        _held()
+    if actual:
+        with _manual_display_lock:
+            if _manual_display_consumed.is_set():
+                _held()
+            # Debit before driver invocation, including a failed connect.
+            _manual_display_consumed.set()
+
+
+def connect_postgres(
+    site, database_url, *, legacy_connect=None, manual_env=None, manual_clock=None, **kwargs,
+):
     """Single existing-driver seam; a guard hold never falls back or retries."""
 
     mode = os.getenv(_GUARD)
     controlled = _adapter.get()
+    if site == _MANUAL_DISPLAY_SITE:
+        _validate_manual_display(database_url, manual_env, manual_clock, legacy_connect, kwargs)
+        if os.getenv(_GUARD) is not None or _adapter.get() is not None:
+            _held()
+    elif manual_env is not None or manual_clock is not None:
+        _held()
     if mode in {None, "false"} and controlled is None:
         # Exactly the legacy direct connection or existing health test seam.
         if legacy_connect is None:

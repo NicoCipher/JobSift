@@ -76,6 +76,12 @@ type ControlStatus = {
   control_ready: boolean;
   inventory: { state: string };
   operator_snapshot: OperatorSnapshot;
+  canonical_display_only?: boolean;
+  canonical_profile_display?: {
+    kind: "canonical_profile_display"; catalogue_complete: false; controls_available: false;
+    observed_at: string; profile: { profile_id: string; client_name: string; destination_name: string;
+      profile_status: "paused" | "active"; delivery_mode: "review" | "auto"; daily_quota: number; sheet_status: "ready" | "disabled" };
+  };
   targeted_paused_registration?: {
     kind: "targeted_paused_registration";
     catalogue_complete: false;
@@ -220,16 +226,19 @@ export function ClientWorkspace({
 
   const latestSnapshot = status?.operator_snapshot;
   const targeted = status?.targeted_paused_registration;
-  const targetedProfileId = targeted?.profile.profile_id;
+  const canonical = status?.canonical_profile_display;
+  const canonicalOnly = status?.canonical_display_only === true;
+  const targetedProfileId = canonical?.profile.profile_id ?? targeted?.profile.profile_id;
   const stateVerified =
     status !== null &&
     !statusError &&
     !awaitingFreshState &&
-    !targeted &&
+    !targeted && !canonicalOnly && !canonical &&
     latestSnapshot?.complete === true &&
     latestSnapshot?.truncated !== true;
 
   const configured = useMemo(() => {
+    if (canonicalOnly) return [];
     const catalogue = new Map(
       profiles.map((profile) => [profile.profile_id, profile] as const),
     );
@@ -254,7 +263,7 @@ export function ClientWorkspace({
           (snapshot) => snapshot.profile_id === profile.profile_id,
         ) ?? null,
     }));
-  }, [profiles, latestSnapshot, targetedProfileId]);
+  }, [profiles, latestSnapshot, targetedProfileId, canonicalOnly]);
 
   const pending = stateVerified
     ? configured.filter(
@@ -730,13 +739,13 @@ export function ClientWorkspace({
             </div>
           </dl>
           <p className="js-scope-note">
-            {targeted ? "One registration is confirmed below. Full connected-Sheet totals are not verified." :
+            {canonicalOnly ? "Full connected-Sheet totals are not verified." : targeted ? "One registration is confirmed below. Full connected-Sheet totals are not verified." :
               <>Totals across all {configured.length} connected sheet{configured.length === 1 ? "" : "s"} (including paused).</>}
           </p>
         </div>
 
         <div className="js-sheets-toolbar">
-          <h2>Connected Sheets ({targeted ? "total unverified" : configured.length})</h2>
+          <h2>Connected Sheets ({targeted || canonicalOnly ? "total unverified" : configured.length})</h2>
           <Link href="/clients/new" className="js-add-sheet-btn">
             <UiIcon name="plus" size={16} />
             <span>Add a sheet</span>
@@ -755,6 +764,25 @@ export function ClientWorkspace({
             Current client state is not fully verified. Actions stay locked until the
             active JobSift operation finishes.
           </div>
+        ) : null}
+
+        {canonical ? (
+          <section className="client-grid js-sheets-list" aria-label="Confirmed stored profile">
+            <article className="client-card js-sheet-row">
+              <div className="client-card-head">
+                <div className="client-card-title">
+                  <span className="js-sheet-dot" data-tone="amber" aria-hidden="true" />
+                  <div style={{ minWidth: 0 }}>
+                    <h3>{canonical.profile.client_name}</h3>
+                    <p>{canonical.profile.destination_name}</p>
+                  </div>
+                </div>
+                <span className="client-state paused">Read-only</span>
+              </div>
+              <p className="js-sheet-meta-line">Stored profile {canonical.profile.profile_status} · {canonical.profile.delivery_mode === "review" ? "Review first" : "Automatic preference"} · {canonical.profile.daily_quota} daily cap</p>
+              <p className="metadata">This is a confirmed stored configuration, not confirmation that sourcing or delivery is running. Full client state and controls remain unverified.</p>
+            </article>
+          </section>
         ) : null}
 
         {targeted ? (

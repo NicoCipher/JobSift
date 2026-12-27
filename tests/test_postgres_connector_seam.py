@@ -294,7 +294,20 @@ def test_raw_driver_source_inventory_and_explicit_inline_diagnostic_exception():
                 assert isinstance(node.args[0], ast.Constant)
                 seam.append((relative, node.args[0].value))
     assert raw == ["job_scout/storage/postgres_connect.py"]
-    assert sorted(site for _, site in seam) == sorted(SITES)
+    assert sorted(site for _, site in seam) == sorted((*SITES, "canonical_profile_display"))
+    assert [path for path, site in seam if site == "canonical_profile_display"] == [
+        "job_scout/canonical_profile_once.py"
+    ]
     inline = [path.name for path in (ROOT / ".github/workflows").glob("*.yml")
               if "psycopg.connect(" in path.read_text()]
     assert inline == ["diagnose-neon-target.yml"]  # Separate guard-on early hold; no real adapter.
+
+
+@pytest.mark.parametrize("mode", [None, "false", "true", "unknown"])
+def test_canonical_manual_site_holds_without_protected_context(mode, monkeypatch):
+    if mode is not None:
+        monkeypatch.setenv(GUARD, mode)
+    calls = []
+    with pytest.raises(NeonTransferAdmissionHeld):
+        connect_postgres("canonical_profile_display", "", legacy_connect=lambda *a, **kw: calls.append((a, kw)))
+    assert calls == []

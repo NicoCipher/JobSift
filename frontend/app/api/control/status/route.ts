@@ -4,6 +4,7 @@ import { issueOperatorCapability, operatorCapabilityKey } from "../../../../lib/
 import { decryptProvisioningPayload } from "../../../../lib/provisioning-crypto";
 import { issueSheetHandle } from "../../../../lib/sheet-handle";
 import { readPinnedTargetedRegistration } from "../../../../lib/targeted-paused-registration-server";
+import { readPinnedCanonicalProfile } from "../../../../lib/canonical-profile-display-server";
 
 export const dynamic = "force-dynamic";
 
@@ -1039,6 +1040,7 @@ export async function GET(request: NextRequest) {
   }
 
   const token = process.env.JOBSIFT_GITHUB_TOKEN?.trim() ?? "";
+  const canonicalPin = process.env.JOBSIFT_CANONICAL_PROFILE_DISPLAY_PIN ?? "";
   if (!token) {
     const unavailable = (name: string, workflow: string) => ({
       name,
@@ -1050,6 +1052,7 @@ export async function GET(request: NextRequest) {
       {
         data: {
           control_ready: false,
+          ...(canonicalPin.trim() ? { canonical_display_only: true } : {}),
           inventory: unavailable("Refresh Live Job Inventory", workflows.inventory),
           delivery: unavailable("Client Delivery Control", workflows.delivery),
           operator_snapshot: {
@@ -1069,6 +1072,31 @@ export async function GET(request: NextRequest) {
       },
       { headers: { "Cache-Control": "no-store" } },
     );
+  }
+
+  if (canonicalPin.trim()) {
+    const display = ownerAuthConfigured() && isOwner(request)
+      ? await readPinnedCanonicalProfile({
+        rawPin: canonicalPin, githubToken: token,
+        provisioningKey: process.env.JOBSIFT_PROVISIONING_KEY?.trim() ?? "", fetcher: fetch,
+      }) : null;
+    const unavailable = (name: string, workflow: string) => ({
+      name, state: "unverified", url: `https://github.com/${owner}/${repo}/actions/workflows/${workflow}`, runs: [],
+    });
+    // Display-only evidence from one canonical profile is never a catalogue.
+    // Do not read or mix ordinary/diagnostic snapshots in this mode.
+    return NextResponse.json({ data: {
+      control_ready: false, canonical_display_only: true,
+      inventory: unavailable("Refresh Live Job Inventory", workflows.inventory),
+      delivery: unavailable("Client Delivery Control", workflows.delivery),
+      ...(display ? { canonical_profile_display: display } : {}),
+      operator_snapshot: {
+        run: null, profiles: [], complete: false, truncated: true, observed_at: null,
+        control_request_id: null, confirmed_control_request_id: null, confirmed_run: null, control_trace: null,
+        state_error: display ? "One stored client profile is confirmed. Full catalogue and live controls remain unverified."
+          : "Canonical profile evidence is unavailable. Controls stay locked.",
+      },
+    } }, { headers: { "Cache-Control": "no-store" } });
   }
 
   try {
