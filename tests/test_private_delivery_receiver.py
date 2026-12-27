@@ -68,7 +68,8 @@ class Receiver(unittest.TestCase):
         brief = SearchBrief.model_validate({'client_id': 'fixture', 'target_roles': ['Software Engineer'], 'preferred_terms': ['software'],
             'target_market': {'countries': ['United States'], 'intent': 'must', 'unknown_policy': 'reject'},
             'work_mode': {'modes': ['remote'], 'intent': 'must', 'unknown_policy': 'reject'}})
-        mandatory_scenarios = {'compact-blank', 'compact-unmatched-preference', 'compact-prefer-rule', 'compact-permissive-must'}
+        blank_success = {'compact-blank', 'compact-blank-rejection', 'compact-blank-needs-review'}
+        mandatory_scenarios = blank_success | {'compact-unmatched-preference', 'compact-prefer-rule', 'compact-permissive-must'}
         if scenario in mandatory_scenarios:
             raw = brief.model_dump(mode='json')
             raw['posting_freshness'] = {'max_age_hours': 72, 'unknown_policy': 'reject'}
@@ -124,7 +125,7 @@ class Receiver(unittest.TestCase):
                 managed_brief_sha256=managed.brief_sha256 if scenario.startswith('compact') else None)
             def invoke(*, envelope=body):
                 return recheck_private_delivery_fixture(repository=repo,client=client,brief=brief,scope=scope,expected_scope_sha256=fixture_scope_sha256(scope),envelope=envelope,recipient_key=key,now=now,prepare_compact=scenario.startswith('compact'))
-            if scenario in mandatory_scenarios - {'compact-blank'}:
+            if scenario in mandatory_scenarios - blank_success:
                 with self.assertRaises(PrivateDeliveryHeld): invoke()
                 self.assertEqual(len(calls), 2)
                 self.assertEqual(gateway.appends, 0)
@@ -160,8 +161,8 @@ class Receiver(unittest.TestCase):
                 batch=invoke()
                 self.assertEqual(len(batch.items),1)
                 proof = batch.request.employer_publication_proofs[0]
-                self.assertEqual(proof.mandatory_only_verified, 'mandatory_only_verified' if scenario == 'compact-blank' else None)
-                if scenario != 'compact-blank':
+                self.assertEqual(proof.mandatory_only_verified, 'mandatory_only_verified' if scenario in blank_success else None)
+                if scenario not in blank_success:
                     self.assertNotIn('mandatory_only_verified', proof.model_dump(mode='json'))
                 self.assertEqual(len(calls),4)
                 with repo.connect() as c:
@@ -173,6 +174,52 @@ class Receiver(unittest.TestCase):
                 self.assertEqual(match_job(stored,brief).decision.value,'reject')
                 self.assertEqual(repo.select_deliveries([job],brief.client_id,dest.logical_uri),[])
                 from job_scout.orchestration.daily_batch import prepare_daily_batch
+                if scenario in {'compact-blank-rejection', 'compact-blank-needs-review'}:
+                    import json
+                    from job_scout.compact_core_proof import MARKER, compact_payload_digest, match_digest
+                    from job_scout.storage.daily_batches import posting_evidence
+
+                    store = DailyBatchStore(repo, initialize=False)
+                    with repo.connect() as c:
+                        original = store._candidates(c, brief.client_id, (job.id,), dest.logical_uri,
+                                                     batch.request.match_scope_id)[0].match
+                        update = ({'rejection_reasons': ['mandatory exclusion']}
+                                  if scenario == 'compact-blank-rejection' else
+                                  {'matched_reasons': ['needs review: remote uncertain']})
+                        malformed = original.model_copy(update=update)
+                        # Simulate an internally consistent, but semantically unacceptable,
+                        # persisted proof. Digest equality alone cannot authorize publication.
+                        forged = proof.model_copy(update={'match_sha256': match_digest(malformed)})
+                        altered_job = stored.model_copy(deep=True)
+                        altered_job.raw_metadata[MARKER]['provenance_sha256'] = forged.provenance_sha256()
+                        forged = forged.model_copy(update={'compact_sha256': compact_payload_digest(altered_job)})
+                        self.assertTrue(forged.matches(altered_job))
+                        c.execute('UPDATE jobs SET payload_json=? WHERE id=?',
+                                  (altered_job.model_dump_json(), job.id))
+                        c.execute('UPDATE scoped_job_matches SET matched_reasons_json=?, rejection_reasons_json=? '
+                                  'WHERE job_id=? AND client_id=? AND match_scope_id=?',
+                                  (json.dumps(malformed.matched_reasons), json.dumps(malformed.rejection_reasons),
+                                   job.id, brief.client_id, batch.request.match_scope_id))
+                    request = batch.request.model_copy(update={
+                        'employer_publication_proofs': (forged,),
+                        'idempotency_key': 'malformed-mandatory-proof',
+                        'evidence_sha256': store.evidence_digest(brief.client_id, (job.id,),
+                                                                 match_scope_id=batch.request.match_scope_id),
+                    })
+                    self.assertFalse(forged.matches_request_match(request, malformed))
+                    self.assertEqual(len(prepare_daily_batch(repository=repo, request=request).items), 0)
+                    item = batch.items[0].model_copy(update={'evidence_sha256': posting_evidence(altered_job, malformed)})
+                    with repo.connect() as c, self.assertRaisesRegex(BatchConflict, 'compact scope changed'):
+                        store._verify_selected(c, batch.model_copy(update={'request': request, 'items': (item,)}))
+                    # Exercise the independent current-brief gate inside selection verification.
+                    with (
+                        patch.object(type(forged), 'matches_request_match', return_value=True),
+                        repo.connect() as c,
+                        self.assertRaisesRegex(BatchConflict, 'mandatory match changed'),
+                    ):
+                        store._verify_selected(c, batch.model_copy(update={'request': request, 'items': (item,)}))
+                    self.assertEqual(gateway.appends, 0)
+                    return
                 if scenario == 'compact-provenance':
                     from job_scout.compact_core_proof import MARKER, CoreCompactPublicationProof
                     proof=batch.request.employer_publication_proofs[0]
@@ -292,7 +339,8 @@ class Receiver(unittest.TestCase):
             with self.subTest(scenario=scenario): self.case(scenario)
 
     def test_blank_preferences_mandatory_only(self):
-        for scenario in ('compact-blank', 'compact-unmatched-preference', 'compact-prefer-rule', 'compact-permissive-must'):
+        for scenario in ('compact-blank', 'compact-blank-rejection', 'compact-blank-needs-review',
+                         'compact-unmatched-preference', 'compact-prefer-rule', 'compact-permissive-must'):
             with self.subTest(scenario=scenario): self.case(scenario)
 
     def test_fixture(self):

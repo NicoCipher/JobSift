@@ -1155,11 +1155,14 @@ class DailyBatchStore:
         if mandatory_only:
             from job_scout.domain.models import SearchBrief
 
-            if not blank_optional_preferences(SearchBrief.model_validate_json(managed["search_brief_json"])):
+            current_brief = SearchBrief.model_validate_json(managed["search_brief_json"])
+            if not blank_optional_preferences(current_brief):
                 raise _OriginalPublicationHeld("prepared posting is no longer fresh at delivery: optional preferences changed")
+            return current_brief
+        return None
 
     def _verify_selected(self, c, result):
-        self._verify_managed_publication_scope(c, result.request)
+        current_brief = self._verify_managed_publication_scope(c, result.request)
         self._verify_observation_window(result)
         candidates = self._candidates(
             c,
@@ -1195,6 +1198,12 @@ class DailyBatchStore:
                 if not isinstance(proof, CoreCompactPublicationProof) or not proof.matches_request_match(result.request, v.match):
                     raise _OriginalPublicationHeld("prepared posting is no longer fresh at delivery: compact scope changed")
                 mandatory_only = proof.mandatory_only_verified is not None
+                if mandatory_only:
+                    from job_scout.domain.models import SearchBrief
+                    from job_scout.mandatory_only_match import mandatory_only_match
+
+                    if type(current_brief) is not SearchBrief or not mandatory_only_match(current_brief, v.match):
+                        raise _OriginalPublicationHeld("prepared posting is no longer fresh at delivery: mandatory match changed")
             if v.greenhouse_pair_held:
                 raise _OriginalPublicationHeld("prepared posting is no longer fresh at delivery: conflicting exact Greenhouse vacancy identity")
             if v.lifecycle_blocks_publication:
