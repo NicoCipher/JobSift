@@ -490,3 +490,105 @@ def test_pegel_market_country_mismatch_holds_without_requests(tmp_path, market: 
     assert res["index_requests"] == 0
     assert res["employer_requests_sent"] == 0
     assert index_calls == []
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "dup_pegel_market",
+        "invalid_pegel_market",
+        "pegel_country_mismatch",
+        "dup_yubhub_page_reordered_query",
+        "yubhub_query_page_mismatch",
+        "yubhub_region_mismatch",
+        "yubhub_bad_max_records",
+    ],
+)
+def test_shared_slot_rejects_invalid_or_duplicate_plan_before_any_request(tmp_path, case: str) -> None:
+    """Any invalid or duplicate YubHub/Pegel step must leave ledger and jobs untouched with JEH held."""
+    guard, store, _, _, _ = _seed_fixture(tmp_path, records=6, requests=6)
+    approved = _admit(store, (US_URL, EU_DE_URL))
+    repo = store.repository
+    us_brief = _us_brief()
+    eu_brief = _eu_brief()
+    de_only = _country_eu_brief("Germany")
+    us_query = {"q": "software engineer", "country": "US", "arrangement": "remote"}
+    us_page = YubHubFixturePage("us", "/search", tuple(us_query.items()))
+    us_page_reordered = YubHubFixturePage("us", "/search", tuple(reversed(tuple(us_query.items()))))
+    valid_yh = (YubHubSlotStep(us_brief, us_page, 1, search_query=us_query),)
+    valid_pg = (PegelSlotStep(eu_brief, "berlin", 1),)
+
+    if case == "dup_pegel_market":
+        yubhub_steps, pegel_steps = valid_yh, (PegelSlotStep(eu_brief, "berlin", 1), PegelSlotStep(eu_brief, "berlin", 1))
+    elif case == "invalid_pegel_market":
+        yubhub_steps, pegel_steps = valid_yh, (PegelSlotStep(eu_brief, "not-a-market", 1),)
+    elif case == "pegel_country_mismatch":
+        yubhub_steps, pegel_steps = valid_yh, (PegelSlotStep(de_only, "paris", 1),)
+    elif case == "dup_yubhub_page_reordered_query":
+        yubhub_steps = (
+            YubHubSlotStep(us_brief, us_page, 1, search_query=us_query),
+            YubHubSlotStep(us_brief, us_page_reordered, 1, search_query=dict(us_page_reordered.query)),
+        )
+        pegel_steps = valid_pg
+    elif case == "yubhub_query_page_mismatch":
+        yubhub_steps = (
+            YubHubSlotStep(
+                us_brief,
+                us_page,
+                1,
+                search_query={"q": "backend engineer", "country": "US", "arrangement": "remote"},
+            ),
+        )
+        pegel_steps = valid_pg
+    elif case == "yubhub_region_mismatch":
+        yubhub_steps = (YubHubSlotStep(eu_brief, us_page, 1, search_query=us_query),)
+        pegel_steps = valid_pg
+    else:
+        assert case == "yubhub_bad_max_records"
+        yubhub_steps = (YubHubSlotStep(us_brief, us_page, 99, search_query=us_query),)
+        pegel_steps = valid_pg
+
+    ledger_before = guard.diagnostics()
+    with repo.connect() as conn:
+        jobs_before = conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+    calls: list[str] = []
+
+    def fail_on_call(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        raise AssertionError(f"unexpected request: {request.url}")
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(fail_on_call), trust_env=False) as yh_client,
+        httpx.Client(transport=httpx.MockTransport(fail_on_call), trust_env=False) as pg_client,
+        httpx.Client(transport=httpx.MockTransport(fail_on_call), trust_env=False) as e_client,
+    ):
+        res = run_yubhub_pegel_shared_slot(
+            repository=repo,
+            guard=guard,
+            now=NOW,
+            yubhub_index_client=yh_client,
+            pegel_index_client=pg_client,
+            employer_client=e_client,
+            approved_companies=approved,
+            direct_verification_state=DirectVerificationRunState(),
+            initial_ordinal=1,
+            total_employer_request_cap=3,
+            yubhub_egress_sha256=EGRESS[ProposedSource.YUBHUB],
+            pegel_egress_sha256=EGRESS[ProposedSource.PEGEL],
+            yubhub_steps=yubhub_steps,
+            pegel_steps=pegel_steps,
+            enabled=True,
+        )
+
+    assert res["status"] == "authority_held"
+    assert res["next_ordinal"] == 1
+    assert res["employer_requests_sent"] == 0
+    assert res["yubhub"]["index_requests"] == 0
+    assert res["pegel"]["index_requests"] == 0
+    assert res["jobseveryhour"]["status"] == "held_pending_shared_ledger_admission"
+    assert res["jobseveryhour"]["index_requests"] == 0
+    assert calls == []
+    assert guard.diagnostics() == ledger_before
+    with repo.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == jobs_before
+

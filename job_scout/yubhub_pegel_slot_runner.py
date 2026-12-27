@@ -21,20 +21,23 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from job_scout.europe_brief_policy import approved_europe_brief, explicit_europe_countries
 from job_scout.free_job_indexes import _fixture_client
 from job_scout.headcountlabs_verify import DirectVerificationRunState
-from job_scout.pegel_admitted_fixture import collect_admitted_pegel_fixture_page
+from job_scout.pegel_admitted_fixture import _MARKET_COUNTRY, collect_admitted_pegel_fixture_page
 from job_scout.pegel_fixture_session import PegelFixtureSession, TrustedPegelFixtureEvidence
 from job_scout.search_brief import SearchBrief
 from job_scout.storage.shared_index_quota import MAX_RUN_REQUESTS
 from job_scout.storage.shared_quota_v2_fixture import FixtureSharedIndexQuotaV2
 from job_scout.storage.shared_quota_v2_preview import ProposedSource
 from job_scout.storage.sqlite import SQLiteRepository
+from job_scout.workable_private_review import _region_scope
 from job_scout.yubhub_admitted_fixture import collect_admitted_yubhub_fixture_page
 from job_scout.yubhub_fixture_session import (
     TrustedYubHubFixtureEvidence,
     YubHubFixturePage,
     YubHubFixtureSession,
+    _valid_page,
 )
 
 
@@ -72,6 +75,101 @@ def _jeh_held_summary() -> dict[str, Any]:
 
 def _ledger_halted(guard: FixtureSharedIndexQuotaV2) -> bool:
     return guard.diagnostics().get("halted") is True
+
+
+def _validate_yubhub_plan(
+    yubhub_steps: tuple[YubHubSlotStep, ...],
+    *,
+    guard: FixtureSharedIndexQuotaV2,
+    yubhub_egress_sha256: str | None,
+) -> bool:
+    if not yubhub_steps:
+        return True
+    if not yubhub_egress_sha256 or not guard._authorized(
+        ProposedSource.YUBHUB,
+        guard.authority.scope,
+        guard.authority.floor,
+        yubhub_egress_sha256,
+    ):
+        return False
+    seen_keys: set[tuple[str, tuple[tuple[str, str], ...]]] = set()
+    max_cap = min(30, guard.authority.scope.record_cap)
+    for step in yubhub_steps:
+        if (
+            type(step) is not YubHubSlotStep
+            or type(step.brief) is not SearchBrief
+            or not _valid_page(step.page)
+            or type(step.max_records) is not int
+            or not 1 <= step.max_records <= max_cap
+            or (step.search_query is None) == (step.facet is None)
+        ):
+            return False
+        scope = _region_scope(step.brief)
+        if scope is None or (scope[0] == "eu" and not approved_europe_brief(step.brief)):
+            return False
+        region = "us" if scope[0] == "us" else "europe"
+        if step.page.region != region:
+            return False
+        if step.search_query is not None:
+            if (
+                type(step.search_query) is not dict
+                or not step.search_query
+                or any(type(k) is not str or type(v) is not str for k, v in step.search_query.items())
+                or step.page.path != "/search"
+                or step.search_query != dict(step.page.query)
+            ):
+                return False
+        else:
+            assert step.facet is not None
+            if (
+                type(step.facet) is not tuple
+                or len(step.facet) != 2
+                or step.facet[0] not in {"skill", "category"}
+                or type(step.facet[1]) is not str
+                or not step.facet[1].strip()
+                or step.page.query != ()
+                or step.page.path != f"/stats/by-facet/{step.facet[0]}/{step.facet[1]}"
+            ):
+                return False
+        canonical_key = (step.page.path, tuple(sorted(step.page.query)))
+        if canonical_key in seen_keys:
+            return False
+        seen_keys.add(canonical_key)
+    return True
+
+
+def _validate_pegel_plan(
+    pegel_steps: tuple[PegelSlotStep, ...],
+    *,
+    guard: FixtureSharedIndexQuotaV2,
+    pegel_egress_sha256: str | None,
+) -> bool:
+    if not pegel_steps:
+        return True
+    if not pegel_egress_sha256 or not guard._authorized(
+        ProposedSource.PEGEL,
+        guard.authority.scope,
+        guard.authority.floor,
+        pegel_egress_sha256,
+    ):
+        return False
+    seen_markets: set[str] = set()
+    max_cap = min(12, guard.authority.scope.record_cap)
+    for step in pegel_steps:
+        if (
+            type(step) is not PegelSlotStep
+            or type(step.brief) is not SearchBrief
+            or type(step.market) is not str
+            or step.market not in _MARKET_COUNTRY
+            or step.market in seen_markets
+            or not approved_europe_brief(step.brief)
+            or _MARKET_COUNTRY[step.market] not in explicit_europe_countries(step.brief)
+            or type(step.max_records) is not int
+            or not 1 <= step.max_records <= max_cap
+        ):
+            return False
+        seen_markets.add(step.market)
+    return True
 
 
 def run_yubhub_pegel_shared_slot(
@@ -139,9 +237,13 @@ def run_yubhub_pegel_shared_slot(
     ):
         return held
 
-    if yubhub_steps and not yubhub_egress_sha256:
-        return held
-    if pegel_steps and not pegel_egress_sha256:
+    # Validate every planned YubHub page and Pegel market BEFORE any request
+    # or ledger/job mutation so invalid or duplicate input leaves state untouched.
+    if not _validate_yubhub_plan(
+        yubhub_steps, guard=guard, yubhub_egress_sha256=yubhub_egress_sha256
+    ) or not _validate_pegel_plan(
+        pegel_steps, guard=guard, pegel_egress_sha256=pegel_egress_sha256
+    ):
         return held
 
     ordinal = initial_ordinal
@@ -169,9 +271,6 @@ def run_yubhub_pegel_shared_slot(
     # --- YubHub phase (isolated: failure/429 stops YubHub only unless ledger halts) ---
     if yubhub_steps and not ledger_halted:
         assert yubhub_egress_sha256 is not None
-        yub_pages = tuple(step.page for step in yubhub_steps)
-        if len(set(yub_pages)) != len(yub_pages):
-            return held
         for step in yubhub_steps:
             if _ledger_halted(guard):
                 ledger_halted = True
@@ -227,9 +326,6 @@ def run_yubhub_pegel_shared_slot(
     # --- Pegel phase (independent of YubHub hold, stopped if shared ledger halted) ---
     if pegel_steps and not ledger_halted:
         assert pegel_egress_sha256 is not None
-        markets = tuple(step.market for step in pegel_steps)
-        if len(set(markets)) != len(markets):
-            return held
         for step in pegel_steps:
             if _ledger_halted(guard):
                 ledger_halted = True
