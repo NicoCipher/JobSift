@@ -970,24 +970,53 @@ def test_jeh_holds_candidate_on_cleanup_failure_and_session_id_change(
     assert employer_c == []
 
 
-def test_jeh_live_mcp_transport_default_off_quota_cooldown_and_hold(
+def test_jeh_direct_call_and_replay_bypasses_fail_closed(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Bounded live MCP transport is default-off and reuses shared quota, cooldown, and verification."""
+    """Direct-call, forged-authority, env-flag, non-fixture transport, and replay bypasses fail closed."""
+    import job_scout.jeh_mcp_transport as transport_mod
     from job_scout.jeh_mcp_transport import (
-        JEH_LIVE_MCP_ENV_FLAG,
-        JehLiveMcpAuthorization,
-        resolve_jeh_leads_live,
-        route_jeh_live_through_shared_pipeline,
+        _execute_mcp_session_requests,
+        execute_jeh_mcp_with_shared_admission,
+        run_jeh_mcp_session,
     )
-    from job_scout.storage.source_discovery import SHARED_INDEX_QUOTA_SOURCE
+    from job_scout.storage.shared_index_quota import SharedIndexQuota
 
     repo, store, approved = _store_and_admit(tmp_path)
     lead = _lead("jeh-ok")
     brief = _us_brief()
+
+    # 1. Public live-mode bypasses and caller-supplied authorization types are removed.
+    for removed in (
+        "resolve_jeh_leads_live",
+        "route_jeh_live_through_shared_pipeline",
+        "JehLiveMcpAuthorization",
+        "JEH_LIVE_MCP_ENV_FLAG",
+        "_reserve_live_mcp_run",
+    ):
+        assert not hasattr(transport_mod, removed), f"{removed} must not exist"
+
+    # 2. Setting env flags alone never authorizes real MCP requests.
+    monkeypatch.setenv("JOBSIFT_JEH_LIVE_MCP_ENABLED", "true")
+    monkeypatch.setenv("JOBSIFT_FREE_INDEXES_ENABLED", "true")
+    monkeypatch.setenv("JOBSIFT_FREE_INDEX_JEH_ENABLED", "true")
+
+    class _FakeSharedAdmission:
+        source = "jobseveryhour"
+        authorized = True
+        remaining_requests = 40
+
+    quota = SharedIndexQuota(store, clock=lambda: NOW)
+    for forged in (None, {}, {"source": "jobseveryhour"}, _FakeSharedAdmission(), quota):
+        out_leads, out = execute_jeh_mcp_with_shared_admission([lead], shared_admission=forged)
+        assert out.status == "shared_admission_unavailable"
+        assert out.requests_sent == 0
+        assert out.handshake_verified is False
+        assert out_leads == [lead]
+
+    # 3. Direct mode="live" calls fail closed on both public and private executors.
     mcp_calls: list[tuple[str, str]] = []
-    employer_calls: list[str] = []
-    transport = _make_mcp_transport(
+    mock_transport = _make_mcp_transport(
         {
             "jeh-ok": {
                 "id": "jeh-ok",
@@ -999,81 +1028,93 @@ def test_jeh_live_mcp_transport_default_off_quota_cooldown_and_hold(
         },
         calls_log=mcp_calls,
     )
-    auth = JehLiveMcpAuthorization(
-        scope_id="live-slot-1",
-        store=store,
-        now=NOW,
-        remaining_shared_requests=6,
-        max_mcp_requests=5,
-        max_resolutions=1,
-    )
+    with httpx.Client(transport=mock_transport, trust_env=False) as m_client:
+        with pytest.raises(ValueError, match="forbidden"):
+            run_jeh_mcp_session(
+                [lead],
+                client=m_client,
+                mode="live",
+                max_resolutions=1,
+                max_mcp_requests=5,
+            )
+        with pytest.raises(ValueError, match="trusted shared admission"):
+            _execute_mcp_session_requests(
+                [lead],
+                client=m_client,
+                mode="live",
+                max_resolutions=1,
+                max_mcp_requests=5,
+                allow_unproved_fixture=False,
+                shared_admission=_FakeSharedAdmission(),
+            )
+    assert mcp_calls == []
 
-    # 1. Default-off (enabled=False and env unset): 0 requests.
-    monkeypatch.delenv(JEH_LIVE_MCP_ENV_FLAG, raising=False)
-    _, out_off = resolve_jeh_leads_live([lead], authorization=auth, transport=transport)
-    assert out_off.status == "disabled_by_default"
-    assert out_off.requests_sent == 0
-
-    # 2. enabled=True without env flag: still disabled_by_default, 0 requests.
-    _, out_no_env = resolve_jeh_leads_live([lead], authorization=auth, enabled=True, transport=transport)
-    assert out_no_env.status == "disabled_by_default"
-    assert out_no_env.requests_sent == 0
-
-    # 3. Budget exceeding remaining_shared_requests is rejected before any send.
-    monkeypatch.setenv(JEH_LIVE_MCP_ENV_FLAG, "true")
-    bad_auth = replace(auth, remaining_shared_requests=4, max_mcp_requests=5)
-    _, out_bad = resolve_jeh_leads_live([lead], authorization=bad_auth, enabled=True, transport=transport)
-    assert out_bad.status == "authority_held"
-    assert out_bad.requests_sent == 0
-
-    # 4. Halted shared_index_quota blocks live MCP immediately with 0 requests.
-    with repo.connect() as conn:
-        conn.execute(
-            "INSERT INTO source_discovery_cursors "
-            "(discovery_source,query_id,crawl_id,page,pages,updated_at) VALUES (?,?,?,?,?,?) "
-            "ON CONFLICT(discovery_source,query_id) DO UPDATE SET crawl_id=excluded.crawl_id",
-            (SHARED_INDEX_QUOTA_SOURCE, "__state__", json.dumps({"halted": True}), 0, 1, NOW.isoformat()),
-        )
-    _, out_halted = resolve_jeh_leads_live([lead], authorization=auth, enabled=True, transport=transport)
-    assert out_halted.status == "quota_halted"
-    assert out_halted.requests_sent == 0
-
-    # Clear halt; execute bounded live MCP through shared pipeline -> unproved output stays HELD.
-    with repo.connect() as conn:
-        conn.execute(
-            "UPDATE source_discovery_cursors SET crawl_id=? WHERE discovery_source=? AND query_id=?",
-            (json.dumps({"halted": False}), SHARED_INDEX_QUOTA_SOURCE, "__state__"),
-        )
-    with httpx.Client(
-        transport=httpx.MockTransport(lambda r: (employer_calls.append(r.url.path) or httpx.Response(200))),
-        trust_env=False,
-    ) as e_client:
-        routed = route_jeh_live_through_shared_pipeline(
+    # 4. Real non-MockTransport httpx.Client fails closed with 0 requests in both fixture entry points.
+    with (
+        httpx.Client(transport=httpx.MockTransport(lambda _r: httpx.Response(200)), trust_env=False) as i_client,
+        httpx.Client(transport=httpx.HTTPTransport(retries=0), trust_env=False, follow_redirects=False) as live_client,
+        httpx.Client(transport=httpx.MockTransport(lambda _r: httpx.Response(200)), trust_env=False) as e_client,
+    ):
+        sess_out = run_jeh_mcp_session(
             [lead],
+            client=live_client,
+            mode="fixture",
+            max_resolutions=1,
+            max_mcp_requests=5,
+        )
+        assert sess_out.status == "authority_held"
+        assert sess_out.requests_sent == 0
+
+        page_out = collect_admitted_jeh_fixture_page(
             repository=repo,
+            store=store,
             brief=brief,
             now=NOW,
+            index_client=i_client,
+            mcp_client=live_client,
             employer_client=e_client,
+            feed_url=f"{JEH_BASE}/api/v1/remote.json",
             approved_companies=approved,
             direct_verification_state=DirectVerificationRunState(),
-            authorization=auth,
+            max_records=5,
+            remaining_requests=5,
+            max_resolutions=1,
+            max_mcp_requests=5,
             enabled=True,
-            mcp_transport=transport,
         )
-    assert routed["status"] == "live_routed_held"
-    assert routed["mcp_handshake_verified"] is True
-    assert routed["mcp_requests_sent"] == 4  # 3 handshake + 1 get_job
-    assert routed["verified_jobs"] == 0
-    assert routed["persisted_jobs"] == 0
-    assert routed["employer_requests_sent"] == 0
-    assert employer_calls == []
+        assert page_out["status"] == "authority_held"
+        assert page_out["index_requests"] == 0
+        assert page_out["mcp_requests_sent"] == 0
+        assert page_out["employer_requests_sent"] == 0
 
-    # 5. Replaying same scope_id is denied by the atomic one-shot cursor reservation.
-    _, out_replay = resolve_jeh_leads_live([lead], authorization=auth, enabled=True, transport=transport)
-    assert out_replay.status == "run_already_reserved"
-    assert out_replay.requests_sent == 0
+    # 5. Replay bypass inside one fixture session: duplicate record_id / canonical slug runs get_job only once.
+    dup_calls: list[tuple[str, str]] = []
+    dup_transport = _make_mcp_transport(
+        {
+            "jeh-ok": {
+                "id": "jeh-ok",
+                "url": f"{JEH_BASE}/job/jeh-ok/",
+                "company": "JEH Fixture",
+                "title": "Software Engineer",
+                "apply_url": US_URL,
+            }
+        },
+        calls_log=dup_calls,
+    )
+    with httpx.Client(transport=dup_transport, trust_env=False) as m_client:
+        dup_out = run_jeh_mcp_session(
+            [lead, lead],
+            client=m_client,
+            mode="fixture",
+            max_resolutions=5,
+            max_mcp_requests=10,
+            allow_unproved_fixture=True,
+        )
+    assert dup_out.status == "ok"
+    assert dup_out.resolutions_attempted == 1
+    assert dup_out.requests_sent == 4  # 3 handshake + 1 get_job (no replay)
 
-    # 6. HTTP 429 on live MCP persists cooldown in free-index:jobseveryhour and blocks next run.
+    # 6. HTTP 429 during session persists cooldown and holds all candidates.
     def rl_handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         method, req_id = body.get("method"), body.get("id")
@@ -1085,15 +1126,21 @@ def test_jeh_live_mcp_transport_default_off_quota_cooldown_and_hold(
             return httpx.Response(200, json=_tools_response(req_id))
         return httpx.Response(429, headers={"Retry-After": "180"})
 
-    rl_auth = replace(auth, scope_id="live-slot-2")
-    _, out_rl = resolve_jeh_leads_live(
-        [lead], authorization=rl_auth, enabled=True, transport=httpx.MockTransport(rl_handler)
-    )
-    assert out_rl.status == "rate_limited"
-    assert out_rl.rate_limited is True
+    with httpx.Client(transport=httpx.MockTransport(rl_handler), trust_env=False) as m_client:
+        rl_out = run_jeh_mcp_session(
+            [lead],
+            client=m_client,
+            mode="fixture",
+            max_resolutions=1,
+            max_mcp_requests=5,
+            allow_unproved_fixture=True,
+            store=store,
+            now=NOW,
+        )
+    assert rl_out.status == "rate_limited"
+    assert rl_out.rate_limited is True
+    assert rl_out.resolutions["jeh-ok"].employer_url is None
+    cooldown_row = store.get_cursor(discovery_source="free-index:jobseveryhour", query_id="__cooldown__")
+    assert cooldown_row is not None
 
-    next_auth = replace(auth, scope_id="live-slot-3", now=NOW + timedelta(seconds=60))
-    _, out_cd = resolve_jeh_leads_live([lead], authorization=next_auth, enabled=True, transport=transport)
-    assert out_cd.status == "cooldown_active"
-    assert out_cd.requests_sent == 0
 

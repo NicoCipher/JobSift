@@ -99,29 +99,29 @@ Farro (`#362`) are unchanged.
 - **JEH** (`job_scout/jeh_resolver.py`, `job_scout/jeh_mcp_transport.py`,
   `job_scout/jeh_admitted_fixture.py`): reuses `fetch_jobseveryhour` (persistent
   1-hour-per-feed fence in `source_discovery_cursors`), removes arbitrary
-  `resolver_fn` callables and dict shortcuts, and routes both fixture and
-  default-off live modes through one shared bounded MCP executor
-  (`run_jeh_mcp_session`). Sequence: `initialize` → `notifications/initialized`
-  → `tools/list` → bounded `tools/call` `get_job` → conditional `DELETE`
-  cleanup only if `initialize` issued a valid `Mcp-Session-Id`.
-  - **Fixture mode:** requires `_fixture_client` (`httpx.MockTransport` only,
-    `follow_redirects=False`).
-  - **Default-off live mode** (`resolve_jeh_leads_live`,
-    `route_jeh_live_through_shared_pipeline`): requires both `enabled=True` and
-    `JOBSIFT_JEH_LIVE_MCP_ENABLED=true`, explicit `JehLiveMcpAuthorization`,
-    local SQLite `SourceDiscoveryStore`, non-halted `shared_index_quota`
-    (read-only check), inactive `free-index:jobseveryhour` cooldown, and
-    atomic one-shot `mcp-run:<scope_id>` reservation within
-    `remaining_shared_requests <= MAX_RUN_REQUESTS`. Uses `retries=0`,
-    `follow_redirects=False`, `trust_env=False`, persists 429 cooldowns via
-    `Retry-After`, and hard-codes `allow_unproved_fixture=False`.
+  `resolver_fn` callables, dict shortcuts, public live-mode bypasses, env-flag
+  bypasses, and caller-supplied authorization objects.
+  - **Fixture mode** (`run_jeh_mcp_session`): requires `_fixture_client`
+    (`httpx.MockTransport` only, `follow_redirects=False`, `trust_env=False`).
+    Sequence: `initialize` → `notifications/initialized` → `tools/list` →
+    bounded `tools/call` `get_job` → conditional `DELETE` cleanup only if
+    `initialize` issued a valid `Mcp-Session-Id`. Rejects `mode != "fixture"`
+    and deduplicates duplicate `record_id`/slug entries within a session.
+  - **Real MCP seam** (`execute_jeh_mcp_with_shared_admission`): **fails
+    closed** (`status="shared_admission_unavailable"`, 0 requests sent) until a
+    reviewed trusted shared admission and atomic quota reservation explicitly
+    admits `"jobseveryhour"` (`_TRUSTED_SHARED_JEH_ADMISSION_TYPES` is empty
+    today because v1 admits only `headcountlabs`/`pegel` and v2 preview admits
+    only `headcountlabs`/`pegel`/`yubhub` while holding
+    `free-index:jobseveryhour`).
   - **Session safety:** any mid-session `Mcp-Session-Id` change (stateless →
     stateful, stateful → different ID, duplicate/malformed header), cleanup
     `DELETE` failure (non-200/202/204, redirect, exception, changed header, or
-    exhausted cleanup budget), or rate limit holds **every** candidate from the
-    session with zero employer GETs and zero promotions. Wrong-listing,
-    non-HTTPS, intermediary `jobseveryhour.com`, conflicting, prose-only,
-    error, or non-structured responses stay held. Routes only via
+    exhausted cleanup budget), or rate limit (HTTP 429 or 403+`Retry-After`)
+    holds **every** candidate from the session with zero employer GETs and zero
+    promotions. Wrong-listing, non-HTTPS, intermediary `jobseveryhour.com`,
+    conflicting, prose-only, error, or non-structured responses stay held.
+    Routes only via
     `persist_admitted_free_index_core_leads(..., expected_source="jobseveryhour")`
     with `authoritative_publication_date=False`.
 - **JEH official MCP `get_job` contract** (metadata-only `initialize` +
@@ -153,10 +153,10 @@ Farro (`#362`) are unchanged.
    (exit 28) through the HTTPS proxy with 0 confirmed HTTP responses.
 3. **Production storage & pause:** Neon ≥1 GB reserve after the Jan 1 UTC reset,
    and explicit authorization before live sourcing or delivery.
-4. **JEH output schema & activation:** bounded default-off live MCP transport
-   is implemented (`job_scout/jeh_mcp_transport.py`, local SQLite authority),
-   but `get_job` output schema and rate limits remain unproved until one
-   approved bounded capture.
+4. **JEH shared admission & output schema:** real MCP requests fail closed in
+   `execute_jeh_mcp_with_shared_admission` until reviewed trusted shared
+   admission/atomic quota admits `"jobseveryhour"` and an approved bounded
+   capture proves `get_job`'s output schema and rate limits.
 5. **Farro:** remains held (`#362`); CC BY 4.0 covers `/v1/stats` only.
 
 ### Consolidated bounded live-test proposal (requires approval)

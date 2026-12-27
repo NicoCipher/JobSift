@@ -1,37 +1,40 @@
-"""Shared bounded JEH MCP Streamable HTTP transport (fixture + default-off live).
+"""Shared bounded JEH MCP Streamable HTTP session executor (fixture-only; real calls fail closed).
 
-Provides one session executor reused by both the offline fixture composition
-(``job_scout.jeh_admitted_fixture``) and the default-off live MCP resolver
-entry point (``resolve_jeh_leads_live``).
+No public live-mode entry point, env-flag bypass, or caller-supplied
+authorization object exists in this module. Every real JEH MCP request must
+enter exclusively through the existing trusted shared admission and atomic
+quota reservation ledger — which does **not** currently admit
+``"jobseveryhour"`` (v1 admits ``headcountlabs``/``pegel``; v2 preview admits
+``headcountlabs``/``pegel``/``yubhub`` and explicitly holds
+``free-index:jobseveryhour``). Until a reviewed trusted shared admission and
+atomic quota reservation exists for JEH, real execution fails closed with zero
+network requests.
 
-Safety guarantees enforced on every session:
+Safety guarantees enforced on every fixture session:
 - Exact sequence: ``initialize`` -> ``notifications/initialized`` ->
   ``tools/list`` -> bounded ``tools/call get_job`` -> conditional ``DELETE``
   cleanup if and only if ``initialize`` issued a valid ``Mcp-Session-Id``.
-- ``follow_redirects=False``, ``trust_env=False``, ``retries=0``, response size
-  cap (``MAX_RESPONSE_BYTES``), strict JSON object decoding (no duplicate keys,
-  no non-standard JSON constants), and ``MCP-Protocol-Version`` header checks.
+- Strict ``_fixture_client`` boundary (``httpx.MockTransport`` only,
+  ``follow_redirects=False``, ``trust_env=False``, no ambient env/auth/cookies/
+  hooks/mounts/params), response size cap (``MAX_RESPONSE_BYTES``), strict JSON
+  object decoding (no duplicate keys or non-standard JSON constants), and
+  ``MCP-Protocol-Version`` header checks.
 - **Any mid-session ``Mcp-Session-Id`` change** (stateless -> stateful,
-  stateful -> different ID, duplicate/malformed header) **or cleanup failure**
+  stateful -> different ID, duplicate/malformed header), **cleanup failure**
   (non-200/202/204 ``DELETE``, redirect, exception, changed header, or
-  unavailable cleanup budget) **holds every candidate** from the session so
-  zero employer GETs and zero promotions occur.
-- Live mode is **default-off**: requires explicit ``enabled=True``,
-  ``JOBSIFT_JEH_LIVE_MCP_ENABLED=true``, and a ``JehLiveMcpAuthorization`` bound
-  to ``SourceDiscoveryStore`` (reusing ``free-index:jobseveryhour`` cooldowns,
-  atomic one-shot run reservations, and read-only inspection of the shared
-  ``shared_index_quota`` halt state without modifying v1/v2 quota schemas).
-- Unproved MCP output stays held in live mode (``allow_unproved_fixture`` is
-  hard-coded ``False`` in live mode).
+  exhausted cleanup budget), **or rate limit** (HTTP 429 or 403+``Retry-After``)
+  **holds every candidate** from the session so zero employer GETs and zero
+  promotions occur.
+- Duplicate ``record_id`` or canonical slug entries within a session are never
+  replayed against ``get_job``.
 """
 
 from __future__ import annotations
 
 import json
-import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any
 
 import httpx
@@ -40,16 +43,9 @@ from job_scout.free_job_indexes import (
     JEH_DEFAULT_COOLDOWN_SECONDS,
     MAX_RESPONSE_BYTES,
     FreeIndexLead,
-    _cooldown_active,
     _fixture_client,
-    _fixture_store,
     _parse_retry_after,
     _set_cooldown,
-    is_index_enabled,
-)
-from job_scout.headcountlabs_verify import (
-    DirectVerificationRunState,
-    persist_admitted_free_index_core_leads,
 )
 from job_scout.jeh_resolver import (
     JEH_MCP_ENDPOINT,
@@ -60,51 +56,32 @@ from job_scout.jeh_resolver import (
     build_jeh_initialize_rpc,
     build_jeh_initialized_notification,
     build_jeh_tools_list_rpc,
-    build_resolved_jeh_lead,
     extract_jeh_apply_url_from_mcp_result,
     jeh_job_slug,
     validate_jeh_job_ref,
     verify_jeh_mcp_handshake,
 )
 from job_scout.pegel_fixture_session import _reject_json_constant
-from job_scout.search_brief import SearchBrief
-from job_scout.storage.shared_index_quota import MAX_RUN_REQUESTS
-from job_scout.storage.source_discovery import (
-    SHARED_INDEX_QUOTA_SOURCE,
-    SourceDiscoveryStore,
-    _begin_write,
-)
-from job_scout.storage.sqlite import SQLiteRepository
+from job_scout.storage.source_discovery import SourceDiscoveryStore
 
-JEH_LIVE_MCP_ENV_FLAG = "JOBSIFT_JEH_LIVE_MCP_ENABLED"
-JEH_DEFAULT_MCP_TIMEOUT_SECONDS = 15.0
-_MCP_RUN_CURSOR_PREFIX = "mcp-run:"
 _MCP_BASE_HEADERS = {
     "Accept": "application/json, text/event-stream",
     "Content-Type": "application/json",
     "MCP-Protocol-Version": JEH_MCP_PROTOCOL_VERSION,
 }
 
-
-@dataclass(frozen=True)
-class JehLiveMcpAuthorization:
-    """Explicit bounded authorization for one default-off live JEH MCP session."""
-
-    scope_id: str
-    store: SourceDiscoveryStore
-    now: datetime
-    remaining_shared_requests: int
-    max_mcp_requests: int
-    max_resolutions: int
-    timeout_seconds: float = JEH_DEFAULT_MCP_TIMEOUT_SECONDS
+# Populated only when a reviewed trusted shared admission & atomic quota
+# reservation implementation explicitly admits "jobseveryhour". Empty today,
+# so real MCP requests always fail closed with zero sends.
+_TRUSTED_SHARED_JEH_ADMISSION_TYPES: tuple[type, ...] = ()
 
 
 @dataclass(frozen=True)
 class JehMcpSessionOutcome:
     """Complete auditable result of one bounded JEH MCP session."""
 
-    mode: str  # "fixture" | "live"
-    status: str  # ok | disabled_by_default | authority_held | quota_halted | cooldown_active | run_already_reserved | handshake_failed | session_id_changed | cleanup_failed | rate_limited
+    mode: str  # "fixture" | "shared_admission"
+    status: str  # ok | authority_held | shared_admission_unavailable | handshake_failed | session_id_changed | cleanup_failed | rate_limited
     handshake_verified: bool
     requests_sent: int
     cleanup_requests_sent: int
@@ -199,72 +176,6 @@ def _is_rate_limited(response: httpx.Response) -> bool:
     )
 
 
-def _shared_quota_halted(store: SourceDiscoveryStore) -> bool:
-    """Read-only check of the shared index quota ledger halt flag (never writes v1/v2 state)."""
-    row = store.get_cursor(discovery_source=SHARED_INDEX_QUOTA_SOURCE, query_id="__state__")
-    if not row:
-        return False
-    raw = row.get("crawl_id")
-    if not isinstance(raw, str) or not raw.startswith("{"):
-        return True
-    try:
-        state = json.loads(raw)
-    except ValueError:
-        return True
-    return not isinstance(state, dict) or state.get("halted") is True
-
-
-def _reserve_live_mcp_run(
-    store: SourceDiscoveryStore,
-    *,
-    scope_id: str,
-    max_mcp_requests: int,
-    now: datetime,
-) -> tuple[bool, str | None]:
-    """Atomically reserve one bounded JEH live MCP run in ``source_discovery_cursors``."""
-    key = f"{_MCP_RUN_CURSOR_PREFIX}{scope_id}"
-    current = now.astimezone(UTC)
-    with store.repository.connect() as connection:
-        _begin_write(connection)
-        existing = connection.execute(
-            "SELECT crawl_id FROM source_discovery_cursors WHERE discovery_source=? AND query_id=?",
-            ("free-index:jobseveryhour", key),
-        ).fetchone()
-        if existing is not None:
-            return False, "run_already_reserved"
-        payload = json.dumps(
-            {
-                "reserved_at": current.isoformat(),
-                "max_mcp_requests": max_mcp_requests,
-                "status": "reserved",
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        connection.execute(
-            "INSERT INTO source_discovery_cursors "
-            "(discovery_source,query_id,crawl_id,page,pages,updated_at) VALUES (?,?,?,?,?,?)",
-            ("free-index:jobseveryhour", key, payload, 0, 1, current.isoformat()),
-        )
-    return True, None
-
-
-def _client_boundary_ok(client: httpx.Client, *, mode: str) -> bool:
-    if mode == "fixture":
-        return _fixture_client(client) and not client.is_closed and not client.follow_redirects
-    return (
-        type(client) is httpx.Client
-        and not client.is_closed
-        and client.follow_redirects is False
-        and client.trust_env is False
-        and client.auth is None
-        and not client.cookies
-        and not client.params
-        and not client._mounts
-        and not any(client.event_hooks.values())
-    )
-
-
 def _hold_all_resolutions(
     resolutions: dict[str, JehResolutionResult],
     *,
@@ -289,31 +200,35 @@ def _hold_all_resolutions(
     return held
 
 
-def _is_live_mcp_enabled(explicit: bool | None) -> bool:
-    if explicit is not None:
-        return explicit is True and os.getenv(JEH_LIVE_MCP_ENV_FLAG, "").strip().casefold() == "true"
-    return (
-        is_index_enabled("jobseveryhour")
-        and os.getenv(JEH_LIVE_MCP_ENV_FLAG, "").strip().casefold() == "true"
+def _is_trusted_shared_jeh_admission(shared_admission: Any) -> bool:
+    """Only accept a reviewed shared admission instance that atomically admits ``jobseveryhour``."""
+    return bool(
+        _TRUSTED_SHARED_JEH_ADMISSION_TYPES
+        and type(shared_admission) in _TRUSTED_SHARED_JEH_ADMISSION_TYPES
     )
 
 
-def run_jeh_mcp_session(
+def _execute_mcp_session_requests(
     leads: Sequence[FreeIndexLead],
     *,
     client: httpx.Client,
     mode: str,
     max_resolutions: int,
     max_mcp_requests: int,
-    allow_unproved_fixture: bool = False,
+    allow_unproved_fixture: bool,
+    shared_admission: Any = None,
     store: SourceDiscoveryStore | None = None,
     now: datetime | None = None,
 ) -> JehMcpSessionOutcome:
-    """Execute one bounded JEH MCP session over ``client`` (shared by fixture and live paths)."""
-    if mode not in {"fixture", "live"}:
-        raise ValueError("invalid JEH MCP transport mode")
-    if mode == "live" and allow_unproved_fixture is not False:
-        raise ValueError("live JEH MCP mode cannot enable allow_unproved_fixture")
+    """Internal bounded MCP executor; refuses non-fixture calls without trusted shared admission."""
+    if mode == "fixture":
+        if shared_admission is not None:
+            raise ValueError("fixture mode does not accept shared_admission")
+    else:
+        if not _is_trusted_shared_jeh_admission(shared_admission):
+            raise ValueError("trusted shared admission and atomic quota reservation required for real MCP requests")
+        if allow_unproved_fixture is not False:
+            raise ValueError("real MCP mode cannot enable allow_unproved_fixture")
 
     resolutions: dict[str, JehResolutionResult] = {}
     attempted_ids: set[str] = set()
@@ -337,7 +252,9 @@ def run_jeh_mcp_session(
         not has_unresolved
         or max_resolutions <= 0
         or max_mcp_requests < 4
-        or not _client_boundary_ok(client, mode=mode)
+        or not _fixture_client(client)
+        or client.is_closed
+        or client.follow_redirects
     ):
         return JehMcpSessionOutcome(
             mode=mode,
@@ -352,6 +269,7 @@ def run_jeh_mcp_session(
             resolutions_attempted=0,
             contract=None,
             resolutions={},
+            held_reason=None if not has_unresolved else "fixture_authority_unavailable",
         )
 
     def _record_429(resp: httpx.Response) -> None:
@@ -362,6 +280,9 @@ def run_jeh_mcp_session(
                 resp.headers.get("Retry-After"), now, JEH_DEFAULT_COOLDOWN_SECONDS
             )
             _set_cooldown(store, "jobseveryhour", now=now, seconds=delay, reason="mcp_http_429")
+
+    def _client_ok() -> bool:
+        return _fixture_client(client) and not client.is_closed and not client.follow_redirects
 
     try:
         # 1. initialize
@@ -385,7 +306,7 @@ def run_jeh_mcp_session(
                         init_err is None
                         and init_json is not None
                         and requests_sent + 2 <= max_mcp_requests
-                        and _client_boundary_ok(client, mode=mode)
+                        and _client_ok()
                     ):
                         # 2. notifications/initialized
                         requests_sent += 1
@@ -406,7 +327,7 @@ def run_jeh_mcp_session(
                                 and str(notif_resp.request.url) == JEH_MCP_ENDPOINT
                                 and notif_resp.status_code in {200, 202, 204}
                             )
-                            if notif_ok and _client_boundary_ok(client, mode=mode):
+                            if notif_ok and _client_ok():
                                 # 3. tools/list
                                 requests_sent += 1
                                 tools_resp = client.post(
@@ -450,7 +371,7 @@ def run_jeh_mcp_session(
             ):
                 continue
 
-            if not _client_boundary_ok(client, mode=mode):
+            if not _client_ok():
                 break
 
             job_ref = validate_jeh_job_ref(lead.intermediary_url or lead.record_id)
@@ -530,7 +451,7 @@ def run_jeh_mcp_session(
             if requests_sent >= max_mcp_requests:
                 cleanup_failed = True
                 cleanup_error = "cleanup_budget_exhausted"
-            elif not _client_boundary_ok(client, mode=mode):
+            elif not _client_ok():
                 cleanup_failed = True
                 cleanup_error = "cleanup_unavailable"
             else:
@@ -594,23 +515,49 @@ def run_jeh_mcp_session(
     )
 
 
-def resolve_jeh_leads_live(
+def run_jeh_mcp_session(
     leads: Sequence[FreeIndexLead],
     *,
-    authorization: JehLiveMcpAuthorization,
-    enabled: bool = False,
-    transport: httpx.BaseTransport | None = None,
-) -> tuple[list[FreeIndexLead], JehMcpSessionOutcome]:
-    """Default-off bounded live JEH MCP resolver using shared quota, cooldown, and hold rules.
+    client: httpx.Client,
+    mode: str = "fixture",
+    max_resolutions: int,
+    max_mcp_requests: int,
+    allow_unproved_fixture: bool = False,
+    store: SourceDiscoveryStore | None = None,
+    now: datetime | None = None,
+) -> JehMcpSessionOutcome:
+    """Execute one bounded fixture-only JEH MCP session; rejects any non-fixture mode."""
+    if mode != "fixture":
+        raise ValueError("direct live MCP calls are forbidden; use trusted shared admission")
+    return _execute_mcp_session_requests(
+        leads,
+        client=client,
+        mode="fixture",
+        max_resolutions=max_resolutions,
+        max_mcp_requests=max_mcp_requests,
+        allow_unproved_fixture=allow_unproved_fixture,
+        shared_admission=None,
+        store=store,
+        now=now,
+    )
 
-    Never sends a request unless ``enabled=True`` AND ``JOBSIFT_JEH_LIVE_MCP_ENABLED=true``
-    AND ``authorization`` passes store/budget/halt/cooldown/one-shot reservation checks.
-    Always keeps unproved MCP output held (``allow_unproved_fixture=False``).
+
+def execute_jeh_mcp_with_shared_admission(
+    leads: Sequence[FreeIndexLead],
+    *,
+    shared_admission: Any = None,
+) -> tuple[list[FreeIndexLead], JehMcpSessionOutcome]:
+    """Fail-closed seam for real JEH MCP requests via trusted shared admission and atomic quota.
+
+    Always returns ``status="shared_admission_unavailable"`` with zero requests
+    sent until a reviewed trusted shared admission and atomic quota reservation
+    explicitly admits ``"jobseveryhour"``. Arbitrary caller-supplied
+    authorization objects, env flags, and direct transports are rejected.
     """
-    def _early(status: str, reason: str) -> tuple[list[FreeIndexLead], JehMcpSessionOutcome]:
+    if not _is_trusted_shared_jeh_admission(shared_admission):
         return list(leads), JehMcpSessionOutcome(
-            mode="live",
-            status=status,
+            mode="shared_admission",
+            status="shared_admission_unavailable",
             handshake_verified=False,
             requests_sent=0,
             cleanup_requests_sent=0,
@@ -621,160 +568,7 @@ def resolve_jeh_leads_live(
             resolutions_attempted=0,
             contract=None,
             resolutions={},
-            held_reason=reason,
+            held_reason="trusted_shared_jeh_admission_missing",
         )
-
-    if not _is_live_mcp_enabled(enabled):
-        return _early("disabled_by_default", "live_mcp_disabled")
-
-    if (
-        type(authorization) is not JehLiveMcpAuthorization
-        or type(authorization.scope_id) is not str
-        or not authorization.scope_id.strip()
-        or not _fixture_store(authorization.store)
-        or type(authorization.now) is not datetime
-        or authorization.now.utcoffset() is None
-        or type(authorization.remaining_shared_requests) is not int
-        or not 0 <= authorization.remaining_shared_requests <= MAX_RUN_REQUESTS
-        or type(authorization.max_mcp_requests) is not int
-        or not 4 <= authorization.max_mcp_requests <= min(
-            authorization.remaining_shared_requests, MAX_RUN_REQUESTS
-        )
-        or type(authorization.max_resolutions) is not int
-        or not 1 <= authorization.max_resolutions <= MAX_RUN_REQUESTS
-        or not isinstance(authorization.timeout_seconds, (int, float))
-        or isinstance(authorization.timeout_seconds, bool)
-        or not 0.1 <= float(authorization.timeout_seconds) <= 30.0
-    ):
-        return _early("authority_held", "invalid_live_authorization")
-
-    if transport is not None and type(transport) is not httpx.MockTransport:
-        return _early("authority_held", "custom_live_transport_rejected")
-
-    if _shared_quota_halted(authorization.store):
-        return _early("quota_halted", "shared_quota_halted")
-
-    if _cooldown_active(authorization.store, "jobseveryhour", authorization.now):
-        return _early("cooldown_active", "jeh_cooldown_active")
-
-    # Reject stale/empty shared-cursor reservation attempts before opening any socket.
-    reserved, reserve_err = _reserve_live_mcp_run(
-        authorization.store,
-        scope_id=authorization.scope_id.strip(),
-        max_mcp_requests=authorization.max_mcp_requests,
-        now=authorization.now,
-    )
-    if not reserved:
-        return _early(reserve_err or "run_already_reserved", reserve_err or "run_already_reserved")
-
-    effective_transport: httpx.BaseTransport = (
-        transport if transport is not None else httpx.HTTPTransport(retries=0)
-    )
-    with httpx.Client(
-        transport=effective_transport,
-        follow_redirects=False,
-        trust_env=False,
-        timeout=float(authorization.timeout_seconds),
-    ) as client:
-        outcome = run_jeh_mcp_session(
-            leads,
-            client=client,
-            mode="live",
-            max_resolutions=authorization.max_resolutions,
-            max_mcp_requests=authorization.max_mcp_requests,
-            allow_unproved_fixture=False,
-            store=authorization.store,
-            now=authorization.now,
-        )
-
-    # Persist final session usage back into the existing one-shot cursor row.
-    authorization.store.set_cursor(
-        discovery_source="free-index:jobseveryhour",
-        query_id=f"{_MCP_RUN_CURSOR_PREFIX}{authorization.scope_id.strip()}",
-        crawl_id=json.dumps(
-            {
-                "completed_at": authorization.now.astimezone(UTC).isoformat(),
-                "max_mcp_requests": authorization.max_mcp_requests,
-                "requests_sent": outcome.requests_sent,
-                "cleanup_requests_sent": outcome.cleanup_requests_sent,
-                "cleanup_failed": outcome.cleanup_failed,
-                "session_id_changed": outcome.session_id_changed,
-                "rate_limited": outcome.rate_limited,
-                "status": outcome.status,
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        ),
-        page=0,
-        pages=1,
-        updated_at=authorization.now.astimezone(UTC),
-    )
-
-    resolved_leads: list[FreeIndexLead] = []
-    for lead in leads:
-        res = outcome.resolutions.get(lead.record_id)
-        if res is None:
-            resolved_leads.append(lead)
-            continue
-        # Live mode ALWAYS keeps allow_unproved_fixture=False.
-        resolved_leads.append(build_resolved_jeh_lead(lead, res, allow_unproved_fixture=False))
-    return resolved_leads, outcome
-
-
-def route_jeh_live_through_shared_pipeline(
-    leads: Sequence[FreeIndexLead],
-    *,
-    repository: SQLiteRepository,
-    brief: SearchBrief,
-    now: datetime,
-    employer_client: httpx.Client,
-    approved_companies: dict[str, str],
-    direct_verification_state: DirectVerificationRunState,
-    authorization: JehLiveMcpAuthorization,
-    enabled: bool = False,
-    mcp_transport: httpx.BaseTransport | None = None,
-) -> dict[str, Any]:
-    """Single shared pipeline entry: default-off live MCP resolve -> existing admitted-core writer."""
-    resolved_leads, outcome = resolve_jeh_leads_live(
-        leads,
-        authorization=authorization,
-        enabled=enabled,
-        transport=mcp_transport,
-    )
-    if outcome.status != "ok":
-        return {
-            "source": "jobseveryhour",
-            "status": outcome.status,
-            "held_reason": outcome.held_reason,
-            "mcp_requests_sent": outcome.requests_sent,
-            "mcp_cleanup_requests_sent": outcome.cleanup_requests_sent,
-            "mcp_cleanup_failed": outcome.cleanup_failed,
-            "mcp_session_id_changed": outcome.session_id_changed,
-            "mcp_handshake_verified": outcome.handshake_verified,
-            "verified_jobs": 0,
-            "employer_requests_sent": 0,
-            "persisted_jobs": 0,
-        }
-    remaining_for_employer = max(0, authorization.remaining_shared_requests - outcome.requests_sent)
-    routed = persist_admitted_free_index_core_leads(
-        resolved_leads,
-        repository=repository,
-        brief=brief,
-        now=now,
-        client=employer_client,
-        approved_companies=approved_companies,
-        direct_verification_state=direct_verification_state,
-        remaining_requests=remaining_for_employer,
-        expected_source="jobseveryhour",
-        enabled=True,
-    )
-    return {
-        **routed,
-        "source": "jobseveryhour",
-        "status": "live_routed_held" if not routed.get("verified_jobs") else "live_routed",
-        "mcp_requests_sent": outcome.requests_sent,
-        "mcp_cleanup_requests_sent": outcome.cleanup_requests_sent,
-        "mcp_cleanup_failed": outcome.cleanup_failed,
-        "mcp_session_id_changed": outcome.session_id_changed,
-        "mcp_handshake_verified": outcome.handshake_verified,
-    }
+    # Unreachable until a reviewed trusted admission type is registered.
+    raise ValueError("trusted shared JEH admission executor not wired")
