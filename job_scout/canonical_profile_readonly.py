@@ -106,6 +106,11 @@ SELECT clock_timestamp()::text AS observed_at,
        current_database() AS database_name, current_user AS user_name,
        session_user AS session_name, current_setting('transaction_read_only') AS read_only
 """
+# One exact canonical profile. Older deployed schemas predate both additive
+# Review columns. Only a truly legacy *unmanaged* row may use that historical
+# default. Explicit null/partial/current-preview layouts are never inferred.
+# jsonb_exists (not the '?' operator) also preserves the native qmark wrapper's
+# exact four bound parameters. No schema probes or extra requests are needed.
 _PROFILE_SQL = """
 SELECT p.status AS profile_status, p.delivery_mode, p.daily_quota,
        d.status AS sheet_status,
@@ -116,7 +121,18 @@ FROM public.client_delivery_profiles p
 JOIN public.client_sheet_destinations d ON d.client_id=p.client_id AND d.destination_id=p.destination_id
 LEFT JOIN public.operator_clients o ON o.client_id=p.client_id AND o.destination_id=p.destination_id
 WHERE p.client_id=? AND p.destination_id=? AND d.spreadsheet_id=? AND d.sheet_id=?
-  AND d.purpose='verified' AND d.preview_of_destination_id IS NULL
+  AND (
+    (
+      pg_catalog.jsonb_exists(pg_catalog.to_jsonb(d), 'purpose')
+      AND pg_catalog.jsonb_exists(pg_catalog.to_jsonb(d), 'preview_of_destination_id')
+      AND pg_catalog.to_jsonb(d)->>'purpose'='verified'
+      AND pg_catalog.to_jsonb(d)->'preview_of_destination_id'='null'::jsonb
+    ) OR (
+      NOT pg_catalog.jsonb_exists(pg_catalog.to_jsonb(d), 'purpose')
+      AND NOT pg_catalog.jsonb_exists(pg_catalog.to_jsonb(d), 'preview_of_destination_id')
+      AND o.client_id IS NULL
+    )
+  )
 LIMIT 2
 """
 

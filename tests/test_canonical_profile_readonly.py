@@ -65,8 +65,8 @@ class FakeConnection:
         # The canonical qualification/purpose predicate must prevent them.
         if self.shadow and "FROM public.client_delivery_profiles" not in sql:
             raise AssertionError("noncanonical table resolved")
-        if self.preview and ("d.purpose='verified'" in sql and
-                             "d.preview_of_destination_id IS NULL" in sql):
+        if self.preview and ("->>'purpose'='verified'" in sql and
+                             "->'preview_of_destination_id'='null'::jsonb" in sql):
             return Result([])
         return Result([{
             "profile_status": "active", "delivery_mode": "review", "daily_quota": 1,
@@ -145,8 +145,8 @@ class CanonicalReadTests(unittest.TestCase):
         preview = FakeConnection(preview=True)
         with self.assertRaises(CanonicalProfileHeld):
             read_profile_display(preview, scope=SCOPE, raw_key=RAW, pin_sha256="c" * 64)
-        self.assertIn("d.purpose='verified'", preview.calls[-1][0])
-        self.assertIn("d.preview_of_destination_id IS NULL", preview.calls[-1][0])
+        self.assertIn("->>'purpose'='verified'", preview.calls[-1][0])
+        self.assertIn("->'preview_of_destination_id'='null'::jsonb", preview.calls[-1][0])
         self.assertEqual(len(preview.calls), 5)
 
     def test_invalid_scope_or_key_no_query(self):
