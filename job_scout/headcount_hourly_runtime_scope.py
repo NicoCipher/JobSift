@@ -141,6 +141,9 @@ class VerifiedManagedSourceScope:
 
 def validate_managed_source_scope(scope, brief, repository, client):
     from copy import copy
+
+    import httpx
+
     from job_scout.domain.models import SearchBrief
     from job_scout.headcount_hourly_session import _direct_client
     from job_scout.headcountlabs_verify import _PrivateEmployerRequestCounter
@@ -148,7 +151,6 @@ def validate_managed_source_scope(scope, brief, repository, client):
     from job_scout.operator_clients import provisioning_payload_sha256
     from job_scout.review_evidence import _stable_brief_fingerprint
     from job_scout.storage.sqlite import SQLiteRepository
-    import httpx
 
     if (type(scope) is not VerifiedManagedSourceScope or type(scope.run) is not VerifiedFirstHeadcountRun
             or type(brief) is not SearchBrief or type(repository) is not SQLiteRepository or repository.remote_url

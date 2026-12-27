@@ -9,7 +9,11 @@ import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
+
 import httpx
+from test_shared_index_journal import JournalFixture
+from test_shared_index_slot_checkpoint import _seed
+
 from job_scout import headcount_first_journal_run as runner
 from job_scout import headcount_hourly_runtime_scope as scope
 from job_scout import private_link_report as crypto
@@ -20,10 +24,15 @@ from job_scout.private_delivery_evidence import open_private_delivery_evidence
 from job_scout.review_evidence import _stable_brief_fingerprint
 from job_scout.storage.shared_index_checkpoint_encryption import seal_counter_checkpoint
 from job_scout.storage.shared_index_counter_snapshot import decode_counter_checkpoint
-from job_scout.storage.shared_index_journal import INITIAL_README_HEAD, JOURNAL_REF, REPOSITORY_ID, IndexCheckpointRecord, IndexJournalHeld
+from job_scout.storage.shared_index_journal import (
+    INITIAL_README_HEAD,
+    JOURNAL_REF,
+    REPOSITORY_ID,
+    IndexCheckpointRecord,
+    IndexJournalHeld,
+)
 from job_scout.storage.shared_index_quota import ProviderFloor
-from test_shared_index_journal import JournalFixture
-from test_shared_index_slot_checkpoint import _seed
+
 
 class Fixture(JournalFixture):
 

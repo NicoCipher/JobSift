@@ -16,11 +16,18 @@ from threading import Lock
 import httpcore
 import httpx
 
-from job_scout.headcount_hourly_list_receipt import HeadcountHourlyListEvidence, validate_hourly_list_receipt
+from job_scout.headcount_hourly_list_receipt import (
+    HeadcountHourlyListEvidence,
+    validate_hourly_list_receipt,
+)
 from job_scout.headcount_usage_authority import ResponseObservation
 from job_scout.headcount_usage_fields import _uint
 from job_scout.shared_index_session import SharedIndexSession
-from job_scout.storage.shared_index_journal import ConfirmedQuotaCharge, ConfirmedQuotaSettlement, _sha
+from job_scout.storage.shared_index_journal import (
+    ConfirmedQuotaCharge,
+    ConfirmedQuotaSettlement,
+    _sha,
+)
 from job_scout.storage.shared_index_quota import Reservation, RunScope, _uuid4
 from job_scout.storage.shared_index_slot_checkpoint import SlotQuotaPlan, _scope
 from job_scout.storage.source_discovery import SourceDiscoveryStore

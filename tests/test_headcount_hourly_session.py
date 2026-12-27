@@ -7,13 +7,16 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
+
 import httpx
-from job_scout.headcount_hourly_session import JournalBoundHeadcountListSession, MAX_BODY
+from test_headcount_hourly_list_receipt import EVIDENCE, FLOOR, KEY, SENT, headers
+
+from job_scout.headcount_hourly_session import MAX_BODY, JournalBoundHeadcountListSession
 from job_scout.headcountlabs import HeadcountLabsDiscovery, HeadcountLabsStopError
 from job_scout.storage.shared_index_journal import ConfirmedQuotaSettlement
 from job_scout.storage.source_discovery import SourceDiscoveryStore
 from job_scout.storage.sqlite import SQLiteRepository
-from test_headcount_hourly_list_receipt import EVIDENCE, FLOOR, KEY, SENT, headers
+
 
 class ExistingGate(unittest.TestCase):
 
@@ -64,6 +67,7 @@ class ExistingGate(unittest.TestCase):
     def test_limit_credential_clock_and_concurrent_claim_before_send(self):
         from datetime import timedelta
         from threading import Event, Thread
+
         from test_headcount_hourly_list_receipt import HOUR
         calls = []
 
@@ -119,7 +123,7 @@ class ExistingGate(unittest.TestCase):
             def first():
                 try:
                     results.append(send(session, permit).status_code)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 -- propagate thread failure to the assertion.
                     results.append(type(exc).__name__)
             thread = Thread(target=first)
             thread.start()

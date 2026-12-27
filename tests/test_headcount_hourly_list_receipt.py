@@ -4,12 +4,22 @@ import unittest
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
+
 import httpx
-from job_scout.headcount_hourly_list_receipt import HeadcountHourlyListEvidence, validate_hourly_list_receipt
+
+from job_scout.headcount_hourly_list_receipt import (
+    HeadcountHourlyListEvidence,
+    validate_hourly_list_receipt,
+)
 from job_scout.headcount_usage_authority import ResponseObservation
 from job_scout.storage.shared_index_journal import ConfirmedQuotaCharge
 from job_scout.storage.shared_index_quota import ProviderFloor, Reservation, RunScope
-from job_scout.storage.shared_index_slot_checkpoint import PlannedQuotaAttempt, SlotQuotaPlan, _scope
+from job_scout.storage.shared_index_slot_checkpoint import (
+    PlannedQuotaAttempt,
+    SlotQuotaPlan,
+    _scope,
+)
+
 HOUR = datetime(2026, 12, 27, 12, tzinfo=UTC)
 SENT = HOUR + timedelta(minutes=30)
 KEY = 'synthetic-key-only'

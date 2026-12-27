@@ -79,7 +79,11 @@ from job_scout.matching.matcher import match_job
 from job_scout.normalization.country_codes import country_name
 from job_scout.orchestration.daily_batch import prepare_daily_batch
 from job_scout.posting_freshness import AshbyPublicationProof
-from job_scout.private_delivery_evidence import PrivateDeliveryEvidence, PrivateJobProjection, utc_text
+from job_scout.private_delivery_evidence import (
+    PrivateDeliveryEvidence,
+    PrivateJobProjection,
+    utc_text,
+)
 from job_scout.private_link_report import (
     PrivateLinkRow,
     private_report_url_allowed,

@@ -3,9 +3,15 @@ import hashlib
 import unittest
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+
 import httpx
-from job_scout.storage.shared_index_github_hosted import IndexGitHubHostedTransport, VerifiedIndexHostedWriter
+
+from job_scout.storage.shared_index_github_hosted import (
+    IndexGitHubHostedTransport,
+    VerifiedIndexHostedWriter,
+)
 from job_scout.storage.shared_index_journal import IndexCheckpointPin, IndexJournalHeld
+
 NOW = datetime(2026, 12, 27, 12, 30, tzinfo=UTC)
 PIN = IndexCheckpointPin('a' * 40, 'b' * 40, 'c' * 64)
 TOKEN = 'ghs_synthetic_only'
@@ -30,9 +36,7 @@ class HostedGate(unittest.TestCase):
     def test_mock_or_unsafe_direct_transport_holds(self):
         transports = (httpx.MockTransport(lambda _: self.fail('request prohibited')), httpx.HTTPTransport(retries=1, verify=True), httpx.HTTPTransport(retries=0, verify=False))
         for t in transports:
-            with self.subTest(transport=type(t)), httpx.Client(transport=t, trust_env=False, follow_redirects=False) as c:
-                with self.assertRaises(IndexJournalHeld):
-                    adapter(c, proof(c)).authorize_checkpoint(PIN, operation='charge')
-        with httpx.Client(transport=httpx.HTTPTransport(retries=0, verify=True), trust_env=False, follow_redirects=True) as c:
-            with self.assertRaises(IndexJournalHeld):
+            with self.subTest(transport=type(t)), httpx.Client(transport=t, trust_env=False, follow_redirects=False) as c, self.assertRaises(IndexJournalHeld):
                 adapter(c, proof(c)).authorize_checkpoint(PIN, operation='charge')
+        with httpx.Client(transport=httpx.HTTPTransport(retries=0, verify=True), trust_env=False, follow_redirects=True) as c, self.assertRaises(IndexJournalHeld):
+            adapter(c, proof(c)).authorize_checkpoint(PIN, operation='charge')

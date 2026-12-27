@@ -1,9 +1,12 @@
 """First owner-run identity is derived only from GitHub's immutable record."""
 import unittest
 from datetime import UTC, datetime, timedelta
+
 import httpx
+
 from job_scout.headcount_hourly_runtime_scope import FIRST_PIN, verify_first_headcount_run
 from job_scout.index_journal_genesis import GenesisHeld
+
 NOW = datetime(2026, 12, 27, 12, 40, tzinfo=UTC)
 HEAD = 'a' * 40
 RUN = '123'
@@ -47,8 +50,11 @@ class ScopeTests(unittest.TestCase):
     def test_exact_owner_protected_continuity_bound_to_run(self):
         import hashlib
         import json
+
         from job_scout.headcount_hourly_runtime_scope import (
-            KEY_UPDATE_MINUTE, remote_continuity_fields, verify_first_headcount_continuity,
+            KEY_UPDATE_MINUTE,
+            remote_continuity_fields,
+            verify_first_headcount_continuity,
         )
         with self.client() as c:
             run = verify_first_headcount_run(c, ENV, now=NOW)

@@ -19,17 +19,39 @@ import httpx
 
 from job_scout.domain.models import SearchBrief
 from job_scout.headcount_hourly_list_receipt import HeadcountHourlyListEvidence
-from job_scout.headcount_hourly_runtime_scope import VerifiedManagedSourceScope, verify_first_headcount_continuity, verify_first_headcount_run
+from job_scout.headcount_hourly_runtime_scope import (
+    VerifiedManagedSourceScope,
+    verify_first_headcount_continuity,
+    verify_first_headcount_run,
+)
 from job_scout.headcount_hourly_session import JournalBoundHeadcountListSession
-from job_scout.headcountlabs import LEAD_LIST_FIELDS, LEAD_LIST_PROJECTION, HeadcountLabsDiscovery, build_title_advanced, extract_headcountlabs_lead, resolve_api_key, unwrap_field
-from job_scout.headcountlabs_verify import _PrivateEmployerRequestCounter, _PrivateNegativeScope, verify_and_route_leads
+from job_scout.headcountlabs import (
+    LEAD_LIST_FIELDS,
+    LEAD_LIST_PROJECTION,
+    HeadcountLabsDiscovery,
+    build_title_advanced,
+    extract_headcountlabs_lead,
+    resolve_api_key,
+    unwrap_field,
+)
+from job_scout.headcountlabs_verify import (
+    _PrivateEmployerRequestCounter,
+    _PrivateNegativeScope,
+    verify_and_route_leads,
+)
 from job_scout.index_journal_genesis import _api, _install_token, _require, _sha, _verify_rules
 from job_scout.mandatory_only_match import blank_optional_preferences
 from job_scout.operator_clients import provisioning_payload_sha256
 from job_scout.private_delivery_evidence import seal_private_delivery_evidence
-from job_scout.private_link_report import private_report_workflow_context, validate_private_report_recipient
+from job_scout.private_link_report import (
+    private_report_workflow_context,
+    validate_private_report_recipient,
+)
 from job_scout.review_evidence import _stable_brief_fingerprint
-from job_scout.storage.shared_index_github_hosted import IndexGitHubHostedTransport, VerifiedIndexHostedWriter
+from job_scout.storage.shared_index_github_hosted import (
+    IndexGitHubHostedTransport,
+    VerifiedIndexHostedWriter,
+)
 from job_scout.storage.shared_index_journal import IndexQuotaJournal
 from job_scout.storage.shared_index_slot_checkpoint import PlannedQuotaAttempt, SlotQuotaPlan
 from job_scout.storage.source_discovery import SourceDiscoveryStore
