@@ -139,17 +139,20 @@ def test_incomplete_fan_in_keeps_logical_cohort_due(tmp_path, status):
     assert retry.cohort == due.cohort
 
 
-def _committed_fan_in(repository, cohort, now, *, replayed=False):
+def _committed_fan_in(repository, cohort, now, *, replayed=False, atomic=False, partial=False):
     _, selected, manifest = inventory_refresh.build_refresh_plan(
         registry=_registry(), cohort=cohort, shards={"greenhouse": 2},
     )
     inputs = {
         "repository": repository, "registry": selected, "manifest": manifest,
         "artifacts": [
-            _artifact(selected, manifest, shard.shard_id, observed_at=now)
+            _artifact(selected, manifest, shard.shard_id, observed_at=now,
+                      partial_board="a" if partial else None)
             for shard in manifest.shards
         ], "now": lambda: now + timedelta(minutes=1),
     }
+    if atomic:
+        inputs["scheduled_cohort"] = cohort
     result = persist_shard_artifacts(**inputs)
     if replayed:
         result = persist_shard_artifacts(**inputs)
@@ -174,6 +177,48 @@ def test_successful_fan_in_advances_logical_cohort_once(tmp_path, replayed):
     with pytest.raises(ValueError, match="same-cohort"):
         inventory_refresh.complete_scheduled_cohort(**(args | {"cohort": due.cohort + 1}))
     assert store.next_due(now=now + timedelta(hours=1)).cohort == due.cohort + 1
+
+
+def test_scheduled_fan_in_commits_hour_without_second_write(tmp_path):
+    repository = SQLiteRepository(tmp_path / "atomic.sqlite3")
+    store = InventoryRefreshScheduleStore(repository)
+    now = datetime(2026, 10, 4, 4, 17, tzinfo=UTC)
+    due = store.next_due(now=now)
+    native = _committed_fan_in(repository, due.cohort, now, atomic=True)
+    assert native["atomically_completed_cohort"] == due.cohort
+    assert not store.next_due(now=now + timedelta(minutes=20)).should_run
+    assert store.next_due(now=now + timedelta(hours=1)).cohort == due.cohort + 1
+    replay = _committed_fan_in(repository, due.cohort, now, atomic=True, replayed=True)
+    assert "atomically_completed_cohort" not in replay
+
+
+def test_scheduled_partial_fan_in_never_marks_hour(tmp_path):
+    repository = SQLiteRepository(tmp_path / "partial-atomic.sqlite3")
+    store = InventoryRefreshScheduleStore(repository)
+    now = datetime(2026, 10, 4, 4, 17, tzinfo=UTC)
+    due = store.next_due(now=now)
+    native = _committed_fan_in(repository, due.cohort, now, atomic=True, partial=True)
+    assert native["status"] == "partial"
+    assert "atomically_completed_cohort" not in native
+    assert store.next_due(now=now + timedelta(minutes=20)).cohort == due.cohort
+
+
+def test_scheduled_cursor_failure_rolls_back_inventory_finish(tmp_path, monkeypatch):
+    repository = SQLiteRepository(tmp_path / "rollback-atomic.sqlite3")
+    store = InventoryRefreshScheduleStore(repository)
+    now = datetime(2026, 10, 4, 4, 17, tzinfo=UTC)
+    due = store.next_due(now=now)
+
+    def fail_cursor(*_args, **_kwargs):
+        raise RuntimeError("synthetic cursor failure")
+
+    monkeypatch.setattr("job_scout.storage.inventory_runs._mark_completed", fail_cursor)
+    with pytest.raises(RuntimeError, match="synthetic cursor failure"):
+        _committed_fan_in(repository, due.cohort, now, atomic=True)
+    assert store.next_due(now=now + timedelta(minutes=20)).cohort == due.cohort
+    with repository.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM inventory_runs WHERE status='success'").fetchone()[0] == 0
 
 
 @pytest.mark.parametrize("bad", ["bare_success", "missing_run", "wrong_registry", "wrong_completion", "uncommitted"])
@@ -291,3 +336,45 @@ def test_stale_backlog_recovery_initializes_new_schedule_without_skipping(tmp_pa
     assert recovery["reason"] == "initialized"
     assert recovery["skipped_cohorts"] == 0
     assert store.next_due(now=now).cohort == store.cohort_for(now)
+
+
+def test_atomic_scheduled_mode_preserves_authorized_backup_and_rejects_manual():
+    base = {"REFRESH_MODE": "scheduled", "GITHUB_REF": "refs/heads/main"}
+    assert inventory_refresh._scheduled_fan_in_mode(base | {"GITHUB_EVENT_NAME": "schedule"})
+    backup = base | {
+        "GITHUB_EVENT_NAME": "workflow_dispatch", "BACKUP_REQUESTED": "true",
+        "BACKUP_ENABLED": "true", "BACKUP_ACTOR_ID": "123", "GITHUB_ACTOR_ID": "123",
+        "GITHUB_ACTOR": "trusted-timer", "GITHUB_TRIGGERING_ACTOR": "trusted-timer",
+        "GITHUB_RUN_ATTEMPT": "1", "BACKUP_SLOT": "timer-20261004T0425Z",
+    }
+    assert inventory_refresh._scheduled_fan_in_mode(backup)
+    for stale in (
+        {"REFRESH_MODE": "manual"}, {"BACKUP_REQUESTED": "false"}, {"BACKUP_ENABLED": "false"},
+        {"GITHUB_ACTOR_ID": "456"}, {"GITHUB_TRIGGERING_ACTOR": "other"},
+        {"GITHUB_RUN_ATTEMPT": "2"}, {"BACKUP_SLOT": "unbound"},
+        {"GITHUB_REF": "refs/heads/other"},
+    ):
+        assert not inventory_refresh._scheduled_fan_in_mode(backup | stale)
+
+
+@pytest.mark.parametrize("missing_retained,local_holds,expected", [(False, 0, True), (True, 0, False), (False, 1, False)])
+def test_atomic_hpe_deferral_requires_complete_retained_membership(tmp_path, missing_retained, local_holds, expected):
+    from job_scout.storage.refresh_schedule import ScheduledCommit
+
+    repository = SQLiteRepository(tmp_path / "hpe-atomic.sqlite3")
+    inventory = InventoryRunStore(repository)
+    store = InventoryRefreshScheduleStore(repository)
+    now = datetime(2026, 10, 4, 4, 17, tzinfo=UTC)
+    due = store.next_due(now=now)
+    plan_id = f"synthetic-refresh-{due.cohort}-{'a' * 16}"
+    assert inventory.create_if_absent(run_id="synthetic", plan_id=plan_id, started_at=now)
+    completion = ScheduledCommit(due.cohort, plan_id, True, local_holds)
+    gaps = set()
+    inventory.persist_jobs_and_finish(
+        run_id="synthetic", jobs=[], memberships=[], status="partial", completed_at=now,
+        retained_memberships=[("greenhouse:a", "greenhouse", "a", "absent", now)] if missing_retained else [],
+        retained_gaps=gaps, scheduled_commit=completion,
+    )
+    assert completion.marked_completed is expected
+    assert bool(gaps) is missing_retained
+    assert store.next_due(now=now + timedelta(minutes=20)).should_run is not expected

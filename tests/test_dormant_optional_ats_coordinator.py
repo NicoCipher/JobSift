@@ -235,8 +235,12 @@ def test_native_workflow_keeps_only_the_standalone_workable_invocation():
     assert workflow.count("python -m job_scout.workable_canary_runner") == 1
     assert "validation.optional_ats_v1" not in workflow
     assert "breezy" not in workflow.casefold()
-    assert workflow.index("- name: Persist shared inventory") < workflow.index(
-        "- name: Mark scheduled cohort complete"
-    ) < workflow.index("- name: Collect one approved Workable board") < workflow.index(
-        "- name: Deliver to active client profiles"
-    )
+    persist = workflow.index("- name: Persist shared inventory")
+    fan_in = workflow.index("python -m job_scout.inventory_refresh fan-in", persist)
+    canary = workflow.index("- name: Collect one approved Workable board")
+    deliver = workflow.index("- name: Deliver to active client profiles")
+    assert persist < fan_in < canary < deliver
+    assert "--schedule-completion-output refresh-result/schedule-complete.json" in workflow[persist:fan_in]
+    assert 'if [ "$REFRESH_MODE" = scheduled ]; then' in workflow[persist:fan_in]
+    assert "--primary-completion refresh-result/schedule-complete.json" in workflow[canary:deliver]
+    assert "inventory_refresh schedule-complete" not in workflow

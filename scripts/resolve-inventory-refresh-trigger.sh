@@ -2,6 +2,7 @@
 set -euo pipefail
 export LC_ALL=C
 slot=${BACKUP_SLOT:-}
+validated_backup_slot=
 if [[ "$EVENT_NAME" == schedule ]]; then
   [[ "$REF" == "refs/heads/$DEFAULT_BRANCH" ]] || exit 3
   mode=scheduled
@@ -20,6 +21,7 @@ elif [[ "$EVENT_NAME" == workflow_dispatch && "${BACKUP_REQUESTED:-false}" == tr
   [[ "$(date -u -d "@$stamp" +timer-%Y%m%dT%H%MZ)" == "$slot" ]] || exit 3
   now=$(date -u +%s) || exit 3
   (( now >= stamp && now < stamp + 20 * 60 )) || exit 3
+  validated_backup_slot=$slot
   mode=scheduled
 elif [[ "$EVENT_NAME" == workflow_dispatch && "${BACKUP_REQUESTED:-false}" == false && -z "$slot" ]]; then
   mode=manual
@@ -27,3 +29,7 @@ else
   exit 3
 fi
 printf 'mode=%s\n' "$mode"
+
+if [[ -n "$validated_backup_slot" ]]; then
+  printf 'backup_slot=%s\n' "$validated_backup_slot"
+fi
