@@ -1,14 +1,9 @@
-"""Disposable authenticated-artifact-to-existing-preparation proof.
+"""Shared candidate validation, compact staging and the disposable receiver.
 
-A private index report is a discovery hint, never a posting or a sender
-signature. The exact protected artifact and one approved scope must be
-independently authenticated by a future launcher. This module deliberately
-accepts only local SQLite and mock employer transport; no real issuer or
-scheduler is installed. It uses existing grant claim, native employer/form
-verification and registered destination checks. Default remains held before
-inventory persistence. An explicitly scoped local fixture may use the existing
-compact proof gate, scoped match and batch preparation. No new Sheet writer,
-real issuer or automatic source path is installed.
+The fixture entry point accepts only local SQLite and mock employer transport.
+The separately admitted managed receiver reuses the exact detail and form
+checks. Neither an encrypted artifact nor a receipt scope establishes sender
+identity, resource admission or permission to release a Sheet row.
 """
 
 import hashlib
@@ -44,8 +39,8 @@ def _hold():
 
 
 @dataclass(frozen=True)
-class PrivateDeliveryFixtureScope:
-    """Fixture-only expected authority; not a hosted authentication assertion."""
+class _ReceiptScope:
+    """Shared private receipt fields. No authority is established here."""
 
     run_id: int
     attempt: int
@@ -69,8 +64,16 @@ class PrivateDeliveryFixtureScope:
     managed_brief_sha256: str | None = None
 
 
-def fixture_scope_sha256(scope):
+@dataclass(frozen=True)
+class PrivateDeliveryFixtureScope(_ReceiptScope):
+    """Fixture-only expected scope. Never accepted for managed preparation."""
+
+
+def _receipt_scope_sha256(scope):
     return hashlib.sha256(json.dumps(asdict(scope), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+fixture_scope_sha256 = _receipt_scope_sha256
 
 
 def _clean_transport(client):
@@ -95,7 +98,7 @@ def _receipt_scope_check(scope, expected_scope_sha256, envelope, brief, now):
     """Check the exact private receipt binding, after caller transport admission."""
     if (now.tzinfo is not UTC
             or type(expected_scope_sha256) is not str
-            or expected_scope_sha256 != fixture_scope_sha256(scope)
+            or expected_scope_sha256 != _receipt_scope_sha256(scope)
             or type(envelope) is not bytes
             or not re.fullmatch(r"[0-9a-f]{64}", scope.artifact_sha256)
             or hashlib.sha256(envelope).hexdigest() != scope.artifact_sha256
@@ -268,8 +271,8 @@ def _recheck_admitted_receipt(*, repository, client, brief, scope, expected_scop
                               envelope, recipient_key, now, prepare_compact):
     """The existing exact receipt path, still independently fixture-gated.
 
-    A future hosted entry point must have its own typed admission authority;
-    this helper cannot borrow an arbitrary transport predicate or caller expiry.
+    The managed entry point has separate typed admission. This fixture
+    cannot borrow an arbitrary transport predicate or caller expiry.
     """
     if type(prepare_compact) is not bool or type(scope) is not PrivateDeliveryFixtureScope or prepare_compact is not scope.allow_compact_prepare:
         _hold()
@@ -285,6 +288,24 @@ def _recheck_admitted_receipt(*, repository, client, brief, scope, expected_scop
         max_requests=scope.max_employer_requests, now=now,
     ):
         _hold()
+    job, match, detail_observed_at = _recheck_detail(client, scope, brief, evidence, now)
+    if not _clean_transport(client):
+        _hold()
+    form, form_observed_at = _recheck_form(client, scope, evidence, job)
+    if not _clean_transport(client):
+        _hold()
+    _profile(repository, scope)
+    if prepare_compact is True:
+        return _stage_compact_prepared_receipt(repository=repository, job=job, match=match, brief=brief,
+                                      scope=scope, expiry=expiry, form=form, now=now,
+                                      detail_observed_at=detail_observed_at, form_observed_at=form_observed_at,
+                                      source_record_id=evidence.source_record_id)
+    # Default recheck-only approval never writes inventory or prepares a batch.
+    return "verified_recheck_storage_held"
+
+
+def _recheck_detail(client, scope, brief, evidence, now):
+    """Match the exact fresh employer response, never reconstruct a job from the projection."""
     projected = evidence.job
     if scope.provider == "lever":
         instance, separator, board = scope.board.partition(":")
@@ -302,7 +323,7 @@ def _recheck_admitted_receipt(*, repository, client, brief, scope, expected_scop
     job = observed.job
     if (job is None or observed.status != "verified" or observed.employer_requests != 1
             or observed.freshness_status != "fresh_72h"
-            or not _clean_transport(client) or job.description_text is None
+            or job.description_text is None
             or (job.id, job.source, job.source_board_id, job.source_job_id, str(job.canonical_url),
                 str(job.apply_url), job.content_fingerprint, job.company)
             != (projected.id, projected.source, projected.source_board_id, projected.source_job_id,
@@ -314,19 +335,16 @@ def _recheck_admitted_receipt(*, repository, client, brief, scope, expected_scop
     if (match.decision.value != evidence.decision or match.matcher_version != evidence.matcher_version
             or (match.decision.value != "strong_match" and not mandatory_only_match(brief, match))):
         _hold()
+    return job, match, detail_observed_at
+
+
+def _recheck_form(client, scope, evidence, job):
     form = probe_application(job, client, remaining_requests=scope.max_employer_requests - 1,
                              retain_observed_form_url=True)
     form_observed_at = datetime.now(UTC)
-    if (not _clean_transport(client) or form.status != "visible_application_controls"
+    if (form.status != "visible_application_controls"
             or form.form_url != evidence.form_url or not _exact(job, form.form_url)
             or not form.body_sha256 or not re.fullmatch(r"[0-9a-f]{64}", form.body_sha256)
             or not 1 <= form.requests <= scope.max_employer_requests - 1):
         _hold()
-    _profile(repository, scope)
-    if prepare_compact is True:
-        return _stage_compact_prepared_receipt(repository=repository, job=job, match=match, brief=brief,
-                                      scope=scope, expiry=expiry, form=form, now=now,
-                                      detail_observed_at=detail_observed_at, form_observed_at=form_observed_at,
-                                      source_record_id=observed.origin.record_id)
-    # Default recheck-only approval never writes inventory or prepares a batch.
-    return "verified_recheck_storage_held"
+    return form, form_observed_at
