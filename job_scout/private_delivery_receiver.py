@@ -20,7 +20,6 @@ from datetime import UTC, datetime, timedelta
 import httpx
 
 from job_scout.application_proof import _exact, probe_application
-from job_scout.mandatory_only_match import blank_optional_preferences, mandatory_only_match
 from job_scout.delivery_destinations import ClientSheetDestinationStore
 from job_scout.delivery_profiles import ClientDeliveryProfileStore, delivery_profile_control_id
 from job_scout.exact_core_posting import (
@@ -29,6 +28,7 @@ from job_scout.exact_core_posting import (
     observe_exact_core_posting,
 )
 from job_scout.headcountlabs import HEADCOUNTLABS_ATTRIBUTION
+from job_scout.mandatory_only_match import blank_optional_preferences, mandatory_only_match
 from job_scout.matching.matcher import MATCHER_VERSION, match_job
 from job_scout.review_evidence import _stable_brief_fingerprint
 from job_scout.storage.source_discovery import SourceDiscoveryStore

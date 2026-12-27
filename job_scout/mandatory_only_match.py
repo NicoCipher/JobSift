@@ -1,6 +1,11 @@
 """Strict managed mandatory-only policy; never promotes the ordinary match label."""
 from job_scout.domain.models import (
-    JobMatch, MatchDecision, RemoteStatus, RuleIntent, SearchBrief, UnknownEligibilityPolicy,
+    JobMatch,
+    MatchDecision,
+    RemoteStatus,
+    RuleIntent,
+    SearchBrief,
+    UnknownEligibilityPolicy,
 )
 
 
