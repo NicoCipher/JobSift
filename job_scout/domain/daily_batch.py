@@ -15,8 +15,8 @@ from pydantic import (
     model_validator,
 )
 
-from job_scout.domain.models import UnknownEligibilityPolicy
 from job_scout.compact_core_proof import CoreCompactPublicationProof
+from job_scout.domain.models import UnknownEligibilityPolicy
 from job_scout.posting_freshness import (
     MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS,
     AshbyPublicationProof,

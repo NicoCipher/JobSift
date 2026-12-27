@@ -22,12 +22,17 @@ import httpx
 from job_scout.application_proof import _exact, probe_application
 from job_scout.delivery_destinations import ClientSheetDestinationStore
 from job_scout.delivery_profiles import ClientDeliveryProfileStore, delivery_profile_control_id
-from job_scout.exact_core_posting import DiscoveryOrigin, ExactPostingRequest, observe_exact_core_posting
+from job_scout.exact_core_posting import (
+    DiscoveryOrigin,
+    ExactPostingRequest,
+    observe_exact_core_posting,
+)
 from job_scout.headcountlabs import HEADCOUNTLABS_ATTRIBUTION
 from job_scout.matching.matcher import MATCHER_VERSION, match_job
 from job_scout.review_evidence import _stable_brief_fingerprint
 from job_scout.storage.source_discovery import SourceDiscoveryStore
 from job_scout.storage.sqlite import SQLiteRepository
+
 
 class PrivateDeliveryHeld(ValueError):
     """Fixed non-identifying hold."""
@@ -78,7 +83,8 @@ def _clean_transport(client):
 def _parse_utc(value):
     if type(value) is not str:
         _hold()
-    at = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    # Preserve the existing explicit UTC text normalization for receipt validation.
+    at = datetime.fromisoformat(value.replace("Z", "+00:00"))  # noqa: FURB162
     if at.tzinfo is not UTC:
         _hold()
     return at
@@ -152,7 +158,11 @@ def _stage_compact_fixture(*, repository, job, match, brief, scope, expiry, form
                            detail_observed_at, form_observed_at, source_record_id):
     """One authenticated fixture recheck, existing inventory/match/prepare only."""
     from job_scout.compact_core_proof import (
-        MARKER, CoreCompactPublicationProof, compact_observation, compact_payload_digest, match_digest,
+        MARKER,
+        CoreCompactPublicationProof,
+        compact_observation,
+        compact_payload_digest,
+        match_digest,
     )
     from job_scout.domain.daily_batch import DailyBatchRequest
     from job_scout.operator_clients import provisioning_payload_sha256
@@ -236,7 +246,7 @@ def recheck_private_delivery_fixture(*, repository, client, brief, scope, expect
         evidence = open_private_delivery_evidence(recipient_key, envelope, run_id=scope.run_id,
                                                   attempt=scope.attempt, head_sha=scope.head_sha)
         _receipt_check(evidence, scope, now)
-        _, destination = _profile(repository, scope)
+        _, _destination = _profile(repository, scope)
         if not SourceDiscoveryStore(repository).claim_publication_grant(
             grant_id=scope.grant_id, policy_sha256=expected_scope_sha256, expires_at=expiry,
             max_requests=scope.max_employer_requests, now=now,

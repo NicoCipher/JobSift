@@ -10,8 +10,8 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_serializer, model_validator
 
-from job_scout.domain.models import Job, UnknownEligibilityPolicy
 from job_scout.compact_core_proof import CoreCompactPublicationProof, requires_compact_proof
+from job_scout.domain.models import Job, UnknownEligibilityPolicy
 
 
 def posting_freshness_disposition(

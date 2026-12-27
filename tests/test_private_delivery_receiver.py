@@ -16,10 +16,24 @@ from job_scout.delivery_destinations import ClientSheetDestinationStore
 from job_scout.delivery_profiles import ClientDeliveryProfileStore, delivery_profile_control_id
 from job_scout.domain.daily_batch import BatchConflict
 from job_scout.domain.models import SearchBrief
-from job_scout.exact_core_posting import DiscoveryOrigin, ExactPostingRequest, observe_exact_core_posting
+from job_scout.exact_core_posting import (
+    DiscoveryOrigin,
+    ExactPostingRequest,
+    observe_exact_core_posting,
+)
 from job_scout.matching.matcher import match_job
-from job_scout.private_delivery_evidence import PrivateDeliveryEvidence, PrivateJobProjection, seal_private_delivery_evidence, utc_text
-from job_scout.private_delivery_receiver import PrivateDeliveryFixtureScope, PrivateDeliveryHeld, fixture_scope_sha256, recheck_private_delivery_fixture
+from job_scout.private_delivery_evidence import (
+    PrivateDeliveryEvidence,
+    PrivateJobProjection,
+    seal_private_delivery_evidence,
+    utc_text,
+)
+from job_scout.private_delivery_receiver import (
+    PrivateDeliveryFixtureScope,
+    PrivateDeliveryHeld,
+    fixture_scope_sha256,
+    recheck_private_delivery_fixture,
+)
 from job_scout.private_link_report import generate_recipient_key, recipient_public_key
 from job_scout.review_evidence import _stable_brief_fingerprint
 from job_scout.storage.daily_batches import DailyBatchStore
@@ -99,8 +113,8 @@ class Receiver(unittest.TestCase):
             def invoke(*, envelope=body):
                 return recheck_private_delivery_fixture(repository=repo,client=client,brief=brief,scope=scope,expected_scope_sha256=fixture_scope_sha256(scope),envelope=envelope,recipient_key=key,now=now,prepare_compact=scenario.startswith('compact'))
             if scenario.startswith('compact'):
-                from job_scout.orchestration.daily_batch import finalize_daily_batch
                 from job_scout.domain.models import Job
+                from job_scout.orchestration.daily_batch import finalize_daily_batch
                 if scenario == 'compact-duplicate':
                     alias=Job.model_validate({**job.model_dump(mode="json"),"id":"prior-copy",
                         "source_job_id":"7000000001","job_url":CANONICAL.replace(POST,"7000000001"),
@@ -137,7 +151,7 @@ class Receiver(unittest.TestCase):
                 self.assertEqual(repo.select_deliveries([job],brief.client_id,dest.logical_uri),[])
                 from job_scout.orchestration.daily_batch import prepare_daily_batch
                 if scenario == 'compact-provenance':
-                    from job_scout.compact_core_proof import CoreCompactPublicationProof, MARKER
+                    from job_scout.compact_core_proof import MARKER, CoreCompactPublicationProof
                     proof=batch.request.employer_publication_proofs[0]
                     self.assertTrue(proof.matches(stored))
                     self.assertEqual(stored.raw_metadata[MARKER]["provenance_sha256"],proof.provenance_sha256())

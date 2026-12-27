@@ -666,8 +666,13 @@ class PostgresRepository(SQLiteRepository):
         if not values:
             return {}
 
+        from job_scout.compact_core_proof import (
+            SOURCES,
+            carried_compact_hold,
+            compact_dedupe_key,
+            requires_compact_proof,
+        )
         from job_scout.greenhouse_pair import CONFLICT, PAIR, preserve_pair
-        from job_scout.compact_core_proof import SOURCES, carried_compact_hold, compact_dedupe_key, requires_compact_proof
 
         known = self._existing_jobs_in_connection(connection, values)
         states: dict[str, JobLifecycle] = {}

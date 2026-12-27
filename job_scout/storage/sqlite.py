@@ -261,8 +261,8 @@ class SQLiteRepository:
                 if getattr(connection, "is_postgres", False) else
                 ", json_extract(payload_json,'$.raw_metadata.employer_publication_required') AS proof_required"
             )
-        from job_scout.greenhouse_pair import CONFLICT, PAIR, field, preserve_pair
         from job_scout.compact_core_proof import SOURCES, carried_compact_hold
+        from job_scout.greenhouse_pair import CONFLICT, PAIR, field, preserve_pair
 
         if job.source in SOURCES:
             marker_column += (

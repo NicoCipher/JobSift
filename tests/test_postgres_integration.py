@@ -1902,8 +1902,8 @@ def test_verified_destination_rebind_holds_unresolved_append(migration_database)
 
 
 def test_postgres_compact_core_marker_survives_projection_and_ordinary_upsert(migration_database):
-    from test_matcher_projection_attendance import _brief_with_signal, _fixture_jobs
     from test_lever_public_requirements_review import _NOW
+    from test_matcher_projection_attendance import _brief_with_signal, _fixture_jobs
 
     from job_scout.compact_core_proof import MARKER, compact_observation, requires_compact_proof
     from job_scout.domain.models import MatchDecision
