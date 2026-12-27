@@ -80,30 +80,18 @@ class CountedDatabaseBinding:
             _hold()
 
 
-class CountedPostgresConnector:
-    """Callable/context manager supplied only by the trusted launcher.
+class _CountedNativeTransport:
+    """Internal byte-counted native transport; no admission authority."""
 
-    One physical loopback listener per driver connect, one upstream dial per
-    admitted relay pair, one aggregate byte limit/deadline for all pairs. No
-    raw DSN, direct/pool fallback, ambient PG options, or retry. The trusted
-    injected synchronous driver must be native libpq 17+ and must not pool,
-    retry or interpret these explicit parameters differently.
-    """
-
-    def __init__(self, *, binding, reservation, deadline, dial, driver, clock=time.monotonic):
-        from job_scout.neon_guarded_schedule import ConsumedScheduleReservation
-
-        if (type(binding) is not CountedDatabaseBinding or not callable(driver)
-                or type(reservation) is not ConsumedScheduleReservation
-                or reservation.state != "consumed"):
+    def __init__(self, *, binding, ceiling, deadline, dial, driver, clock=time.monotonic):
+        if type(binding) is not CountedDatabaseBinding or not callable(driver):
             _hold()
         self._binding = binding
-        self._reservation = reservation
         self._bound = False
         self._driver = driver
         self._deadline = deadline
         self._clock = clock
-        self._relay = CountedOperationRelay(target=binding.target, ceiling=reservation.reserved_bytes,
+        self._relay = CountedOperationRelay(target=binding.target, ceiling=ceiling,
                                            deadline=deadline, dial=dial, clock=clock)
         self._lock = threading.Lock()
         self._active = False
@@ -115,17 +103,6 @@ class CountedPostgresConnector:
     @property
     def counters(self):
         return self._relay.counters
-
-    def bind(self, expected, reservation, at):
-        # Invoked only by the existing CLI after the authority result passed
-        # its exact preconnection checks. No independent grant is created here.
-        left = (expected.operation_deadline - at).total_seconds()
-        remaining = self._deadline - self._clock()
-        if (self._bound or self._active or self._closed or reservation != self._reservation
-                or expected != reservation.envelope or reservation.reserved_bytes != expected.operation_ceiling_bytes
-                or not math.isfinite(remaining) or not 0 < remaining <= left):
-            _hold()
-        self._bound = True
 
     def __enter__(self):
         if not self._bound or self._active or self._closed:
@@ -240,3 +217,36 @@ class CountedPostgresConnector:
                 self._join_previous()
         finally:
             self.close()
+
+
+class CountedPostgresConnector(_CountedNativeTransport):
+    """Callable/context manager supplied only by the trusted launcher.
+
+    One physical loopback listener per driver connect, one upstream dial per
+    admitted relay pair, one aggregate byte limit/deadline for all pairs. No
+    raw DSN, direct/pool fallback, ambient PG options, or retry. The trusted
+    injected synchronous driver must be native libpq 17+ and must not pool,
+    retry or interpret these explicit parameters differently.
+    """
+
+    def __init__(self, *, binding, reservation, deadline, dial, driver, clock=time.monotonic):
+        from job_scout.neon_guarded_schedule import ConsumedScheduleReservation
+
+        if (type(reservation) is not ConsumedScheduleReservation
+                or reservation.state != "consumed"):
+            _hold()
+        self._reservation = reservation
+        super().__init__(binding=binding, ceiling=reservation.reserved_bytes,
+                         deadline=deadline, dial=dial, driver=driver, clock=clock)
+
+    def bind(self, expected, reservation, at):
+        # Invoked only by the existing CLI after the authority result passed
+        # its exact preconnection checks. No independent grant is created here.
+        left = (expected.operation_deadline - at).total_seconds()
+        remaining = self._deadline - self._clock()
+        if (self._bound or self._active or self._closed or reservation != self._reservation
+                or expected != reservation.envelope or reservation.reserved_bytes != expected.operation_ceiling_bytes
+                or not math.isfinite(remaining) or not 0 < remaining <= left):
+            _hold()
+        self._bound = True
+

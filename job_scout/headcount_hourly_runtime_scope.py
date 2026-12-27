@@ -146,23 +146,35 @@ def validate_managed_source_scope(scope, brief, repository, client):
 
     from job_scout.domain.models import SearchBrief
     from job_scout.headcount_hourly_session import _direct_client
+    from job_scout.headcount_manual_continuation_scope import (
+        VerifiedManagedContinuationScope,
+        VerifiedManualContinuationRun,
+    )
     from job_scout.headcountlabs_verify import _PrivateEmployerRequestCounter
     from job_scout.mandatory_only_match import blank_optional_preferences
     from job_scout.operator_clients import provisioning_payload_sha256
     from job_scout.review_evidence import _stable_brief_fingerprint
     from job_scout.storage.sqlite import SQLiteRepository
 
-    if (type(scope) is not VerifiedManagedSourceScope or type(scope.run) is not VerifiedFirstHeadcountRun
+    first = (type(scope) is VerifiedManagedSourceScope and type(scope.run) is VerifiedFirstHeadcountRun
+             and scope.run.predecessor == FIRST_PIN and type(scope.managed_revision) is int
+             and scope.managed_revision == 1)
+    continuation = (type(scope) is VerifiedManagedContinuationScope and type(scope.run) is VerifiedManualContinuationRun
+                    and type(scope.run.predecessor) is IndexCheckpointPin and scope.run.predecessor != FIRST_PIN
+                    and type(scope.managed_revision) is int and scope.managed_revision > 0
+                    and _sha(scope.attestation_sha256,64) and type(scope.deadline) is datetime
+                    and scope.deadline.tzinfo is UTC)
+    if (not (first or continuation)
             or type(brief) is not SearchBrief or type(repository) is not SQLiteRepository or repository.remote_url
             or type(client) is not httpx.Client or client.is_closed or type(client._transport) is not httpx.HTTPTransport
-            or scope.run.predecessor != FIRST_PIN or type(scope.managed_revision) is not int or scope.managed_revision != 1
             or not _sha(scope.profile_control_sha256,64) or not _sha(scope.stored_sha256,64) or not _sha(scope.stable_sha256,64)
             or provisioning_payload_sha256(brief.model_dump(mode="json")) != scope.stored_sha256
             or _stable_brief_fingerprint(brief) != scope.stable_sha256 or not blank_optional_preferences(brief)):
         return False
     hour=scope.run.original_hour
     now=datetime.now(UTC)
-    if not hour <= scope.run.verified_at <= now < hour+timedelta(hours=1):
+    deadline=hour+timedelta(hours=1) if first else scope.deadline
+    if not hour <= scope.run.verified_at <= now < deadline <= hour+timedelta(hours=1):
         return False
     hooks=client.event_hooks
     if (set(hooks)!={"request","response"} or hooks["response"] or len(hooks["request"])!=1
@@ -172,7 +184,7 @@ def validate_managed_source_scope(scope, brief, repository, client):
     if (type(counter.physical) is not dict or type(counter.steps) is not dict
             or counter.physical != {"index":1,"employer":0} or counter.steps != {"detail":0,"form":0}
             or any(type(v) is not int for v in (*counter.physical.values(),*counter.steps.values()))
-            or counter.deadline != hour+timedelta(hours=1)):
+            or counter.deadline != deadline):
         return False
     view=copy(client)
     view.event_hooks={"request":[],"response":[]}

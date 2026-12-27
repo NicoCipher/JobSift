@@ -110,11 +110,12 @@ def read_project_transfer_observation(client, *, api_key, expected_org_id, expec
         if type(started) is not datetime or started.tzinfo is not UTC:
             _hold()
         request=httpx.Request('GET',_API+expected_project_id,headers={
-            'Authorization':'Bearer '+api_key,'Accept':'application/json','Accept-Encoding':'identity'},
+            'Authorization':'Bearer '+api_key,'Accept':'application/json','Accept-Encoding':'identity',
+            'Cache-Control':'no-cache, no-store'},
             extensions={'timeout':{'connect':5.0,'read':5.0,'write':5.0,'pool':5.0}})
         response=client.send(request,stream=True,follow_redirects=False,auth=None)
         try:
-            if response.status_code!=200 or response.headers.get('content-type','').split(';',1)[0].strip().casefold()!='application/json' \
+            if response.status_code!=200 or response.headers.get_list('age') not in ([], ['0']) or response.headers.get('content-type','').split(';',1)[0].strip().casefold()!='application/json' \
                     or response.headers.get('content-encoding','identity').casefold()!='identity' or 'content-range' in response.headers:
                 _hold()
             data=bytearray()
@@ -131,4 +132,67 @@ def read_project_transfer_observation(client, *, api_key, expected_org_id, expec
         return parse_project_transfer_observation(payload,expected_org_id=expected_org_id,expected_project_id=expected_project_id,
             expected_provider_cap_bytes=expected_provider_cap_bytes,captured_at=captured)
     except Exception:  # noqa: BLE001 -- no secrets or private response in errors.
+        _hold()
+
+
+@dataclass(frozen=True)
+class FreePlanObservation:
+    """Actual organization plan reported by the provider, not a spend permit."""
+    org_id: str = field(repr=False)
+    captured_at: datetime
+
+
+def read_free_plan_observation(client, *, api_key, expected_org_id, clock):
+    """One read-only exact organization plan observation; never query Postgres."""
+    try:
+        if (type(api_key) is not str or not api_key.isascii() or not 1 <= len(api_key) <= 512
+                or any(ch.isspace() for ch in api_key) or type(expected_org_id) is not str
+                or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,127}', expected_org_id)
+                or not _direct_client(client, client._transport)):
+            _hold()
+        started = clock()
+        if type(started) is not datetime or started.tzinfo is not UTC:
+            _hold()
+        url = 'https://console.neon.tech/api/v2/users/me/organizations'
+        request = httpx.Request('GET', url, headers={
+            'Authorization': 'Bearer ' + api_key, 'Accept': 'application/json', 'Accept-Encoding': 'identity',
+            'Cache-Control': 'no-cache, no-store',
+        }, extensions={'timeout': {'connect': 5.0, 'read': 5.0, 'write': 5.0, 'pool': 5.0}})
+        response = client.send(request, stream=True, follow_redirects=False, auth=None)
+        try:
+            if (response.request is not request or response.history or response.status_code != 200
+                    or response.headers.get_list('age') not in ([], ['0'])
+                    or response.headers.get_list('set-cookie') or response.headers.get_list('content-range')
+                    or response.headers.get_list('content-encoding') not in ([], ['identity'])
+                    or len(response.headers.get_list('content-type')) != 1
+                    or response.headers['content-type'].split(';', 1)[0].strip().lower() != 'application/json'):
+                _hold()
+            lengths = response.headers.get_list('content-length')
+            if len(lengths) > 1 or lengths and (not lengths[0].isascii() or not lengths[0].isdigit()
+                                               or int(lengths[0]) > _BODY_CAP):
+                _hold()
+            body = bytearray()
+            for chunk in response.iter_raw(chunk_size=8192):
+                at = clock()
+                if (type(at) is not datetime or at.tzinfo is not UTC or not started <= at <= started + timedelta(seconds=30)
+                        or len(body) + len(chunk) > _BODY_CAP):
+                    _hold()
+                body.extend(chunk)
+            if lengths and len(body) != int(lengths[0]):
+                _hold()
+            data = json.loads(body.decode('utf-8'), object_pairs_hook=_unique, parse_constant=_bad_constant)
+        finally:
+            response.close()
+        captured = clock()
+        if (type(captured) is not datetime or captured.tzinfo is not UTC
+                or not started <= captured <= started + timedelta(seconds=30)
+                or type(data) is not dict or type(data.get('organizations')) is not list):
+            _hold()
+        # A plan string is deliberately never inferred from an allowance or a prefix.
+        # Unknown legacy/paid/agent plan labels hold rather than guessing.
+        matches = [entry for entry in data['organizations'] if type(entry) is dict and entry.get('id') == expected_org_id]
+        if len(matches) != 1 or matches[0].get('plan') != 'free':
+            _hold()
+        return FreePlanObservation(expected_org_id, captured)
+    except Exception:  # noqa: BLE001 -- no private organization data or credential in errors.
         _hold()

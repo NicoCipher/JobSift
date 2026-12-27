@@ -92,6 +92,59 @@ def _validate_manual_display(database_url, manual_env, manual_clock, legacy_conn
             _manual_display_consumed.set()
 
 
+def _native_connect(*args, **kwargs):
+    """The sole raw driver boundary; callers must establish their authority."""
+    import psycopg
+
+    return psycopg.connect(*args, **kwargs)
+
+
+def connect_counted_provider_relay(**params):
+    """Native driver callback for the already admitted, one-shot pilot only.
+
+    This is not a site or a reservation. Recheck the active sequential
+    session and its exact relay listener/driver parameters before invoking the
+    sole native seam. The counted transport owns the physical attempt.
+    """
+    try:
+        from job_scout.neon_counted_relay import loopback_tls_parameters
+        from job_scout.neon_provider_backed_pilot import _ProviderPilotTransport
+        from job_scout.storage.countable_repository_session import (
+            SequentialCountedRepositorySession,
+        )
+
+        session = _adapter.get()
+        if (os.getenv(_GUARD) != "true" or type(session) is not SequentialCountedRepositorySession
+                or not session._active or session._failed or not session._same_thread()
+                or session._raw is not None or session._leases != 1 or session._expired()):
+            _held()
+        transport = session._controlled
+        if (type(transport) is not _ProviderPilotTransport or not transport._active
+                or not transport._opened or not transport._bound or transport._closed
+                or transport._failed or getattr(transport, "_native_driver_consumed", False)
+                or not transport._lock.locked()
+                or transport._listener is None or transport._thread is None
+                or any(name.startswith("PG") for name in os.environ)):
+            _held()
+        address, port = transport._listener.getsockname()
+        timeout = params.get("connect_timeout")
+        if (address != "127.0.0.1" or type(timeout) is not int or not 2 <= timeout <= 5
+                or timeout > transport._remaining()):
+            _held()
+        expected = transport._binding.driver_parameters()
+        expected.update(loopback_tls_parameters(transport._binding.target, local_port=port,
+                                                ca_file=transport._binding.ca_file))
+        expected.update(row_factory=session._row_factory, autocommit=False, connect_timeout=timeout,
+                        sslcertmode="disable", passfile=os.devnull, sslnegotiation="postgres")
+        if expected != params:
+            _held()
+        # Debit before calling the native driver, even when it raises.
+        transport._native_driver_consumed = True
+        return _native_connect(**params)
+    except Exception:  # noqa: BLE001 -- no private connection or authority errors.
+        _held()
+
+
 def connect_postgres(
     site, database_url, *, legacy_connect=None, manual_env=None, manual_clock=None, **kwargs,
 ):
@@ -108,9 +161,7 @@ def connect_postgres(
     if mode in {None, "false"} and controlled is None:
         # Exactly the legacy direct connection or existing health test seam.
         if legacy_connect is None:
-            import psycopg
-
-            legacy_connect = psycopg.connect
+            legacy_connect = _native_connect
         return legacy_connect(database_url, **kwargs)
 
     # A malformed mode or disabled flag inside an active protected operation

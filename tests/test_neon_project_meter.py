@@ -10,6 +10,7 @@ import httpx
 from job_scout.neon_project_meter import (
     ProjectMeterHeld,
     parse_project_transfer_observation,
+    read_free_plan_observation,
     read_project_transfer_observation,
 )
 
@@ -51,3 +52,53 @@ class ProjectMeterTests(unittest.TestCase):
         with self.assertRaises(ProjectMeterHeld): parse(payload(),org='other')
         bad=payload();bad['project']['data_transfer_bytes']=True
         with self.assertRaises(ProjectMeterHeld): parse(bad)
+
+
+    def test_actual_organization_plan_not_inferred_from_quota(self):
+        for rows, allowed in (
+            ([{'id': ORG, 'plan': 'free'}], True),
+            ([{'id': ORG, 'plan': 'launch'}], False),
+            ([{'id': 'foreign', 'plan': 'free'}], False),
+            ([{'id': ORG, 'plan': 'free'}, {'id': ORG, 'plan': 'free'}], False),
+            ([{'id': ORG, 'plan': 'free_trial'}], False),
+        ):
+            with self.subTest(rows=rows):
+                calls = []
+
+                def respond(_transport, request, calls=calls, rows=rows):
+                    calls.append((request.method, str(request.url)))
+                    return httpx.Response(200, headers={'content-type': 'application/json'},
+                                          stream=httpx.ByteStream(json.dumps({'organizations': rows}).encode()))
+
+                with patch.object(httpx.HTTPTransport, 'handle_request', respond), \
+                     patch.object(socket.socket, 'connect', side_effect=AssertionError('network forbidden')), \
+                     httpx.Client(transport=httpx.HTTPTransport(retries=0, verify=True), trust_env=False) as client:
+                    if allowed:
+                        observation = read_free_plan_observation(client, api_key='synthetic', expected_org_id=ORG,
+                                                                 clock=lambda: NOW)
+                        self.assertEqual(observation.captured_at, NOW)
+                    else:
+                        with self.assertRaises(ProjectMeterHeld):
+                            read_free_plan_observation(client, api_key='synthetic', expected_org_id=ORG,
+                                                       clock=lambda: NOW)
+                self.assertEqual(calls, [('GET', 'https://console.neon.tech/api/v2/users/me/organizations')])
+
+
+    def test_explicitly_cached_control_plane_responses_hold(self):
+        for age in ('3600', 'not-a-number', '00'):
+            with self.subTest(age=age):
+                def respond(_transport, request, age=age):
+                    self.assertEqual(request.headers['cache-control'], 'no-cache, no-store')
+                    body = ({'organizations': [{'id': ORG, 'plan': 'free'}]}
+                            if request.url.path.endswith('/organizations') else payload())
+                    return httpx.Response(200, headers={'content-type': 'application/json', 'age': age},
+                                          stream=httpx.ByteStream(json.dumps(body).encode()))
+                with patch.object(httpx.HTTPTransport, 'handle_request', respond), \
+                     patch.object(socket.socket, 'connect', side_effect=AssertionError('network forbidden')), \
+                     httpx.Client(transport=httpx.HTTPTransport(retries=0, verify=True), trust_env=False) as client:
+                    with self.assertRaises(ProjectMeterHeld):
+                        read_free_plan_observation(client, api_key='synthetic', expected_org_id=ORG, clock=lambda: NOW)
+                    with self.assertRaises(ProjectMeterHeld):
+                        read_project_transfer_observation(client, api_key='synthetic', expected_org_id=ORG,
+                                                          expected_project_id=PROJECT,
+                                                          expected_provider_cap_bytes=4_700_000_000, clock=lambda: NOW)
