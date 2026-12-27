@@ -8,11 +8,12 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from test_canonical_profile_readonly import RAW, SCOPE, FakeConnection, Result
+
 from job_scout.canonical_profile_once import OWNER_ID, REF, REPO, REPO_ID, WORKFLOW, run_once
 from job_scout.storage import postgres_connect
 from job_scout.storage.postgres import PostgresConnection
 from job_scout.storage.postgres_connect import NeonTransferAdmissionHeld, connect_postgres
-from test_canonical_profile_readonly import RAW, SCOPE, FakeConnection, Result
 
 NOW = datetime(2026, 12, 27, 1, tzinfo=UTC)
 HOST = "synthetic.example.invalid"
@@ -20,14 +21,14 @@ POOLER = "synthetic-pooler.example.invalid"
 
 
 def environment(now=NOW):
-    scope = dict(
-        client_id=SCOPE.client_id, destination_id=SCOPE.destination_id,
-        spreadsheet_id=SCOPE.spreadsheet_id, sheet_id=SCOPE.sheet_id,
-        client_name=SCOPE.client_name, destination_name=SCOPE.destination_name,
-    )
+    scope = {
+        "client_id": SCOPE.client_id, "destination_id": SCOPE.destination_id,
+        "spreadsheet_id": SCOPE.spreadsheet_id, "sheet_id": SCOPE.sheet_id,
+        "client_name": SCOPE.client_name, "destination_name": SCOPE.destination_name,
+    }
     raw = json.dumps(
-        dict(run_id=SCOPE.run_id, head_sha=SCOPE.head_sha, deadline=(now + timedelta(minutes=5)).isoformat(),
-             direct_host=HOST, pooler_host=POOLER, scope=scope), sort_keys=True, separators=(",", ":"),
+        {"run_id": SCOPE.run_id, "head_sha": SCOPE.head_sha, "deadline": (now + timedelta(minutes=5)).isoformat(),
+         "direct_host": HOST, "pooler_host": POOLER, "scope": scope}, sort_keys=True, separators=(",", ":"),
     )
     return {
         "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "workflow_dispatch",
@@ -126,11 +127,11 @@ class ManualTests(unittest.TestCase):
             env["JOBSIFT_CANONICAL_PIN_SHA256"] = hashlib.sha256(env["JOBSIFT_CANONICAL_PIN"].encode()).hexdigest()
             calls = []
             with self.assertRaises(ValueError):
-                run_once(env, clock=lambda: NOW, connect=lambda conninfo, **kw: calls.append(kw), wrap=PostgresConnection)
+                run_once(env, clock=lambda: NOW, connect=lambda conninfo, _calls=calls, **kw: _calls.append(kw), wrap=PostgresConnection)
             self.assertEqual(calls, [])
 
     def test_wrong_run_scope_target_and_ambient_hold_before_connect(self):
-        for patch in (
+        for env_patch in (
             {"GITHUB_RUN_ATTEMPT": "2"}, {"GITHUB_REF": "refs/heads/main"},
             {"JOBSIFT_CANONICAL_MANUAL_APPROVAL": ""},
             {"JOBSIFT_CANONICAL_PIN_SHA256": "0" * 64},
@@ -141,10 +142,10 @@ class ManualTests(unittest.TestCase):
             {"JOBSIFT_CANONICAL_DATABASE_DSN": f"postgresql://other:synthetic@{HOST}/jobsift"},
             {"JOBSIFT_CANONICAL_DATABASE_DSN": "postgresql://neondb_owner:synthetic@other.invalid/jobsift"},
         ):
-            env = environment() | patch
+            env = environment() | env_patch
             calls = []
             with self.assertRaises(ValueError):
-                run_once(env, clock=lambda: NOW, connect=lambda conninfo, **kw: calls.append(kw), wrap=lambda raw: raw)
+                run_once(env, clock=lambda: NOW, connect=lambda conninfo, _calls=calls, **kw: _calls.append(kw), wrap=lambda raw: raw)
             self.assertEqual(calls, [])
 
     def test_actual_driver_boundary_consumes_before_connect_and_never_retries(self):
@@ -204,9 +205,8 @@ class ManualTests(unittest.TestCase):
                              legacy_connect=driver, sslmode="disable")
         with self.assertRaises(NeonTransferAdmissionHeld):
             connect_postgres("canonical_profile_display", "", manual_env=env, manual_clock=lambda: NOW)
-        with patch.dict(os.environ, {"JOBSIFT_NEON_TRANSFER_GUARD": "true"}):
-            with self.assertRaises(NeonTransferAdmissionHeld):
-                run_once(env, clock=lambda: NOW, connect=driver, wrap=PostgresConnection)
+        with patch.dict(os.environ, {"JOBSIFT_NEON_TRANSFER_GUARD": "true"}), self.assertRaises(NeonTransferAdmissionHeld):
+            run_once(env, clock=lambda: NOW, connect=driver, wrap=PostgresConnection)
         with self.assertRaises(NeonTransferAdmissionHeld):
             connect_postgres("repository", "", manual_env=env, manual_clock=lambda: NOW, legacy_connect=driver)
         self.assertEqual(calls, [])

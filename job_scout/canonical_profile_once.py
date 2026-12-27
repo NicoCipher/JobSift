@@ -139,6 +139,7 @@ def run_once(env, *, clock=lambda: datetime.now(UTC), connect=None, wrap=None):
         _hold()
     if connect is None and wrap is None:
         from psycopg.rows import dict_row
+
         from job_scout.storage.postgres import PostgresConnection
 
         wrap = PostgresConnection
