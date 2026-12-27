@@ -1,5 +1,6 @@
 """Persistent logical-hour scheduler for production inventory refreshes."""
 
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from uuid import uuid4
@@ -190,33 +191,54 @@ class InventoryRefreshScheduleStore:
         cohort: int,
         completed_at: datetime | None = None,
     ) -> bool:
-        if cohort < 0:
+        if type(cohort) is not int or cohort < 0:
             raise ValueError("scheduled cohort must be non-negative")
         moment = completed_at or datetime.now(UTC)
         completed = moment.replace(tzinfo=moment.tzinfo or UTC).astimezone(UTC)
         with self.repository.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            row = connection.execute(
-                "SELECT last_completed_cohort FROM inventory_refresh_schedule_state "
-                "WHERE schedule_key=?",
-                (self.schedule_key,),
-            ).fetchone()
-            if row is None:
-                raise RuntimeError(
-                    "scheduled cohort completion requires initialized scheduler state"
-                )
-            last_completed = int(row["last_completed_cohort"])
-            if cohort == last_completed:
-                return False
-            if cohort != last_completed + 1:
-                raise ValueError(
-                    "scheduled cohort completion must be contiguous; "
-                    f"last={last_completed} attempted={cohort}"
-                )
-            connection.execute(
-                "UPDATE inventory_refresh_schedule_state "
-                "SET last_completed_cohort=?,updated_at=? WHERE schedule_key=?",
-                (cohort, completed.isoformat(), self.schedule_key),
-            )
-        return True
+            return _mark_completed(connection, schedule_key=self.schedule_key,
+                                   cohort=cohort, completed=completed)
 
+
+@dataclass
+class ScheduledCommit:
+    """Internal fan-in completion request, not an external scheduling authority."""
+
+    cohort: int
+    plan_id: str
+    hpe_deferred: bool
+    local_holds: int
+    marked_completed: bool = False
+
+    def __post_init__(self):
+        if (type(self.cohort) is not int or self.cohort < 0
+                or type(self.plan_id) is not str
+                or not re.fullmatch(rf".+-refresh-{self.cohort}-[0-9a-f]{{16}}", self.plan_id)
+                or type(self.hpe_deferred) is not bool
+                or type(self.local_holds) is not int or self.local_holds < 0
+                or self.marked_completed is not False):
+            raise ValueError("exact scheduled cohort completion required")
+
+
+def _mark_completed(connection, *, schedule_key: str, cohort: int, completed: datetime) -> bool:
+    """Reuse the caller's existing initialized writer transaction."""
+    row = connection.execute(
+        "SELECT last_completed_cohort FROM inventory_refresh_schedule_state WHERE schedule_key=?",
+        (schedule_key,),
+    ).fetchone()
+    if row is None:
+        raise RuntimeError("scheduled cohort completion requires initialized scheduler state")
+    last_completed = int(row["last_completed_cohort"])
+    if cohort == last_completed:
+        return False
+    if cohort != last_completed + 1:
+        raise ValueError(
+            "scheduled cohort completion must be contiguous; "
+            f"last={last_completed} attempted={cohort}"
+        )
+    connection.execute(
+        "UPDATE inventory_refresh_schedule_state SET last_completed_cohort=?,updated_at=? WHERE schedule_key=?",
+        (cohort, completed.isoformat(), schedule_key),
+    )
+    return True

@@ -33,6 +33,7 @@ from job_scout.shard_collection import (
     validate_complete_artifact_set,
 )
 from job_scout.storage.inventory_runs import InventoryRunStore
+from job_scout.storage.refresh_schedule import ScheduledCommit
 from job_scout.storage.sqlite import SQLiteRepository
 
 StorageIdentity = tuple[str, str, str]
@@ -133,11 +134,18 @@ class FanInReport(BaseModel):
     hpe_deferred: bool = False
     metrics: FanInMetrics
     local_authorization_holds: int = Field(default=0, ge=0)
+    retained_membership_gaps: int = Field(default=0, ge=0)
+    atomically_completed_cohort: int | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
     def validate_local_holds(self) -> FanInReport:
         if self.local_authorization_holds and (self.status == "success" or self.hpe_deferred):
             raise ValueError("local authorization holds cannot release inventory")
+        if self.atomically_completed_cohort is not None and (
+            self.replayed or self.local_authorization_holds or self.retained_membership_gaps
+            or self.status != "success" and not (self.status == "partial" and self.hpe_deferred)
+        ):
+            raise ValueError("atomic scheduled completion conflicts with fan-in status")
         return self
 
     @model_serializer(mode="wrap")
@@ -145,6 +153,10 @@ class FanInReport(BaseModel):
         payload = handler(self)
         if not self.local_authorization_holds:
             payload.pop("local_authorization_holds", None)
+        if not self.retained_membership_gaps:
+            payload.pop("retained_membership_gaps", None)
+        if self.atomically_completed_cohort is None:
+            payload.pop("atomically_completed_cohort", None)
         return payload
 
 
@@ -446,6 +458,7 @@ def persist_shard_artifacts(
     now: Callable[[], datetime] = utc_now,
     allow_hpe_deferral: bool = False,
     checkpoint_path: Path | None = None,
+    scheduled_cohort: int | None = None,
 ) -> FanInReport:
     """Validate the complete artifact set before making any inventory-run mutation."""
     if not artifacts:
@@ -541,6 +554,8 @@ def persist_shard_artifacts(
     )
     local_holds = sum(target.authorization_held for a in ordered for target in a.targets)
     status = _status(metrics, authorization_held=bool(local_holds))
+    scheduled_commit = (ScheduledCommit(scheduled_cohort, registry.registry_id, hpe_deferred, local_holds)
+                        if scheduled_cohort is not None else None)
     artifact_set_sha = _artifact_set_sha(ordered)
     retention_identity = (
         "none" if payload_retention_hours is None else str(payload_retention_hours)
@@ -643,6 +658,7 @@ def persist_shard_artifacts(
         pruned_at=retention_evaluated_at,
         status=status,
         completed_at=persisted_at,
+        **({"scheduled_commit": scheduled_commit} if scheduled_commit is not None else {}),
     )
     if reused_memberships:
         metrics = metrics.model_copy(update={"inventory_memberships": inventory.membership_count(run_id)})
@@ -678,4 +694,7 @@ def persist_shard_artifacts(
         hpe_deferred=hpe_deferred,
         metrics=metrics,
         local_authorization_holds=local_holds,
+        retained_membership_gaps=len(retained_gaps),
+        atomically_completed_cohort=(scheduled_cohort if scheduled_commit is not None
+                                     and scheduled_commit.marked_completed else None),
     )

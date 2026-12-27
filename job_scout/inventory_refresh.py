@@ -1081,6 +1081,25 @@ def prepare_scheduled_cohort(
         "recovery": recovery,
     }
 
+def _scheduled_fan_in_mode(env) -> bool:
+    """Reuse the plan job's accepted trigger; do not recheck the timer's wall clock."""
+    if env.get("REFRESH_MODE") != "scheduled" or env.get("GITHUB_REF") != "refs/heads/main":
+        return False
+    if env.get("GITHUB_EVENT_NAME") == "schedule":
+        return True
+    return (
+        env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+        and env.get("BACKUP_REQUESTED") == "true"
+        and env.get("BACKUP_ENABLED") == "true"
+        and bool(re.fullmatch(r"[1-9][0-9]*", env.get("BACKUP_ACTOR_ID", "")))
+        and env.get("GITHUB_ACTOR_ID") == env.get("BACKUP_ACTOR_ID")
+        and bool(env.get("GITHUB_ACTOR"))
+        and env.get("GITHUB_TRIGGERING_ACTOR") == env.get("GITHUB_ACTOR")
+        and env.get("GITHUB_RUN_ATTEMPT") == "1"
+        and bool(re.fullmatch(r"timer-[0-9]{8}T[0-9]{2}(25|55)Z", env.get("BACKUP_SLOT", "")))
+    )
+
+
 def complete_scheduled_cohort(
     *,
     repository: SQLiteRepository,
@@ -1112,6 +1131,11 @@ def complete_scheduled_cohort(
         receipt = FanInReport.model_validate(fan_in)
     except ValueError:
         raise ValueError("scheduled completion requires a native fan-in report") from None
+    if receipt.retained_membership_gaps or (receipt.replayed and receipt.hpe_deferred):
+        return {
+            "cohort": cohort, "marked_completed": False, "fan_in_status": fan_in_status,
+            "reason": "retained inventory coverage is incomplete or unconfirmed",
+        }
     run = InventoryRunStore(repository).get(receipt.run_id)
     if (
         run is None or run.status != receipt.status or run.completed_at is None
@@ -1541,6 +1565,8 @@ def main(*, guarded_schedule_authority=None) -> None:
     fan_in.add_argument("--retention-hours", type=int, default=72)
     fan_in.add_argument("--skip-retention", action="store_true")
     fan_in.add_argument("--allow-hpe-deferral", action="store_true")
+    fan_in.add_argument("--scheduled-cohort", type=int)
+    fan_in.add_argument("--schedule-completion-output", type=Path)
 
     verify_profiles = commands.add_parser("verify-profile-snapshot")
     verify_profiles.add_argument("--refresh-plan", type=Path, required=True)
@@ -2099,6 +2125,15 @@ def main(*, guarded_schedule_authority=None) -> None:
         elif index_first_used:
             raise ValueError("index-first fan-in requires --refresh-plan")
 
+        if (args.scheduled_cohort is None) != (args.schedule_completion_output is None):
+            raise ValueError("scheduled completion requires both cohort and receipt path")
+        if args.scheduled_cohort is not None and (
+            refresh_plan is None or args.scheduled_cohort < 0
+            or not re.fullmatch(rf".+-refresh-{args.scheduled_cohort}-[0-9a-f]{{16}}", registry.registry_id)
+            or not _scheduled_fan_in_mode(os.environ)
+        ):
+            raise ValueError("scheduled completion requires matching scheduled main refresh plan")
+
         print(
             json.dumps(
                 {
@@ -2134,10 +2169,20 @@ def main(*, guarded_schedule_authority=None) -> None:
             payload_retention_hours=args.retention_hours,
             invalidated_identities=invalidated_identities,
             allow_hpe_deferral=args.allow_hpe_deferral,
+            **({"scheduled_cohort": args.scheduled_cohort} if args.scheduled_cohort is not None else {}),
             **({"checkpoint_path": args.incremental_checkpoint}
                if args.incremental_checkpoint is not None else {}),
         )
         fan_in_seconds = time.perf_counter() - fan_in_started
+        if args.schedule_completion_output is not None:
+            marked_completed = report.atomically_completed_cohort == args.scheduled_cohort
+            _write_json(args.schedule_completion_output, {
+                "cohort": args.scheduled_cohort,
+                "marked_completed": marked_completed,
+                "fan_in_status": report.status,
+                "hpe_deferred": report.hpe_deferred,
+                "last_completed_cohort": args.scheduled_cohort if marked_completed else None,
+            })
         print(
             json.dumps(
                 {

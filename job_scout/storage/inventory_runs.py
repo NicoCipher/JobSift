@@ -11,6 +11,7 @@ from itertools import pairwise
 from job_scout.collectors.workday import HPE_BOARD_ID
 from job_scout.domain.models import Job
 from job_scout.retention import retention_basis
+from job_scout.storage.refresh_schedule import ScheduledCommit, _mark_completed
 
 HPE_TARGET_ID = f"workday:{HPE_BOARD_ID}"
 
@@ -407,10 +408,16 @@ class InventoryRunStore:
         pruned_at: datetime | None = None,
         status: str,
         completed_at: datetime,
+        scheduled_commit: ScheduledCommit | None = None,
     ) -> set[tuple[str, str, str]]:
         """Persist one fan-in atomically; return checkpoint closures held as stale."""
         if status not in {"success", "partial", "failure"}:
             raise ValueError("invalid inventory run status")
+        if scheduled_commit is not None:
+            if type(scheduled_commit) is not ScheduledCommit:
+                raise ValueError("exact scheduled cohort completion required")
+            scheduled_commit.__post_init__()
+        marked = False
         job_values = list(jobs)
         membership_values = list(memberships)
         retained_values = list(dict.fromkeys(retained_memberships))
@@ -653,6 +660,21 @@ class InventoryRunStore:
             ).rowcount
             if updated != 1:
                 raise ValueError("running inventory run not found")
+            if scheduled_commit is not None:
+                row = connection.execute(
+                    "SELECT plan_id FROM inventory_runs WHERE run_id=?", (run_id,)
+                ).fetchone()
+                if row is None or row["plan_id"] != scheduled_commit.plan_id:
+                    raise ValueError("scheduled completion does not match inventory plan")
+                if (not scheduled_commit.local_holds and not missing_boards
+                        and (status == "success" or status == "partial" and scheduled_commit.hpe_deferred)):
+                    marked = _mark_completed(connection, schedule_key="hourly-live-inventory",
+                                             cohort=scheduled_commit.cohort,
+                                             completed=completed_at.astimezone(UTC))
+                    if not marked:
+                        raise ValueError("scheduled cohort already completed")
+        if scheduled_commit is not None:
+            scheduled_commit.marked_completed = marked
         return held_checkpoint
 
     def finish(
