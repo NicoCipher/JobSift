@@ -1,0 +1,263 @@
+"""Use one settled Headcount page with the existing scoped ATS preparation path.
+
+Disposable orchestration seam only; real transport is held. A hosted caller must independently establish
+resource admission, current profile, approved employer registry and publication
+grant before calling this function. It never searches an index, runs a board
+scan, changes a profile, finalizes a batch or writes a Sheet. A provider without
+an explicit matching scope remains held, regardless of what the index reports.
+"""
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+
+import httpx
+from job_scout.ashby_board_review import AshbyBoardReviewState
+from job_scout.delivery_destinations import ClientSheetDestinationStore
+from job_scout.delivery_profiles import ClientDeliveryProfileStore, delivery_profile_control_id
+from job_scout.headcount_recurring_source import (
+    RecurringDiscoveryPage,
+    VerifiedStandingHeadcountScope,
+)
+from job_scout.headcountlabs_verify import (
+    DirectVerificationRunState,
+    persist_admitted_verified_leads,
+)
+from job_scout.operator_clients import OperatorClientStore, provisioning_payload_sha256
+from job_scout.review_evidence import _stable_brief_fingerprint, known_ashby_withdrawal
+from job_scout.storage.shared_index_journal import IndexJournalHeld, _sha
+from job_scout.storage.source_discovery import SourceDiscoveryStore
+from job_scout.storage.sqlite import SQLiteRepository
+from job_scout.teamtailor_discovery_preparation import (
+    PublicationPreparationGrant,
+    TeamtailorDiscoveryPreparation,
+)
+
+CORE = frozenset({'greenhouse','lever','smartrecruiters','workday'})
+
+
+@dataclass(frozen=True)
+class CorePageGrant:
+    """Existing reservation ledger authority for an explicitly scoped core-only page.
+
+    Only a trusted protected issuer may construct it. The fixture path below
+    also independently rechecks the actual registered profile and destination.
+    An optional provider grant is not required just to verify admitted core jobs.
+    """
+    client_id: str
+    profile_id: str
+    destination_id: str
+    destination_sha256: str
+    approved_registry_sha256: str
+    expires_at: datetime
+    max_requests: int
+    reservation_id: str
+    reservation_sha256: str
+
+
+def _fixture_transport(repository, client):
+    return (type(repository) is SQLiteRepository and not repository.remote_url
+            and type(client) is httpx.Client and type(client._transport) is httpx.MockTransport
+            and not client.trust_env and client.auth is None and not client.follow_redirects
+            and not any(client.event_hooks.values()) and not any(client._mounts.values())
+            and not client.cookies and not client.params
+            and not any(name in client.headers for name in ('authorization','proxy-authorization','cookie')))
+
+
+def _core_negative_holds(leads):
+    """Conservatively retain exact negative identities across index record IDs."""
+    negative = [lead for lead in leads if lead.source_platform in CORE and lead.rejection_reason]
+    observed_postings = {(lead.source_platform,lead.provider_posting_id) for lead in negative if lead.provider_posting_id}
+    for lead in negative:
+        evidence = lead.source_posting_evidence
+        raw = evidence.get('source_posting_id')
+        if (evidence.get('source_platform') == lead.source_platform and isinstance(raw,str) and raw.strip()):
+            observed_postings.add((lead.source_platform,raw.strip()))
+    return ({lead.job_id for lead in negative}, observed_postings,
+            {(lead.source_platform,lead.external_path) for lead in negative if lead.external_path})
+
+
+def _core_held(lead, holds):
+    jobs, postings, paths = holds
+    return (lead.source_platform in CORE and (lead.job_id in jobs
+            or (lead.source_platform,lead.provider_posting_id) in postings
+            or (lead.source_platform,lead.external_path) in paths))
+
+
+def recurring_profile_control_sha256(profile, destination_sha256):
+    """The future standing issuer and receiver must bind the same current profile.
+
+    This versioned witness includes active controls and destination binding. A
+    previously approved paused profile witness is never recycled here.
+    """
+    return provisioning_payload_sha256({'version':'recurring-profile-controls-v1',
+        'profile':profile.model_dump(mode='json'), 'destination_sha256':destination_sha256})
+
+
+def _authorized(lead, approved, preparation, brief):
+    p = lead.source_platform
+    candidate = lead.ats_candidate
+    if p in CORE:
+        return (type(candidate) is dict and candidate.get('source') == p
+                and candidate.get('target_identity') in approved)
+    if preparation is None:
+        return False
+    if p == 'ashby':
+        if type(candidate) is not dict or candidate.get('source') != p:
+            negative = known_ashby_withdrawal(lead,brief)
+            return bool(negative and f'ashby:{negative[0]}' in approved and preparation.includes(p,negative[0]))
+        identity = candidate.get('target_identity')
+        return (isinstance(identity,str) and identity.startswith('ashby:') and identity in approved
+                and preparation.includes(p,identity.removeprefix('ashby:')))
+    if p not in preparation.adapters:
+        return False
+    parser = preparation.adapters[p][0]
+    coordinates = parser(lead.private_review_url) if parser is not None and lead.private_review_url else None
+    return coordinates is not None and preparation.includes(p,coordinates[0])
+
+
+def route_precharged_page(page, scope, *, preparation, approved_companies, brief, client, now: datetime,
+                          max_employer_requests: int):
+    """Route authorized candidates through the unchanged shared ATS verifier once.
+
+    ``approved_companies`` must come from the existing authenticated registry,
+    never from the index response. The preparation grant is the existing
+    managed-client native authority, including registered destination checks.
+    This returns verification/preparation state for the existing caller; it
+    does not publish or dispatch delivery. No provider is made eligible merely
+    because its adapter is installed.
+    """
+    if (type(page) is not RecurringDiscoveryPage or type(scope) is not VerifiedStandingHeadcountScope
+            or page._scope is not scope or page.result != 'complete_list_observation'
+            or page.original_hour != scope.run.original_hour or type(now) is not datetime or now.tzinfo is not UTC
+            or not page.original_hour <= scope.run.verified_at <= now < scope.expires_at
+            or not now < page.original_hour + timedelta(hours=1) or scope.region != 'us'
+            or len(page.leads) > scope.max_records or type(preparation) is not TeamtailorDiscoveryPreparation
+            or type(preparation.grant) is not PublicationPreparationGrant
+            or preparation.private_fixture_active
+            or type(preparation.repository) is not SQLiteRepository or preparation.repository.remote_url
+            or type(client) is not httpx.Client or type(client._transport) is not httpx.MockTransport
+            or client.trust_env or client.auth is not None or client.follow_redirects
+            or any(client.event_hooks.values()) or any(client._mounts.values())
+            or not preparation.grant.reservation_id or not preparation.grant.reservation_sha256
+            or now >= preparation.grant.expires_at
+            or preparation.grant.client_id != brief.client_id
+            or preparation.grant.brief_sha256 != scope.stored_brief_sha256
+            or preparation.registration.brief_revision != scope.managed_revision
+            or provisioning_payload_sha256(brief.model_dump(mode='json')) != scope.stored_brief_sha256
+            or _stable_brief_fingerprint(brief) != scope.stable_brief_sha256
+            or type(max_employer_requests) is not int or not 1 <= max_employer_requests <= preparation.grant.max_requests
+            or type(approved_companies) is not dict
+            or not _sha(scope.approved_registry_sha256,64)
+            or provisioning_payload_sha256(approved_companies) != scope.approved_registry_sha256
+            or any(not isinstance(lead.region,str) or lead.region != scope.region for lead in page.leads)
+            or not all(isinstance(k,str) and isinstance(v,str) for k,v in approved_companies.items())
+            or not preparation.active(brief)):
+        raise IndexJournalHeld('recurring verification held')
+    # This current seam intentionally rejects live network or PostgreSQL until
+    # the separately reviewed hosted issuer and counted resource admission exist.
+    # Never substitute an old paused profile's digest or construct authority
+    # from index data.
+    grant = preparation.grant
+    profile = ClientDeliveryProfileStore(preparation.repository).get(grant.client_id,grant.config.destination_id)
+    if (profile.status != 'active' or grant.profile_id != delivery_profile_control_id(profile.client_id,profile.destination_id)
+            or recurring_profile_control_sha256(profile,grant.destination_sha256) != scope.profile_control_sha256):
+        raise IndexJournalHeld('recurring verification held')
+    # No fallback observers outside the explicitly granted native boards. For
+    # a closed/contradictory sibling lacking exact scope, hold that entire index
+    # identity rather than losing the negative evidence during scoping.
+    admitted = [lead for lead in page.leads if _authorized(lead,approved_companies,preparation,brief)]
+    authorized_ids = {lead.job_id for lead in admitted}
+    unsupported_negative_ids = {lead.job_id for lead in page.leads if lead.job_id in authorized_ids
+                                and lead.rejection_reason not in (None,'unsupported_source')
+                                and not _authorized(lead,approved_companies,preparation,brief)}
+    core_holds = _core_negative_holds(page.leads)
+    eligible = tuple(lead for lead in admitted if lead.job_id not in unsupported_negative_ids and not _core_held(lead,core_holds))
+    page._claim.take()
+    if not SourceDiscoveryStore(preparation.repository).claim_publication_grant(
+            grant_id=grant.reservation_id, policy_sha256=grant.reservation_sha256,
+            expires_at=grant.expires_at, max_requests=grant.max_requests, now=now):
+        raise IndexJournalHeld('recurring verification held')
+    if not eligible:
+        return {'verified_jobs':0, 'employer_requests_sent':0, 'scope_held':len(page.leads)}
+    result = persist_admitted_verified_leads(
+        eligible, repository=preparation.repository, brief=brief, now=now, client=client,
+        approved_companies=approved_companies, seen_postings=set(),
+        direct_verification_state=DirectVerificationRunState(), private_review_throttled_sources=set(),
+        deferred_review_store=preparation.store, ashby_review_state=AshbyBoardReviewState(),
+        ashby_remaining_requests=max_employer_requests, core_remaining_requests=max_employer_requests,
+        track_retry_leads=True, teamtailor_preparation=preparation,
+    )
+    # Preserve ordinary verification result, but never call a new index or a
+    # board fallback. Actual batch preparation/delivery stays with its owner.
+    return {**result,'scope_held':len(page.leads)-len(eligible)}
+
+
+def route_precharged_core_page(page, scope, *, repository, grant, approved_companies, brief, client, now):
+    """Use precisely the common core verifier when no native grant exists.
+
+    This is the complementary choice for the same produced page, not a second
+    pass after the mixed route. It uses the same durable reservation table and
+    page claim. An independently approved exact registry is mandatory; a core
+    ATS name or an index-supplied company is never sufficient. No delivery.
+    """
+    if (type(page) is not RecurringDiscoveryPage or type(scope) is not VerifiedStandingHeadcountScope
+            or page._scope is not scope or page.result != 'complete_list_observation'
+            or page.original_hour != scope.run.original_hour or type(now) is not datetime or now.tzinfo is not UTC
+            or not page.original_hour <= scope.run.verified_at <= now < scope.expires_at
+            or not now < page.original_hour + timedelta(hours=1) or scope.region != 'us'
+            or len(page.leads)>scope.max_records or type(grant) is not CorePageGrant
+            or not _fixture_transport(repository,client) or grant.client_id != brief.client_id
+            or not now < grant.expires_at <= scope.expires_at
+            or type(grant.max_requests) is not int or not 2 <= grant.max_requests <= 15
+            or not _sha(grant.reservation_sha256,64) or not _sha(grant.destination_sha256,64)
+            or type(approved_companies) is not dict or not approved_companies
+            or any(not isinstance(k,str) or not isinstance(v,str) or k.split(':',1)[0] not in CORE
+                   or ':' not in k for k,v in approved_companies.items())
+            or provisioning_payload_sha256(approved_companies) != grant.approved_registry_sha256
+            or grant.approved_registry_sha256 != scope.approved_registry_sha256
+            or provisioning_payload_sha256(brief.model_dump(mode='json')) != scope.stored_brief_sha256
+            or _stable_brief_fingerprint(brief) != scope.stable_brief_sha256
+            or any(lead.region != scope.region for lead in page.leads)):
+        raise IndexJournalHeld('recurring verification held')
+    profile_store = ClientDeliveryProfileStore(repository)
+    profile = profile_store.get(grant.client_id,grant.destination_id)
+    managed = OperatorClientStore(repository).get_for_profile(grant.client_id,grant.destination_id)
+    destination = ClientSheetDestinationStore(repository).get(grant.client_id,grant.destination_id)
+    if (profile.status != 'active' or grant.profile_id != delivery_profile_control_id(profile.client_id,profile.destination_id)
+            or destination.status != 'ready' or destination.purpose != 'verified'
+            or destination.config_sha256 != grant.destination_sha256
+            or managed is None or managed.brief_revision != scope.managed_revision
+            or managed.sourcing_plan_id != profile.sourcing_plan_id
+            or managed.brief_sha256 != scope.stored_brief_sha256
+            or _stable_brief_fingerprint(managed.brief) != scope.stable_brief_sha256
+            or recurring_profile_control_sha256(profile,grant.destination_sha256) != scope.profile_control_sha256
+            or profile_store.remaining_today(profile,now=now) <= 0):
+        raise IndexJournalHeld('recurring verification held')
+    # Hold unresolved prepared/possibly appended batches, following the managed
+    # native path; never mutate or reconcile here.
+    with repository.connect() as connection:
+        unresolved = connection.execute(
+            "SELECT 1 FROM daily_batches WHERE client_id=? AND destination=? "
+            "AND status!='delivered' AND (status='prepared' OR export_before_sha256 IS NOT NULL "
+            "OR export_after_sha256 IS NOT NULL OR (status='failed' AND delivered_at IS NULL "
+            "AND error LIKE 'prepared posting is no longer fresh at delivery:%')) LIMIT 1",
+            (grant.client_id,f'client-sheet://{grant.destination_id}'),
+        ).fetchone()
+    if unresolved is not None:
+        raise IndexJournalHeld('recurring verification held')
+    holds = _core_negative_holds(page.leads)
+    eligible = tuple(lead for lead in page.leads if not lead.rejection_reason
+                     and _authorized(lead,approved_companies,None,brief) and not _core_held(lead,holds))
+    page._claim.take()
+    if not SourceDiscoveryStore(repository).claim_publication_grant(
+            grant_id=grant.reservation_id,policy_sha256=grant.reservation_sha256,
+            expires_at=grant.expires_at,max_requests=grant.max_requests,now=now):
+        raise IndexJournalHeld('recurring verification held')
+    if not eligible:
+        return {'verified_jobs':0,'employer_requests_sent':0,'scope_held':len(page.leads)}
+    result = persist_admitted_verified_leads(
+        eligible,repository=repository,brief=brief,now=now,client=client,
+        approved_companies=approved_companies,seen_postings=set(),
+        direct_verification_state=DirectVerificationRunState(),
+        core_remaining_requests=grant.max_requests,track_retry_leads=True,
+    )
+    return {**result,'scope_held':len(page.leads)-len(eligible)}

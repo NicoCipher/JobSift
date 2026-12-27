@@ -29,6 +29,7 @@ from job_scout.storage.shared_index_quota import (
     RunScope,
     SharedIndexQuota,
     _apply_floor,
+    _decode,
     _integer,
     _scope_day,
     _utc,
@@ -216,6 +217,33 @@ def propose_daily_bootstrap_charge(checkpoint: bytes, *, now: datetime,
             # The tentative request was never sent, so keep only the verified floor.
             return SlotChargeProposal(_floor_only(checkpoint, now=now, floor=floor),
                                       (), QuotaDenial.REPLAY_OR_ORDER)
+        return SlotChargeProposal(_export(guard.store), (permit,) if permit else (), guard.last_denial)
+
+
+def propose_continuity_bootstrap_charge(checkpoint: bytes, *, now: datetime,
+                                        standing_account_scope_verified: bool) -> SlotChargeProposal:
+    """Reserve the single zero-record daily analytics request before its floor exists.
+
+    The trusted hosted issuer independently verifies standing sole-account scope,
+    prior history and paid usage disabled. No floor is guessed and no subsequent
+    list reservation can be issued while the resulting bootstrap is pending.
+    """
+    now = _utc(now)
+    if standing_account_scope_verified is not True:
+        raise ValueError("current-day bootstrap scope unavailable")
+    rows = decode_counter_checkpoint(checkpoint)
+    state = _decode(next(row.crawl_id for row in rows if row.query_id == "__state__"), 1024)
+    marker = next((_decode(row.crawl_id, 1024) for row in rows if row.query_id == "__bootstrap__"), None)
+    if state["pegel_requests"] or state["pegel_pending"] or state["pegel_confirmed"]:
+        raise ValueError("staged Headcount-only scope unavailable")
+    if marker is not None and marker["day"] == now.date().isoformat():
+        return SlotChargeProposal(checkpoint, (), QuotaDenial.REPLAY_OR_ORDER if marker["ready"] else QuotaDenial.BOOTSTRAP_HELD)
+    with TemporaryDirectory(prefix="jobsift-quota-recurring-bootstrap-") as directory:
+        guard = SharedIndexQuota(_restore(directory, checkpoint), clock=lambda: now)
+        permit = guard.reserve(_bootstrap_scope(now), ordinal=0, source="headcountlabs", max_records=0,
+                               floor=None, bootstrap=True, require_bootstrapped=True, allow_unknown_bootstrap=True)
+        if permit is not None and permit.bootstrap is not True:
+            raise ValueError("unconfirmed daily bootstrap held")
         return SlotChargeProposal(_export(guard.store), (permit,) if permit else (), guard.last_denial)
 
 

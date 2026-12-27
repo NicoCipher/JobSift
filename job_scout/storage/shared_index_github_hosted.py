@@ -14,7 +14,6 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 import httpx
-
 from job_scout.neon_github_journal_transport import GitHubJournalTransport
 from job_scout.storage.shared_index_github_fixture import (
     APP_ID,
@@ -74,7 +73,7 @@ class IndexGitHubHostedTransport(_IndexGitHubJournalCore):
                     or type(pin) is not IndexCheckpointPin or type(proof.predecessor) is not IndexCheckpointPin
                     or pin != proof.predecessor or not _sha(pin.head, 40) or not _sha(pin.parent, 40)
                     or pin.head in {pin.parent, INITIAL_README_HEAD} or not _sha(pin.ciphertext_sha256, 64)
-                    or operation not in {"charge", "settle"} or operation != proof.operation
+                    or operation not in {"charge", "settle", "bootstrap_charge", "bootstrap_settle"} or operation != proof.operation
                     or type(proof.run_id) is not int or not 1 <= proof.run_id < 10**20 or not _sha(proof.run_head, 40)
                     or proof.repository_id != REPOSITORY_ID or proof.app_id != APP_ID
                     or proof.installation_id != INSTALLATION_ID or proof.exact_ref != JOURNAL_REF

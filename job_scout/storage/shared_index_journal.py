@@ -26,6 +26,7 @@ from job_scout.storage.shared_index_counter_snapshot import (
 from job_scout.storage.shared_index_quota import ProviderFloor, QuotaDenial, Reservation, _decode
 from job_scout.storage.shared_index_slot_checkpoint import (
     SlotQuotaPlan,
+    propose_continuity_bootstrap_charge,
     propose_daily_bootstrap_charge,
     propose_daily_bootstrap_settlement,
     propose_slot_charge,
@@ -181,6 +182,45 @@ class IndexQuotaJournal:
             head=self._commit(record,before,proposal.checkpoint,key)
             return ConfirmedQuotaCharge(head,proposal.reservations,proposal.denial),floor
         except Exception:  # noqa: BLE001 -- ambiguous or stale genesis holds without egress.
+            raise IndexJournalHeld("index quota checkpoint held") from None
+
+    def charge_recurring_headcount(self, pin: IndexCheckpointPin, plan: SlotQuotaPlan, *, key: bytes,
+                                   now: datetime, standing_account_scope_verified: bool):
+        """Read a same-day authenticated stored floor; no separate analytics GET hourly."""
+        try:
+            record, before = self._begin(pin, key, "charge")
+            if (standing_account_scope_verified is not True or type(now) is not datetime or now.tzinfo is not UTC
+                    or type(plan) is not SlotQuotaPlan or len(plan.attempts) != 1
+                    or plan.attempts[0].source != "headcountlabs"):
+                raise IndexJournalHeld("index quota checkpoint held")
+            rows = decode_counter_checkpoint(before)
+            state = _decode(next(row.crawl_id for row in rows if row.query_id == "__state__"), 1024)
+            marker = next((_decode(row.crawl_id, 1024) for row in rows if row.query_id == "__bootstrap__"), None)
+            if (state["day"] != now.date().isoformat() or state["month"] != now.strftime("%Y-%m")
+                    or not marker or marker["day"] != state["day"] or marker["ready"] is not True
+                    or state["pegel_pending"] or state["pegel_confirmed"] or state["pegel_requests"]):
+                raise IndexJournalHeld("index quota checkpoint held")
+            floor = ProviderFloor(state["day"], state["month"], state["provider_records"], state["provider_requests"])
+            proposal = propose_slot_charge(before, plan, now=now, floor=floor)
+            if proposal.reservations and proposal.checkpoint == before:
+                raise IndexJournalHeld("index quota checkpoint held")
+            head = self._commit(record, before, proposal.checkpoint, key)
+            return ConfirmedQuotaCharge(head, proposal.reservations, proposal.denial), floor
+        except Exception:  # noqa: BLE001 -- no authority on an unknown or stale state.
+            raise IndexJournalHeld("index quota checkpoint held") from None
+
+    def continuity_bootstrap_charge(self, pin: IndexCheckpointPin, *, key: bytes, now: datetime,
+                                    standing_account_scope_verified: bool) -> ConfirmedQuotaCharge:
+        """One durable zero-record analytics reservation from real prior continuity."""
+        try:
+            record, before = self._begin(pin, key, "bootstrap_charge")
+            proposal = propose_continuity_bootstrap_charge(before, now=now,
+                            standing_account_scope_verified=standing_account_scope_verified)
+            if proposal.reservations and proposal.checkpoint == before:
+                raise IndexJournalHeld("index quota checkpoint held")
+            head = self._commit(record, before, proposal.checkpoint, key)
+            return ConfirmedQuotaCharge(head, proposal.reservations, proposal.denial)
+        except Exception:  # noqa: BLE001 -- never issue a receipt on ambiguous commit.
             raise IndexJournalHeld("index quota checkpoint held") from None
 
     def settle(self, pin: IndexCheckpointPin, receipts: tuple[tuple[Reservation, int], ...], *,
