@@ -21,22 +21,30 @@ import httpx
 
 from job_scout.neon_transfer_budget import SharedTransferClaim, _hex
 from job_scout.neon_transfer_journal import (
+    DEDICATED_REF,
+    DEDICATED_REPOSITORY,
+    DEDICATED_REPOSITORY_ID,
     MAX_JOURNAL_BYTES,
+    SOURCE_REPOSITORY,
+    SOURCE_REPOSITORY_ID,
     JournalRecord,
     JournalScope,
     PinnedJournalPredecessor,
+    _dedicated_scope,
     _pin_valid,
     _record_valid,
     _scope_valid,
+    _source_claim_matches,
 )
 
 # A prospective exact scope only; no such branch is created/authorized here.
-REPOSITORY = "NicoCipher/JobSift"
-REPOSITORY_ID = "1356268330"
+REPOSITORY = SOURCE_REPOSITORY
+REPOSITORY_ID = SOURCE_REPOSITORY_ID
 OWNER_ID = 155632225
-JOURNAL_REF = "refs/heads/jobsift-neon-transfer-ledger"
+JOURNAL_REF = DEDICATED_REF
 STATE_PATH = "neon-transfer-state.enc"
 ROOT = "https://api.github.com/repos/" + REPOSITORY
+DEDICATED_ROOT = "https://api.github.com/repos/" + DEDICATED_REPOSITORY
 REF_SUFFIX = JOURNAL_REF.removeprefix("refs/")
 COMMIT_MESSAGE = "JobSift protected transfer checkpoint"
 META_CAP = 64 * 1024
@@ -72,6 +80,19 @@ class VerifiedGitHubJournalWriter:
     contents_write_verified: bool
     continuity_verified: bool
     transport_policy_verified: bool
+
+
+def _transport_scope(scope):
+    # Both routes are immutable literals. No caller-selected repository or
+    # branch is permitted. The original route remains for existing fixtures.
+    return (
+        _scope_valid(scope)
+        and scope.ref == JOURNAL_REF
+        and (
+            _dedicated_scope(scope)
+            or (scope.repository_id, scope.repository_name) == (REPOSITORY_ID, REPOSITORY)
+        )
+    )
 
 
 def _git_sha(kind, content):
@@ -167,31 +188,38 @@ class GitHubJournalTransport:
             self._hold()
         self._at = now
 
+    def _writer_attestation_valid(self, proof, now):
+        # Shared with the separately typed, one-time dedicated genesis adapter.
+        # This checks supplied proof shape; it does not issue that proof.
+        return (
+            type(proof.writer_id) is str and re.fullmatch(r"[1-9][0-9]{0,19}", proof.writer_id)
+            and type(proof.repository_private) is bool
+            and _hex(proof.proof_sha256, 64) and _hex(proof.token_sha256, 64)
+            and type(self._token) is str and re.fullmatch(r"[!-~]{1,512}", self._token)
+            and hmac.compare_digest(hashlib.sha256(self._token.encode()).hexdigest(), proof.token_sha256)
+            and all(value is True for value in (
+                proof.protected_ref_verified, proof.no_force_delete_verified,
+                proof.exclusive_writer_verified, proof.contents_write_verified,
+                proof.continuity_verified, proof.transport_policy_verified))
+            and type(proof.verified_at) is datetime and proof.verified_at.tzinfo is UTC
+            and type(proof.expires_at) is datetime and proof.expires_at.tzinfo is UTC
+            and proof.verified_at < proof.expires_at <= proof.verified_at + PROOF_TTL
+            and type(now) is datetime and now.tzinfo is UTC
+            and proof.verified_at <= now < proof.expires_at
+            and self._client_valid()
+        )
+
     def authorize_claim(self, scope, pin, claim, now):
         try:
             proof = self._proof
             if (self._phase != "new" or type(proof) is not VerifiedGitHubJournalWriter
-                    or not _scope_valid(scope) or scope.ref != JOURNAL_REF or scope.repository_id != REPOSITORY_ID
-                    or scope.repository_name != REPOSITORY
+                    or not _transport_scope(scope)
                     or scope != proof.scope or not _pin_valid(pin) or pin != proof.predecessor
                     or type(claim) is not SharedTransferClaim or claim != proof.claim
-                    or (claim.repository_id, claim.org_id, claim.project_id)
-                    != (scope.repository_id, scope.org_id, scope.project_id)
-                    or type(proof.writer_id) is not str or not re.fullmatch(r"[1-9][0-9]{0,19}", proof.writer_id)
-                    or type(proof.repository_private) is not bool
-                    or not _hex(proof.proof_sha256, 64) or not _hex(proof.token_sha256, 64)
-                    or type(self._token) is not str or not re.fullmatch(r"[!-~]{1,512}", self._token)
-                    or not hmac.compare_digest(hashlib.sha256(self._token.encode()).hexdigest(), proof.token_sha256)
-                    or not all(value is True for value in (
-                        proof.protected_ref_verified, proof.no_force_delete_verified,
-                        proof.exclusive_writer_verified, proof.contents_write_verified,
-                        proof.continuity_verified, proof.transport_policy_verified))
-                    or type(proof.verified_at) is not datetime or proof.verified_at.tzinfo is not UTC
-                    or type(proof.expires_at) is not datetime or proof.expires_at.tzinfo is not UTC
-                    or not proof.verified_at < proof.expires_at <= proof.verified_at + PROOF_TTL
-                    or type(now) is not datetime or now.tzinfo is not UTC
-                    or not proof.verified_at <= now < proof.expires_at
-                    or not self._client_valid()):
+                    or not _source_claim_matches(scope, claim)
+                    # Owner-selected public ledger stores only encrypted state.
+                    or (_dedicated_scope(scope) and proof.repository_private is not False)
+                    or not self._writer_attestation_valid(proof, now)):
                 self._hold()
             self._at = now
             self._check_clock()
@@ -213,7 +241,8 @@ class GitHubJournalTransport:
         update = method == "PATCH" and self._phase == "advancing" and path == "/git/refs/" + REF_SUFFIX
         if not (reads or writes or update) or not self._client_valid():
             self._hold()
-        url = httpx.URL(ROOT + path)
+        root = DEDICATED_ROOT if _dedicated_scope(self._proof.scope) else ROOT
+        url = httpx.URL(root + path)
         headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
                    "User-Agent": "JobSift-TransferJournal/1.0", "Accept-Encoding": "identity",
                    "Authorization": "Bearer " + self._token}
@@ -256,14 +285,18 @@ class GitHubJournalTransport:
         return value
 
     def _check_scope(self, scope):
-        if scope != self._proof.scope or not _scope_valid(scope) or scope.ref != JOURNAL_REF:
+        if scope != self._proof.scope or not _transport_scope(scope):
             self._hold()
 
     def _repository(self):
         result = self._request("GET", "")
         owner = _object(result.get("owner"))
-        if (type(result.get("id")) is not int or str(result["id"]) != REPOSITORY_ID
-                or result.get("full_name") != REPOSITORY or result.get("private") is not self._proof.repository_private
+        expected_id, expected_name = (
+            (DEDICATED_REPOSITORY_ID, DEDICATED_REPOSITORY) if _dedicated_scope(self._proof.scope)
+            else (REPOSITORY_ID, REPOSITORY)
+        )
+        if (type(result.get("id")) is not int or str(result["id"]) != expected_id
+                or result.get("full_name") != expected_name or result.get("private") is not self._proof.repository_private
                 or type(owner.get("id")) is not int or owner["id"] != OWNER_ID or owner.get("login") != "NicoCipher"):
             self._hold()
 

@@ -8,6 +8,7 @@ or a billed transfer limit.
 """
 
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -31,6 +32,11 @@ from job_scout.neon_transfer_budget import (
 )
 
 MAX_JOURNAL_BYTES = 1024 * 1024
+SOURCE_REPOSITORY_ID = "1356268330"
+SOURCE_REPOSITORY = "NicoCipher/JobSift"
+DEDICATED_REPOSITORY_ID = "1513611073"
+DEDICATED_REPOSITORY = "NicoCipher/JobSift-quota-journal"
+DEDICATED_REF = "refs/heads/jobsift-neon-transfer-ledger"
 
 
 def _canonical(value):
@@ -88,15 +94,50 @@ class JournalCAS(Protocol):
     def advance_nonforce(self, scope: JournalScope, expected: str, child: str) -> bool: ...
 
 
+def _dedicated_scope(scope):
+    return (
+        type(scope) is JournalScope
+        and (scope.repository_id, scope.repository_name, scope.ref)
+        == (DEDICATED_REPOSITORY_ID, DEDICATED_REPOSITORY, DEDICATED_REF)
+    )
+
+
 def _scope_valid(scope):
     return (
         type(scope) is JournalScope
-        and scope.repository_id == "1356268330"
-        and scope.repository_name == "NicoCipher/JobSift"
-        and type(scope.ref) is str and re.fullmatch(r"refs/heads/[A-Za-z0-9][A-Za-z0-9_-]{0,99}", scope.ref)
-        and scope.ref != "refs/heads/main"
         and _identity(scope.org_id) and _identity(scope.project_id)
+        and (
+            _dedicated_scope(scope)
+            or (
+                scope.repository_id == SOURCE_REPOSITORY_ID
+                and scope.repository_name == SOURCE_REPOSITORY
+                and type(scope.ref) is str
+                and re.fullmatch(r"refs/heads/[A-Za-z0-9][A-Za-z0-9_-]{0,99}", scope.ref)
+                and scope.ref != "refs/heads/main"
+            )
+        )
     )
+
+
+def _source_claim_matches(scope, claim):
+    # Work is authorized only for the source repository, never for a run
+    # belonging to the ledger repository. The journal location is independent.
+    return (
+        _scope_valid(scope) and type(claim) is SharedTransferClaim
+        and (claim.repository_id, claim.org_id, claim.project_id)
+        == (SOURCE_REPOSITORY_ID, scope.org_id, scope.project_id)
+    )
+
+
+def _journal_key(scope, key):
+    # A dedicated protected input key is required by the future issuer. Domain
+    # separation also prevents accidental cryptographic reuse across ledgers.
+    # Existing source-repository fixture ciphertext stays byte-compatible.
+    if type(key) is not bytes or len(key) != 32 or not _scope_valid(scope):
+        raise ValueError("transfer journal held")
+    if _dedicated_scope(scope):
+        return hmac.digest(key, b"jobsift-dedicated-neon-transfer-journal-v1", "sha256")
+    return key
 
 
 def _record_valid(record):
@@ -120,7 +161,8 @@ def _aad(scope, parent):
         raise ValueError("transfer journal held")
     # Dedicated key and associated data; the same ciphertext cannot be moved
     # between account/project, repo/ref or its immutable parent.
-    return _canonical(["jobsift-transfer-journal-v1", scope.repository_id, scope.repository_name,
+    purpose = "jobsift-dedicated-neon-transfer-journal-v1" if _dedicated_scope(scope) else "jobsift-transfer-journal-v1"
+    return _canonical([purpose, scope.repository_id, scope.repository_name,
                        scope.ref, scope.org_id, scope.project_id, parent])
 
 
@@ -143,14 +185,14 @@ def _encode_state(state, scope, parent, key, now):
     if len(plain) + 28 > MAX_JOURNAL_BYTES:
         raise ValueError("transfer journal held")
     nonce = os.urandom(12)
-    return nonce + AESGCM(key).encrypt(nonce, plain, _aad(scope, parent))
+    return nonce + AESGCM(_journal_key(scope, key)).encrypt(nonce, plain, _aad(scope, parent))
 
 
 def _decode_state(record, scope, key, now):
     if not _record_valid(record) or type(key) is not bytes or len(key) != 32:
         raise ValueError("transfer journal held")
     sealed = record.ciphertext
-    raw = AESGCM(key).decrypt(sealed[:12], sealed[12:], _aad(scope, record.parent_sha))
+    raw = AESGCM(_journal_key(scope, key)).decrypt(sealed[:12], sealed[12:], _aad(scope, record.parent_sha))
     data = json.loads(raw)
     # Reject duplicate/malformed/noncanonical JSON and unexpected fields.
     if (not isinstance(data, dict) or _canonical(data) != raw or set(data) != {
@@ -191,9 +233,7 @@ class SharedTransferJournal:
         try:
             if (not _scope_valid(self.scope) or not _pin_valid(pin)
                     or type(self.key) is not bytes or len(self.key) != 32
-                    or type(claim) is not SharedTransferClaim
-                    or (claim.repository_id, claim.org_id, claim.project_id)
-                    != (self.scope.repository_id, self.scope.org_id, self.scope.project_id)):
+                    or not _source_claim_matches(self.scope, claim)):
                 return None
             # The supplied transport must independently establish the exact
             # writer/ref/runtime scope before any read or mutation.
