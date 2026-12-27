@@ -14,12 +14,94 @@ concurrency:
   group: jobsift-headcount-us-form-proof-once-dec27
   cancel-in-progress: false
 jobs:
-  proof:
+  preflight:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/diagnostic/headcount-us-form-proof-once-dec27' && github.run_attempt == 1 && github.sha == inputs.expected_sha && github.actor == 'NicoCipher' && github.triggering_actor == 'NicoCipher'
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Verify public invocation and allow protected run pin preparation
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          PRIVATE_RECIPIENT: ${{ inputs.private_link_report_recipient }}
+          TRIGGER_ACTOR: ${{ github.triggering_actor }}
+        run: |
+          python3 -I - <<'PY'
+          import base64
+          import os
+          import re
+          import time
+
+          env = os.environ
+          sha = env.get("GITHUB_SHA", "")
+          run_id = env.get("GITHUB_RUN_ID", "")
+          recipient = env.get("PRIVATE_RECIPIENT", "")
+          ref = "refs/heads/diagnostic/headcount-us-form-proof-once-dec27"
+          valid = (
+              bool(re.fullmatch(r"[0-9a-f]{40}", sha)) and sha != "0" * 40
+              and bool(re.fullmatch(r"[1-9][0-9]{0,18}", run_id))
+              and sha == env.get("EXPECTED_SHA") == env.get("GITHUB_WORKFLOW_SHA")
+              and env.get("GITHUB_ACTIONS") == "true"
+              and env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+              and env.get("GITHUB_REPOSITORY") == "NicoCipher/JobSift"
+              and env.get("GITHUB_REPOSITORY_ID") == "1356268330"
+              and env.get("GITHUB_REPOSITORY_OWNER_ID") == "155632225"
+              and env.get("GITHUB_REPOSITORY_OWNER") == "NicoCipher"
+              and env.get("GITHUB_ACTOR_ID") == "155632225"
+              and env.get("GITHUB_ACTOR", "").casefold() == "nicocipher"
+              and env.get("TRIGGER_ACTOR", "").casefold() == "nicocipher"
+              and env.get("GITHUB_REF") == ref
+              and env.get("GITHUB_WORKFLOW_REF") ==
+                  "NicoCipher/JobSift/.github/workflows/review-source-search.yml@" + ref
+              and env.get("GITHUB_RUN_ATTEMPT") == "1"
+              and env.get("GITHUB_JOB") == "preflight"
+              and bool(re.fullmatch(r"[A-Za-z0-9_-]{43}", recipient))
+          )
+          try:
+              key = base64.b64decode(recipient + "=", altchars=b"-_", validate=True)
+              valid = (valid and len(key) == 32
+                       and base64.urlsafe_b64encode(key).decode("ascii").rstrip("=") == recipient
+                       and 1 < int.from_bytes(key, "little") < 2**255 - 19)
+          except (ValueError, TypeError):
+              valid = False
+          if not valid:
+              print("Bounded proof preflight held.")
+              raise SystemExit(3)
+          print("Wait for confirmation that the exact run pin is saved before approving.", flush=True)
+          # No protected environment or credential here. This delay provides
+          # preparation time, not authorization. The owner must wait until
+          # the exact run pin is confirmed saved before approving the live job.
+          time.sleep(120)
+          PY
+  proof:
+    needs: preflight
+    if: needs.preflight.result == 'success' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/diagnostic/headcount-us-form-proof-once-dec27' && github.run_attempt == 1 && github.sha == inputs.expected_sha && github.actor == 'NicoCipher' && github.triggering_actor == 'NicoCipher'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     environment: jobsift-headcount-us-form-proof-once-dec27
     steps:
+      - name: Verify exact saved protected run pin before setup
+        env:
+          HCL_US_APPROVED_RUN_ID: ${{ secrets.HCL_US_APPROVED_RUN_ID }}
+          HCL_US_EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          python3 -I - <<'PY'
+          import os
+          import re
+
+          env = os.environ
+          run_id = env.get("GITHUB_RUN_ID", "")
+          sha = env.get("GITHUB_SHA", "")
+          if not (
+              bool(re.fullmatch(r"[1-9][0-9]{0,18}", run_id))
+              and bool(re.fullmatch(r"[0-9a-f]{40}", sha))
+              and run_id == env.get("HCL_US_APPROVED_RUN_ID")
+              and sha == env.get("HCL_US_EXPECTED_SHA") == env.get("GITHUB_WORKFLOW_SHA")
+              and env.get("GITHUB_RUN_ATTEMPT") == "1"
+          ):
+              print("Bounded proof held before setup.")
+              raise SystemExit(3)
+          PY
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
