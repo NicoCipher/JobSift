@@ -78,6 +78,7 @@ def test_manual_continuation_existing_pipeline_positive_and_no_replay(ready):
                 body={'query_timestamp':datetime.now(UTC).isoformat(),'time_basis':_TIME_BASIS,'group_by':None,'data':[]}
             else:
                 assert request.url.params['limit']=='50'
+                assert request.url.params['title_advanced']=='(software) AND engineer'
                 def record(index, exact_url, age):
                     return {'job_id': f'synthetic-{index}', 'employer_name':{'state':'known','value':'Example 0'},
                         'title':{'state':'known','value':'Senior Software Engineer'},'work_arrangement':{'state':'known','value':'remote'},
@@ -209,3 +210,17 @@ def test_continuation_counts_never_include_report_identity():
     assert runner._continuation_counts(5,2,{"detail":1,"form":0},{"employer":1},{"jobs":{}},True)=={}
     assert runner._continuation_counts(5,2,{"detail":1,"form":0},{"employer":1},{"jobs":[{"employer_requests":1}]},True)=={}
     assert runner._continuation_counts(5,2,{},False,routing,True)=={}
+
+
+
+def test_continuation_title_query_preserves_all_role_terms_in_any_order():
+    now = datetime.now(UTC)
+    brief = SearchBrief.model_validate({'client_id':'synthetic-continuation',
+        'target_roles':['Software Engineer','Backend Engineer','Frontend Engineer','Full Stack Engineer','Mobile Engineer']})
+    before=runner._request_parameters(brief,now)
+    after=runner._request_parameters(brief,now,continuation=True)
+    assert after.pop('title_advanced')=='(software OR backend OR frontend OR (full AND stack) OR mobile) AND engineer'
+    assert before.pop('title_advanced')==runner.build_title_advanced(brief)
+    assert before==after
+    unusual=SearchBrief.model_validate({'client_id':'synthetic-continuation','target_roles':['Research Scientist']})
+    assert runner._continuation_title_query(unusual)==runner.build_title_advanced(unusual)

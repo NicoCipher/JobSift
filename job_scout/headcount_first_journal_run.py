@@ -11,6 +11,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -33,6 +34,7 @@ from job_scout.headcount_manual_continuation_scope import (
 from job_scout.headcountlabs import (
     LEAD_LIST_FIELDS,
     LEAD_LIST_PROJECTION,
+    MAX_TITLE_ADVANCED_LENGTH,
     HeadcountLabsDiscovery,
     build_title_advanced,
     extract_headcountlabs_lead,
@@ -97,9 +99,35 @@ def _writer(client,token,run,pin,operation,now,deadline=None):
     return IndexGitHubHostedTransport(proof=proof,token=token,client=client,clock=lambda:datetime.now(UTC))
 
 
-def _request_parameters(brief, now):
+def _continuation_title_query(brief):
+    """Find word-order variants of the same configured software-role phrases.
+
+    Headcount's documented quoted phrases require adjacent words in order;
+    Boolean AND terms need not be adjacent. Broaden only the index lead query,
+    not the exact managed brief, native eligibility, freshness or request cap.
+    Unfamiliar role syntax falls back to the existing validated query.
+    """
+    fallback = build_title_advanced(brief)
+    roles = tuple(dict.fromkeys(tuple(role.casefold().split()) for role in brief.target_roles))
+    if not roles or not all(len(role) >= 2 and role[-1] in {"engineer", "developer"}
+                            and all(re.fullmatch(r"[a-z]+", word) and word not in {"and", "or", "not"}
+                                    for word in role) for role in roles):
+        return fallback
+    endings = {role[-1] for role in roles}
+    if len(endings) != 1:
+        return fallback
+    stems = tuple(dict.fromkeys(" AND ".join(role[:-1]) for role in roles))
+    grouped = " OR ".join(f"({stem})" if " AND " in stem else stem for stem in stems)
+    query = f"({grouped}) AND {roles[0][-1]}"
+    if len(query) > MAX_TITLE_ADVANCED_LENGTH or len(re.findall(r"[a-z]+|[()]", query.casefold())) > 64:
+        return fallback
+    return query
+
+
+def _request_parameters(brief, now, *, continuation=False):
     return {"country":"US","work_arrangement":"remote","currentness":"current","stale":"false",
-            "fields":LEAD_LIST_PROJECTION,"title_advanced":build_title_advanced(brief),
+            "fields":LEAD_LIST_PROJECTION,"title_advanced":(_continuation_title_query(brief) if continuation
+                                                           else build_title_advanced(brief)),
             "posted_since":(now-timedelta(hours=84)).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "sort":"updated","limit":MAX_RECORDS}
 
@@ -198,7 +226,7 @@ def _source(env, *, summary_out=None):
                 current_continuity()
                 _verify_rules(github,token)
                 return _writer(github,token,run,pin,operation,datetime.now(UTC),deadline if continuation else None)
-            params=_request_parameters(brief,now)
+            params=_request_parameters(brief,now,continuation=continuation)
             plan=SlotQuotaPlan(run.original_hour,(PlannedQuotaAttempt("headcountlabs",MAX_RECORDS),))
             if continuation:
                 current_continuity()
