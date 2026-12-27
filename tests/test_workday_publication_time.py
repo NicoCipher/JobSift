@@ -13,6 +13,11 @@ import pytest
 
 from job_scout.collectors.workday import WorkdayCollector
 from job_scout.domain.models import CollectionStatus, SourceTarget, WorkdayTargetConfig
+from job_scout.exact_core_posting import (
+    DiscoveryOrigin,
+    ExactPostingRequest,
+    observe_exact_core_posting,
+)
 from job_scout.headcountlabs import extract_headcountlabs_lead
 from job_scout.headcountlabs_verify import verify_single_posting
 
@@ -138,3 +143,45 @@ def test_native_and_individual_workday_use_only_original_publication(
             assert job.posted_at is not None
             assert job.posted_at.tzinfo is UTC
             assert job.posted_at.isoformat() == expected
+
+
+@pytest.mark.parametrize(("overrides", "status"), [
+    ({"posted": False}, "closed_at_employer"),
+    ({"posted": 1}, "malformed_response"),
+    ({"posted": "false"}, "malformed_response"),
+    ({"posted": None}, "malformed_response"),
+    ({"externalUrl": POSTING_URL + "#"}, "malformed_response"),
+    ({"externalUrl": POSTING_URL + "///"}, "malformed_response"),
+    ({"externalUrl": POSTING_URL.replace("Remote", "Re\tmote")}, "malformed_response"),
+    ({}, "verified"),
+])
+def test_closed_or_unproven_workday_status_on_both_routes(overrides, status):
+    info = {
+        "jobReqId": "R-99", "title": "Platform Engineer", "externalUrl": POSTING_URL,
+        "startDate": "2026-12-22", "postedOn": "Posted Today", **overrides,
+    }
+    if "externalUrl" in overrides:
+        info["posted"] = True
+    calls = []
+
+    def handler(request):
+        calls.append((request.method, str(request.url)))
+        return httpx.Response(200, json={"jobPostingInfo": info})
+
+    exact = ExactPostingRequest(
+        {"source": "workday", "coordinates": CONFIG.model_dump()}, "Acme", "R-99", PATH,
+    )
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        board = WorkdayCollector(client, delay=0).hydrate_paths(TARGET, [PATH])
+        indexed = observe_exact_core_posting(
+            exact, origin=DiscoveryOrigin("headcountlabs", "fixture", {}), client=client, now=NOW,
+        )
+    assert calls == [("GET", CXS + PATH)] * 2
+    assert indexed.status == status
+    if status == "verified":
+        assert board.status is CollectionStatus.SUCCESS
+        assert board.jobs[0].posted_at is None and indexed.job.posted_at is None
+        assert indexed.freshness_status == "unknown_posting_age"
+    else:
+        assert board.status is CollectionStatus.PARTIAL and board.jobs == []
+        assert indexed.job is None

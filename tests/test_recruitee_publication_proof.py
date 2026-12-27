@@ -89,7 +89,7 @@ def route(repository, client, path, *, enabled=True, cap=2, leads=None, now=NOW,
     ("positive", 2, 1), ("same_day", 2, 1), ("same_day_start_clock_only", 1, 0), ("actual_day_cutoff", 1, 0), ("stale", 1, 0),
     ("future", 1, 0), ("disabled", 0, 0), ("budget", 0, 0),
     ("wrong_id", 1, 0), ("hybrid", 1, 0), ("wrong_region", 1, 0),
-    ("changed_form_id", 2, 0), ("closed_form", 2, 0), ("hidden_cv", 2, 0),
+    ("changed_form_id", 2, 0), ("closed_form", 2, 0), ("closed_banner", 2, 0), ("hidden_cv", 2, 0),
 ])
 def test_scoped_hcl_route_calendar_proof(repo, tmp_path, scenario, count, selected):  # noqa: F811
     calls = []
@@ -107,6 +107,8 @@ def test_scoped_hcl_route_calendar_proof(repo, tmp_path, scenario, count, select
         if scenario == "changed_form_id" and str(request.url) == APPLY:
             changes["offer"] = {"id": 999999}
         form = FORM if scenario != "hidden_cv" else FORM.replace('<label for="cv">CV</label>', '')
+        if scenario == "closed_banner":
+            form += '<div>This position is no longer <strong>open</strong>.</div>'
         return httpx.Response(200, text=html(day=day, extra=form if str(request.url)==APPLY else "", **changes),
                               headers={"content-type": "text/html"})
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:

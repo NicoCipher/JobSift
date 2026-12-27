@@ -21,7 +21,7 @@ from job_scout.collectors.smartrecruiters import (
     SmartRecruitersCollector,
     _PostingDetails,
 )
-from job_scout.collectors.workday import WorkdayCollector
+from job_scout.collectors.workday import WorkdayCollector, WorkdayPostingClosed
 from job_scout.domain.models import Job, LeverTargetConfig, SourceTarget, WorkdayTargetConfig
 from job_scout.greenhouse_request import GreenhouseAttemptDenied, greenhouse_request
 
@@ -210,6 +210,8 @@ def _verify_workday(
         if not isinstance(body, dict):
             raise TypeError("Workday detail payload is not an object")
         job = WorkdayCollector(client)._normalize(body, target, config, lead.external_path)
+    except WorkdayPostingClosed:
+        return None, "closed_at_employer", 1, "posting posted=false"
     except (TypeError, ValueError, ValidationError) as exc:
         return None, "malformed_response", 1, str(exc)[:160]
     return job, "verified", 1, None
