@@ -40,15 +40,21 @@ class USOnce(unittest.TestCase):
             if request.url.path == "/v1/usage/analytics":
                 return httpx.Response(200, json={"data": []})
             assert request.url.params["country"] == "US"
-            assert request.url.params["posted_since"] == (now - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            assert request.url.params["posted_since"] == (now - timedelta(hours=84)).strftime("%Y-%m-%dT%H:%M:%SZ")
             assert request.url.params["work_arrangement"] == "remote"
             if request.url.path == "/v1/jobs/count":
+                if mode in {"posting_only", "posting_only_stale"}:
+                    # Provider's known application-URL query contract excludes
+                    # this posting-only page; no list request for zero count.
+                    count = 0 if request.url.params.get("has_application_url") == "true" else 3
+                    return httpx.Response(200, json={"count": count})
                 return httpx.Response(200, json={"count": 10})
             assert request.url.path == "/v1/jobs"
-            assert request.url.params["limit"] == "10"
+            limit = 3 if mode in {"posting_only", "posting_only_stale"} else 10
+            assert request.url.params["limit"] == str(limit)
             # Build original provider-shaped records, not pre-verified jobs.
             data = []
-            for i in range(10):
+            for i in range(limit):
                 url = f"https://jobs.smartrecruiters.com/Example{i}/{7000000000+i}-role"
                 data.append({
                     "job_id": f"synthetic-{i}", "employer_name": {"state": "known", "value": f"Example {i}"},
@@ -73,6 +79,13 @@ class USOnce(unittest.TestCase):
                         record["postings"] = [{"source": "lever", "posting_status": "listed",
                                                "posting_url": {"state": "known", "value": url},
                                                "application_url": {"state": "known", "value": url+"/apply"}}]
+            if mode in {"posting_only", "posting_only_stale"}:
+                for record in data:
+                    record["postings"][0].pop("application_url")
+                    # Recent source hint/repost never replaces original employer publication.
+                    record["postings"][0]["source_posted_at"] = (now - timedelta(hours=1)).isoformat()
+                data[1]["postings"][0].pop("posting_url")  # URL-less record
+                data[2]["postings"][0]["posting_url"] = {"state": "known", "value": "https://example.invalid/unmapped"}
             if mode == "ambiguous":
                 for record in data:
                     record["postings"][0]["source_posting_id"] = "contradictory fixture"
@@ -81,7 +94,7 @@ class USOnce(unittest.TestCase):
             if mode == "malformed_row":
                 data[-1] = None
             headers = ({} if mode == "missing_charge" else {"X-Data-Records-Charged":
-                       "0" if mode == "zero_charge" else "invalid" if mode == "unknown_charge" else "10"})
+                       "0" if mode == "zero_charge" else "invalid" if mode == "unknown_charge" else str(limit)})
             return httpx.Response(200, json={"data": data}, headers=headers)
 
         def employer(request):
@@ -101,7 +114,7 @@ class USOnce(unittest.TestCase):
                     return httpx.Response(429)
                 board, posting = request.url.path.split("/")[-3::2]
                 canonical = f"https://jobs.smartrecruiters.com/{board}/{posting}-role"
-                hours = 80 if mode == "stale" else 8
+                hours = 80 if mode in {"stale", "posting_only_stale"} else 8
                 return httpx.Response(200, json={
                     "id": posting, "name": "Sales Associate" if mode == "wrong_role" else "Senior Software Engineer", "active": True,
                     "releasedDate": None if mode == "missing_date" else (now - timedelta(hours=hours)).isoformat(),
@@ -211,6 +224,20 @@ class USOnce(unittest.TestCase):
                 self.assertTrue(all("lever.co" in call or "smartrecruiters.com" in call for call in employer))
                 if mode == "redirect":
                     self.assertEqual(employer[-2].removesuffix("/apply"), employer[-1])
+
+    def test_posting_only_query_preserves_final_native_proof(self):
+        for mode, forms, expected_rows in (("posting_only", 1, 1), ("posting_only_stale", 0, 0)):
+            with self.subTest(mode=mode):
+                result, index, employer, rows = self.run_case(mode=mode)
+                crypto.validate_private_us_summary(result)
+                self.assertEqual(index, ["/v1/usage/analytics", "/v1/jobs/count", "/v1/jobs"])
+                self.assertEqual(result["raw_indexed_records"], 3)
+                self.assertEqual(result["provider_records_charged"], 3)
+                self.assertEqual(result["form_capable_leads"], 1)
+                self.assertEqual(result["detail_requests_sent"], 1)
+                self.assertEqual(result["form_requests_sent"], forms)
+                self.assertEqual(len(employer), 1 + forms)
+                self.assertEqual(len(rows), expected_rows)
 
     def test_unauthorized_context_and_options(self):
         for bad in ({"GITHUB_RUN_ATTEMPT": "2"}, {"HCL_US_APPROVED_RUN_ID": "12346"},

@@ -2089,7 +2089,7 @@ def run_live_job_level_check(
 
     us_brief = load_us_brief()
     assert us_brief is not None
-    posted_since = (current - timedelta(hours=24 if private_us_once else 84)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    posted_since = (current - timedelta(hours=84)).strftime("%Y-%m-%dT%H:%M:%SZ")
     title_expr = build_title_advanced(us_brief)
     safe_max_records = min(max(int(max_records), 1), 100)
     safe_max_employer = min(max(int(max_employer_requests), 1), 30)
@@ -2235,7 +2235,10 @@ def run_live_job_level_check(
                 "work_arrangement": "remote",
                 "currentness": "current",
                 "stale": "false",
-                "has_application_url": "true",
+                # Match the normal new-scope discovery query for this bounded
+                # form proof. A posting-only lead can have an employer-confirmed
+                # apply URL; the index hint is not approval or freshness evidence.
+                **({} if private_us_once else {"has_application_url": "true"}),
                 "title_advanced": title_expr,
                 "posted_since": posted_since,
             }
