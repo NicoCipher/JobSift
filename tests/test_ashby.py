@@ -630,16 +630,18 @@ def test_cli_routes_workday_with_explicit_coordinates(tmp_path, monkeypatch, cap
 
 
 def test_frozen_matcher_dedupe_and_brief_bytes_unchanged():
-    # Preserve the accepted e20787a dedupe and brief baseline. The matcher pin
+    # Preserve the accepted behavior and e20787a brief baseline. The matcher pin
     # includes the independently tested, default-off attendance rule and
     # the Europe-only Secrets Manager correction plus configured ISO-code
     # compatibility (no saved-profile rewrite or fallback from ambiguous evidence).
     # The opt-in exact Lever public Requirements negative marker is also tested.
     # Keyword matching reuses folded text; order and decisions are unchanged.
     # Named-country and existing US behavior have dedicated regression tests.
+    # Scoped compact observations reject generic rematching and retain their
+    # independently established full-content dedupe key; ordinary jobs are unchanged.
     expected = {
-        "job_scout/matching/matcher.py": "e9cab2675f82025f3f2f365367950ba2268e5ad0",
-        "job_scout/dedupe/resolver.py": "42068e1657b3bf73e7516f1101867d20ee47268d",
+        "job_scout/matching/matcher.py": "149a3c9d3e1558feba28d58202e3fa22084017a7",
+        "job_scout/dedupe/resolver.py": "681bfdf900fa9864dc179a3296556d7c636f4d5d",
         "config/search_briefs/taiwo_operator_sourcing_v1.json": "5ea6ba5ea8d5dbabf85dd1d9b35e40896dc5edf8",
     }
     for name, expected_hash in expected.items():

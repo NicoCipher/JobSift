@@ -131,7 +131,7 @@ def test_explicit_false_preserves_default_inline_diagnostic(monkeypatch, capsys,
 @pytest.mark.parametrize("guard_mode", [None, "false", "true", "", "TRUE", "unknown"])
 @pytest.mark.parametrize("driver_rc", [0, 7])
 def test_actual_hosted_shell_guard_holds_before_install_and_preserves_legacy_exit(tmp_path, guard_mode, driver_rc):
-    shell = dedent(WORKFLOW.read_text().split("        run: |\n", 1)[1])
+    shell = dedent(WORKFLOW.read_text().split("  inspect:\n", 1)[1].split("        run: |\n", 1)[1])
     fake_python = tmp_path / "python"
     fake_python.write_text("""#!/usr/bin/env bash
 set -eu

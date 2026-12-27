@@ -7,7 +7,20 @@ permissions:
   contents: read
 
 jobs:
+  admission-held:
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Report protected admission hold
+        run: |
+          echo "::error::Direct Neon diagnostic admission is held; no credentials or database were accessed."
+          exit 1
+
   inspect:
+    # The unapproved raw diagnostic has no protected operation boundary.
+    # Retain its categorical offline contract for separately reviewed work.
+    if: ${{ false }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:

@@ -12,6 +12,10 @@ concurrency:
 
 jobs:
   register:
+    concurrency:
+      group: jobsift-client-delivery-mutation
+      queue: max
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
