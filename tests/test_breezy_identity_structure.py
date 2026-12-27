@@ -111,7 +111,12 @@ def test_workflow_exclusive_before_python(tmp_path,conflict):
     text=Path(".github/workflows/review-source-search.yml").read_text()
     assert "optional_publication_kreative_identity:" in text
     assert text.count("inputs.optional_publication_kreative_identity != true")==4
-    step=text.split("- name: Inspect fixed Breezy identity structure",1)[1]
+    # Inspect only the existing review job. The separate protected source
+    # job has its own credentials and cannot run alongside this diagnostic.
+    review, protected = text.split("\n  first_journal_preflight:", 1)
+    assert "inputs.headcount_journal_first != true" in review
+    assert "inputs.headcount_journal_first == true" in protected
+    step=review.split("- name: Inspect fixed Breezy identity structure",1)[1]
     assert "secrets." not in step and "inputs.optional_publication_kreative_identity == true" in step
     script=dedent(step.split("run: |",1)[1])
     fake=tmp_path/"python"

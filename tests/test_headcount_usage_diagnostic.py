@@ -163,7 +163,17 @@ def test_workflow_usage_only_excludes_all_existing_external_steps_and_no_scope_c
     text = WORKFLOW.read_text()
     assert "headcountlabs_usage_diagnostic:" in text and "default: false" in text.split("headcountlabs_usage_diagnostic:", 1)[1].split("headcountlabs_check:", 1)[0]
     assert text.count("inputs.headcountlabs_usage_diagnostic != true") == 5
-    assert "contents: read" in text and "actions: read" not in text and "schedule:" not in text
+    review, journal_jobs = text.split("\n  first_journal_preflight:", 1)
+    assert "contents: read" in review and "actions: read" not in review and "schedule:" not in text
+    assert "inputs.headcount_journal_first != true" in review
+    preflight, protected = journal_jobs.split("\n  first_journal_source:", 1)
+    assert "inputs.headcount_journal_first == true" in preflight and "secrets." not in preflight
+    assert "needs.first_journal_preflight.result == 'success'" in protected
+    assert "environment: jobsift-index-journal-genesis-dec27" in protected
+    assert "contents: read" in protected and "actions: read" in protected
+    assert "actions: write" not in protected and "contents: write" not in protected
+    assert "NEON" not in protected and "GOOGLE_SERVICE" not in protected
+    assert protected.index("Verify exact approved run pin before loading secrets") < protected.index("secrets.")
     first = text.split("- name: Validate exclusive usage diagnostic", 1)[1].split("- name: Inspect Headcount usage response categories", 1)[0]
     assert "secrets." not in first
     step = text.split("- name: Inspect Headcount usage response categories", 1)[1].split("- name: Check Headcount Labs job-level", 1)[0]
