@@ -16,6 +16,7 @@ from pydantic import (
 )
 
 from job_scout.domain.models import UnknownEligibilityPolicy
+from job_scout.compact_core_proof import CoreCompactPublicationProof
 from job_scout.posting_freshness import (
     MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS,
     AshbyPublicationProof,
@@ -181,6 +182,18 @@ class DailyBatchRequest(BatchModel):
             or not {proof.job_id for proof in self.employer_publication_proofs} <= set(self.candidate_job_ids)
         ):
             raise ValueError("employer publication proof requires strict evaluated candidate scope")
+        compact = [p for p in self.employer_publication_proofs or () if isinstance(p, CoreCompactPublicationProof)]
+        if compact and (len(compact) != 1 or len(self.employer_publication_proofs) != 1
+                or self.candidate_job_ids != (compact[0].job_id,) or self.requested_quota != 1
+                or self.include_needs_review or self.managed_proof_delivery_mode is not None
+                or not self.destination.startswith("client-sheet://")
+                or not (self.brief_revision_id or "").startswith("operator-r")
+                or self.evidence_scope_id != compact[0].match_scope_id
+                or self.match_scope_id != compact[0].match_scope_id
+                or self.client_id != compact[0].client_id or self.brief_sha256 != compact[0].brief_sha256
+                or self.destination_config_sha256 != compact[0].destination_sha256
+                or self.observation_expires_at != compact[0].expires_at):
+            raise ValueError("compact observation requires exact managed scope")
         if self.managed_proof_delivery_mode is not None and (
             self.include_needs_review or not self.destination.startswith("client-sheet://")
             or not self.destination_id or not self.destination_config_sha256

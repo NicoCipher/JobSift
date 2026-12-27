@@ -1899,3 +1899,33 @@ def test_verified_destination_rebind_holds_unresolved_append(migration_database)
     assert finalize_daily_batch(repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway).status == "delivered"
     assert gateway.appends == ["oldfixture"]
     assert register(repo, gateway, "newfixture").config_sha256 != old.config_sha256
+
+
+def test_postgres_compact_core_marker_survives_projection_and_ordinary_upsert(migration_database):
+    from test_matcher_projection_attendance import _brief_with_signal, _fixture_jobs
+    from test_lever_public_requirements_review import _NOW
+
+    from job_scout.compact_core_proof import MARKER, compact_observation, requires_compact_proof
+    from job_scout.domain.models import MatchDecision
+    from job_scout.matching.matcher import match_job
+    from job_scout.sourcing_plan import load_recent_inventory_snapshot
+
+    repo = PostgresRepository(migration_database)
+    _, original, ordinary = _fixture_jobs()
+    brief = _brief_with_signal()
+    previous_ordinary = match_job(ordinary, brief).decision
+    compact = compact_observation(original, "fixture-compact")
+    repo.upsert_jobs([compact, ordinary])
+    snapshot = load_recent_inventory_snapshot(repository=repo, evaluated_at=_NOW)
+    projected = {job.id: job for job in snapshot.jobs}
+    assert projected[compact.id].raw_metadata == {MARKER: True}
+    assert match_job(projected[compact.id], brief).decision is MatchDecision.REJECT
+    assert match_job(projected[ordinary.id], brief).decision is previous_ordinary
+    assert repo.select_deliveries([original], brief.client_id, "fixture") == []
+    repo.upsert_jobs([original])
+    with repo.connect() as c:
+        retained = Job.model_validate_json(c.execute(
+            "SELECT payload_json FROM jobs WHERE id=?", (compact.id,),
+        ).fetchone()[0])
+    assert requires_compact_proof(retained) and retained.description_text is None
+    assert match_job(retained, brief).decision is MatchDecision.REJECT

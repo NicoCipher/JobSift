@@ -48,6 +48,10 @@ def preserve_pair(job, previous, conflict):
 
 
 def compact_metadata(job):
+    from job_scout.compact_core_proof import MARKER, compact_dedupe_key, requires_compact_proof
+
+    if requires_compact_proof(job):
+        return {MARKER: {"scope": None, "dedupe_sha256": compact_dedupe_key(job)}}
     if job.source in {"workable", "ashby"} and job.raw_metadata.get("employer_publication_required") is True:
         return {"employer_publication_required": True}
     return pair_metadata(job)

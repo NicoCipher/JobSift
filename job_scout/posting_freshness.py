@@ -11,6 +11,7 @@ from uuid import UUID
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 from job_scout.domain.models import Job, UnknownEligibilityPolicy
+from job_scout.compact_core_proof import CoreCompactPublicationProof, requires_compact_proof
 
 
 def posting_freshness_disposition(
@@ -292,7 +293,7 @@ def requires_ashby_employer_proof(job: Job) -> bool:
 
 
 def requires_staged_employer_proof(job: Job) -> bool:
-    return requires_workable_employer_proof(job) or requires_ashby_employer_proof(job)
+    return requires_workable_employer_proof(job) or requires_ashby_employer_proof(job) or requires_compact_proof(job)
 
 
 class TeamtailorPublicationProof(BaseModel):
@@ -602,8 +603,8 @@ class BreezyPublicationProof(_ExactEmployerPageProof):
         return self._matches(job,coordinates=exact_breezy_coordinates,source=self.source)
 
 
-EmployerPublicationProof = Annotated[GemPublicationProof | WorkablePublicationProof | TeamtailorPublicationProof | PinpointPublicationProof | RecruiteePublicationProof | PersonioPublicationProof | BreezyPublicationProof, Field(discriminator="source")]
-EMPLOYER_PUBLICATION_PROOF_TYPES = (GemPublicationProof, WorkablePublicationProof, TeamtailorPublicationProof, PinpointPublicationProof, RecruiteePublicationProof, PersonioPublicationProof, BreezyPublicationProof)
+EmployerPublicationProof = Annotated[GemPublicationProof | WorkablePublicationProof | TeamtailorPublicationProof | PinpointPublicationProof | RecruiteePublicationProof | PersonioPublicationProof | BreezyPublicationProof | CoreCompactPublicationProof, Field(discriminator="source")]
+EMPLOYER_PUBLICATION_PROOF_TYPES = (GemPublicationProof, WorkablePublicationProof, TeamtailorPublicationProof, PinpointPublicationProof, RecruiteePublicationProof, PersonioPublicationProof, BreezyPublicationProof, CoreCompactPublicationProof)
 MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS = frozenset({"gem", "teamtailor", "pinpoint", "recruitee", "personio", "breezy"})
 
 
@@ -625,6 +626,10 @@ def delivery_posting_freshness_disposition(
         require_original_proof = True
     if requires_ashby_employer_proof(job):
         if not isinstance(proof, AshbyPublicationProof):
+            return "posting_age_unknown"
+        require_original_proof = True
+    if requires_compact_proof(job):
+        if not isinstance(proof, CoreCompactPublicationProof):
             return "posting_age_unknown"
         require_original_proof = True
     if not require_original_proof:
@@ -649,6 +654,8 @@ def delivery_posting_freshness_disposition(
         return None
     if proof.verified_at > evaluated_at or proof.publication_at > evaluated_at:
         return "posting_time_invalid"
+    if isinstance(proof, CoreCompactPublicationProof) and evaluated_at >= proof.expires_at:
+        return "posting_age_unknown"
     if isinstance(proof, (PinpointPublicationProof, PersonioPublicationProof, BreezyPublicationProof)) and proof.valid_through is not None and evaluated_at >= proof.valid_through:
         return "posting_age_unknown"
     # A captured form is a bounded observation, not perpetual acceptance.

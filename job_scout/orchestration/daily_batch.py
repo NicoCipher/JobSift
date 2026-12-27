@@ -67,6 +67,12 @@ def _delivery_priority_key(candidate):
 
 def _freshness_disposition(request, candidate) -> str | None:
     job = candidate.job
+    from job_scout.compact_core_proof import CoreCompactPublicationProof, requires_compact_proof
+
+    if requires_compact_proof(job):
+        proof = request.publication_proof_for(job.id, job.source)
+        if not isinstance(proof, CoreCompactPublicationProof) or not proof.matches_request_match(request, candidate.match):
+            return "provider_publication_paused"
     if candidate.lifecycle_blocks_publication:
         return "posting_closed"
     if candidate.greenhouse_pair_held:
