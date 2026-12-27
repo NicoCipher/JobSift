@@ -73,10 +73,17 @@ from job_scout.headcountlabs import (
     load_us_brief,
     resolve_api_key,
 )
+from job_scout.mandatory_only_match import blank_optional_preferences, mandatory_only_match
+from job_scout.matching.attendance import LEVER_PUBLIC_ATTENDANCE_KEY
 from job_scout.matching.matcher import match_job
 from job_scout.normalization.country_codes import country_name
 from job_scout.orchestration.daily_batch import prepare_daily_batch
 from job_scout.posting_freshness import AshbyPublicationProof
+from job_scout.private_delivery_evidence import (
+    PrivateDeliveryEvidence,
+    PrivateJobProjection,
+    utc_text,
+)
 from job_scout.private_link_report import (
     PrivateLinkRow,
     private_report_url_allowed,
@@ -1175,6 +1182,9 @@ class _PrivateObservedForm:
     canonical: str = field(repr=False)
     apply: str | None = field(repr=False)
     observed_url: str = field(repr=False)
+    body_sha256: str | None = field(default=None, repr=False)
+    observed_at: datetime | None = field(default=None, repr=False)
+    requests: int = 0
 
     @classmethod
     def capture(cls, job: Job, proof: ApplicationProof) -> _PrivateObservedForm | None:
@@ -1183,7 +1193,8 @@ class _PrivateObservedForm:
         if (proof.status != "visible_application_controls" or not proof.requests or not proof.form_url
                 or not _exact(job, proof.form_url) or not private_report_url_allowed(job.source, proof.form_url)):
             return None
-        return cls(str(job.canonical_url), str(job.apply_url) if job.apply_url else None, proof.form_url)
+        return cls(str(job.canonical_url), str(job.apply_url) if job.apply_url else None,
+                   proof.form_url, proof.body_sha256, datetime.now(UTC), proof.requests)
 
     def matches(self, candidate: _PrivateSelectedCandidate) -> bool:
         return (candidate.canonical, candidate.apply) == (self.canonical, self.apply)
@@ -1200,6 +1211,7 @@ class _PrivateSelectedCandidate:
     apply: str | None = field(repr=False)
     form_status: str | None = None
     observed_form: _PrivateObservedForm | None = field(default=None, repr=False)
+    delivery_evidence: PrivateDeliveryEvidence | None = field(default=None, repr=False)
 
     def row(self, region: str) -> PrivateLinkRow | None:
         if self.form_status == "form_closed_signal":
@@ -1210,6 +1222,108 @@ class _PrivateSelectedCandidate:
         if not private_report_url_allowed(self.provider, url):
             return None
         return PrivateLinkRow(self.provider, region, url, "employer_verified" if visible else "review", visible)
+
+
+def _capture_delivery_evidence(*, job: Job, match: JobMatch, brief: SearchBrief,
+                               record_id: str, detail_observed_at: datetime | None,
+                               form: _PrivateObservedForm | None,
+                               _managed_mandatory_only_fixture: bool = False) -> PrivateDeliveryEvidence | None:
+    if (detail_observed_at is None or form is None or form.observed_at is None
+            or form.body_sha256 is None or not job.apply_url or job.posted_at is None
+            or (match.decision != "strong_match" and not (_managed_mandatory_only_fixture and mandatory_only_match(brief, match)))
+            or match.job_id != job.id
+            or match.client_id != brief.client_id or not record_id):
+        return None
+    origin = job.raw_metadata.get("headcountlabs_discovery")
+    if (not isinstance(origin, dict) or origin.get("headcountlabs_job_id") != record_id
+            or origin.get("source_platform") != job.source):
+        return None
+    try:
+        fields = {
+            "id", "source", "source_job_id", "source_board_id", "title", "company", "employer_id",
+            "job_url", "canonical_url", "apply_url", "location_text", "country", "region",
+            "remote_status", "employment_type", "seniority", "content_fingerprint", "discovered_via",
+        }
+        projection = PrivateJobProjection(
+            **job.model_dump(mode="json", include=fields),
+            eligible_countries=tuple(sorted(job.eligible_countries)),
+            posted_at=utc_text(job.posted_at), discovered_at=utc_text(job.discovered_at),
+            last_seen_at=utc_text(job.last_seen_at),
+            lever_recurring_attendance=job.raw_metadata.get(LEVER_PUBLIC_ATTENDANCE_KEY) is True,
+        )
+        return PrivateDeliveryEvidence(
+            job=projection, source="headcountlabs", source_record_id=record_id, region="us",
+            client_id=brief.client_id, brief_sha256=_stable_brief_fingerprint(brief),
+            matcher_version=match.matcher_version, decision=match.decision.value,
+            mandatory_only_verified="mandatory_only_verified" if match.decision.value == "possible_match" else None,
+            match_evaluated_at=utc_text(match.evaluated_at),
+            detail_observed_at=utc_text(detail_observed_at), form_observed_at=utc_text(form.observed_at),
+            form_url=form.observed_url, form_requests=form.requests, form_body_sha256=form.body_sha256,
+            requires_employer_recheck=True,
+        )
+    except (ValueError, ValidationError, TypeError, OverflowError):
+        return None
+
+
+def _private_form_capable_leads(leads: Sequence[HeadcountLabsLead]) -> list[HeadcountLabsLead]:
+    """Exact local prefilter for this one private US proof; no employer I/O."""
+    selected: dict[tuple[str, str, str], HeadcountLabsLead] = {}
+    ambiguous: set[tuple[str, str, str]] = set()
+    for lead in leads:
+        candidate = lead.ats_candidate
+        source = lead.source_platform
+        url = lead.discovered_url
+        if (lead.rejection_reason is not None or lead.region != "us" or candidate is None
+                or source not in {"lever", "smartrecruiters"} or candidate.get("source") != source
+                or not lead.provider_posting_id or not private_report_url_allowed(source, url)):
+            continue
+        try:
+            target = _source_target(lead)
+            parts = urlsplit(url).path.strip("/").split("/")
+            posting = parts[1] if source == "lever" else parts[1].split("-", 1)[0]
+            board = target.board_id
+            if source == "lever":
+                instance, _, site = board.partition(":")
+                host = {"global": "jobs.lever.co", "eu": "jobs.eu.lever.co"}.get(instance)
+                if urlsplit(url).hostname != host or parts[0] != site:
+                    continue
+            elif parts[0].casefold() != board.casefold():
+                continue
+            if posting != lead.provider_posting_id:
+                continue
+            evidence_id = lead.source_posting_evidence.get("source_posting_id")
+            if evidence_id is not None and (type(evidence_id) is not str or evidence_id != posting):
+                ambiguous.add((source, board.casefold() if source == "smartrecruiters" else board, posting))
+                continue
+            key = (source, board.casefold() if source == "smartrecruiters" else board, posting)
+            if key in selected:
+                ambiguous.add(key)  # Don't select conflicting or repeated observations.
+            else:
+                selected[key] = lead
+        except (ValueError, KeyError, TypeError, IndexError):
+            continue
+    return [lead for key, lead in selected.items() if key not in ambiguous]
+
+
+@dataclass(frozen=True)
+class _PrivateEmployerRequestCounter:
+    """Existing pure employer cap; the sole hook permitted on a validated mock client."""
+    physical: dict[str, int]
+    steps: dict[str, int]
+    deadline: datetime | None = None
+
+    def __call__(self, request):
+        if (request.method != "GET" or self.physical["employer"] >= 5
+                or (self.deadline is not None and datetime.now(UTC) >= self.deadline)):
+            raise httpx.RequestError("isolated request held", request=request)
+        host = request.url.host
+        category = ("detail" if host in {"api.lever.co", "api.eu.lever.co", "api.smartrecruiters.com"}
+                    else "form" if host in {"jobs.lever.co", "jobs.eu.lever.co", "jobs.smartrecruiters.com"}
+                    else None)
+        if category is None or self.steps[category] >= (3 if category == "detail" else 2):
+            raise httpx.RequestError("isolated employer scope held", request=request)
+        self.steps[category] += 1
+        self.physical["employer"] += 1
 
 
 def verify_and_route_leads(
@@ -1234,8 +1348,19 @@ def verify_and_route_leads(
     _capture_private_selected: Callable[[_PrivateSelectedCandidate], None] | None = None,
     _capture_private_negative: Callable[[_PrivateNegativeScope], None] | None = None,
     _capture_private_stale: Callable[[_PrivateNegativeScope], None] | None = None,
+    _hourly_managed_scope=None,
 ) -> dict[str, Any]:
     """Verify preserved leads individually and route only verified matches into Review."""
+    _private_form_scope = _hourly_managed_scope is not None
+    _managed_mandatory_only_fixture = False
+    if _private_form_scope:
+        from job_scout.headcount_hourly_runtime_scope import validate_managed_source_scope
+
+        if (not check_application_forms or max_employer_requests != 5 or _capture_private_selected is None
+                or not validate_managed_source_scope(_hourly_managed_scope, brief, repository, client)):
+            raise ValueError("protected first managed source scope held")
+        _managed_mandatory_only_fixture = blank_optional_preferences(brief)
+        leads = _private_form_capable_leads(leads)
     if accept_ashby_publication and (ashby_review_state is None or not ashby_review_boards):
         raise ValueError("Ashby publication proof requires explicit scoped board authorization")
     employer_publication_proofs = {}
@@ -1284,6 +1409,7 @@ def verify_and_route_leads(
     employer_requests = 0
     verified_jobs: list[Job] = []
     matches_by_job_id: dict[str, JobMatch] = {}
+    private_detail_times: dict[str, datetime] = {}
     disposition_counts: Counter[str] = Counter()
     deferred_counts: Counter[str] = Counter()
 
@@ -1297,6 +1423,8 @@ def verify_and_route_leads(
         for lead in leads
     ):
         form_reserve = min(3, max(1, max_employer_requests // 3))
+    if _private_form_scope:
+        form_reserve = 2
     detail_request_cap = max_employer_requests - form_reserve
 
     workable_deferred = False
@@ -1487,6 +1615,8 @@ def verify_and_route_leads(
 
         if result.job is not None:
             job = result.job
+            if _private_form_scope and result.verification_status == "verified" and result.employer_requests == 1:
+                private_detail_times[job.id] = datetime.now(UTC)
             match = match_job(job, brief)
             repository.upsert_job(job)
             repository.save_match(match)
@@ -1497,7 +1627,9 @@ def verify_and_route_leads(
                 disposition = "rejected_stale"
             elif fresh in {"unknown_posting_age", "future_timestamp"}:
                 disposition = "rejected_unknown_age"
-            elif match.decision != "strong_match":
+            elif match.decision != "strong_match" and not (
+                _managed_mandatory_only_fixture and mandatory_only_match(brief, match)
+            ):
                 disposition = "rejected_brief"
             else:
                 disposition = "candidate_for_review"
@@ -1510,6 +1642,10 @@ def verify_and_route_leads(
                 }
             )
         results.append(result)
+        if _private_form_scope and result.verification_status in {
+            "network_error", "provider_error", "malformed_response", "rate_limited",
+        }:
+            break
 
     batch_selected_ids: set[str] = set()
     batch_counts: dict[str, int] = {}
@@ -1562,6 +1698,9 @@ def verify_and_route_leads(
     private_observed_forms: dict[str, _PrivateObservedForm] = {}
     if check_application_forms:
         halted = any(res.verification_status == "rate_limited" for res in finalized_results)
+        if _private_form_scope:
+            halted = halted or any(res.verification_status in {"network_error", "provider_error", "malformed_response"}
+                                   for res in finalized_results)
         for job in verified_jobs:
             if job.id not in batch_selected_ids or job.id in application_proofs:
                 continue
@@ -1574,7 +1713,8 @@ def verify_and_route_leads(
                 application_proof_requests[job.id] = 0
                 continue
             proof = probe_application(
-                job, client, remaining_requests=max_employer_requests - employer_requests,
+                job, client, remaining_requests=(min(2, max_employer_requests - employer_requests)
+                                                 if _private_form_scope else max_employer_requests - employer_requests),
                 **({"retain_observed_form_url": True} if _capture_private_selected is not None else {}),
             )
             if _capture_private_selected is not None and (observed := _PrivateObservedForm.capture(job, proof)) is not None:
@@ -1584,6 +1724,8 @@ def verify_and_route_leads(
             application_proof_requests[job.id] = proof.requests
             if proof.status == "form_rate_limited":
                 halted = True
+            if _private_form_scope and proof.requests:
+                break
 
     if _capture_private_selected is not None:
         # The last actual observation for each selected exact job must itself
@@ -1592,8 +1734,10 @@ def verify_and_route_leads(
         latest = {res.job.id: res for res in finalized_results if res.job is not None}
         for job_id in sorted(batch_selected_ids):
             res = latest.get(job_id)
-            if (res is None or res.freshness_status != "fresh_72h" or res.match_decision != "strong_match"
-                    or res.review_disposition != "selected_for_review" or res.job is None):
+            if (res is None or res.freshness_status != "fresh_72h" or (
+                    res.match_decision != "strong_match" and not (
+                        _managed_mandatory_only_fixture and mandatory_only_match(brief, matches_by_job_id[job_id])
+                    )) or res.review_disposition != "selected_for_review" or res.job is None):
                 continue
             job = res.job
             _capture_private_selected(_PrivateSelectedCandidate(
@@ -1601,6 +1745,10 @@ def verify_and_route_leads(
                 _private_posting(job.source, job.source_job_id), str(job.canonical_url),
                 str(job.apply_url) if job.apply_url else None, application_proofs.get(job.id),
                 private_observed_forms.get(job.id),
+                _capture_delivery_evidence(job=job,match=matches_by_job_id[job.id],brief=brief,
+                    record_id=res.headcountlabs_job_id,detail_observed_at=private_detail_times.get(job.id),
+                    form=private_observed_forms.get(job.id),
+                    _managed_mandatory_only_fixture=_managed_mandatory_only_fixture) if _private_form_scope else None,
             ))
 
     return {

@@ -1,6 +1,7 @@
 {
   "git": {
     "deploymentEnabled": {
+      "cipher/first-headcount-journal-source-dec27": false,
       "cipher/managed-blank-preferences-dec27": false,
       "cipher/index-journal-genesis-dec27": false,
       "codex/owner-auth-p1": false,
