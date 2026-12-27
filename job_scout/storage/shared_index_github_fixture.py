@@ -128,7 +128,7 @@ class IndexGitHubJournalFixtureTransport:
             self._check_clock()
             self._phase = "authorized"
             return True
-        except Exception:
+        except Exception:  # noqa: BLE001 -- static hold, no raw response or retry.
             self._hold()
 
     def _request(self, method, path, status=200, body=None, cap=META_CAP):

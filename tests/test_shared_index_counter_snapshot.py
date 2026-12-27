@@ -2,19 +2,23 @@
 import json
 import tempfile
 import unittest
-from pathlib import Path
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from uuid import uuid4
 
 from job_scout.storage.factory import create_repository
-from job_scout.storage.shared_index_quota import (
-    ProviderFloor, RunScope, SharedIndexQuota, _encode, _initial,
-)
 from job_scout.storage.shared_index_counter_snapshot import (
     MAX_COUNTER_CHECKPOINT_BYTES,
     decode_counter_checkpoint,
     encode_counter_checkpoint,
+)
+from job_scout.storage.shared_index_quota import (
+    ProviderFloor,
+    RunScope,
+    SharedIndexQuota,
+    _encode,
+    _initial,
 )
 from job_scout.storage.shared_quota_v2_preview import CursorImage
 from job_scout.storage.source_discovery import SHARED_INDEX_QUOTA_SOURCE, SourceDiscoveryStore

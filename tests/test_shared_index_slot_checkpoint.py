@@ -8,7 +8,12 @@ from uuid import uuid4
 
 from job_scout.storage.shared_index_counter_snapshot import decode_counter_checkpoint
 from job_scout.storage.shared_index_quota import (
-    MONTHLY_RECORD_CAP, ProviderFloor, QuotaDenial, RunScope, SharedIndexQuota, _decode,
+    MONTHLY_RECORD_CAP,
+    ProviderFloor,
+    QuotaDenial,
+    RunScope,
+    SharedIndexQuota,
+    _decode,
 )
 from job_scout.storage.shared_index_slot_checkpoint import (
     PlannedQuotaAttempt,

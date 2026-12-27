@@ -16,11 +16,36 @@ import httpx
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
-from job_scout.neon_github_journal_transport import _bad_constant, _canonical, _git_sha, _object, _unique
-from job_scout.storage.shared_index_checkpoint_encryption import open_counter_checkpoint, seal_counter_checkpoint
-from job_scout.storage.shared_index_counter_snapshot import MAX_COUNTER_CHECKPOINT_BYTES, decode_counter_checkpoint, encode_counter_checkpoint
-from job_scout.storage.shared_index_github_fixture import APP_ID, INSTALLATION_ID, OWNER_ID, STATE_PATH, _tree_sha
-from job_scout.storage.shared_index_journal import INITIAL_README_HEAD, JOURNAL_REF, REPOSITORY_ID, REPOSITORY_NAME, _sha
+from job_scout.neon_github_journal_transport import (
+    _bad_constant,
+    _canonical,
+    _git_sha,
+    _object,
+    _unique,
+)
+from job_scout.storage.shared_index_checkpoint_encryption import (
+    open_counter_checkpoint,
+    seal_counter_checkpoint,
+)
+from job_scout.storage.shared_index_counter_snapshot import (
+    MAX_COUNTER_CHECKPOINT_BYTES,
+    decode_counter_checkpoint,
+    encode_counter_checkpoint,
+)
+from job_scout.storage.shared_index_github_fixture import (
+    APP_ID,
+    INSTALLATION_ID,
+    OWNER_ID,
+    STATE_PATH,
+    _tree_sha,
+)
+from job_scout.storage.shared_index_journal import (
+    INITIAL_README_HEAD,
+    JOURNAL_REF,
+    REPOSITORY_ID,
+    REPOSITORY_NAME,
+    _sha,
+)
 from job_scout.storage.shared_index_quota import _decode
 
 _API = "https://api.github.com"
@@ -148,7 +173,7 @@ def _install_token(client, env, now):
     token = result.get("token")
     _require(type(token) is str and token.startswith("ghs_"))
     try:
-        expires = datetime.fromisoformat(result["expires_at"].replace("Z", "+00:00"))
+        expires = datetime.fromisoformat(result["expires_at"])
         _require(result.get("permissions") == _PERMISSIONS and now < expires <= now + timedelta(minutes=61))
         accessible = _api(client, token, "GET", "/installation/repositories?per_page=100")
         repos = accessible.get("repositories")
@@ -249,7 +274,7 @@ def main():
                 _write_genesis(client, token, raw, rows, key, deadline=deadline, clock=lambda: datetime.now(UTC))
             finally:
                 _api(client, token, "DELETE", "/installation/token", expected=204)
-    except Exception:  # no exception chain or raw error is exposed to public Actions logs
+    except Exception:  # noqa: BLE001 -- no raw error reaches public Actions logs
         raise SystemExit("index journal genesis held; do not retry before reconciliation") from None
     print("index journal genesis confirmed; no source admission granted")
 

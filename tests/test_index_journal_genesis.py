@@ -5,15 +5,14 @@ import json
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from unittest.mock import patch
 
 import httpx
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from test_shared_index_slot_checkpoint import _seed
 
 from job_scout import index_journal_genesis as genesis
 from job_scout.storage.shared_index_counter_snapshot import decode_counter_checkpoint
-from test_shared_index_slot_checkpoint import _seed
 
 NOW = datetime(2027, 1, 1, 10, tzinfo=UTC)
 HEAD = "a" * 40

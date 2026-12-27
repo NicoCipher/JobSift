@@ -7,20 +7,32 @@ from datetime import timedelta
 from threading import Lock
 
 import httpx
+from test_shared_index_slot_checkpoint import NOW, _seed
 
 from job_scout.storage.shared_index_checkpoint_encryption import seal_counter_checkpoint
 from job_scout.storage.shared_index_counter_snapshot import decode_counter_checkpoint
 from job_scout.storage.shared_index_github_fixture import (
-    COMMIT_MESSAGE, JOURNAL_REF, OWNER_ID, REF_SUFFIX, REPOSITORY_NAME, REPOSITORY_ID,
-    ROOT, STATE_PATH, IndexGitHubJournalFixtureTransport, IndexJournalFixtureWriter,
-    _git_sha, _tree_sha,
+    COMMIT_MESSAGE,
+    JOURNAL_REF,
+    OWNER_ID,
+    REF_SUFFIX,
+    REPOSITORY_ID,
+    REPOSITORY_NAME,
+    ROOT,
+    STATE_PATH,
+    IndexGitHubJournalFixtureTransport,
+    IndexJournalFixtureWriter,
+    _git_sha,
+    _tree_sha,
 )
 from job_scout.storage.shared_index_journal import (
-    IndexCheckpointPin, IndexCheckpointRecord, IndexJournalHeld, IndexQuotaJournal,
+    IndexCheckpointPin,
+    IndexCheckpointRecord,
+    IndexJournalHeld,
+    IndexQuotaJournal,
 )
 from job_scout.storage.shared_index_quota import ProviderFloor
 from job_scout.storage.shared_index_slot_checkpoint import PlannedQuotaAttempt, SlotQuotaPlan
-from test_shared_index_slot_checkpoint import NOW, _seed
 
 KEY = b"x"*32
 TOKEN = "fixture-not-a-real-github-token"

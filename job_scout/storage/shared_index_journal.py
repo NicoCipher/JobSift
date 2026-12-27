@@ -150,7 +150,7 @@ class IndexQuotaJournal:
                 raise IndexJournalHeld("index quota checkpoint held")
             head = self._commit(record, before, proposal.checkpoint, key)
             return ConfirmedQuotaCharge(head, proposal.reservations, proposal.denial)
-        except Exception:
+        except Exception:  # noqa: BLE001 -- ambiguous commit holds, no raw error.
             # Do not issue any receipt on an ambiguous update/readback. Any
             # durable charge remains reserved at the authoritative writer.
             raise IndexJournalHeld("index quota checkpoint held") from None
@@ -162,7 +162,7 @@ class IndexQuotaJournal:
             proposal = propose_slot_settlement(before, receipts, now=now, floor=floor)
             head = self._commit(record, before, proposal.checkpoint, key)
             return ConfirmedQuotaSettlement(head, proposal.settled_count, proposal.held_count)
-        except Exception:
+        except Exception:  # noqa: BLE001 -- ambiguous commit holds, no raw error.
             raise IndexJournalHeld("index quota checkpoint held") from None
 
     def bootstrap_charge(self, pin: IndexCheckpointPin, *, key: bytes,
@@ -174,7 +174,7 @@ class IndexQuotaJournal:
                 raise IndexJournalHeld("index quota checkpoint held")
             head = self._commit(record, before, proposal.checkpoint, key)
             return ConfirmedQuotaCharge(head, proposal.reservations, proposal.denial)
-        except Exception:
+        except Exception:  # noqa: BLE001 -- ambiguous commit holds, no raw error.
             raise IndexJournalHeld("index quota checkpoint held") from None
 
     def bootstrap_settle(self, pin: IndexCheckpointPin, reservation: Reservation, *,
@@ -186,5 +186,5 @@ class IndexQuotaJournal:
                                                           now=now, floor=floor)
             head = self._commit(record, before, proposal.checkpoint, key)
             return ConfirmedQuotaSettlement(head, proposal.settled_count, proposal.held_count)
-        except Exception:
+        except Exception:  # noqa: BLE001 -- ambiguous commit holds, no raw error.
             raise IndexJournalHeld("index quota checkpoint held") from None
