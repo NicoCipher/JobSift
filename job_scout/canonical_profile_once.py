@@ -11,9 +11,11 @@ from job_scout.canonical_display_pin import validate_recipient
 from job_scout.canonical_profile_readonly import (
     WORKFLOW,
     CanonicalProfileScope,
+    DisplayStage,
+    _ignore_stage,
     read_profile_display,
 )
-from job_scout.storage.postgres_connect import connect_postgres
+from job_scout.storage.postgres_connect import NeonTransferAdmissionHeld, connect_postgres
 
 REPO = "NicoCipher/JobSift"
 REF = "refs/heads/diagnostic/canonical-profile-once-dec27"
@@ -26,7 +28,8 @@ def _hold():
     raise ValueError("canonical manual display held") from None
 
 
-def _pin(env, now):
+def _pin(env, now, *, _stage=_ignore_stage):
+    _stage(DisplayStage.PIN)
     raw = env.get("JOBSIFT_CANONICAL_PIN", "")
     if type(raw) is not str or not raw or len(raw.encode()) > 8192:
         _hold()
@@ -42,6 +45,7 @@ def _pin(env, now):
             or not re.fullmatch(r"[0-9a-f]{40}", pin["head_sha"])
         ):
             _hold()
+        _stage(DisplayStage.CONTEXT)
         fixed = {
             "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "workflow_dispatch",
             "GITHUB_REPOSITORY": REPO, "GITHUB_REPOSITORY_ID": REPO_ID,
@@ -50,14 +54,10 @@ def _pin(env, now):
             "GITHUB_SHA": pin["head_sha"], "GITHUB_WORKFLOW_SHA": pin["head_sha"],
             "GITHUB_RUN_ID": pin["run_id"], "GITHUB_RUN_ATTEMPT": "1",
         }
-        deadline = datetime.fromisoformat(pin["deadline"])
         if (
             any(env.get(k) != v for k, v in fixed.items())
             or env.get("GITHUB_ACTOR", "").casefold() != "nicocipher"
             or env.get("GITHUB_TRIGGERING_ACTOR", "").casefold() != "nicocipher"
-            or deadline.tzinfo is not UTC or now.tzinfo is not UTC
-            or not now + timedelta(seconds=15) < deadline <= now + timedelta(minutes=20)
-            or deadline.month != now.month or deadline.year != now.year
             or any(name.startswith("PG") for name in env)
             or any(name.startswith("PG") for name in os.environ)
             or any(name in env for name in (
@@ -66,9 +66,17 @@ def _pin(env, now):
             ))
         ):
             _hold()
+        _stage(DisplayStage.EXPIRY)
+        deadline = datetime.fromisoformat(pin["deadline"])
+        if (deadline.tzinfo is not UTC or now.tzinfo is not UTC
+                or not now + timedelta(seconds=15) < deadline <= now + timedelta(minutes=20)
+                or deadline.month != now.month or deadline.year != now.year):
+            _hold()
+        _stage(DisplayStage.RECIPIENT)
         if pin["recipient_sha256"] != env.get("JOBSIFT_CANONICAL_RECIPIENT_SHA256"):
             _hold()
         validate_recipient(pin["recipient"], pin["recipient_sha256"])
+        _stage(DisplayStage.SCOPE)
         scope = CanonicalProfileScope(
             run_id=pin["run_id"], head_sha=pin["head_sha"], attempt=1, **pin["scope"],
         )
@@ -126,26 +134,32 @@ def _target(expected_hosts, dsn):
     }
 
 
-def run_once(env, *, clock=lambda: datetime.now(UTC), connect=None, wrap=None):
+def run_once(env, *, clock=lambda: datetime.now(UTC), connect=None, wrap=None, _stage=_ignore_stage):
     """Only a protected, independently approved one-attempt run may call this.
 
     SQL/result bounds are not a billed-byte cap. No routine activation or
     shared transfer reservation is established by this manual exception.
     """
+    _stage(DisplayStage.PIN)
     pinned_raw = env.get("JOBSIFT_CANONICAL_PIN")
     pinned_digest = env.get("JOBSIFT_CANONICAL_PIN_SHA256")
-    hosts, scope, deadline = _pin(env, clock())
+    hosts, scope, deadline = _pin(env, clock(), _stage=_stage)
+    _stage(DisplayStage.TARGET)
     target = _target(hosts, env.get("JOBSIFT_CANONICAL_DATABASE_DSN"))
+    _stage(DisplayStage.POST_PIN)
     if env.get("JOBSIFT_CANONICAL_PIN") != pinned_raw or env.get("JOBSIFT_CANONICAL_PIN_SHA256") != pinned_digest:
         _hold()
     recipient_pin = json.loads(pinned_raw)
     from job_scout.canonical_profile_readonly import _validate
     from job_scout.operator_transport import transport_key
 
+    _stage(DisplayStage.SCOPE)
     _validate(scope)
+    _stage(DisplayStage.AUTHORITY)
     key = env.get("JOBSIFT_PROVISIONING_KEY", "")
     if not isinstance(key, str) or transport_key(key) is None:
         _hold()
+    _stage(DisplayStage.DRIVER_SETUP)
     if connect is None and wrap is None:
         from psycopg.rows import dict_row
 
@@ -155,18 +169,27 @@ def run_once(env, *, clock=lambda: datetime.now(UTC), connect=None, wrap=None):
         target["row_factory"] = dict_row
     elif not callable(connect) or not callable(wrap):
         _hold()
+    _stage(DisplayStage.PRECONNECT)
     if (clock() + timedelta(seconds=15) >= deadline
             or env.get("JOBSIFT_CANONICAL_PIN") != pinned_raw
             or env.get("JOBSIFT_CANONICAL_PIN_SHA256") != pinned_digest):
         _hold()
-    raw = connect_postgres(
-        "canonical_profile_display", "", legacy_connect=connect,
-        manual_env=env, manual_clock=clock, **target,
-    )
+    _stage(DisplayStage.DRIVER)
     try:
+        raw = connect_postgres(
+            "canonical_profile_display", "", legacy_connect=connect,
+            manual_env=env, manual_clock=clock, **target,
+        )
+    except NeonTransferAdmissionHeld:
+        _stage(DisplayStage.PRECONNECT)
+        raise
+    failed = False
+    try:
+        _stage(DisplayStage.POST_PIN)
         if (env.get("JOBSIFT_CANONICAL_PIN") != pinned_raw
                 or env.get("JOBSIFT_CANONICAL_PIN_SHA256") != pinned_digest):
             _hold()
+        _stage(DisplayStage.TRANSACTION)
         # No repository constructor or repair. One native read-only transaction.
         raw.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         raw.execute("SET LOCAL transaction_timeout='10s'")
@@ -176,11 +199,21 @@ def run_once(env, *, clock=lambda: datetime.now(UTC), connect=None, wrap=None):
         markers = read_profile_display(
             wrap(raw), scope=scope, raw_key=key, pin_sha256=pinned_digest,
             initialized_transaction=True, recipient=recipient_pin["recipient"],
-            recipient_sha256=recipient_pin["recipient_sha256"],
+            recipient_sha256=recipient_pin["recipient_sha256"], _stage=_stage,
         )
+        _stage(DisplayStage.ROLLBACK)
         raw.rollback()
+    except Exception:  # noqa: BLE001 - preserve first failure category
+        failed = True
+        raise
     finally:
-        raw.close()
+        try:
+            raw.close()
+        except Exception:  # noqa: BLE001 - failed close still suppresses all receipts
+            if not failed:
+                _stage(DisplayStage.CLOSE)
+            raise
+    _stage(DisplayStage.OUTCOME)
     if (clock() >= deadline or env.get("JOBSIFT_CANONICAL_PIN") != pinned_raw
             or env.get("JOBSIFT_CANONICAL_PIN_SHA256") != pinned_digest):
         _hold()
@@ -188,10 +221,17 @@ def run_once(env, *, clock=lambda: datetime.now(UTC), connect=None, wrap=None):
 
 
 def main():
+    stage = DisplayStage.PIN
+
+    def advance(value):
+        nonlocal stage
+        if type(value) is DisplayStage:
+            stage = value
+
     try:
-        markers = run_once(os.environ)
+        markers = run_once(os.environ, _stage=advance)
     except Exception:  # noqa: BLE001 - fixed public failure only, never retry
-        raise SystemExit("CANONICAL_DISPLAY_HELD_NO_RETRY") from None
+        raise SystemExit(f"CANONICAL_DISPLAY_HELD_NO_RETRY:{stage.value}") from None
     for marker in markers:
         print(marker)
 

@@ -11,6 +11,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
+from enum import Enum
 
 from job_scout.delivery_profiles import delivery_profile_control_id
 from job_scout.operator_transport import seal_evidence, transport_key
@@ -18,6 +19,36 @@ from job_scout.operator_transport import seal_evidence, transport_key
 MARKER = "JOBSIFT_CANONICAL_PROFILE_DISPLAY_CIPHERTEXT="
 WORKFLOW = ".github/workflows/client-delivery-control.yml"
 CONTEXT = "jobsift-canonical-profile-display-v1"
+
+
+class DisplayStage(str, Enum):
+    """Fixed operation phase only; never exception details or private fields."""
+
+    PIN = "pin"
+    CONTEXT = "context"
+    EXPIRY = "expiry"
+    RECIPIENT = "recipient"
+    SCOPE = "scope"
+    TARGET = "target"
+    AUTHORITY = "authority"
+    DRIVER_SETUP = "driver_setup"
+    PRECONNECT = "preconnect"
+    DRIVER = "driver"
+    TRANSACTION = "transaction"
+    IDENTITY = "identity"
+    SCHEMA = "schema"
+    PROFILE = "profile"
+    LABELS = "labels"
+    RECEIPT = "receipt"
+    RECIPIENT_RECEIPT = "recipient_receipt"
+    ROLLBACK = "rollback"
+    CLOSE = "close"
+    OUTCOME = "outcome"
+    POST_PIN = "post_pin"
+
+
+def _ignore_stage(_stage):
+    pass
 
 
 class CanonicalProfileHeld(RuntimeError):
@@ -91,7 +122,7 @@ LIMIT 2
 
 
 def read_profile_display(connection, *, scope, raw_key, pin_sha256, initialized_transaction=False,
-                         recipient=None, recipient_sha256=None):
+                         recipient=None, recipient_sha256=None, _stage=_ignore_stage):
     """Return one sealed, deliberately incomplete operator-state-v1 projection.
 
     Connection is supplied *after* independent durable admission. No factory,
@@ -99,6 +130,7 @@ def read_profile_display(connection, *, scope, raw_key, pin_sha256, initialized_
     does not establish the TLS target or real authority. The caller must
     discard the result if the protected connection context fails to close.
     """
+    _stage(DisplayStage.SCOPE)
     _validate(scope)
     key = transport_key(raw_key) if type(raw_key) is str else None
     if (key is None or getattr(connection, "is_postgres", False) is not True
@@ -106,13 +138,16 @@ def read_profile_display(connection, *, scope, raw_key, pin_sha256, initialized_
         _hold()
     try:
         if recipient is not None or recipient_sha256 is not None:
+            _stage(DisplayStage.RECIPIENT)
             from job_scout.canonical_display_pin import validate_recipient
 
             validate_recipient(recipient, recipient_sha256)
         if initialized_transaction is not True:
+            _stage(DisplayStage.TRANSACTION)
             connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             connection.execute("SET LOCAL statement_timeout = '5s'")
             connection.execute("SET LOCAL lock_timeout = '2s'")
+        _stage(DisplayStage.IDENTITY)
         identity = connection.execute(_SCOPE_SQL).fetchone()
         if (
             identity is None
@@ -123,20 +158,24 @@ def read_profile_display(connection, *, scope, raw_key, pin_sha256, initialized_
         ):
             _hold()
         if initialized_transaction is True:
+            _stage(DisplayStage.SCHEMA)
             version = connection.execute(
                 "SELECT schema_version FROM public.jobsift_schema_metadata WHERE singleton=TRUE"
             ).fetchone()
             if version is None or version["schema_version"] != "postgres-v1":
                 _hold()
+        _stage(DisplayStage.IDENTITY)
         observed = datetime.fromisoformat(identity["observed_at"])
         if observed.tzinfo is None:
             _hold()
+        _stage(DisplayStage.PROFILE)
         rows = connection.execute(
             _PROFILE_SQL,
             (scope.client_id, scope.destination_id, scope.spreadsheet_id, scope.sheet_id),
         ).fetchall()
         if len(rows) != 1:
             _hold()
+        _stage(DisplayStage.LABELS)
         row = rows[0]
         managed = row["operator_managed"]
         if (
@@ -152,6 +191,7 @@ def read_profile_display(connection, *, scope, raw_key, pin_sha256, initialized_
             or row["sheet_status"] not in {"ready", "disabled"}
         ):
             _hold()
+        _stage(DisplayStage.RECEIPT)
         profile_id = delivery_profile_control_id(scope.client_id, scope.destination_id)
         payload = {
             "schema_version": "operator-state-v1",
@@ -176,6 +216,7 @@ def read_profile_display(connection, *, scope, raw_key, pin_sha256, initialized_
         marker = MARKER + seal_evidence(key, encoded, context=context)
         if recipient is None and recipient_sha256 is None:
             return marker
+        _stage(DisplayStage.RECIPIENT_RECEIPT)
         from job_scout.canonical_display_pin import seal_display_pin
 
         pin = {
