@@ -9,6 +9,7 @@
       "cipher/google-prepare-only-dec26": false,
       "cipher/history-exact-detail-dec26": false,
       "cipher/paused-frontend-registration-dec26": false,
+      "diagnostic/canonical-profile-once-dec27": false,
       "cipher/paused-receipt-and-sheet-v2-dec26": false,
       "cipher/shared-neon-resource-dec27": false
     }

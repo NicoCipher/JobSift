@@ -2049,3 +2049,28 @@ for (const staleContainsTarget of [false, true]) {
     await expect(page.getByText("0123456789abcdef")).toHaveCount(0);
   });
 }
+
+test("canonical stored client remains read-only and no paused diagnostic is merged", async ({ page }) => {
+  await page.route("**/api/control/status*", async route => route.fulfill({ json: {
+    data: { control_ready: false, canonical_display_only: true, inventory: { state: "unverified" },
+      canonical_profile_display: { kind: "canonical_profile_display", catalogue_complete: false, controls_available: false,
+        observed_at: "2026-12-27T00:00:00Z", profile: { profile_id: "0123456789abcdef",
+          client_name: "Synthetic canonical client", destination_name: "Synthetic original Sheet", profile_status: "active",
+          delivery_mode: "review", daily_quota: 1, sheet_status: "ready" }},
+      operator_snapshot: { complete: false, observed_at: null, confirmed_control_request_id: null,
+        state_error: "Full client state not verified", run: null, profiles: [
+          { profile_id: "fedcba9876543210", operator_managed: true, client_name: "Stale diagnostic", destination_name: "Stale Sheet" },
+        ], truncated: true },
+    },
+  }}));
+  await page.goto("/clients");
+  const stored = page.getByRole("region", { name: "Confirmed stored profile" });
+  await expect(stored.getByRole("heading", { name: "Synthetic canonical client" })).toBeVisible();
+  await expect(stored.getByText("Read-only", { exact: true })).toBeVisible();
+  await expect(stored.getByText(/not confirmation that sourcing or delivery is running/)).toBeVisible();
+  await expect(stored.getByRole("button")).toHaveCount(0);
+  await expect(page.getByText("Stale diagnostic", { exact: true })).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Connected Sheets (total unverified)" })).toBeVisible();
+  await page.getByText("Manual sourcing", { exact: true }).click();
+  await expect(page.getByRole("button", { name: "Find jobs now" })).toBeDisabled();
+});

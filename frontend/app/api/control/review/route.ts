@@ -230,6 +230,11 @@ async function github(path: string, init?: RequestInit) {
 export async function POST(request: NextRequest) {
   const ownerDenied = ownerApiGuard(request);
   if (ownerDenied) return ownerDenied;
+  if (process.env.JOBSIFT_CANONICAL_PROFILE_DISPLAY_PIN?.trim()) {
+    return NextResponse.json({ error: { code: "CONTROL_ADMISSION_HELD",
+      message: "Read-only canonical client display is active. Live controls stay locked." } },
+      { status: 503, headers: { "Cache-Control": "no-store" } });
+  }
   const denyOrigin = () => noStore(
     { error: { code: "FORBIDDEN", message: "Cross-origin review requests are not allowed." } },
     403,
@@ -310,6 +315,11 @@ export async function POST(request: NextRequest) {
 export async function GET(request: NextRequest) {
   const ownerDenied = ownerApiGuard(request);
   if (ownerDenied) return ownerDenied;
+  if (process.env.JOBSIFT_CANONICAL_PROFILE_DISPLAY_PIN?.trim()) {
+    return NextResponse.json({ error: { code: "CONTROL_ADMISSION_HELD",
+      message: "Read-only canonical client display is active. Live controls stay locked." } },
+      { status: 503, headers: { "Cache-Control": "no-store" } });
+  }
   if (!githubToken() || !validReviewKey(reviewKey())) return unavailable();
   const controlRequestId =
     request.nextUrl.searchParams.get("control_request_id")?.trim().toLowerCase() ?? "";

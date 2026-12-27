@@ -12,6 +12,7 @@ on:
         options:
           - status
           - list
+          - snapshot-only
           - pause
           - resume
           - sheet-check
@@ -74,7 +75,47 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  canonical-display-held:
+    if: ${{ inputs.operation == 'snapshot-only' && (github.ref != 'refs/heads/diagnostic/canonical-profile-once-dec27' || github.run_attempt != 1) }}
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Report protected display admission hold
+        run: |
+          echo "::error::Canonical display authority is unavailable; no database or credentials were accessed."
+          exit 1
+
+  canonical-display-once:
+    if: ${{ inputs.operation == 'snapshot-only' && github.ref == 'refs/heads/diagnostic/canonical-profile-once-dec27' && github.run_attempt == 1 }}
+    # Requires independently configured branch-restricted owner approval;
+    # no repository/organization secret fallback may be configured.
+    environment: jobsift-canonical-profile-once
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install read-only profile runtime
+        run: python -m pip install -e '.[postgres]'
+      - name: Read one canonical profile
+        env:
+          JOBSIFT_CANONICAL_PIN: ${{ secrets.JOBSIFT_CANONICAL_PIN }}
+          JOBSIFT_CANONICAL_PIN_SHA256: ${{ secrets.JOBSIFT_CANONICAL_PIN_SHA256 }}
+          JOBSIFT_CANONICAL_MANUAL_APPROVAL: ${{ secrets.JOBSIFT_CANONICAL_MANUAL_APPROVAL }}
+          JOBSIFT_CANONICAL_DATABASE_DSN: ${{ secrets.NEON_DATABASE_URL }}
+          JOBSIFT_PROVISIONING_KEY: ${{ secrets.JOBSIFT_PROVISIONING_KEY }}
+        run: timeout --signal=TERM --kill-after=2s 25s python -m job_scout.canonical_profile_once
+
   control:
+    # Snapshot-only must never enter the ordinary Google/mutation worker.
+    if: ${{ inputs.operation != 'snapshot-only' }}
     # For run-now acquire the delivery mutation lock AFTER the inventory lock,
     # matching refresh's lock order. Other operations already own delivery at
     # workflow level, so use a unique harmless job group to avoid self-deadlock.

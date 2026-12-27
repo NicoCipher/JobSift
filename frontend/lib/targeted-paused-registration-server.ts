@@ -42,7 +42,7 @@ function pin(raw: string): Pin | null {
     return p;
   } catch { return null; }
 }
-async function bounded(response: Response, cap: number): Promise<string> {
+export async function bounded(response: Response, cap: number): Promise<string> {
   if (!response.ok || !response.body) throw new Error("Targeted receipt unavailable");
   const reader = response.body.getReader();
   const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -58,20 +58,20 @@ async function bounded(response: Response, cap: number): Promise<string> {
     return text + decoder.decode();
   } finally { reader.releaseLock(); }
 }
-function repoIdentity(value: unknown) {
+export function repoIdentity(value: unknown) {
   const r = object(value);
   return r?.id === REPO_ID && r.full_name === REPO && object(r.owner)?.id === OWNER_ID;
 }
-function ownerIdentity(value: unknown) {
+export function ownerIdentity(value: unknown) {
   const actor = object(value);
   return actor?.id === OWNER_ID && typeof actor.login === "string" && actor.login.toLowerCase() === "nicocipher";
 }
-function validUtc(value: unknown): value is string {
+export function validUtc(value: unknown): value is string {
   return typeof value === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/.test(value) &&
     Number.isFinite(Date.parse(value)) &&
     [new Date(Date.parse(value)).toISOString(), new Date(Date.parse(value)).toISOString().replace(".000Z", "Z")].includes(value);
 }
-function downloadHost(url: URL) {
+export function downloadHost(url: URL) {
   // The exact authenticated GitHub job-log endpoint supplies one short-lived
   // HTTPS redirect. Never forward Authorization to that storage host.
   return url.protocol === "https:" && !url.username && !url.password && !url.port && !url.hash &&

@@ -163,6 +163,11 @@ async function dispatch(workflow: string, inputs: Record<string, string>, reques
 export async function POST(request: NextRequest) {
   const ownerDenied = ownerApiGuard(request);
   if (ownerDenied) return ownerDenied;
+  if (process.env.JOBSIFT_CANONICAL_PROFILE_DISPLAY_PIN?.trim()) {
+    return NextResponse.json({ error: { code: "CONTROL_ADMISSION_HELD",
+      message: "Read-only canonical client display is active. Live controls stay locked." } },
+      { status: 503, headers: { "Cache-Control": "no-store" } });
+  }
   if (!validOwnerLoginOrigin(request)) {
     return NextResponse.json(
       { error: { code: "FORBIDDEN", message: "Cross-origin control requests are not allowed." } },
