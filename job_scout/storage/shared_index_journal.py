@@ -1,0 +1,190 @@
+"""Fixed isolated-quota journal coordinator.
+
+The existing slot accounting is unchanged. An independently authenticated
+transport and predecessor are mandatory; no real runtime issuer, token loader,
+genesis writer, provider request or repository configuration is supplied here.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import re
+from dataclasses import dataclass, field
+from datetime import datetime
+from threading import Lock
+from typing import Protocol
+
+from job_scout.storage.shared_index_checkpoint_encryption import (
+    open_counter_checkpoint,
+    seal_counter_checkpoint,
+)
+from job_scout.storage.shared_index_counter_snapshot import (
+    MAX_COUNTER_CHECKPOINT_BYTES,
+    decode_counter_checkpoint,
+    encode_counter_checkpoint,
+)
+from job_scout.storage.shared_index_quota import ProviderFloor, QuotaDenial, Reservation
+from job_scout.storage.shared_index_slot_checkpoint import (
+    SlotQuotaPlan,
+    propose_daily_bootstrap_charge,
+    propose_daily_bootstrap_settlement,
+    propose_slot_charge,
+    propose_slot_settlement,
+)
+
+REPOSITORY_ID = "1513611073"
+REPOSITORY_NAME = "NicoCipher/JobSift-quota-journal"
+JOURNAL_REF = "refs/heads/jobsift-index-quota-ledger"
+INITIAL_README_HEAD = "2ee1fb8f9150018aa813418949d4f97aa9dd9e19"
+
+
+class IndexJournalHeld(RuntimeError):
+    """Static failure; never contains credentials or checkpoint contents."""
+
+
+@dataclass(frozen=True)
+class IndexCheckpointRecord:
+    head: str
+    parent: str
+    ciphertext: bytes = field(repr=False)
+
+
+@dataclass(frozen=True)
+class IndexCheckpointPin:
+    """Independent trusted predecessor, not inferred by the coordinator."""
+    head: str
+    parent: str
+    ciphertext_sha256: str
+
+
+class IndexJournalTransport(Protocol):
+    """Fixed repository and branch; future protected implementation only."""
+
+    def authorize_checkpoint(self, pin: IndexCheckpointPin, *, operation: str) -> bool: ...
+    def read_checkpoint(self) -> IndexCheckpointRecord: ...
+    def create_checkpoint(self, parent: str, ciphertext: bytes) -> IndexCheckpointRecord: ...
+    def advance_nonforce(self, parent: str, child: str) -> bool: ...
+
+
+@dataclass(frozen=True)
+class ConfirmedQuotaCharge:
+    checkpoint_head: str
+    reservations: tuple[Reservation, ...] = field(repr=False)
+    denial: QuotaDenial | None
+    # Committed accounting does not itself authorize the planned HTTP calls.
+    admission_authority: bool = False
+
+
+@dataclass(frozen=True)
+class ConfirmedQuotaSettlement:
+    checkpoint_head: str
+    settled_count: int
+    held_count: int
+    admission_authority: bool = False
+
+
+def _sha(value, length):
+    return type(value) is str and re.fullmatch(f"[0-9a-f]{{{length}}}", value) is not None and value != "0" * length
+
+
+def _record_ok(record):
+    return (type(record) is IndexCheckpointRecord and _sha(record.head, 40)
+            and _sha(record.parent, 40) and record.head != record.parent
+            and type(record.ciphertext) is bytes
+            and 28 < len(record.ciphertext) <= MAX_COUNTER_CHECKPOINT_BYTES + 28)
+
+
+class IndexQuotaJournal:
+    """One immutable predecessor transition; no replay or automatic retries."""
+
+    def __init__(self, transport: IndexJournalTransport):
+        self._transport = transport
+        self._used = False
+        self._lock = Lock()
+
+    def _begin(self, pin, key, operation):
+        with self._lock:
+            if self._used:
+                raise IndexJournalHeld("index quota checkpoint held")
+            self._used = True
+        if (type(pin) is not IndexCheckpointPin or not _sha(pin.head, 40)
+                or not _sha(pin.parent, 40) or pin.head == pin.parent
+                or pin.head == INITIAL_README_HEAD or not _sha(pin.ciphertext_sha256, 64)
+                or type(key) is not bytes or len(key) != 32
+                or self._transport.authorize_checkpoint(pin, operation=operation) is not True):
+            raise IndexJournalHeld("index quota checkpoint held")
+        record = self._transport.read_checkpoint()
+        if (not _record_ok(record) or (record.head, record.parent) != (pin.head, pin.parent)
+                or not hmac.compare_digest(hashlib.sha256(record.ciphertext).hexdigest(),
+                                           pin.ciphertext_sha256)):
+            raise IndexJournalHeld("index quota checkpoint held")
+        rows = open_counter_checkpoint(record.ciphertext, key=key,
+                                       repository_id=REPOSITORY_ID, ref=JOURNAL_REF, parent=record.parent)
+        return record, encode_counter_checkpoint(rows)
+
+    def _commit(self, predecessor, before, successor, key):
+        if before == successor:
+            # No live requests are authorized by an unchanged checkpoint.
+            return predecessor.head
+        encrypted = seal_counter_checkpoint(decode_counter_checkpoint(successor), key=key,
+                                            repository_id=REPOSITORY_ID, ref=JOURNAL_REF,
+                                            parent=predecessor.head)
+        child = self._transport.create_checkpoint(predecessor.head, encrypted)
+        if (not _record_ok(child) or child.parent != predecessor.head
+                or child.head in {predecessor.head, INITIAL_README_HEAD}
+                or child.ciphertext != encrypted):
+            raise IndexJournalHeld("index quota checkpoint held")
+        if self._transport.advance_nonforce(predecessor.head, child.head) is not True:
+            raise IndexJournalHeld("index quota checkpoint held")
+        confirmed = self._transport.read_checkpoint()
+        if not _record_ok(confirmed) or confirmed != child:
+            raise IndexJournalHeld("index quota checkpoint held")
+        return child.head
+
+    def charge(self, pin: IndexCheckpointPin, plan: SlotQuotaPlan, *,
+               key: bytes, now: datetime, floor: ProviderFloor) -> ConfirmedQuotaCharge:
+        try:
+            record, before = self._begin(pin, key, "charge")
+            proposal = propose_slot_charge(before, plan, now=now, floor=floor)
+            if proposal.reservations and proposal.checkpoint == before:
+                raise IndexJournalHeld("index quota checkpoint held")
+            head = self._commit(record, before, proposal.checkpoint, key)
+            return ConfirmedQuotaCharge(head, proposal.reservations, proposal.denial)
+        except Exception:
+            # Do not issue any receipt on an ambiguous update/readback. Any
+            # durable charge remains reserved at the authoritative writer.
+            raise IndexJournalHeld("index quota checkpoint held") from None
+
+    def settle(self, pin: IndexCheckpointPin, receipts: tuple[tuple[Reservation, int], ...], *,
+               key: bytes, now: datetime, floor: ProviderFloor) -> ConfirmedQuotaSettlement:
+        try:
+            record, before = self._begin(pin, key, "settle")
+            proposal = propose_slot_settlement(before, receipts, now=now, floor=floor)
+            head = self._commit(record, before, proposal.checkpoint, key)
+            return ConfirmedQuotaSettlement(head, proposal.settled_count, proposal.held_count)
+        except Exception:
+            raise IndexJournalHeld("index quota checkpoint held") from None
+
+    def bootstrap_charge(self, pin: IndexCheckpointPin, *, key: bytes,
+                         now: datetime, floor: ProviderFloor) -> ConfirmedQuotaCharge:
+        try:
+            record, before = self._begin(pin, key, "bootstrap_charge")
+            proposal = propose_daily_bootstrap_charge(before, now=now, floor=floor)
+            if proposal.reservations and proposal.checkpoint == before:
+                raise IndexJournalHeld("index quota checkpoint held")
+            head = self._commit(record, before, proposal.checkpoint, key)
+            return ConfirmedQuotaCharge(head, proposal.reservations, proposal.denial)
+        except Exception:
+            raise IndexJournalHeld("index quota checkpoint held") from None
+
+    def bootstrap_settle(self, pin: IndexCheckpointPin, reservation: Reservation, *,
+                         key: bytes, actual_records: int, now: datetime,
+                         floor: ProviderFloor) -> ConfirmedQuotaSettlement:
+        try:
+            record, before = self._begin(pin, key, "bootstrap_settle")
+            proposal = propose_daily_bootstrap_settlement(before, reservation, actual_records=actual_records,
+                                                          now=now, floor=floor)
+            head = self._commit(record, before, proposal.checkpoint, key)
+            return ConfirmedQuotaSettlement(head, proposal.settled_count, proposal.held_count)
+        except Exception:
+            raise IndexJournalHeld("index quota checkpoint held") from None
