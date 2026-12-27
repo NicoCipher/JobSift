@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from contextlib import contextmanager, nullcontext
+from copy import copy
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 
@@ -26,6 +28,31 @@ from job_scout.teamtailor_publication import (
     stage_teamtailor_publication,
     verify_teamtailor_publication,
 )
+
+
+class _RegistrationReads:
+    """Only initialized store reads, never a new connection or writer."""
+
+    initialized_only = True
+
+    def __init__(self, connection):
+        self._connection = connection
+
+    def connect(self):
+        return nullcontext(self._connection)
+
+
+@contextmanager
+def registration_reads(repository):
+    """Use one fresh transaction per registration check, never across HTTP."""
+    from job_scout.storage.postgres import PostgresRepository
+
+    if type(repository) is not PostgresRepository or repository.initialized_only is not True:
+        yield repository
+        return
+    with repository.connect() as connection:
+        connection.execute("SET TRANSACTION READ ONLY")
+        yield _RegistrationReads(connection)
 
 
 @dataclass(frozen=True)
@@ -212,8 +239,10 @@ class TeamtailorDiscoveryPreparation:
         self.workable_widgets = {}
         self.page = {}
         self.attempted_coordinates: set[tuple[str, str, str]] = set()
+        self.prepared_batch = None
         self.prepared = False
-        self.registration = self._registration()
+        with registration_reads(self.repository) as reads:
+            self.registration = self._registration(reads)
         if self.registration is None:
             raise ValueError("Teamtailor preparation scope not registered")
         from job_scout.workable_private_review import _region_scope
@@ -247,13 +276,17 @@ class TeamtailorDiscoveryPreparation:
             and grant.max_requests >= 5 else 0
         )
 
-    def _registration(self):
+    def _registration(self, repository):
+        store = self.store
+        if repository is not self.repository:
+            store = copy(self.store)
+            store.repository = repository
         granted = self.grant
-        profile_store = ClientDeliveryProfileStore(self.repository)
+        profile_store = ClientDeliveryProfileStore(repository)
         profile = profile_store.get(granted.client_id, granted.config.destination_id)
-        managed = OperatorClientStore(self.repository).get_for_profile(granted.client_id, granted.config.destination_id)
-        destination = ClientSheetDestinationStore(self.repository).get(granted.client_id, granted.config.destination_id)
-        registered = self.store.load_registered_brief(granted.client_id)
+        managed = OperatorClientStore(repository).get_for_profile(granted.client_id, granted.config.destination_id)
+        destination = ClientSheetDestinationStore(repository).get(granted.client_id, granted.config.destination_id)
+        registered = store.load_registered_brief(granted.client_id)
         if (
             managed is None or managed.brief.client_id != granted.client_id
             or managed.brief_sha256 != granted.brief_sha256
@@ -289,19 +322,20 @@ class TeamtailorDiscoveryPreparation:
         from job_scout.storage.daily_batches import BatchConflict
 
         try:
-            current = self._registration()
-            if current is None or current.brief_revision != self.registration.brief_revision:
-                return False
-            destination = f"client-sheet://{self.grant.config.destination_id}"
-            # Do not reconcile or discard any existing pending batch here.
-            with self.repository.connect() as c:
-                return c.execute(
-                    "SELECT 1 FROM daily_batches WHERE client_id=? AND destination=? "
-                    "AND status!='delivered' AND (status='prepared' OR export_before_sha256 IS NOT NULL "
-                    "OR export_after_sha256 IS NOT NULL OR (status='failed' AND delivered_at IS NULL "
-                    "AND error LIKE 'prepared posting is no longer fresh at delivery:%')) LIMIT 1",
-                    (brief.client_id, destination),
-                ).fetchone() is None
+            with registration_reads(self.repository) as reads:
+                current = self._registration(reads)
+                if current is None or current.brief_revision != self.registration.brief_revision:
+                    return False
+                destination = f"client-sheet://{self.grant.config.destination_id}"
+                # Do not reconcile or discard any existing pending batch here.
+                with reads.connect() as c:
+                    return c.execute(
+                        "SELECT 1 FROM daily_batches WHERE client_id=? AND destination=? "
+                        "AND status!='delivered' AND (status='prepared' OR export_before_sha256 IS NOT NULL "
+                        "OR export_after_sha256 IS NOT NULL OR (status='failed' AND delivered_at IS NULL "
+                        "AND error LIKE 'prepared posting is no longer fresh at delivery:%')) LIMIT 1",
+                        (brief.client_id, destination),
+                    ).fetchone() is None
         except (*PRIVATE_REVIEW_ERRORS, BatchConflict, RuntimeError):
             return False
 
@@ -604,7 +638,7 @@ class TeamtailorDiscoveryPreparation:
                 lead, brief, now=self.clock(), client=client, remaining_requests=budget - used, lead_key=key,
             )
             used += requests
-            if result == "employer_publication_verified":
+            if result in {"employer_publication_verified", "employer_calendar_publication_verified"}:
                 verified += 1
             if result in {"retry", "form_rate_limited", "form_request_held"}:
                 self.board_throttled_providers.add(provider)
@@ -650,6 +684,7 @@ class TeamtailorDiscoveryPreparation:
         # The existing runner discards empty Review batches itself.
         if batch.selected_count == 0 or batch.status != "prepared":
             return set(), 0
+        self.prepared_batch = batch
         self.prepared = True
         selected = {item.representative_job_id for item in batch.items}
         self.prepared_counts.update(job.source for job, _ in page.values() if job.id in selected)
