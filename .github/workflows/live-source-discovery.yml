@@ -36,8 +36,18 @@ jobs:
       JOBSIFT_DATABASE: /tmp/jobsift-source-discovery.sqlite3
       JOBSIFT_PERSISTENCE_BACKEND: postgres
       NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+      JOBSIFT_NEON_TRANSFER_GUARD: ${{ vars.JOBSIFT_NEON_TRANSFER_GUARD || 'false' }}
 
     steps:
+      - name: Hold unadmitted Neon work
+        id: legacy_neon_admission
+        shell: bash
+        run: |
+          case "$JOBSIFT_NEON_TRANSFER_GUARD" in
+            false) ;;
+            *) echo 'Protected transfer admission held.' >&2; exit 2 ;;
+          esac
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
@@ -143,7 +153,7 @@ jobs:
         run: python -m job_scout.scoped_publication_workflow
 
       - name: Summarize source coverage
-        if: always()
+        if: ${{ always() && steps.legacy_neon_admission.outcome == 'success' }}
         run: python scripts/source_discovery_run_summary.py source-discovery-result/report.json >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4

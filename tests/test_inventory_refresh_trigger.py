@@ -285,4 +285,4 @@ def test_control_request_labels_preserve_existing_trigger_and_snapshot_guards():
     assert "JOBSIFT_CONTROL_REQUEST_ID: ${{ needs.plan.outputs.mode == 'manual' && inputs.control_request_id || '' }}" in inventory
     assert "run-name: ${{ inputs.control_request_id && format('JobSift client control · {0}', inputs.control_request_id) || 'Client Delivery Control' }}" in delivery
     assert "JOBSIFT_CONTROL_REQUEST_ID: ${{ inputs.control_request_id }}" in delivery
-    assert ("name: Emit authoritative operator state" + chr(10) + "        if: ${{ always() }}") in delivery
+    assert ("name: Emit authoritative operator state" + chr(10) + "        if: ${{ always() && steps.legacy_neon_admission.outcome == 'success' }}") in delivery

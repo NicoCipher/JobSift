@@ -59,10 +59,20 @@ jobs:
       JOBSIFT_DATABASE: /tmp/jobsift.sqlite3
       JOBSIFT_PERSISTENCE_BACKEND: postgres
       NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+      JOBSIFT_NEON_TRANSFER_GUARD: ${{ vars.JOBSIFT_NEON_TRANSFER_GUARD || 'false' }}
       GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
       JOBSIFT_PROVISIONING_KEY: ${{ secrets.JOBSIFT_PROVISIONING_KEY }}
 
     steps:
+      - name: Hold unadmitted Neon work
+        id: legacy_neon_admission
+        shell: bash
+        run: |
+          case "$JOBSIFT_NEON_TRANSFER_GUARD" in
+            false) ;;
+            *) echo 'Protected transfer admission held.' >&2; exit 2 ;;
+          esac
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
@@ -162,5 +172,5 @@ jobs:
             "${profile_args[@]}"
 
       - name: Emit authoritative operator state
-        if: ${{ always() && (inputs.registration_scope != 'paired_europe' || steps.europe_preflight.outcome == 'success') }}
+        if: ${{ always() && steps.legacy_neon_admission.outcome == 'success' && (inputs.registration_scope != 'paired_europe' || steps.europe_preflight.outcome == 'success') }}
         run: python -m job_scout.operator_snapshot

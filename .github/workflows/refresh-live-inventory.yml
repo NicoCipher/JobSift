@@ -88,6 +88,7 @@ jobs:
       JOBSIFT_DATABASE: /tmp/jobsift-plan.sqlite3
       JOBSIFT_PERSISTENCE_BACKEND: postgres
       NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+      JOBSIFT_NEON_TRANSFER_GUARD: ${{ vars.JOBSIFT_NEON_TRANSFER_GUARD || 'false' }}
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       should_run: ${{ steps.matrix.outputs.should_run }}
@@ -96,6 +97,15 @@ jobs:
       mode: ${{ steps.trigger.outputs.mode }}
       backup_slot: ${{ steps.trigger.outputs.backup_slot }}
     steps:
+      - name: Hold unadmitted Neon work
+        id: legacy_neon_admission
+        shell: bash
+        run: |
+          case "$JOBSIFT_NEON_TRANSFER_GUARD" in
+            false) ;;
+            *) echo 'Protected transfer admission held.' >&2; exit 2 ;;
+          esac
+
       - uses: actions/checkout@v4
 
       - name: Determine authorized refresh mode
@@ -339,9 +349,19 @@ jobs:
       JOBSIFT_INVENTORY_RETENTION_HOURS: "72"
       JOBSIFT_PERSISTENCE_BACKEND: postgres
       NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+      JOBSIFT_NEON_TRANSFER_GUARD: ${{ vars.JOBSIFT_NEON_TRANSFER_GUARD || 'false' }}
       GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
 
     steps:
+      - name: Hold unadmitted Neon work
+        id: legacy_neon_admission
+        shell: bash
+        run: |
+          case "$JOBSIFT_NEON_TRANSFER_GUARD" in
+            false) ;;
+            *) echo 'Protected transfer admission held.' >&2; exit 2 ;;
+          esac
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
@@ -475,7 +495,7 @@ jobs:
       # A cleanup failure is surfaced by this run and retried on a later mutation run
       # without replaying an already-completed logical cohort.
       - name: Prune stale inventory
-        if: ${{ always() }}
+        if: ${{ always() && steps.legacy_neon_admission.outcome == 'success' }}
         run: |
           python -m job_scout.inventory_refresh prune \
             --database "$JOBSIFT_DATABASE" \
@@ -508,8 +528,18 @@ jobs:
       JOBSIFT_PERSISTENCE_BACKEND: postgres
       JOBSIFT_IDLE_PROOF_AUTHORIZED: "true"
       NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+      JOBSIFT_NEON_TRANSFER_GUARD: ${{ vars.JOBSIFT_NEON_TRANSFER_GUARD || 'false' }}
       GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
     steps:
+      - name: Hold unadmitted Neon work
+        id: legacy_neon_admission
+        shell: bash
+        run: |
+          case "$JOBSIFT_NEON_TRANSFER_GUARD" in
+            false) ;;
+            *) echo 'Protected transfer admission held.' >&2; exit 2 ;;
+          esac
+
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
@@ -544,10 +574,20 @@ jobs:
       JOBSIFT_DATABASE: /tmp/jobsift-operator-state.sqlite3
       JOBSIFT_PERSISTENCE_BACKEND: postgres
       NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+      JOBSIFT_NEON_TRANSFER_GUARD: ${{ vars.JOBSIFT_NEON_TRANSFER_GUARD || 'false' }}
       JOBSIFT_CONTROL_REQUEST_ID: ${{ needs.plan.outputs.mode == 'manual' && inputs.control_request_id || '' }}
       JOBSIFT_PROVISIONING_KEY: ${{ secrets.JOBSIFT_PROVISIONING_KEY }}
 
     steps:
+      - name: Hold unadmitted Neon work
+        id: legacy_neon_admission
+        shell: bash
+        run: |
+          case "$JOBSIFT_NEON_TRANSFER_GUARD" in
+            false) ;;
+            *) echo 'Protected transfer admission held.' >&2; exit 2 ;;
+          esac
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
