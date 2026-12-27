@@ -27,6 +27,7 @@ from job_scout.neon_counted_relay import RelayTarget
 from job_scout.neon_github_journal_transport import _bad_constant, _unique
 from job_scout.neon_pilot_owner_gate import release_owner_approved_provider_pilot
 from job_scout.neon_provider_backed_pilot import PreparedPilotEvidence, ProviderPilotScope, _hold
+from job_scout.storage.postgres_connect import connect_counted_provider_relay
 
 _CA_FILE = '/etc/ssl/certs/ca-certificates.crt'
 
@@ -131,8 +132,6 @@ def run_protected_pilot(env, *, clock=_now):
     if type(host) is not str:
         _hold()
     dial = _literal_dial(scope, host, env.get('JOBSIFT_NEON_PILOT_UPSTREAM_IP'))
-    import psycopg
-
     # Both clients enforce direct certificate-verified HTTPS with no retries,
     # ambient proxies, cookie/auth state, or follow-redirects.
     with tempfile.TemporaryDirectory(prefix='jobsift-owner-pilot-') as scratch, \
@@ -156,7 +155,7 @@ def run_protected_pilot(env, *, clock=_now):
         try:
             return release_owner_approved_provider_pilot(scope=scope, approval=approval, prepared_evidence=evidence,
                 github_client=github, meter_client=meter, env=env, clock=clock, load_binding=load_binding,
-                dial=dial, driver=psycopg.connect)
+                dial=dial, driver=connect_counted_provider_relay)
         finally:
             if original_google is None:
                 os.environ.pop('GOOGLE_APPLICATION_CREDENTIALS', None)

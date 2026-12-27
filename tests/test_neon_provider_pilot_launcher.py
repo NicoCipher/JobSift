@@ -60,3 +60,65 @@ def test_only_exact_google_service_account_no_external_credential_endpoint():
                     {'service_account_impersonation_url':'https://example.invalid'}):
         with pytest.raises(ProviderPilotHeld):
             launcher._validate_google_service_account(json.dumps(data | changes),SCOPE)
+
+
+def test_native_counted_driver_requires_exact_active_pilot_loopback(monkeypatch, tmp_path):
+    import os
+    import threading
+
+    from job_scout.neon_counted_connector import CountedDatabaseBinding
+    from job_scout.neon_counted_relay import loopback_tls_parameters
+    from job_scout.neon_provider_backed_pilot import _ProviderPilotTransport
+    from job_scout.storage import postgres_connect as seam
+    from job_scout.storage.countable_repository_session import SequentialCountedRepositorySession
+
+    for name in tuple(os.environ):
+        if name.startswith("PG"):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("JOBSIFT_NEON_TRANSFER_GUARD", "true")
+    calls = []
+    sentinel = object()
+    monkeypatch.setattr(seam, "_native_connect", lambda **params: calls.append(params) or sentinel)
+    ca = tmp_path / "fixture-ca.pem"
+    ca.write_text("fixture only")
+    binding = CountedDatabaseBinding(RelayTarget("fixture.neon.tech", 5432), "fixture", "fixture",
+                                     "postgresql://fixture:fake@fixture.neon.tech/fixture", str(ca))
+    transport = object.__new__(_ProviderPilotTransport)
+    transport._active = transport._opened = transport._bound = True
+    transport._closed = transport._failed = False
+    transport._lock = threading.Lock()
+    transport._listener = SimpleNamespace(getsockname=lambda: ("127.0.0.1", 12345))
+    transport._thread = object()
+    transport._binding = binding
+    transport._remaining = lambda: 10
+    row_factory = lambda *_: None
+    session = SequentialCountedRepositorySession(
+        controlled_connector=transport, database_url=binding.database_url, row_factory=row_factory,
+        clock=lambda: NOW, deadline=NOW + timedelta(minutes=1), max_leases=2,
+    )
+    params = binding.driver_parameters()
+    params.update(loopback_tls_parameters(binding.target, local_port=12345, ca_file=str(ca)))
+    params.update(row_factory=row_factory, autocommit=False, connect_timeout=5,
+                  sslcertmode="disable", passfile=os.devnull, sslnegotiation="postgres")
+    with pytest.raises(seam.NeonTransferAdmissionHeld):
+        seam.connect_counted_provider_relay(**params)
+    with seam.guarded_postgres_scope(lambda **_: sentinel), pytest.raises(seam.NeonTransferAdmissionHeld):
+        seam.connect_counted_provider_relay(**params)
+    with session:
+        # Synthetic state at the precise in-flight first physical connection.
+        session._leases = 1
+        with transport._lock:
+            for changed in ({"hostaddr": "198.51.100.1"}, {"port": 5432}, {"sslmode": "require"},
+                            {"host": "other.neon.tech"}, {"password": "other"}, {"connect_timeout": 6},
+                            {"dbname": "other"}):
+                with pytest.raises(seam.NeonTransferAdmissionHeld):
+                    seam.connect_counted_provider_relay(**(params | changed))
+            monkeypatch.setenv("JOBSIFT_NEON_TRANSFER_GUARD", "false")
+            with pytest.raises(seam.NeonTransferAdmissionHeld):
+                seam.connect_counted_provider_relay(**params)
+            monkeypatch.setenv("JOBSIFT_NEON_TRANSFER_GUARD", "true")
+            assert not calls
+            assert seam.connect_counted_provider_relay(**params) is sentinel
+            with pytest.raises(seam.NeonTransferAdmissionHeld):
+                seam.connect_counted_provider_relay(**params)
+    assert calls == [params]
