@@ -153,5 +153,9 @@ class CoreCompactPublicationProof(BaseModel):
             and self.detail_observed_at <= match.evaluated_at <= self.verified_at
             and match.client_id == self.client_id and match.job_id == self.job_id
             and match.decision.value == ("possible_match" if self.mandatory_only_verified else "strong_match")
+            and (self.mandatory_only_verified is None or (
+                not match.rejection_reasons
+                and not any(reason.startswith("needs review:") for reason in match.matched_reasons)
+            ))
             and match_digest(match) == self.match_sha256
         )

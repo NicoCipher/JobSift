@@ -18,7 +18,8 @@
       "cipher/compact-delivery-proof-dec27": false,
       "cipher/headcount-fresh-priority-dec27": false,
       "cipher/headcount-admitted-sibling-dec27": false,
-      "cipher/scheduled-completion-atomic-dec27": false
+      "cipher/scheduled-completion-atomic-dec27": false,
+      "cipher/mandatory-finalizer-recheck-dec27": false
     }
   }
 }
