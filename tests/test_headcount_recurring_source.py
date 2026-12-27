@@ -1,0 +1,153 @@
+"""One shared recurring hour, daily bootstrap and all-ATS list consideration."""
+import hashlib
+import hmac
+import json
+import os
+import socket
+import unittest
+from dataclasses import replace
+from datetime import timedelta
+from unittest.mock import patch
+
+import httpx
+from test_shared_index_journal import NOW, JournalFixture
+
+from job_scout import headcount_recurring_source as source
+from job_scout.domain.models import SearchBrief
+from job_scout.headcount_usage_fields import _TIME_BASIS, _month_reset
+from job_scout.index_recurring_run_scope import VerifiedRecurringRun
+from job_scout.operator_clients import provisioning_payload_sha256
+from job_scout.review_evidence import _stable_brief_fingerprint
+from job_scout.storage.shared_index_journal import IndexJournalHeld
+
+
+class Fixture(JournalFixture):
+    def confirmed_successor_pin(self):
+        assert self.record==self.child
+        return self.pin()
+
+
+class RecurringSourceTests(unittest.TestCase):
+    def test_native_candidates_are_reported_separately_not_authorized(self):
+        optional = ('personio','teamtailor','recruitee','pinpoint','breezy','gem')
+        records = [{'postings': [{'source': p}]} for p in optional]
+        leads = [source.HeadcountLabsLead(job_id=f'fixture-{p}', region='us',
+                    employer_name='Fictional', title='Software Engineer', source_platform=p,
+                    discovered_url=None, ats_candidate=None, rejection_reason='unsupported_source',
+                    private_review_url='https://example.invalid/fixture', provider_posting_id='fixed')
+                 for p in optional]
+        leads.append(replace(leads[0], job_id='unresolved', private_review_url=None))
+        present, selected, native = map(dict, source._coverage(records, leads))
+        self.assertTrue(all(present[p] == native[p] == 1 for p in optional))
+        self.assertEqual(selected, dict.fromkeys(source.ATS_PROVIDERS, 0))
+        self.assertEqual(sum(native.values()), len(optional))
+
+    def test_ashby_closed_sibling_kept_across_index_ids_and_page_claim_once(self):
+        from types import SimpleNamespace
+
+        from job_scout.headcount_precharged_verification import _authorized
+        posting = '11111111-1111-4111-8111-111111111111'
+        brief = SearchBrief.model_validate({'client_id':'synthetic','target_roles':['Software Engineer'],
+            'target_market':{'countries':['United States'],'intent':'must','unknown_policy':'review'},
+            'work_mode':{'modes':['remote'],'intent':'must','unknown_policy':'review'},
+            'posting_freshness':{'max_age_hours':72,'unknown_policy':'reject'}})
+        positive = source.HeadcountLabsLead(job_id='first-id', region='us', employer_name='Fictional',
+            title='Software Engineer', source_platform='ashby',
+            discovered_url=f'https://jobs.ashbyhq.com/fixture/{posting}',
+            ats_candidate={'source':'ashby','target_identity':'ashby:fixture'}, rejection_reason=None,
+            provider_posting_id=posting)
+        negative = replace(positive, job_id='second-id', ats_candidate=None,
+            rejection_reason='closed_application', source_posting_evidence={'latest_application_check':{'result':'closed'}})
+        preparation = SimpleNamespace(includes=lambda p,b: p=='ashby' and b=='fixture')
+        approved = {'ashby:fixture':'Fictional'}
+        self.assertTrue(_authorized(positive,approved,preparation,brief))
+        self.assertTrue(_authorized(negative,approved,preparation,brief))
+        self.assertFalse(_authorized(negative,{},preparation,brief))
+        claim = source._VerificationClaim()
+        claim.take()
+        with self.assertRaises(IndexJournalHeld): claim.take()
+
+    def test_actual_core_reject_parser_retains_cross_record_closure(self):
+        from job_scout.headcount_precharged_verification import _core_held, _core_negative_holds
+        brief = SearchBrief.model_validate({'client_id':'synthetic','target_roles':['Software Engineer'],
+            'target_market':{'countries':['United States'],'intent':'must','unknown_policy':'review'},
+            'work_mode':{'modes':['remote'],'intent':'must','unknown_policy':'review'},
+            'posting_freshness':{'max_age_hours':72,'unknown_policy':'reject'}})
+        cases = [('greenhouse','5248485007','https://job-boards.greenhouse.io/fixture/jobs/5248485007'),
+                 ('smartrecruiters','744000151578534','https://jobs.smartrecruiters.com/Fixture/744000151578534-software-engineer')]
+        for provider,posting,url in cases:
+            def extract(job_id,outcome,provider=provider,posting=posting,url=url):
+                record={'job_id':job_id,'currentness':'current','stale':False,
+                    'employer_name':{'state':'known','value':'Fictional'},
+                    'title':{'state':'known','value':'Software Engineer'},
+                    'work_arrangement':{'state':'known','value':'remote'},
+                    'locations':[{'state':'known','value':{'country':'US'}}],
+                    'postings':[{'source':provider,'source_posting_id':f' {posting} ' if outcome=='closed' else posting,'posting_status':'listed',
+                         'posting_url':{'state':'known','value':url},'application_url':{'state':'known','value':url},
+                         'latest_application_check':{'result':outcome}}]}
+                return source.extract_headcountlabs_lead(record,region='us',allowed_countries={'US'},brief=brief)
+            positive=extract('first','available')
+            negative=extract('different','closed')
+            self.assertIsNone(positive.rejection_reason)
+            self.assertEqual(negative.rejection_reason,'closed_application')
+            self.assertIsNone(negative.provider_posting_id)
+            self.assertTrue(_core_held(positive,_core_negative_holds((positive,negative))))
+
+    def test_daily_refresh_then_one_common_list_and_same_hour_replay(self):
+        key=os.urandom(32)
+        fixture=Fixture(key)
+        account='synthetic-key'
+        tomorrow=NOW+timedelta(days=1)
+        run=VerifiedRecurringRun(123,'a'*40,tomorrow,'primary',tomorrow)
+        brief=SearchBrief.model_validate({'client_id':'synthetic','target_roles':['Software Engineer'],
+            'target_market':{'countries':['United States'],'intent':'must','unknown_policy':'review'},
+            'work_mode':{'modes':['remote'],'intent':'must','unknown_policy':'review'},
+            'posting_freshness':{'max_age_hours':72,'unknown_policy':'reject'}})
+        scope=source.VerifiedStandingHeadcountScope(run,hmac.new(key,account.encode(),hashlib.sha256).hexdigest(),
+            tomorrow+timedelta(minutes=30),provisioning_payload_sha256(brief.model_dump(mode='json')),
+            _stable_brief_fingerprint(brief),'c'*64,1,'us',50,True,True,True,True,True)
+        calls=[]
+        def handler(_transport,request):
+            calls.append(request.url.path)
+            analytics=request.url.path=='/v1/usage/analytics'
+            self.assertEqual(fixture.creations,1 if analytics else 3)
+            fields={'content-type':'application/json','X-Data-Requests-Window':'day',
+                'X-Data-Requests-Used':'1' if analytics else '2','X-Data-Requests-Limit':'1000',
+                'X-Data-Requests-Remaining':'999' if analytics else '998','X-Data-Records-Used':'0' if analytics else '1',
+                'X-Data-Records-Limit':'100000','X-Data-Records-Remaining':'100000' if analytics else '99999',
+                'X-Data-Records-Charged':'0' if analytics else '1',
+                'X-Data-Records-Reset':_month_reset(tomorrow).strftime('%Y-%m-%dT%H:%M:%SZ')}
+            if analytics:
+                body={'query_timestamp':tomorrow.isoformat(),'time_basis':_TIME_BASIS,'group_by':None,'data':[]}
+            else:
+                self.assertEqual(request.url.path,'/v1/jobs')
+                self.assertEqual(request.url.params['limit'],'50')
+                postings=[{'source':p,'posting_status':'listed'} for p in source.ATS_PROVIDERS]
+                body={'data':[{'job_id':'fixture','currentness':'current','stale':False,
+                    'employer_name':{'state':'known','value':'Fictional'},
+                    'title':{'state':'known','value':'Software Engineer'},
+                    'work_arrangement':{'state':'known','value':'remote'},
+                    'locations':[{'state':'known','value':{'country':'US'}}], 'postings':postings}]}
+            return httpx.Response(200,headers=fields,stream=httpx.ByteStream(json.dumps(body).encode()))
+        with patch.object(httpx.HTTPTransport,'handle_request',handler), \
+                patch.object(socket.socket,'connect',side_effect=AssertionError('no network')), \
+                patch.object(source,'resolve_recurring_predecessor',side_effect=lambda *_a,**_k:fixture.pin()), \
+                patch.object(source,'_verify_rules'),patch.object(source,'_writer',return_value=fixture), \
+                httpx.Client(transport=httpx.HTTPTransport(retries=0,verify=True),trust_env=False) as provider, \
+                httpx.Client(transport=httpx.HTTPTransport(retries=0,verify=True),trust_env=False) as github:
+            def call():
+                return source.produce_recurring_page(scope,journal_client=github,installation_token='synthetic-app',
+                    provider_client=provider,account_key=account,checkpoint_key=key,brief=brief,clock=lambda:tomorrow)
+            with self.assertRaises(IndexJournalHeld):
+                source.produce_recurring_page(replace(scope,stable_brief_sha256='d'*64),journal_client=github,
+                    installation_token='synthetic-app',provider_client=provider,account_key=account,
+                    checkpoint_key=key,brief=brief,clock=lambda:tomorrow)
+            self.assertEqual(calls,[])
+            self.assertEqual(fixture.creations,0)
+            page=call()
+            self.assertEqual(dict(page.present),dict.fromkeys(source.ATS_PROVIDERS,1))
+            self.assertEqual(calls,['/v1/usage/analytics','/v1/jobs'])
+            self.assertEqual(fixture.creations,4)
+            with self.assertRaises(IndexJournalHeld):
+                call()
+            self.assertEqual(calls,['/v1/usage/analytics','/v1/jobs'])

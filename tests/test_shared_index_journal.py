@@ -124,6 +124,37 @@ class JournalTests(unittest.TestCase):
         with self.assertRaises(IndexJournalHeld):
             IndexQuotaJournal(self.transport).charge_first_headcount(self.transport.pin(),self.plan,key=self.key,now=NOW)
 
+    def test_real_recurring_bootstrap_uses_durable_zero_record_reservation(self):
+        tomorrow = NOW + timedelta(days=1)
+        floor = ProviderFloor(tomorrow.date().isoformat(), tomorrow.strftime("%Y-%m"), 4, 1)
+        planned = SlotQuotaPlan(tomorrow, self.plan.attempts)
+        with self.assertRaises(IndexJournalHeld):
+            IndexQuotaJournal(self.transport).continuity_bootstrap_charge(self.transport.pin(), key=self.key,
+                now=tomorrow, standing_account_scope_verified=False)
+        self.assertEqual(self.transport.creations, 0)
+        charge = IndexQuotaJournal(self.transport).continuity_bootstrap_charge(self.transport.pin(), key=self.key,
+            now=tomorrow, standing_account_scope_verified=True)
+        self.assertEqual(len(charge.reservations), 1)
+        self.assertTrue(charge.reservations[0].bootstrap)
+        self.assertEqual(charge.reservations[0].max_records, 0)
+        self.assertFalse(charge.admission_authority)
+        replay = IndexQuotaJournal(self.transport).continuity_bootstrap_charge(self.transport.pin(), key=self.key,
+            now=tomorrow, standing_account_scope_verified=True)
+        self.assertFalse(replay.reservations)
+        with self.assertRaises(IndexJournalHeld):
+            IndexQuotaJournal(self.transport).charge_recurring_headcount(self.transport.pin(), planned, key=self.key,
+                now=tomorrow, standing_account_scope_verified=True)
+        settle = IndexQuotaJournal(self.transport).bootstrap_settle(self.transport.pin(), charge.reservations[0],
+            key=self.key, actual_records=0, now=tomorrow, floor=floor)
+        self.assertEqual(settle.settled_count, 1)
+        permitted, exact_floor = IndexQuotaJournal(self.transport).charge_recurring_headcount(self.transport.pin(),
+            planned, key=self.key, now=tomorrow, standing_account_scope_verified=True)
+        self.assertEqual(exact_floor, floor)
+        self.assertEqual(len(permitted.reservations), 1)
+        reused, _ = IndexQuotaJournal(self.transport).charge_recurring_headcount(self.transport.pin(), planned,
+            key=self.key, now=tomorrow, standing_account_scope_verified=True)
+        self.assertFalse(reused.reservations)
+
     def test_bootstrap_receipt_requires_durable_commit_and_exact_settlement(self):
         tomorrow = NOW + timedelta(days=1)
         floor = ProviderFloor("2027-01-02", "2027-01", 300, 12)

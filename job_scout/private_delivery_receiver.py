@@ -91,10 +91,9 @@ def _parse_utc(value):
     return at
 
 
-def _scope_check(scope, expected_scope_sha256, envelope, repository, client, brief, now):
-    if (type(scope) is not PrivateDeliveryFixtureScope
-            or type(repository) is not SQLiteRepository or repository.remote_url
-            or not _clean_transport(client) or now.tzinfo is not UTC
+def _receipt_scope_check(scope, expected_scope_sha256, envelope, brief, now):
+    """Check the exact private receipt binding, after caller transport admission."""
+    if (now.tzinfo is not UTC
             or type(expected_scope_sha256) is not str
             or expected_scope_sha256 != fixture_scope_sha256(scope)
             or type(envelope) is not bytes
@@ -110,6 +109,15 @@ def _scope_check(scope, expected_scope_sha256, envelope, repository, client, bri
     if not now < expiry <= now + timedelta(hours=1):
         _hold()
     return expiry
+
+
+def _scope_check(scope, expected_scope_sha256, envelope, repository, client, brief, now):
+    # Keep the original fixture boundary independent of common receipt checks.
+    if (type(scope) is not PrivateDeliveryFixtureScope
+            or type(repository) is not SQLiteRepository or repository.remote_url
+            or not _clean_transport(client)):
+        _hold()
+    return _receipt_scope_check(scope,expected_scope_sha256,envelope,brief,now)
 
 
 def _receipt_check(evidence, scope, brief, now):
@@ -158,9 +166,9 @@ def _profile(repository, scope):
     return profile, destination
 
 
-def _stage_compact_fixture(*, repository, job, match, brief, scope, expiry, form, now,
+def _stage_compact_prepared_receipt(*, repository, job, match, brief, scope, expiry, form, now,
                            detail_observed_at, form_observed_at, source_record_id):
-    """One authenticated fixture recheck, existing inventory/match/prepare only."""
+    """One authenticated recheck, existing inventory/match/prepare only."""
     from job_scout.compact_core_proof import (
         MARKER,
         CoreCompactPublicationProof,
@@ -239,68 +247,86 @@ def _stage_compact_fixture(*, repository, job, match, brief, scope, expiry, form
     return prepare_daily_batch(repository=repository, request=request)
 
 
+# Retain the existing disposable native test seam. It is not a live issuer.
+_stage_compact_fixture = _stage_compact_prepared_receipt
+
+
 def recheck_private_delivery_fixture(*, repository, client, brief, scope, expected_scope_sha256,
                                      envelope, recipient_key, now, prepare_compact=False):
     """Recheck one posting; default hold, explicit local compact preparation only."""
     try:
         if type(prepare_compact) is not bool or type(scope) is not PrivateDeliveryFixtureScope or prepare_compact is not scope.allow_compact_prepare:
             _hold()
-        expiry = _scope_check(scope, expected_scope_sha256, envelope, repository, client, brief, now)
-        from job_scout.private_delivery_evidence import open_private_delivery_evidence
-
-        evidence = open_private_delivery_evidence(recipient_key, envelope, run_id=scope.run_id,
-                                                  attempt=scope.attempt, head_sha=scope.head_sha)
-        _receipt_check(evidence, scope, brief, now)
-        _, _destination = _profile(repository, scope)
-        if not SourceDiscoveryStore(repository).claim_publication_grant(
-            grant_id=scope.grant_id, policy_sha256=expected_scope_sha256, expires_at=expiry,
-            max_requests=scope.max_employer_requests, now=now,
-        ):
-            _hold()
-        projected = evidence.job
-        if scope.provider == "lever":
-            instance, separator, board = scope.board.partition(":")
-            if not separator or instance not in {"global", "eu"} or not board:
-                _hold()
-            coordinates = {"instance": instance, "site": board}
-        else:
-            coordinates = {"board": scope.board}
-        request = ExactPostingRequest({"source": scope.provider, "coordinates": coordinates},
-                                      scope.company, projected.source_job_id, None)
-        origin = DiscoveryOrigin("headcountlabs", evidence.source_record_id,
-                                 {"attribution": HEADCOUNTLABS_ATTRIBUTION})
-        observed = observe_exact_core_posting(request, origin=origin, client=client, now=now)
-        detail_observed_at = datetime.now(UTC)
-        job = observed.job
-        if (job is None or observed.status != "verified" or observed.employer_requests != 1
-                or observed.freshness_status != "fresh_72h"
-                or not _clean_transport(client) or job.description_text is None
-                or (job.id, job.source, job.source_board_id, job.source_job_id, str(job.canonical_url),
-                    str(job.apply_url), job.content_fingerprint, job.company)
-                != (projected.id, projected.source, projected.source_board_id, projected.source_job_id,
-                    projected.canonical_url, projected.apply_url, projected.content_fingerprint, projected.company)
-                or job.posted_at != _parse_utc(projected.posted_at)
-                or "United States" not in job.eligible_countries or job.remote_status.value != "remote"):
-            _hold()
-        match = match_job(job, brief)
-        if (match.decision.value != evidence.decision or match.matcher_version != evidence.matcher_version
-                or (match.decision.value != "strong_match" and not mandatory_only_match(brief, match))):
-            _hold()
-        form = probe_application(job, client, remaining_requests=scope.max_employer_requests - 1,
-                                 retain_observed_form_url=True)
-        form_observed_at = datetime.now(UTC)
-        if (not _clean_transport(client) or form.status != "visible_application_controls"
-                or form.form_url != evidence.form_url or not _exact(job, form.form_url)
-                or not form.body_sha256 or not re.fullmatch(r"[0-9a-f]{64}", form.body_sha256)
-                or not 1 <= form.requests <= scope.max_employer_requests - 1):
-            _hold()
-        _profile(repository, scope)
-        if prepare_compact is True:
-            return _stage_compact_fixture(repository=repository, job=job, match=match, brief=brief,
-                                          scope=scope, expiry=expiry, form=form, now=now,
-                                          detail_observed_at=detail_observed_at, form_observed_at=form_observed_at,
-                                          source_record_id=observed.origin.record_id)
-        # Default recheck-only approval never writes inventory or prepares a batch.
-        return "verified_recheck_storage_held"
+        return _recheck_admitted_receipt(repository=repository,client=client,brief=brief,scope=scope,
+            expected_scope_sha256=expected_scope_sha256,envelope=envelope,recipient_key=recipient_key,
+            now=now,prepare_compact=prepare_compact)
     except Exception:  # noqa: BLE001 - private artifact/provider/client details never leak
         _hold()
+
+
+def _recheck_admitted_receipt(*, repository, client, brief, scope, expected_scope_sha256,
+                              envelope, recipient_key, now, prepare_compact):
+    """The existing exact receipt path, still independently fixture-gated.
+
+    A future hosted entry point must have its own typed admission authority;
+    this helper cannot borrow an arbitrary transport predicate or caller expiry.
+    """
+    if type(prepare_compact) is not bool or type(scope) is not PrivateDeliveryFixtureScope or prepare_compact is not scope.allow_compact_prepare:
+        _hold()
+    expiry = _scope_check(scope,expected_scope_sha256,envelope,repository,client,brief,now)
+    from job_scout.private_delivery_evidence import open_private_delivery_evidence
+
+    evidence = open_private_delivery_evidence(recipient_key, envelope, run_id=scope.run_id,
+                                              attempt=scope.attempt, head_sha=scope.head_sha)
+    _receipt_check(evidence, scope, brief, now)
+    _, _destination = _profile(repository, scope)
+    if not SourceDiscoveryStore(repository).claim_publication_grant(
+        grant_id=scope.grant_id, policy_sha256=expected_scope_sha256, expires_at=expiry,
+        max_requests=scope.max_employer_requests, now=now,
+    ):
+        _hold()
+    projected = evidence.job
+    if scope.provider == "lever":
+        instance, separator, board = scope.board.partition(":")
+        if not separator or instance not in {"global", "eu"} or not board:
+            _hold()
+        coordinates = {"instance": instance, "site": board}
+    else:
+        coordinates = {"board": scope.board}
+    request = ExactPostingRequest({"source": scope.provider, "coordinates": coordinates},
+                                  scope.company, projected.source_job_id, None)
+    origin = DiscoveryOrigin("headcountlabs", evidence.source_record_id,
+                             {"attribution": HEADCOUNTLABS_ATTRIBUTION})
+    observed = observe_exact_core_posting(request, origin=origin, client=client, now=now)
+    detail_observed_at = datetime.now(UTC)
+    job = observed.job
+    if (job is None or observed.status != "verified" or observed.employer_requests != 1
+            or observed.freshness_status != "fresh_72h"
+            or not _clean_transport(client) or job.description_text is None
+            or (job.id, job.source, job.source_board_id, job.source_job_id, str(job.canonical_url),
+                str(job.apply_url), job.content_fingerprint, job.company)
+            != (projected.id, projected.source, projected.source_board_id, projected.source_job_id,
+                projected.canonical_url, projected.apply_url, projected.content_fingerprint, projected.company)
+            or job.posted_at != _parse_utc(projected.posted_at)
+            or "United States" not in job.eligible_countries or job.remote_status.value != "remote"):
+        _hold()
+    match = match_job(job, brief)
+    if (match.decision.value != evidence.decision or match.matcher_version != evidence.matcher_version
+            or (match.decision.value != "strong_match" and not mandatory_only_match(brief, match))):
+        _hold()
+    form = probe_application(job, client, remaining_requests=scope.max_employer_requests - 1,
+                             retain_observed_form_url=True)
+    form_observed_at = datetime.now(UTC)
+    if (not _clean_transport(client) or form.status != "visible_application_controls"
+            or form.form_url != evidence.form_url or not _exact(job, form.form_url)
+            or not form.body_sha256 or not re.fullmatch(r"[0-9a-f]{64}", form.body_sha256)
+            or not 1 <= form.requests <= scope.max_employer_requests - 1):
+        _hold()
+    _profile(repository, scope)
+    if prepare_compact is True:
+        return _stage_compact_prepared_receipt(repository=repository, job=job, match=match, brief=brief,
+                                      scope=scope, expiry=expiry, form=form, now=now,
+                                      detail_observed_at=detail_observed_at, form_observed_at=form_observed_at,
+                                      source_record_id=observed.origin.record_id)
+    # Default recheck-only approval never writes inventory or prepares a batch.
+    return "verified_recheck_storage_held"
