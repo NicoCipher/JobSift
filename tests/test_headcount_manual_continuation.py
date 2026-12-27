@@ -52,6 +52,7 @@ def test_manual_continuation_existing_pipeline_positive_and_no_replay(ready):
     stored=provisioning_payload_sha256(brief.model_dump(mode='json'));stable=_stable_brief_fingerprint(brief);profile='e'*64
     recipient=crypto.generate_recipient_key();calls=[]
     url='https://jobs.smartrecruiters.com/Example0/7000000000-role'
+    stale_urls = [f'https://jobs.smartrecruiters.com/Example0/700000000{i}-role' for i in (1,2,3)]
     prefix='JOBSIFT_INDEX_HCL_CONTINUATION'
     policy={'mode':'owner-attested-manual-continuation-v1','repository_id':int(scope.REPOSITORY_ID),'run_id':run.run_id,
         'run_head':run.head,'run_attempt':1,'ref':'refs/heads/main','pin_head':run.predecessor.head,
@@ -70,23 +71,29 @@ def test_manual_continuation_existing_pipeline_positive_and_no_replay(ready):
             analytics=request.url.path=='/v1/usage/analytics'
             assert fixture.creations==(1 if analytics or ready else 3)
             headers={'content-type':'application/json','X-Data-Requests-Window':'day','X-Data-Requests-Used':'1' if analytics else '2',
-                'X-Data-Requests-Limit':'1000','X-Data-Requests-Remaining':'999' if analytics else '998','X-Data-Records-Used':'0' if analytics else '1',
-                'X-Data-Records-Limit':'100000','X-Data-Records-Remaining':'100000' if analytics else '99999',
-                'X-Data-Records-Charged':'0' if analytics else '1','X-Data-Records-Reset':_month_reset(now).strftime('%Y-%m-%dT%H:%M:%SZ')}
+                'X-Data-Requests-Limit':'1000','X-Data-Requests-Remaining':'999' if analytics else '998','X-Data-Records-Used':'0' if analytics else '4',
+                'X-Data-Records-Limit':'100000','X-Data-Records-Remaining':'100000' if analytics else '99996',
+                'X-Data-Records-Charged':'0' if analytics else '4','X-Data-Records-Reset':_month_reset(now).strftime('%Y-%m-%dT%H:%M:%SZ')}
             if analytics:
                 body={'query_timestamp':datetime.now(UTC).isoformat(),'time_basis':_TIME_BASIS,'group_by':None,'data':[]}
             else:
                 assert request.url.params['limit']=='50'
-                body={'data':[{'job_id':'synthetic-0','employer_name':{'state':'known','value':'Example 0'},
-                    'title':{'state':'known','value':'Senior Software Engineer'},'work_arrangement':{'state':'known','value':'remote'},
-                    'locations':[{'state':'known','value':{'country':'US'}}],'currentness':'current','stale':False,
-                    'postings':[{'source':'smartrecruiters','posting_status':'listed','posting_url':{'state':'known','value':url},
-                                 'application_url':{'state':'known','value':url+'/apply'}}]}]}
+                def record(index, exact_url, age):
+                    return {'job_id': f'synthetic-{index}', 'employer_name':{'state':'known','value':'Example 0'},
+                        'title':{'state':'known','value':'Senior Software Engineer'},'work_arrangement':{'state':'known','value':'remote'},
+                        'locations':[{'state':'known','value':{'country':'US'}}],'currentness':'current','stale':False,
+                        'postings':[{'source':'smartrecruiters','posting_status':'listed','posting_url':{'state':'known','value':exact_url},
+                                     'application_url':{'state':'known','value':exact_url+'/apply'},
+                                     'source_posted_at':(now-timedelta(hours=age)).isoformat()}]}
+                body={'data':[record(i, stale_url, 80) for i, stale_url in enumerate(stale_urls, 1)]+[record(0, url, 8)]}
             return httpx.Response(200,headers=headers,stream=httpx.ByteStream(json.dumps(body).encode()))
         assert fixture.creations==(2 if ready else 4)
         if request.url.host=='api.smartrecruiters.com':
-            return httpx.Response(200,json={'id':'7000000000','name':'Senior Software Engineer','active':True,
-                'releasedDate':(now-timedelta(hours=8)).isoformat(),'postingUrl':url,'applyUrl':url+'/apply',
+            posting=request.url.path.rsplit('/',1)[-1]
+            selected_url=next(u for u in [url, *stale_urls] if posting in u)
+            age=8 if selected_url==url else 80
+            return httpx.Response(200,json={'id':posting,'name':'Senior Software Engineer','active':True,
+                'releasedDate':(now-timedelta(hours=age)).isoformat(),'postingUrl':selected_url,'applyUrl':selected_url+'/apply',
                 'company':{'identifier':'Example0','name':'Example 0'},'location':{'country':'us','remote':True,'city':'Remote'},
                 'jobAd':{'sections':{'jobDescription':{'text':'Remote software engineer role'}}}})
         if request.url.host=='jobs.smartrecruiters.com':
@@ -107,7 +114,11 @@ def test_manual_continuation_existing_pipeline_positive_and_no_replay(ready):
              patch.object(runner,'verify_manual_continuation_run',return_value=run),patch.object(runner,'_install_token',return_value='ghs_synthetic'), \
              patch.object(runner,'_verify_rules'),patch.object(runner,'_api'),patch.object(runner,'_writer',return_value=fixture), \
              patch.object(runner,'resolve_recurring_predecessor',side_effect=lambda *_a,**_k:fixture.pin()):
-            assert runner._source(env)
+            summary = {}
+            assert runner._source(env, summary_out=summary)
+            assert summary == {"records":4,"form_capable":4,"detail_checks":3,"native_stale":2,"form_checks":1,"verified_candidate":1}
+            first_detail=next(path for host,path in calls if host=="api.smartrecruiters.com")
+            assert first_detail.endswith("/7000000000")
             artifact=Path(tmp,'jobsift-continuation-managed-delivery.enc')
             evidence=open_private_delivery_evidence(recipient,artifact.read_bytes(),run_id=run.run_id,attempt=1,head_sha=run.head)
             assert evidence.job.source_job_id=='7000000000'
@@ -116,7 +127,7 @@ def test_manual_continuation_existing_pipeline_positive_and_no_replay(ready):
                 runner._source(env)
             assert calls==before
     assert fixture.creations==(2 if ready else 4)
-    assert [host for host,_ in calls]==(['api.headcountlabs.com'] if ready else ['api.headcountlabs.com']*2)+['api.smartrecruiters.com','jobs.smartrecruiters.com']
+    assert [host for host,_ in calls]==(['api.headcountlabs.com'] if ready else ['api.headcountlabs.com']*2)+['api.smartrecruiters.com']*3+['jobs.smartrecruiters.com']
 
 
 @pytest.mark.parametrize('failure',[None,'first_pin','cross_mode','foreign_owner','missing_approval'])
@@ -156,3 +167,45 @@ def test_exact_manual_run_owner_and_distinct_pin(failure):
                 scope.verify_manual_continuation_run(None,env,now=now)
             if failure in {'first_pin','cross_mode'}:
                 assert calls==[]
+
+
+def test_continuation_ranking_preserves_duplicate_and_non_form_slots():
+    now = datetime.now(UTC)
+    brief = SearchBrief.model_validate({'client_id':'synthetic-continuation','target_roles':['Software Engineer']})
+
+    def lead(name, number, age, source='smartrecruiters'):
+        url=f'https://jobs.smartrecruiters.com/Example0/{number}-role'
+        posting={'source':source,'posting_status':'listed','posting_url':{'state':'known','value':url},
+                 'application_url':{'state':'known','value':url+'/apply'}}
+        if age is not None:
+            posting['source_posted_at']=(now-timedelta(hours=age)).isoformat()
+        return runner.extract_headcountlabs_lead({'job_id':name,'employer_name':{'state':'known','value':'Example 0'},
+            'title':{'state':'known','value':'Senior Software Engineer'},'work_arrangement':{'state':'known','value':'remote'},
+            'locations':[{'state':'known','value':{'country':'US'}}],'currentness':'current','stale':False,
+            'postings':[posting]},region='us',allowed_countries={'US'},brief=brief)
+
+    old=lead('old','7000000001',80)
+    duplicated_a=lead('dupe-a','7000000002',10)
+    unsupported=lead('unsupported','7000000003',2,source='other')
+    unknown=lead('unknown','7000000004',None)
+    duplicated_b=lead('dupe-b','7000000002',3)
+    fresh=lead('fresh','7000000005',1)
+    before=[old,duplicated_a,unsupported,unknown,duplicated_b,fresh]
+    ranked,count=runner._rank_continuation_leads(before,now)
+    assert count==3
+    assert ranked==[fresh,duplicated_a,unsupported,unknown,duplicated_b,old]
+    assert before==[old,duplicated_a,unsupported,unknown,duplicated_b,fresh]
+
+
+def test_continuation_counts_never_include_report_identity():
+    routing={'jobs':[{'employer_requests':1,'freshness_status':'stale_over_72h',
+                      'employer':'synthetic private identifier','url':'https://example.invalid/private'}]}
+    result=runner._continuation_counts(5,2,{'detail':1,'form':0},{'employer':1},routing,False)
+    assert result=={'records':5,'form_capable':2,'detail_checks':1,'native_stale':1,'form_checks':0,'verified_candidate':0}
+    assert 'private' not in json.dumps(result)
+    assert runner._continuation_counts(5,2,{"detail":4,"form":0},{"employer":4},routing,False)=={}
+
+    assert runner._continuation_counts(5,2,{"detail":1,"form":0},{"employer":1},{},True)=={}
+    assert runner._continuation_counts(5,2,{"detail":1,"form":0},{"employer":1},{"jobs":{}},True)=={}
+    assert runner._continuation_counts(5,2,{"detail":1,"form":0},{"employer":1},{"jobs":[{"employer_requests":1}]},True)=={}
+    assert runner._continuation_counts(5,2,{},False,routing,True)=={}

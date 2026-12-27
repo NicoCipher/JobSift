@@ -40,6 +40,8 @@ from job_scout.headcountlabs import (
     unwrap_field,
 )
 from job_scout.headcountlabs_verify import (
+    _headcount_freshness_hint_key,
+    _private_form_capable_leads,
     _PrivateEmployerRequestCounter,
     _PrivateNegativeScope,
     verify_and_route_leads,
@@ -102,6 +104,43 @@ def _request_parameters(brief, now):
             "sort":"updated","limit":MAX_RECORDS}
 
 
+def _rank_continuation_leads(leads, now):
+    """Use existing discovery hints only for unique, already-admitted slots.
+
+    Do not discard rows, reorder duplicate observations or infer freshness from
+    index dates. The same protected verifier still authorizes every request.
+    """
+    selected = {id(lead) for lead in _private_form_capable_leads(leads)}
+    slots = [i for i, lead in enumerate(leads) if id(lead) in selected]
+    ranked = sorted((leads[i] for i in slots), key=lambda lead: _headcount_freshness_hint_key(lead, now))
+    result = list(leads)
+    for i, lead in zip(slots, ranked, strict=True):
+        result[i] = lead
+    return result, len(slots)
+
+
+def _continuation_counts(raw, eligible, steps, physical, routing, selected):
+    """Return only static aggregate counts; never publish report rows or IDs."""
+    if any(type(value) is not dict for value in (steps, physical, routing)):
+        return {}
+    detail, form = steps.get("detail"), steps.get("form")
+    actual = physical.get("employer")
+    jobs = routing.get("jobs")
+    if not (all(type(value) is int and value >= 0 for value in (raw, eligible, detail, form, actual))
+            and type(selected) is bool and eligible <= raw <= MAX_RECORDS and detail <= 3 and form <= 2
+            and actual == detail + form and type(jobs) is list and len(jobs) <= eligible):
+        return {}
+    if any(type(job) is not dict or type(job.get("employer_requests")) is not int
+           or not 0 <= job["employer_requests"] <= 3 or "freshness_status" not in job
+           or (job["freshness_status"] is not None and type(job["freshness_status"]) is not str) for job in jobs):
+        return {}
+    stale = sum(job["employer_requests"] == 1 and job["freshness_status"] == "stale_over_72h" for job in jobs)
+    if stale > detail:
+        return {}  # A diagnostic disagreement must not block a valid receipt.
+    return {"records": raw, "form_capable": eligible, "detail_checks": detail,
+            "native_stale": stale, "form_checks": form, "verified_candidate": int(selected)}
+
+
 def _select_private_receipt(routing, candidates, negatives):
     unknown=any(job["verification_status"] in {"network_error","provider_error","malformed_response","rate_limited"}
                 or job["verification_status"].startswith("form_http_") for job in routing["jobs"])
@@ -120,7 +159,7 @@ def _select_private_receipt(routing, candidates, negatives):
     return None
 
 
-def _source(env):
+def _source(env, *, summary_out=None):
     continuation=env.get("JOBSIFT_INDEX_HCL_CONTINUATION_MODE")=="true"
     _require(not continuation or env.get("JOBSIFT_INDEX_HCL_FIRST_MODE")!="true")
     prefix="JOBSIFT_INDEX_HCL_CONTINUATION" if continuation else "JOBSIFT_INDEX_HCL_FIRST"
@@ -229,6 +268,8 @@ def _source(env):
                     and isinstance(unwrap_field(record["locations"]),list) and isinstance(record["postings"],list)
                     and all(isinstance(posting,dict) for posting in record["postings"]) for record in page))
                 leads=[extract_headcountlabs_lead(record,region="us",allowed_countries={"US"},brief=brief) for record in body["data"]]
+                if continuation:
+                    leads, eligible = _rank_continuation_leads(leads, datetime.now(UTC))
                 physical={"index":1,"employer":0}
                 steps={"detail":0,"form":0}
                 counter=_PrivateEmployerRequestCounter(physical,steps,deadline if continuation else run.original_hour+timedelta(hours=1))
@@ -252,16 +293,22 @@ def _source(env):
                     fd=os.open(output,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
                     with os.fdopen(fd,"wb") as stream:
                         stream.write(ciphertext)
+                if continuation and summary_out is not None:
+                    summary_out.update(_continuation_counts(len(page), eligible, steps, physical, routing,
+                                                            evidence is not None))
                 return evidence is not None
         finally:
             _api(github,token,"DELETE","/installation/token",expected=204)
 
 
 def main():
+    summary = {}
     try:
-        selected=_source(os.environ)
+        selected=_source(os.environ, summary_out=summary)
     except Exception:  # noqa: BLE001 -- unknown charge or publication never retries; no private logs.
         raise SystemExit("protected Headcount source held; reconcile journal before retry") from None
+    if summary:
+        print("protected Headcount source counts: " + json.dumps(summary, sort_keys=True, separators=(",", ":")))
     print("protected Headcount source settled; encrypted verified candidate " + ("present" if selected else "absent"))
 
 
