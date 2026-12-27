@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_serializer, model_validator
 
 from job_scout.private_link_report import (
     _b64,
@@ -129,7 +129,8 @@ class PrivateDeliveryEvidence(BaseModel):
     client_id: str
     brief_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     matcher_version: str
-    decision: Literal["strong_match"]
+    decision: Literal["strong_match", "possible_match"]
+    mandatory_only_verified: Literal["mandatory_only_verified"] | None = None
     match_evaluated_at: str
     detail_observed_at: str
     form_observed_at: str
@@ -138,8 +139,17 @@ class PrivateDeliveryEvidence(BaseModel):
     form_body_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     requires_employer_recheck: Literal[True]
 
+    @model_serializer(mode="wrap")
+    def serialize_observation(self, handler):
+        data = handler(self)
+        if self.mandatory_only_verified is None:
+            data.pop("mandatory_only_verified", None)
+        return data
+
     @model_validator(mode="after")
     def validate_observation(self):
+        if (self.decision == "possible_match") != (self.mandatory_only_verified is not None):
+            _fail()
         for value in (self.source_record_id, self.client_id, self.matcher_version):
             _text(value, 256)
         detail, form, match = (_time(self.detail_observed_at), _time(self.form_observed_at),

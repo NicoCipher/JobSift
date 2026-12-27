@@ -68,6 +68,18 @@ class Receiver(unittest.TestCase):
         brief = SearchBrief.model_validate({'client_id': 'fixture', 'target_roles': ['Software Engineer'], 'preferred_terms': ['software'],
             'target_market': {'countries': ['United States'], 'intent': 'must', 'unknown_policy': 'reject'},
             'work_mode': {'modes': ['remote'], 'intent': 'must', 'unknown_policy': 'reject'}})
+        mandatory_scenarios = {'compact-blank', 'compact-unmatched-preference', 'compact-prefer-rule', 'compact-permissive-must'}
+        if scenario in mandatory_scenarios:
+            raw = brief.model_dump(mode='json')
+            raw['posting_freshness'] = {'max_age_hours': 72, 'unknown_policy': 'reject'}
+            raw['target_market']['unknown_policy'] = 'review'
+            raw['work_mode']['unknown_policy'] = 'review'
+            raw['preferred_terms'] = ['rust'] if scenario == 'compact-unmatched-preference' else []
+            if scenario == 'compact-prefer-rule':
+                raw['employment_type'] = {'intent': 'prefer', 'types': ['contract']}
+            if scenario == 'compact-permissive-must':
+                raw['employment_type'] = {'intent': 'must', 'types': ['full_time'], 'unknown_policy': 'allow'}
+            brief = SearchBrief.model_validate(raw)
         calls = []
         def handler(request):
             calls.append(str(request.url))
@@ -99,12 +111,12 @@ class Receiver(unittest.TestCase):
             job=observed.job
             self.assertIsNotNone(job)
             match=match_job(job,brief)
-            self.assertEqual(match.decision.value,'strong_match')
+            self.assertEqual(match.decision.value, 'possible_match' if scenario in mandatory_scenarios else 'strong_match')
             form=probe_application(job,client,remaining_requests=1,retain_observed_form_url=True)
             self.assertEqual(form.status,'visible_application_controls')
             fields={'id','source','source_job_id','source_board_id','title','company','employer_id','job_url','canonical_url','apply_url','location_text','country','region','remote_status','employment_type','seniority','content_fingerprint','discovered_via'}
             projection=PrivateJobProjection(**job.model_dump(mode='json',include=fields),eligible_countries=tuple(sorted(job.eligible_countries)),posted_at=utc_text(job.posted_at),discovered_at=utc_text(job.discovered_at),last_seen_at=utc_text(job.last_seen_at),lever_recurring_attendance=False)
-            evidence=PrivateDeliveryEvidence(job=projection,source='headcountlabs',source_record_id='fixture-record',region='us',client_id=brief.client_id,brief_sha256=_stable_brief_fingerprint(brief),matcher_version=match.matcher_version,decision='strong_match',match_evaluated_at=utc_text(now),detail_observed_at=utc_text(now),form_observed_at=utc_text(now),form_url=form.form_url,form_requests=1,form_body_sha256=form.body_sha256,requires_employer_recheck=True)
+            evidence=PrivateDeliveryEvidence(job=projection,source='headcountlabs',source_record_id='fixture-record',region='us',client_id=brief.client_id,brief_sha256=_stable_brief_fingerprint(brief),matcher_version=match.matcher_version,decision=match.decision.value,mandatory_only_verified='mandatory_only_verified' if scenario in mandatory_scenarios else None,match_evaluated_at=utc_text(now),detail_observed_at=utc_text(now),form_observed_at=utc_text(now),form_url=form.form_url,form_requests=1,form_body_sha256=form.body_sha256,requires_employer_recheck=True)
             key=generate_recipient_key()
             body=seal_private_delivery_evidence(recipient_public_key(key),evidence,run_id=1,attempt=1,head_sha='a'*40)
             scope=PrivateDeliveryFixtureScope(1,1,'a'*40,hashlib.sha256(body).hexdigest(),str(uuid4()),utc_text(now+timedelta(minutes=10)),2,brief.client_id,delivery_profile_control_id(brief.client_id,dest.destination_id),dest.destination_id,dest.config_sha256,dest.spreadsheet_id,dest.sheet_id,_stable_brief_fingerprint(brief),'smartrecruiters',BOARD,'Fictional',allow_compact_prepare=scenario.startswith('compact'),
@@ -112,6 +124,13 @@ class Receiver(unittest.TestCase):
                 managed_brief_sha256=managed.brief_sha256 if scenario.startswith('compact') else None)
             def invoke(*, envelope=body):
                 return recheck_private_delivery_fixture(repository=repo,client=client,brief=brief,scope=scope,expected_scope_sha256=fixture_scope_sha256(scope),envelope=envelope,recipient_key=key,now=now,prepare_compact=scenario.startswith('compact'))
+            if scenario in mandatory_scenarios - {'compact-blank'}:
+                with self.assertRaises(PrivateDeliveryHeld): invoke()
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(gateway.appends, 0)
+                with repo.connect() as c:
+                    self.assertEqual(c.execute('SELECT COUNT(*) AS n FROM jobs').fetchone()['n'], 0)
+                return
             if scenario.startswith('compact'):
                 from job_scout.domain.models import Job
                 from job_scout.orchestration.daily_batch import finalize_daily_batch
@@ -140,6 +159,10 @@ class Receiver(unittest.TestCase):
                     return
                 batch=invoke()
                 self.assertEqual(len(batch.items),1)
+                proof = batch.request.employer_publication_proofs[0]
+                self.assertEqual(proof.mandatory_only_verified, 'mandatory_only_verified' if scenario == 'compact-blank' else None)
+                if scenario != 'compact-blank':
+                    self.assertNotIn('mandatory_only_verified', proof.model_dump(mode='json'))
                 self.assertEqual(len(calls),4)
                 with repo.connect() as c:
                     row=c.execute('SELECT payload_json FROM jobs').fetchone()
@@ -266,6 +289,10 @@ class Receiver(unittest.TestCase):
 
     def test_compact_actual_shared_writer(self):
         for scenario in ('compact','compact-upsert','compact-lost-ack','compact-expired','compact-match-changed','compact-existing','compact-duplicate','compact-revision','compact-provenance'):
+            with self.subTest(scenario=scenario): self.case(scenario)
+
+    def test_blank_preferences_mandatory_only(self):
+        for scenario in ('compact-blank', 'compact-unmatched-preference', 'compact-prefer-rule', 'compact-permissive-must'):
             with self.subTest(scenario=scenario): self.case(scenario)
 
     def test_fixture(self):

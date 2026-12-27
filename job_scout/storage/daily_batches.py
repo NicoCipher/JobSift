@@ -1101,6 +1101,14 @@ class DailyBatchStore:
 
     @staticmethod
     def _verify_managed_publication_scope(c, request):
+        from job_scout.compact_core_proof import CoreCompactPublicationProof
+        from job_scout.mandatory_only_match import blank_optional_preferences
+
+        mandatory_only = any(isinstance(p, CoreCompactPublicationProof) and p.mandatory_only_verified is not None
+                             for p in request.employer_publication_proofs or ())
+        if mandatory_only and (not request.destination.startswith("client-sheet://")
+                               or not (request.brief_revision_id or "").startswith("operator-r")):
+            raise _OriginalPublicationHeld("prepared posting is no longer fresh at delivery: mandatory-only scope missing")
         # Only the new managed producer path pins an actual operator revision.
         # Disposable legacy proof fixtures and ordinary batches are unchanged.
         if (
@@ -1144,6 +1152,11 @@ class DailyBatchStore:
             or destination["config_sha256"] != request.destination_config_sha256
         ):
             raise _OriginalPublicationHeld("prepared posting is no longer fresh at delivery: managed proof scope changed")
+        if mandatory_only:
+            from job_scout.domain.models import SearchBrief
+
+            if not blank_optional_preferences(SearchBrief.model_validate_json(managed["search_brief_json"])):
+                raise _OriginalPublicationHeld("prepared posting is no longer fresh at delivery: optional preferences changed")
 
     def _verify_selected(self, c, result):
         self._verify_managed_publication_scope(c, result.request)
@@ -1176,10 +1189,12 @@ class DailyBatchStore:
         from job_scout.compact_core_proof import CoreCompactPublicationProof, requires_compact_proof
 
         for v in candidates:
+            mandatory_only = False
             if requires_compact_proof(v.job):
                 proof = result.request.publication_proof_for(v.job.id, v.job.source)
                 if not isinstance(proof, CoreCompactPublicationProof) or not proof.matches_request_match(result.request, v.match):
                     raise _OriginalPublicationHeld("prepared posting is no longer fresh at delivery: compact scope changed")
+                mandatory_only = proof.mandatory_only_verified is not None
             if v.greenhouse_pair_held:
                 raise _OriginalPublicationHeld("prepared posting is no longer fresh at delivery: conflicting exact Greenhouse vacancy identity")
             if v.lifecycle_blocks_publication:
@@ -1200,7 +1215,7 @@ class DailyBatchStore:
                     )
                 )
                 or ((result.request.requires_strong_posting_proof(v.job.source) or requires_staged_employer_proof(v.job))
-                    and v.match.decision is not MatchDecision.STRONG_MATCH)
+                    and v.match.decision is not MatchDecision.STRONG_MATCH and not mandatory_only)
                 or v.group_id in delivered_groups
             ):
                 raise BatchConflict("prepared evidence or delivery state changed")

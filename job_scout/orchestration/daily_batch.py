@@ -69,17 +69,19 @@ def _freshness_disposition(request, candidate) -> str | None:
     job = candidate.job
     from job_scout.compact_core_proof import CoreCompactPublicationProof, requires_compact_proof
 
+    mandatory_only = False
     if requires_compact_proof(job):
         proof = request.publication_proof_for(job.id, job.source)
         if not isinstance(proof, CoreCompactPublicationProof) or not proof.matches_request_match(request, candidate.match):
             return "provider_publication_paused"
+        mandatory_only = proof.mandatory_only_verified is not None
     if candidate.lifecycle_blocks_publication:
         return "posting_closed"
     if candidate.greenhouse_pair_held:
         return "provider_publication_paused"
     if (
         (request.requires_strong_posting_proof(job.source) or requires_staged_employer_proof(job))
-        and candidate.match.decision is not MatchDecision.STRONG_MATCH
+        and candidate.match.decision is not MatchDecision.STRONG_MATCH and not mandatory_only
     ):
         return "provider_publication_paused"
     if greenhouse_export_link_held(job) or not source_publish_allowed(job.source, request) or known_duplicate_or_stale_posting(

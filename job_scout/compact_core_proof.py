@@ -7,7 +7,7 @@ import re
 from datetime import timedelta
 from typing import Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 from job_scout.domain.models import Job, JobMatch
 
@@ -98,6 +98,15 @@ class CoreCompactPublicationProof(BaseModel):
     destination_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     match_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     compact_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    mandatory_only_verified: Literal["mandatory_only_verified"] | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize_proof(self, handler):
+        data = handler(self)
+        # Preserve previous strong-proof bytes, including nested requests.
+        if self.mandatory_only_verified is None:
+            data.pop("mandatory_only_verified", None)
+        return data
 
     @model_validator(mode="after")
     def check_times(self):
@@ -143,5 +152,6 @@ class CoreCompactPublicationProof(BaseModel):
             and request.brief_revision_id == f"operator-r{self.managed_revision}"
             and self.detail_observed_at <= match.evaluated_at <= self.verified_at
             and match.client_id == self.client_id and match.job_id == self.job_id
-            and match.decision.value == "strong_match" and match_digest(match) == self.match_sha256
+            and match.decision.value == ("possible_match" if self.mandatory_only_verified else "strong_match")
+            and match_digest(match) == self.match_sha256
         )
