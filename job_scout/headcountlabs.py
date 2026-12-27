@@ -917,8 +917,8 @@ def _prefer_admitted_sibling(record, legacy, *, region, allowed_countries, brief
                 continue
             source = str(posting.get("source") or "unknown")
             matches = {}
-            for field in ("application_url", "posting_url"):
-                coordinate = exact(unwrap_field(posting.get(field)))
+            for url_field in ("application_url", "posting_url"):
+                coordinate = exact(unwrap_field(posting.get(url_field)))
                 if coordinate is not None:
                     key, post_id, external = coordinate
                     matches[key] = (post_id, external)

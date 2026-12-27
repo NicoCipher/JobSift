@@ -9,8 +9,12 @@ from unittest.mock import patch
 import httpx
 
 from job_scout.headcountlabs import (
-    HeadcountLabsDiscovery, _ADMITTED_SIBLING_SELECTION, _lead_resume_key,
-    _prefer_admitted_sibling, build_title_advanced, extract_headcountlabs_lead,
+    _ADMITTED_SIBLING_SELECTION,
+    HeadcountLabsDiscovery,
+    _lead_resume_key,
+    _prefer_admitted_sibling,
+    build_title_advanced,
+    extract_headcountlabs_lead,
 )
 from job_scout.search_brief import load_search_brief
 from job_scout.source_discovery import candidate_from_url
