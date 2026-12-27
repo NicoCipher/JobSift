@@ -96,11 +96,6 @@ jobs:
                           or u.netloc.count("@") != 1 or not u.username or not u.password
                           or not u.path or u.fragment or u.port not in {None, 5432}):
                       return "HELD_URI_SYNTAX"
-                  expected = {"jobsift_owner": ("/jobsift", "ORIGINAL_DB_MATCH"),
-                              "neondb_owner": ("/neondb", "TEST_DB_MATCH")}
-                  pair = expected.get(u.username)
-                  if pair is None or u.path != pair[0]:
-                      return "HELD_DATABASE_ROLE_PAIR"
                   host = u.hostname or ""
                   if not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", host):
                       return "HELD_URI_SYNTAX"
@@ -126,7 +121,25 @@ jobs:
                       return "HELD_TLS"
                   if any(v not in allowed[k] for k, v in options):
                       return "HELD_OPTIONS"
-                  return pair[1]
+                  # Only classify the database/role after verified independent
+                  # host pin and non-overriding TLS/options. Encoded path/role
+                  # spellings are not accepted or mislabeled as another DB.
+                  role = u.username
+                  if "%" in role or "%" in u.path:
+                      return "HELD_IDENTITY_ENCODING"
+                  if u.path == "/jobsift":
+                      if role == "jobsift_owner":
+                          return "ORIGINAL_DB_MATCH"
+                      if role == "neondb_owner":
+                          return "HELD_ORIGINAL_DB_TEST_ROLE"
+                      return "HELD_ORIGINAL_DB_OTHER_ROLE"
+                  if u.path == "/neondb":
+                      if role == "neondb_owner":
+                          return "TEST_DB_MATCH"
+                      if role == "jobsift_owner":
+                          return "HELD_TEST_DB_ORIGINAL_ROLE"
+                      return "HELD_TEST_DB_OTHER_ROLE"
+                  return "HELD_OTHER_DB"
               except (ValueError, UnicodeError):
                   return "HELD_OPTIONS"
               except Exception:

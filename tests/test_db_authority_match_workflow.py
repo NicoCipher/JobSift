@@ -91,8 +91,8 @@ class AuthorityMatchWorkflowTests(unittest.TestCase):
         for uri, expected in (
             ("", "HELD_CONFIG_ABSENT"),
             ("   \n", "HELD_CONFIG_ABSENT"),
-            (f"{prefix}/neondb?sslmode=require", "HELD_DATABASE_ROLE_PAIR"),
-            (f"postgresql://neondb_owner:synthetic-marker@{DIRECT}/jobsift?sslmode=require", "HELD_DATABASE_ROLE_PAIR"),
+            (f"{prefix}/neondb?sslmode=require", "HELD_TEST_DB_ORIGINAL_ROLE"),
+            (f"postgresql://neondb_owner:synthetic-marker@{DIRECT}/jobsift?sslmode=require", "HELD_ORIGINAL_DB_TEST_ROLE"),
             (f"{prefix}/jobsift?sslmode=require&host=foreign.fixture.invalid", "HELD_OPTIONS"),
             (f"{prefix}/jobsift?sslmode=require&dbname=neondb", "HELD_OPTIONS"),
             (f"{prefix}/jobsift?sslmode=require&user=neondb_owner", "HELD_OPTIONS"),
@@ -102,7 +102,7 @@ class AuthorityMatchWorkflowTests(unittest.TestCase):
             (f"{prefix}/jobsift", "HELD_TLS"),
             (f"{prefix}/jobsift?sslmode=disable", "HELD_TLS"),
             (f"{prefix}/jobsift?sslmode=require&options=secret", "HELD_OPTIONS"),
-            (f"{prefix}/%6aobsift?sslmode=require", "HELD_DATABASE_ROLE_PAIR"),
+            (f"{prefix}/%6aobsift?sslmode=require", "HELD_IDENTITY_ENCODING"),
             (f"{prefix}/jobsift?sslmode= require", "HELD_URI_SYNTAX"),
             (f"{prefix.replace(DIRECT, DIRECT + '.foreign.invalid')}/jobsift?sslmode=require", "HELD_HOST_MISMATCH"),
             (f"{prefix.replace(DIRECT, DIRECT + ',foreign.invalid')}/jobsift?sslmode=require", "HELD_URI_SYNTAX"),
@@ -115,6 +115,25 @@ class AuthorityMatchWorkflowTests(unittest.TestCase):
         self.check_uri(valid, "HELD_PIN_INVALID", POOLER_HOST_SHA256=PINS["DIRECT_HOST_SHA256"])
         self.check_uri(valid, "HELD_PIN_INVALID", POOLER_HOST_SHA256="synthetic-marker")
         self.check_uri("  \r\n" + valid + "\n\t", "ORIGINAL_DB_MATCH")
+
+    def test_known_host_and_tls_precede_role_classification(self):
+        for host in (DIRECT, POOLER):
+            for name, role, expected in (
+                ("jobsift", "neondb_owner", "HELD_ORIGINAL_DB_TEST_ROLE"),
+                ("neondb", "jobsift_owner", "HELD_TEST_DB_ORIGINAL_ROLE"),
+                ("jobsift", "other_fixture", "HELD_ORIGINAL_DB_OTHER_ROLE"),
+                ("neondb", "other_fixture", "HELD_TEST_DB_OTHER_ROLE"),
+                ("other_fixture", "jobsift_owner", "HELD_OTHER_DB"),
+                ("other_fixture", "other_fixture", "HELD_OTHER_DB"),
+                ("jobsift", "%6aobsift_owner", "HELD_IDENTITY_ENCODING"),
+                ("%6aobsift", "jobsift_owner", "HELD_IDENTITY_ENCODING"),
+            ):
+                base = f"postgresql://{role}:synthetic-marker@{host}/{name}"
+                self.check_uri(base + "?sslmode=require", expected)
+                self.check_uri(base + "?sslmode=disable", "HELD_TLS")
+                self.check_uri(base + "?sslmode=require&dbname=neondb", "HELD_OPTIONS")
+                self.check_uri(base.replace(host, "foreign.fixture.invalid") + "?sslmode=require",
+                               "HELD_HOST_MISMATCH")
 
     def test_unknown_exception_is_static_and_has_no_leak(self):
         result = execute(1, {**PINS, "NEON_DATABASE_URL":
