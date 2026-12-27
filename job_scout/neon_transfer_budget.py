@@ -18,6 +18,17 @@ from uuid import UUID
 TRANSFER_LIMIT_BYTES = 5_000_000_000
 TRANSFER_CEILING_BYTES = 4_000_000_000
 TRANSFER_RESERVE_BYTES = TRANSFER_LIMIT_BYTES - TRANSFER_CEILING_BYTES
+# Owner-approved, one-time calendar window. This is the aggregate application
+# threshold only, never an increase to a single-operation/pair reservation cap.
+_DECEMBER_CONTROLLED_START = datetime(2026, 12, 27, 19, 41, 50, tzinfo=UTC)
+_DECEMBER_CONTROLLED_END = datetime(2027, 1, 1, tzinfo=UTC)
+_DECEMBER_CONTROLLED_CEILING = 4_700_000_000
+
+
+def _approved_aggregate_ceiling(now):
+    if _utc(now) and _DECEMBER_CONTROLLED_START <= now < _DECEMBER_CONTROLLED_END:
+        return _DECEMBER_CONTROLLED_CEILING
+    return TRANSFER_CEILING_BYTES
 
 
 @dataclass(frozen=True)
@@ -137,8 +148,9 @@ def transfer_admission(
     ):
         return "hold_bytes_unverified"
     if (
-        evidence.used_bytes + evidence.outstanding_bytes + operation_ceiling_bytes
-        > TRANSFER_CEILING_BYTES
+        operation_ceiling_bytes > TRANSFER_CEILING_BYTES
+        or evidence.used_bytes + evidence.outstanding_bytes + operation_ceiling_bytes
+        > _approved_aggregate_ceiling(now)
     ):
         return "hold_transfer_ceiling"
     return "eligible_for_reservation"
