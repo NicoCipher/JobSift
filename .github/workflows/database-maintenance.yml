@@ -23,7 +23,17 @@ jobs:
       JOBSIFT_PERSISTENCE_BACKEND: postgres
       JOBSIFT_INVENTORY_RETENTION_HOURS: "72"
       NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+      JOBSIFT_NEON_TRANSFER_GUARD: ${{ vars.JOBSIFT_NEON_TRANSFER_GUARD || 'false' }}
     steps:
+      - name: Hold unadmitted Neon work
+        id: legacy_neon_admission
+        shell: bash
+        run: |
+          case "$JOBSIFT_NEON_TRANSFER_GUARD" in
+            false) ;;
+            *) echo 'Protected transfer admission held.' >&2; exit 2 ;;
+          esac
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5

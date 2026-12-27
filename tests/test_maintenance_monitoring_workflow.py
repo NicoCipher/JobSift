@@ -21,6 +21,17 @@ INSTALLER = """      # Optional telemetry must never prevent the existing retent
         run: python -m pip install -e '.[monitoring]'
 
 """
+TRANSFER_ENV = "      JOBSIFT_NEON_TRANSFER_GUARD: ${{ vars.JOBSIFT_NEON_TRANSFER_GUARD || 'false' }}\n"
+TRANSFER_GATE = """      - name: Hold unadmitted Neon work
+        id: legacy_neon_admission
+        shell: bash
+        run: |
+          case "$JOBSIFT_NEON_TRANSFER_GUARD" in
+            false) ;;
+            *) echo 'Protected transfer admission held.' >&2; exit 2 ;;
+          esac
+
+"""
 PRUNE_ENV = """        env:
           JOBSIFT_SENTRY_ENABLED: ${{ steps.install_monitoring.outcome == 'success' && 'true' || '' }}
           JOBSIFT_SENTRY_DSN: ${{ steps.install_monitoring.outcome == 'success' && secrets.JOBSIFT_SENTRY_DSN || '' }}
@@ -35,7 +46,10 @@ def test_only_existing_prune_step_receives_monitoring_secrets():
     # Exact original workflow bytes reconstruct after deleting only the added
     # optional installer and three step-scoped env references. This pins every
     # existing trigger/input, concurrency/permissions/job env, command and output.
-    baseline = source.replace(INSTALLER, "").replace(PRUNE_ENV, "")
+    assert source.count(TRANSFER_ENV) == 1
+    assert source.count(TRANSFER_GATE) == 1
+    baseline = (source.replace(INSTALLER, "").replace(PRUNE_ENV, "")
+                .replace(TRANSFER_ENV, "").replace(TRANSFER_GATE, ""))
     assert hashlib.sha256(baseline.encode()).hexdigest() == (
         "bfb0356b4e33835d88d2e6949ea9d447c3ca363d9919319d2163570f0af788fc"
     )
