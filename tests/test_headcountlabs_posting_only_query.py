@@ -124,7 +124,9 @@ def test_posting_only_index_filter_transition_recovers_exact_verified_open_vacan
                 u.path in ("/v1/jobs/count", "/v1/jobs") and u.params.get("country") == "US"]
     assert len(us_query) == 2
     assert all("has_application_url" not in u.params and "updated_since" not in u.params for u in us_query)
-    assert new_state["scope"] == legacy_scope | {"url_filter": "exact_url_local_v1"}
+    assert new_state["scope"] == legacy_scope | {
+        "url_filter": "exact_url_local_v1", "posting_selection": "admitted_sibling_v1",
+    }
     assert new_state["complete"] is True
     assert new_state["started_at"] == (NOW + timedelta(minutes=1)).isoformat()
 

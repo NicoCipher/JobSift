@@ -14,7 +14,8 @@
       "cipher/shared-neon-resource-dec27": false,
       "cipher/db-mutex-staging-dec27": false,
       "cipher/compact-delivery-proof-dec27": false,
-      "cipher/headcount-fresh-priority-dec27": false
+      "cipher/headcount-fresh-priority-dec27": false,
+      "cipher/headcount-admitted-sibling-dec27": false
     }
   }
 }
