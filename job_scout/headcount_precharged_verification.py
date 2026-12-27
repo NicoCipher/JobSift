@@ -6,6 +6,7 @@ grant before calling this function. It never searches an index, runs a board
 scan, changes a profile, finalizes a batch or writes a Sheet. A provider without
 an explicit matching scope remains held, regardless of what the index reports.
 """
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -14,6 +15,7 @@ import httpx
 from job_scout.ashby_board_review import AshbyBoardReviewState
 from job_scout.delivery_destinations import ClientSheetDestinationStore
 from job_scout.delivery_profiles import ClientDeliveryProfileStore, delivery_profile_control_id
+from job_scout.headcount_recurring_registry import RecurringRegistrySnapshot
 from job_scout.headcount_recurring_source import (
     RecurringDiscoveryPage,
     VerifiedStandingHeadcountScope,
@@ -115,15 +117,62 @@ def _authorized(lead, approved, preparation, brief):
     return coordinates is not None and preparation.includes(p,coordinates[0])
 
 
+def _bound_registry_matches(scope, approved_companies, mode):
+    # Earlier disposable fixtures may supply only the digest; the standing
+    # parser always provides the once-witnessed immutable map.
+    snapshot = scope.registry_snapshot
+    return snapshot is None or (type(snapshot) is RecurringRegistrySnapshot and snapshot.mode == mode
+        and snapshot.approved_registry_sha256 == scope.approved_registry_sha256
+        and snapshot.approved_companies() == approved_companies)
+
+
+@contextmanager
+def _request_deadline(client, clock, started_at, deadline):
+    """Physical GET fence for both ordinary core and optional native requests."""
+    last=started_at
+    closed=False
+
+    def fence(request):
+        nonlocal last, closed
+        try:
+            observed=clock()
+            valid=(not closed and type(observed) is datetime and observed.tzinfo is UTC
+                   and last<=observed<deadline and request.method=='GET')
+        except Exception:  # noqa: BLE001 -- clock uncertainty permanently holds the invocation.
+            valid=False
+        if not valid:
+            closed=True
+            raise httpx.RequestError('recurring employer request held',request=request)
+        last=observed
+
+    client.event_hooks['request'].append(fence)
+    try:
+        yield
+    finally:
+        client.event_hooks['request'].remove(fence)
+
+
+def _mixed_profile_matches(preparation, scope):
+    grant = preparation.grant
+    profile = ClientDeliveryProfileStore(preparation.repository).get(grant.client_id,grant.config.destination_id)
+    destination = ClientSheetDestinationStore(preparation.repository).get(grant.client_id,grant.config.destination_id)
+    return (profile.status == 'active'
+        and grant.profile_id == delivery_profile_control_id(profile.client_id,profile.destination_id)
+        and destination.status == 'ready' and destination.purpose == 'verified'
+        and destination.config_sha256 == grant.destination_sha256
+        and recurring_profile_control_sha256(profile,grant.destination_sha256) == scope.profile_control_sha256)
+
+
 def route_precharged_page(page, scope, *, preparation, approved_companies, brief, client, now: datetime,
-                          max_employer_requests: int):
+                          max_employer_requests: int, prepare_native: bool = False):
     """Route authorized candidates through the unchanged shared ATS verifier once.
 
     ``approved_companies`` must come from the existing authenticated registry,
     never from the index response. The preparation grant is the existing
     managed-client native authority, including registered destination checks.
     This returns verification/preparation state for the existing caller; it
-    does not publish or dispatch delivery. No provider is made eligible merely
+    can optionally prepare one native receipt in the same admitted invocation,
+    without publishing or dispatching delivery. No provider is made eligible merely
     because its adapter is installed.
     """
     if (type(page) is not RecurringDiscoveryPage or type(scope) is not VerifiedStandingHeadcountScope
@@ -132,6 +181,7 @@ def route_precharged_page(page, scope, *, preparation, approved_companies, brief
             or not page.original_hour <= scope.run.verified_at <= now < scope.expires_at
             or not now < page.original_hour + timedelta(hours=1) or scope.region != 'us'
             or len(page.leads) > scope.max_records or type(preparation) is not TeamtailorDiscoveryPreparation
+            or type(prepare_native) is not bool
             or type(preparation.grant) is not PublicationPreparationGrant
             or preparation.private_fixture_active
             or type(preparation.repository) is not SQLiteRepository or preparation.repository.remote_url
@@ -139,7 +189,11 @@ def route_precharged_page(page, scope, *, preparation, approved_companies, brief
             or client.trust_env or client.auth is not None or client.follow_redirects
             or any(client.event_hooks.values()) or any(client._mounts.values())
             or not preparation.grant.reservation_id or not preparation.grant.reservation_sha256
-            or now >= preparation.grant.expires_at
+            or not now < preparation.grant.expires_at <= min(scope.expires_at,page.original_hour+timedelta(hours=1))
+            or not now <= preparation.clock() < preparation.grant.expires_at
+            or preparation.page or preparation.spent != 0 or preparation.attempted_coordinates
+            or preparation.board_attempted or preparation.prepared or preparation.prepared_counts
+            or preparation.workable_widgets or preparation.board_throttled_providers
             or preparation.grant.client_id != brief.client_id
             or preparation.grant.brief_sha256 != scope.stored_brief_sha256
             or preparation.registration.brief_revision != scope.managed_revision
@@ -149,6 +203,7 @@ def route_precharged_page(page, scope, *, preparation, approved_companies, brief
             or type(approved_companies) is not dict
             or not _sha(scope.approved_registry_sha256,64)
             or provisioning_payload_sha256(approved_companies) != scope.approved_registry_sha256
+            or not _bound_registry_matches(scope, approved_companies, 'mixed')
             or any(not isinstance(lead.region,str) or lead.region != scope.region for lead in page.leads)
             or not all(isinstance(k,str) and isinstance(v,str) for k,v in approved_companies.items())
             or not preparation.active(brief)):
@@ -158,9 +213,7 @@ def route_precharged_page(page, scope, *, preparation, approved_companies, brief
     # Never substitute an old paused profile's digest or construct authority
     # from index data.
     grant = preparation.grant
-    profile = ClientDeliveryProfileStore(preparation.repository).get(grant.client_id,grant.config.destination_id)
-    if (profile.status != 'active' or grant.profile_id != delivery_profile_control_id(profile.client_id,profile.destination_id)
-            or recurring_profile_control_sha256(profile,grant.destination_sha256) != scope.profile_control_sha256):
+    if not _mixed_profile_matches(preparation, scope):
         raise IndexJournalHeld('recurring verification held')
     # No fallback observers outside the explicitly granted native boards. For
     # a closed/contradictory sibling lacking exact scope, hold that entire index
@@ -179,20 +232,33 @@ def route_precharged_page(page, scope, *, preparation, approved_companies, brief
         raise IndexJournalHeld('recurring verification held')
     if not eligible:
         return {'verified_jobs':0, 'employer_requests_sent':0, 'scope_held':len(page.leads)}
-    result = persist_admitted_verified_leads(
-        eligible, repository=preparation.repository, brief=brief, now=now, client=client,
-        approved_companies=approved_companies, seen_postings=set(),
-        direct_verification_state=DirectVerificationRunState(), private_review_throttled_sources=set(),
-        deferred_review_store=preparation.store, ashby_review_state=AshbyBoardReviewState(),
-        ashby_remaining_requests=max_employer_requests, core_remaining_requests=max_employer_requests,
-        track_retry_leads=True, teamtailor_preparation=preparation,
-    )
-    # Preserve ordinary verification result, but never call a new index or a
-    # board fallback. Actual batch preparation/delivery stays with its owner.
+    with _request_deadline(client,preparation.clock,now,min(scope.expires_at,grant.expires_at)):
+        result = persist_admitted_verified_leads(
+            eligible, repository=preparation.repository, brief=brief, now=now, client=client,
+            approved_companies=approved_companies, seen_postings=set(),
+            direct_verification_state=DirectVerificationRunState(), private_review_throttled_sources=set(),
+            deferred_review_store=preparation.store, ashby_review_state=AshbyBoardReviewState(),
+            ashby_remaining_requests=max_employer_requests, core_remaining_requests=max_employer_requests,
+            track_retry_leads=True, teamtailor_preparation=preparation,
+        )
+    # Reuse the actual same-run proof objects and existing batch preparation.
+    # No re-fetch, board fallback, alternate storage, or direct Sheet writer.
+    if prepare_native:
+        if (not now <= preparation.clock() < min(scope.expires_at, grant.expires_at)
+                or not _mixed_profile_matches(preparation, scope) or not preparation.active(brief)):
+            raise IndexJournalHeld('recurring verification held')
+        completed, selected = preparation.prepare_page(brief)
+        retry = set(result.get('_retry_lead_keys', ()))
+        result['_retry_lead_keys'] = sorted(retry - completed)
+        result['retry_required'] = max(0, result.get('retry_required', 0) - len(retry & completed))
+        result['native_prepared'] = selected
+        if selected:
+            for provider, count in preparation.prepared_counts.items():
+                result[f'{provider}_publication_prepared'] = count
     return {**result,'scope_held':len(page.leads)-len(eligible)}
 
 
-def route_precharged_core_page(page, scope, *, repository, grant, approved_companies, brief, client, now):
+def route_precharged_core_page(page, scope, *, repository, grant, approved_companies, brief, client, now, clock):
     """Use precisely the common core verifier when no native grant exists.
 
     This is the complementary choice for the same produced page, not a second
@@ -207,7 +273,8 @@ def route_precharged_core_page(page, scope, *, repository, grant, approved_compa
             or not now < page.original_hour + timedelta(hours=1) or scope.region != 'us'
             or len(page.leads)>scope.max_records or type(grant) is not CorePageGrant
             or not _fixture_transport(repository,client) or grant.client_id != brief.client_id
-            or not now < grant.expires_at <= scope.expires_at
+            or not now < grant.expires_at <= min(scope.expires_at,page.original_hour+timedelta(hours=1))
+            or not callable(clock) or not now<=clock()<grant.expires_at
             or type(grant.max_requests) is not int or not 2 <= grant.max_requests <= 15
             or not _sha(grant.reservation_sha256,64) or not _sha(grant.destination_sha256,64)
             or type(approved_companies) is not dict or not approved_companies
@@ -215,6 +282,7 @@ def route_precharged_core_page(page, scope, *, repository, grant, approved_compa
                    or ':' not in k for k,v in approved_companies.items())
             or provisioning_payload_sha256(approved_companies) != grant.approved_registry_sha256
             or grant.approved_registry_sha256 != scope.approved_registry_sha256
+            or not _bound_registry_matches(scope, approved_companies, 'core')
             or provisioning_payload_sha256(brief.model_dump(mode='json')) != scope.stored_brief_sha256
             or _stable_brief_fingerprint(brief) != scope.stable_brief_sha256
             or any(lead.region != scope.region for lead in page.leads)):
@@ -255,10 +323,11 @@ def route_precharged_core_page(page, scope, *, repository, grant, approved_compa
         raise IndexJournalHeld('recurring verification held')
     if not eligible:
         return {'verified_jobs':0,'employer_requests_sent':0,'scope_held':len(page.leads)}
-    result = persist_admitted_verified_leads(
-        eligible,repository=repository,brief=brief,now=now,client=client,
-        approved_companies=approved_companies,seen_postings=set(),
-        direct_verification_state=DirectVerificationRunState(),
-        core_remaining_requests=grant.max_requests,track_retry_leads=True,
-    )
+    with _request_deadline(client,clock,now,grant.expires_at):
+        result = persist_admitted_verified_leads(
+            eligible,repository=repository,brief=brief,now=now,client=client,
+            approved_companies=approved_companies,seen_postings=set(),
+            direct_verification_state=DirectVerificationRunState(),
+            core_remaining_requests=grant.max_requests,track_retry_leads=True,
+        )
     return {**result,'scope_held':len(page.leads)-len(eligible)}

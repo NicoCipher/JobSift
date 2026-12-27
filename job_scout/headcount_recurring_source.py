@@ -23,6 +23,10 @@ from job_scout.headcount_daily_bootstrap import DailyHeadcountBootstrapSession
 from job_scout.headcount_first_journal_run import MAX_RECORDS, _request_parameters
 from job_scout.headcount_hourly_list_receipt import HeadcountHourlyListEvidence
 from job_scout.headcount_hourly_session import JournalBoundHeadcountListSession, _direct_client
+from job_scout.headcount_recurring_registry import (
+    RecurringRegistrySnapshot,
+    validate_recurring_registry_snapshot,
+)
 from job_scout.headcountlabs import (
     LEAD_LIST_FIELDS,
     HeadcountLabsDiscovery,
@@ -67,6 +71,8 @@ class VerifiedStandingHeadcountScope:
     paid_usage_off_verified: bool
     other_indexes_held: bool
     approved_registry_sha256: str | None = field(default=None, repr=False)
+    registry_snapshot: RecurringRegistrySnapshot | None = field(default=None, repr=False)
+    registry_issued_at: datetime | None = field(default=None, repr=False)
 
 
 class _VerificationClaim:
@@ -159,6 +165,10 @@ def produce_recurring_page(scope, *, journal_client, installation_token, provide
                     hmac.new(checkpoint_key,account_key.encode(),hashlib.sha256).hexdigest(), scope.account_binding)
                 or not _direct_client(journal_client,journal_client._transport)
                 or not _direct_client(provider_client,provider_client._transport)):
+            raise IndexJournalHeld('recurring source held')
+        snapshot=validate_recurring_registry_snapshot(scope.registry_snapshot,
+            expected_registry_sha256=scope.approved_registry_sha256,now=now,issued_at=scope.registry_issued_at)
+        if scope.expires_at>snapshot.observed_at+timedelta(minutes=30):
             raise IndexJournalHeld('recurring source held')
         run=scope.run
         deadline=min(scope.expires_at,run.original_hour+timedelta(hours=1))
