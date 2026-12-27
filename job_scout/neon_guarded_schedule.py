@@ -345,17 +345,22 @@ def guarded_schedule_cli_prepare(
             _hold()
         latest = at
 
-        def bounded_connector(*, site, database_url, **kwargs):
+        def checked_clock():
             nonlocal latest
             now = launcher.clock()
+            if not _valid_envelope(expected, now) or now < latest:
+                _hold()
+            latest = now
+            return now
+
+        def bounded_connector(*, site, database_url, **kwargs):
+            checked_clock()
             # Schedule preparation reaches only the initialized repository.
             # A sibling operation or changed connection target cannot borrow
             # this authority. Recheck deadline/clock immediately before every
             # controlled connect, not just the repository constructor.
             if (
-                not _valid_envelope(expected, now)
-                or now < latest
-                or type(site) is not str
+                type(site) is not str
                 or site != "repository"
                 or type(database_url) is not str
                 or database_url != launcher.database_url
@@ -366,19 +371,31 @@ def guarded_schedule_cli_prepare(
                 or kwargs["connect_timeout"] != 5
             ):
                 _hold()
-            latest = now
             return controlled(site=site, database_url=database_url, **kwargs)
 
         # The concrete counted adapter owns its listener and relay lifetime.
         # Existing synthetic callback fixtures remain unchanged.
         from job_scout.neon_counted_connector import CountedPostgresConnector
+        from job_scout.storage.countable_repository_session import (
+            SequentialCountedRepositorySession,
+        )
 
         if type(controlled) is CountedPostgresConnector:
             controlled.bind(expected, reservation, at)
-            context = controlled
-        else:
-            context = nullcontext()
-        with context, guarded_postgres_scope(bounded_connector):
+            # Reuse the one metered physical connection across repository
+            # transactions. Logical lease boundaries still retain the
+            # original commits, rollback and checked deadline.
+            with controlled, SequentialCountedRepositorySession(
+                controlled_connector=bounded_connector,
+                database_url=launcher.database_url,
+                row_factory=dict_row,
+                clock=checked_clock,
+                deadline=expected.operation_deadline,
+                max_leases=8,
+            ):
+                yield
+            return
+        with guarded_postgres_scope(bounded_connector):
             yield
 
     return guarded_schedule_prepare(
