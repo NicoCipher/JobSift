@@ -107,7 +107,7 @@ class NeonWorkflowMutexTests(unittest.TestCase):
                 self.assertIn("permissions: {}", held)
                 shell = dedent(held.split("        run: |\n", 1)[1])
                 result = subprocess.run(["bash", "-eu", "-c", shell], env={"PATH": "/usr/bin:/bin"},
-                                        capture_output=True, text=True, check=False)  # noqa: S603 -- fixed static hold only.
+                                        capture_output=True, text=True, check=False)
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("admission is held", result.stdout)
                 self.assertEqual(result.stderr, "")
