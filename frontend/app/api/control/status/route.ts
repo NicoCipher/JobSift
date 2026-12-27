@@ -3,6 +3,7 @@ import { isOwner, ownerAuthConfigured, ownerApiGuard } from "../../../../lib/own
 import { issueOperatorCapability, operatorCapabilityKey } from "../../../../lib/operator-capability";
 import { decryptProvisioningPayload } from "../../../../lib/provisioning-crypto";
 import { issueSheetHandle } from "../../../../lib/sheet-handle";
+import { readPinnedTargetedRegistration } from "../../../../lib/targeted-paused-registration-server";
 
 export const dynamic = "force-dynamic";
 
@@ -1086,7 +1087,16 @@ export async function GET(request: NextRequest) {
       requestedControlRequestId,
     );
     const provisioningKey = process.env.JOBSIFT_PROVISIONING_KEY?.trim() ?? "";
-    const profilesWithCapabilities = operatorSnapshot.profiles.map((profile) => {
+    const rawPin = process.env.JOBSIFT_TARGETED_PAUSED_REGISTRATION_PIN ?? "";
+    const targetConfigured = rawPin.trim().length > 0;
+    const pinnedTarget = ownerAuthConfigured() && isOwner(request)
+      ? await readPinnedTargetedRegistration({
+        rawPin,
+        githubToken: token, provisioningKey, fetcher: fetch,
+      }) : null;
+    // Decode private labels and exact sheet identity before deciding whether
+    // a subsequent catalogue can supersede an independently confirmed receipt.
+    const decodedProfiles = operatorSnapshot.profiles.map((profile) => {
       const { sheet_ciphertext: sheetCiphertext, preview_ciphertext: _preview, ...safeProfile } = profile;
       const pendingItems = privatePreview(profile, provisioningKey);
       void _preview;
@@ -1143,36 +1153,54 @@ export async function GET(request: NextRequest) {
         }
       }
       const managedLabelsVerified = !profile.private_labels || Boolean(clientName && destinationName);
-      return {
-        ...safeProfile,
-        client_name: clientName,
-        destination_name: destinationName,
-        ...(sheetBinding && managedLabelsVerified ? { sheet_binding_sha256: sheetBinding } : {}),
-        pending_items: pendingItems,
-        pending_items_truncated: pendingItems.length > 0 && profile.pending_items_truncated,
-        control_capability: profile.operator_managed && managedLabelsVerified
-          ? issueOperatorCapability(operatorCapabilityKey(), profile.profile_id)
-          : null,
-        sheet_handle:
-          profile.operator_managed && managedLabelsVerified && sheetUrl
-            ? issueSheetHandle(token, profile.profile_id, sheetUrl)
-            : null,
-      };
+      return { safeProfile, clientName, destinationName, sheetUrl, sheetBinding, pendingItems, managedLabelsVerified };
     });
-    const managedLabelsUnavailable = profilesWithCapabilities.some(profile =>
-      profile.private_labels && (!profile.client_name || !profile.destination_name));
+    const managedLabelsUnavailable = decodedProfiles.some(profile => !profile.managedLabelsVerified);
+    const targetIdentityCount = pinnedTarget ? decodedProfiles.filter(({ safeProfile }) =>
+      safeProfile.profile_id === pinnedTarget.receipt.profile.profile_id).length : 0;
+    const matchingProfiles = pinnedTarget ? decodedProfiles.filter(({ safeProfile, clientName, destinationName, sheetUrl, managedLabelsVerified }) =>
+      safeProfile.operator_managed && safeProfile.private_labels && managedLabelsVerified &&
+      safeProfile.profile_id === pinnedTarget.receipt.profile.profile_id &&
+      clientName === pinnedTarget.receipt.profile.client_name &&
+      destinationName === pinnedTarget.receipt.profile.destination_name &&
+      sheetUrl === pinnedTarget.expectedSheetUrl) : [];
+    const superseded = pinnedTarget && operatorSnapshot.complete && !operatorSnapshot.truncated && !managedLabelsUnavailable &&
+      operatorSnapshot.observed_at && Date.parse(operatorSnapshot.observed_at) > Date.parse(pinnedTarget.confirmedRunUpdatedAt) &&
+      targetIdentityCount === 1 && matchingProfiles.length === 1;
+    const target = pinnedTarget && !superseded ? pinnedTarget.receipt : null;
+    // An invalid or unreadable configured pin is uncertainty, not permission
+    // to use an older catalogue. Only an absent pin preserves normal behavior.
+    const targetHeld = targetConfigured && !superseded;
+    const profilesWithCapabilities = decodedProfiles.map(({ safeProfile, clientName, destinationName, sheetUrl,
+      sheetBinding, pendingItems, managedLabelsVerified }) => ({
+      ...safeProfile,
+      client_name: clientName,
+      destination_name: destinationName,
+      ...(sheetBinding && managedLabelsVerified && !targetHeld ? { sheet_binding_sha256: sheetBinding } : {}),
+      pending_items: pendingItems,
+      pending_items_truncated: pendingItems.length > 0 && safeProfile.pending_items_truncated,
+      control_capability: safeProfile.operator_managed && managedLabelsVerified && !targetHeld
+        ? issueOperatorCapability(operatorCapabilityKey(), safeProfile.profile_id) : null,
+      sheet_handle: safeProfile.operator_managed && managedLabelsVerified && sheetUrl && !targetHeld
+        ? issueSheetHandle(token, safeProfile.profile_id, sheetUrl) : null,
+    }));
     return NextResponse.json(
       {
         data: {
-          control_ready: true,
+          control_ready: !targetHeld,
           inventory,
           delivery,
+          ...(target ? { targeted_paused_registration: target } : {}),
           operator_snapshot: {
             ...operatorSnapshot,
-            complete: operatorSnapshot.complete && !managedLabelsUnavailable,
-            state_error: operatorSnapshot.state_error ?? (managedLabelsUnavailable
-              ? "Registered client details could not be verified privately. Controls stay locked."
-              : null),
+            complete: operatorSnapshot.complete && !managedLabelsUnavailable && !targetHeld,
+            state_error: operatorSnapshot.state_error ?? (target
+              ? "One paused registration is confirmed. Full client state is not verified; controls stay locked."
+              : targetHeld
+                ? "Targeted registration evidence is unavailable. Controls stay locked."
+              : managedLabelsUnavailable
+                ? "Registered client details could not be verified privately. Controls stay locked."
+                : null),
             profiles: profilesWithCapabilities,
           },
         },

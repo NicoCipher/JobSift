@@ -76,6 +76,13 @@ type ControlStatus = {
   control_ready: boolean;
   inventory: { state: string };
   operator_snapshot: OperatorSnapshot;
+  targeted_paused_registration?: {
+    kind: "targeted_paused_registration";
+    catalogue_complete: false;
+    controls_available: false;
+    profile: { profile_id: string; client_name: string; destination_name: string;
+      profile_status: "paused"; delivery_mode: "review"; daily_quota: 1; sheet_status: "ready" };
+  };
 };
 
 type ReviewItem = {
@@ -212,10 +219,13 @@ export function ClientWorkspace({
   } | null>(null);
 
   const latestSnapshot = status?.operator_snapshot;
+  const targeted = status?.targeted_paused_registration;
+  const targetedProfileId = targeted?.profile.profile_id;
   const stateVerified =
     status !== null &&
     !statusError &&
     !awaitingFreshState &&
+    !targeted &&
     latestSnapshot?.complete === true &&
     latestSnapshot?.truncated !== true;
 
@@ -237,14 +247,14 @@ export function ClientWorkspace({
         });
       }
     }
-    return [...catalogue.values()].map((profile) => ({
+    return [...catalogue.values()].filter((profile) => profile.profile_id !== targetedProfileId).map((profile) => ({
       config: profile,
       state:
         latestSnapshot?.profiles.find(
           (snapshot) => snapshot.profile_id === profile.profile_id,
         ) ?? null,
     }));
-  }, [profiles, latestSnapshot]);
+  }, [profiles, latestSnapshot, targetedProfileId]);
 
   const pending = stateVerified
     ? configured.filter(
@@ -720,12 +730,13 @@ export function ClientWorkspace({
             </div>
           </dl>
           <p className="js-scope-note">
-            Totals across all {configured.length} connected sheet{configured.length === 1 ? "" : "s"} (including paused).
+            {targeted ? "One registration is confirmed below. Full connected-Sheet totals are not verified." :
+              <>Totals across all {configured.length} connected sheet{configured.length === 1 ? "" : "s"} (including paused).</>}
           </p>
         </div>
 
         <div className="js-sheets-toolbar">
-          <h2>Connected Sheets ({configured.length})</h2>
+          <h2>Connected Sheets ({targeted ? "total unverified" : configured.length})</h2>
           <Link href="/clients/new" className="js-add-sheet-btn">
             <UiIcon name="plus" size={16} />
             <span>Add a sheet</span>
@@ -744,6 +755,25 @@ export function ClientWorkspace({
             Current client state is not fully verified. Actions stay locked until the
             active JobSift operation finishes.
           </div>
+        ) : null}
+
+        {targeted ? (
+          <section className="client-grid js-sheets-list" aria-label="Confirmed paused registration">
+            <article className="client-card js-sheet-row">
+              <div className="client-card-head">
+                <div className="client-card-title">
+                  <span className="js-sheet-dot" data-tone="amber" aria-hidden="true" />
+                  <div style={{ minWidth: 0 }}>
+                    <h3>{targeted.profile.client_name}</h3>
+                    <p>{targeted.profile.destination_name}</p>
+                  </div>
+                </div>
+                <span className="client-state paused">Paused</span>
+              </div>
+              <p className="js-sheet-meta-line">Registration confirmed · Sheet ready · Review first · 1 daily cap</p>
+              <p className="metadata">Only this registration is confirmed. No jobs were sent. Full client state and controls remain unverified.</p>
+            </article>
+          </section>
         ) : null}
 
         <section className="client-grid js-sheets-list" aria-label="JobSift clients">

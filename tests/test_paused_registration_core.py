@@ -10,7 +10,11 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
-from job_scout.delivery_destinations import DELIVERY_FIELDS, ClientSheetDestinationStore
+from job_scout.delivery_destinations import (
+    DELIVERY_FIELDS,
+    DELIVERY_FIELDS_V2,
+    ClientSheetDestinationStore,
+)
 from job_scout.delivery_profiles import ClientDeliveryProfileStore
 from job_scout.domain.daily_batch import BatchConflict
 from job_scout.operator_clients import OperatorProvisioningStore, provisioning_payload_sha256
@@ -125,6 +129,43 @@ class PausedRegistrationTests(unittest.TestCase):
         with self.assertRaises(BatchConflict):
             self.register(changed)
         self.assertEqual(self.counts(), [1, 1, 1, 1, 0, 0, 0])
+
+    def test_exact_v2_header_hash_and_identity_mapping_never_register_as_v1(self):
+        class V2Sheet(PreparedSheet):
+            def read_rows(self, file, tab):
+                assert (file, tab) == ("synthetic-sheet", "Sheet1")
+                return [list(DELIVERY_FIELDS_V2)]
+
+            read_table_rows = read_rows
+
+        def prepare(mapping):
+            return ClientSheetDestinationStore(self.raw, initialize=False).prepare_google_sheet(
+                client_id=_client_id(self.payload["client_name"], self.request_id), destination_id="jobs",
+                display_name=self.payload["client_name"] + " Jobs", spreadsheet="synthetic-sheet",
+                tab_name="Sheet1", column_mapping=mapping, gateway=V2Sheet(),
+            )
+
+        partial = prepare(self.payload["sheet"]["column_mapping"])
+        request = self.request_for(partial, self.request_id)
+        with self.assertRaises(BatchConflict):
+            self.register(request, prepared=partial)
+        self.assertEqual(self.repo.sql, [])
+        self.assertEqual(self.counts(), [0] * 7)
+        self.payload["sheet"]["column_mapping"] = {field: field for field in DELIVERY_FIELDS_V2}
+        exact = prepare(self.payload["sheet"]["column_mapping"])
+        request = self.request_for(exact, self.request_id)
+        wrong = deepcopy(request)
+        wrong["header_sha256"] = self.prepared.header_sha256
+        with self.assertRaises(BatchConflict):
+            self.register(wrong, prepared=exact)
+        result = self.register(request, prepared=exact)
+        self.assertEqual((result["profile_status"], result["delivery_mode"], result["daily_limit"]),
+                         ("paused", "review", 1))
+        self.assertEqual(self.counts(), [1, 1, 1, 1, 0, 0, 0])
+        with self.raw.connect() as connection:
+            stored = connection.execute("SELECT header_json,column_mapping_json FROM client_sheet_destinations").fetchone()
+        self.assertEqual(json.loads(stored["header_json"]), list(DELIVERY_FIELDS_V2))
+        self.assertEqual(json.loads(stored["column_mapping_json"]), self.payload["sheet"]["column_mapping"])
 
     def test_unbound_or_active_request_rejected_before_database(self):
         for field, value in (("profile_status", "active"), ("sheet_id", 5),

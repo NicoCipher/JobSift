@@ -25,6 +25,8 @@ from job_scout.export.csv_exporter import CSV_COLUMNS
 DESTINATION_SCHEME = "client-sheet"
 SYSTEM_FIELDS = ("Status", "Batch ID", "Batch Prepared At", "Job ID")
 DELIVERY_FIELDS = (*CSV_COLUMNS, *SYSTEM_FIELDS)
+DELIVERED_ON = "Delivered On"
+DELIVERY_FIELDS_V2 = (*DELIVERY_FIELDS, DELIVERED_ON)
 REVIEW_FIELDS = ("Job Link", "Job Title", "Company Name", "Review Disposition")
 DeliveryPurpose = Literal["verified", "needs_review"]
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -190,6 +192,8 @@ class ClientSheetRegistrationRequest(BaseModel):
 
 
 class SheetMetadataGateway(Protocol):
+    def read_table_rows(self, spreadsheet_id: str, tab: str) -> list[list[str]]: ...
+
     def read_rows(self, spreadsheet_id: str, tab: str) -> list[list[str]]: ...
 
     def sheet_metadata(self, spreadsheet_id: str) -> list[dict[str, object]]: ...
@@ -260,10 +264,15 @@ class ClientSheetDestination(BaseModel):
         elif self.preview_of_destination_id is not None:
             raise ValueError("verified destination cannot bind a Review preview parent")
         unknown = set(self.column_mapping) - set(
-            REVIEW_FIELDS if self.purpose == "needs_review" else DELIVERY_FIELDS
+            REVIEW_FIELDS if self.purpose == "needs_review" else DELIVERY_FIELDS_V2
         )
         if unknown:
             raise ValueError(f"unsupported delivery fields: {', '.join(sorted(unknown))}")
+        if DELIVERED_ON in self.column_mapping and (
+            self.purpose != "verified" or self.header != DELIVERY_FIELDS_V2
+            or self.column_mapping != {field: field for field in DELIVERY_FIELDS_V2}
+        ):
+            raise ValueError("Delivered On requires an exact canonical V2 registered worksheet")
         if "Job Link" not in self.column_mapping:
             raise ValueError("column mapping must include Job Link")
         targets = list(self.column_mapping.values())
@@ -435,7 +444,10 @@ class ClientSheetDestinationStore:
         sheet_id = matches[0].get("sheet_id")
         if not isinstance(sheet_id, int) or sheet_id < 0:
             raise BatchConflict("Google Sheets metadata did not provide a stable sheet ID")
-        rows = gateway.read_rows(spreadsheet_id, tab_name)
+        rows = (
+            gateway.read_table_rows(spreadsheet_id, tab_name)
+            if DELIVERED_ON in column_mapping else gateway.read_rows(spreadsheet_id, tab_name)
+        )
         if not rows:
             raise BatchConflict("Google Sheets tab has no header row")
         header = tuple(str(value) for value in rows[0])
@@ -704,7 +716,11 @@ class ClientSheetDestinationStore:
             raise BatchConflict(
                 "Google Sheet tab was renamed; refresh the destination registration"
             )
-        rows = gateway.read_rows(current.spreadsheet_id, current.tab_name)
+        rows = (
+            gateway.read_table_rows(current.spreadsheet_id, current.tab_name)
+            if DELIVERED_ON in current.column_mapping
+            else gateway.read_rows(current.spreadsheet_id, current.tab_name)
+        )
         if not rows or tuple(str(value) for value in rows[0]) != current.header:
             raise BatchConflict(
                 "Google Sheets header differs from the registered client schema"

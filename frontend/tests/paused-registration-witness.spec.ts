@@ -5,7 +5,7 @@ import { NextRequest } from "next/server";
 import { POST } from "../app/api/onboarding/route";
 import { OWNER_COOKIE, issueOwnerSession } from "../lib/owner-auth";
 import { googleOwnerProofConfig, preparationHeaderSha256 } from "../lib/google-sheet-owner-server";
-import { GOOGLE_DELIVERY_FIELDS } from "../lib/google-sheet-owner-access";
+import { GOOGLE_DELIVERY_FIELDS, GOOGLE_DELIVERY_FIELDS_V2 } from "../lib/google-sheet-owner-access";
 
 test("exact owner preparation witness binds only paused new registration, no dispatch", async () => {
   const original = globalThis.fetch;
@@ -16,6 +16,7 @@ test("exact owner preparation witness binds only paused new registration, no dis
     JOBSIFT_OWNER_ACCESS_KEY_SHA256: "0".repeat(64),
     JOBSIFT_REQUIRE_OWNER_AUTH: "1",
     JOBSIFT_GOOGLE_OWNER_SETUP_ENABLED: "true",
+    JOBSIFT_GOOGLE_SHEET_V2_ENABLED: "true",
     JOBSIFT_GOOGLE_OAUTH_CLIENT_ID: "synthetic.apps.googleusercontent.com",
     JOBSIFT_GOOGLE_PICKER_API_KEY: "synthetic_browser_key_only",
     JOBSIFT_GOOGLE_PROJECT_NUMBER: "123456",
@@ -41,7 +42,7 @@ test("exact owner preparation witness binds only paused new registration, no dis
     clientName: "Synthetic client", registrationRequestId: requestId, sheetId: 12,
     tab: "Jobs", headerSha256: headerSha, existingRows: 0, existingLinkCells: 0,
   };
-  function seal(proof: typeof baseProof) {
+  function seal(proof: typeof baseProof & { headerVersion?: "v2" }) {
     const part = Buffer.from(JSON.stringify(proof)).toString("base64url");
     return part + "." + createHmac("sha256", config!.signingKey).update(part).digest("base64url");
   }
@@ -86,6 +87,32 @@ test("exact owner preparation witness binds only paused new registration, no dis
       { ...body, payload: { ...privateRequest, payload: { ...privateRequest.payload, sheet: { ...privateRequest.payload.sheet, tab: "Other" } } } },
       { ...body, payload: { ...privateRequest, payload: { ...privateRequest.payload, sheet: { ...privateRequest.payload.sheet, url: sheetUrl.replace("synthetic-file", "foreign-file") } } } },
       { ...body, payload: { ...privateRequest, payload: { ...privateRequest.payload, sheet: { ...privateRequest.payload.sheet, column_mapping: { ...privateRequest.payload.sheet.column_mapping, "Job Link": "Missing" } } } } },
+    ]) {
+      const mismatch = await send(changed);
+      assert.equal(mismatch.status, 409);
+      assert.equal((await mismatch.json()).error.code, "PREPARATION_WITNESS_HELD");
+    }
+    const v2Headers = [...GOOGLE_DELIVERY_FIELDS_V2];
+    const v2Hash = preparationHeaderSha256(v2Headers)!;
+    const v2Proof = { ...baseProof, headerSha256: v2Hash, headerVersion: "v2" as const };
+    const v2Payload = {
+      ...privateRequest, header_sha256: v2Hash,
+      payload: { ...privateRequest.payload, sheet: { ...privateRequest.payload.sheet,
+        column_mapping: Object.fromEntries(v2Headers.map(field => [field, field])) } },
+    };
+    const v2Body = { ...body, headers: v2Headers, preparation_witness: seal(v2Proof), payload: v2Payload };
+    const v2Held = await send(v2Body);
+    assert.equal(v2Held.status, 503);
+    assert.equal((await v2Held.json()).error.code, "PROVISIONING_ADMISSION_HELD");
+    for (const changed of [
+      { ...v2Body, preparation_witness: seal({ ...baseProof, headerSha256: v2Hash }) },
+      { ...body, preparation_witness: seal({ ...baseProof, headerVersion: "v2" }) },
+      { ...v2Body, payload: { ...v2Payload, payload: { ...v2Payload.payload, sheet: {
+        ...v2Payload.payload.sheet, column_mapping: privateRequest.payload.sheet.column_mapping,
+      } } } },
+      { ...v2Body, payload: { ...v2Payload, payload: { ...v2Payload.payload, sheet: {
+        ...v2Payload.payload.sheet, column_mapping: { ...v2Payload.payload.sheet.column_mapping, "Delivered On": "Job ID" },
+      } } } },
     ]) {
       const mismatch = await send(changed);
       assert.equal(mismatch.status, 409);

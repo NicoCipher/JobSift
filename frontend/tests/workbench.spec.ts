@@ -2008,3 +2008,44 @@ test("onboarding backend control reports worker health with a trace reference", 
   ).toBeVisible();
   await expect(page.getByText(controlRequestId)).toBeVisible();
 });
+
+for (const staleContainsTarget of [false, true]) {
+  test(`one confirmed paused registration displays once with stale target: ${staleContainsTarget}`, async ({ page }) => {
+    await page.route("**/api/control/status*", async route => route.fulfill({ json: {
+      data: { control_ready: false, inventory: { state: "active" },
+        targeted_paused_registration: { kind: "targeted_paused_registration",
+          request_id: "01234567-89ab-4cde-8fab-0123456789ab", catalogue_complete: false, controls_available: false,
+          profile: { profile_id: "0123456789abcdef", client_name: "Synthetic newly registered client",
+            destination_name: "Synthetic Sheet", profile_status: "paused", delivery_mode: "review",
+            daily_quota: 1, sheet_status: "ready" },
+        },
+        operator_snapshot: { complete: false, observed_at: null, confirmed_control_request_id: null,
+          state_error: "Full client state not verified", run: null,
+          profiles: staleContainsTarget ? [
+            { profile_id: "0123456789abcdef", operator_managed: true,
+              client_name: "Synthetic newly registered client", destination_name: "Stale Sheet",
+              profile_status: "active", delivery_mode: "review", daily_quota: 1, sheet_status: "ready" },
+            { profile_id: "fedcba9876543210", operator_managed: true,
+              client_name: "Synthetic other client", destination_name: "Other Sheet",
+              profile_status: "paused", delivery_mode: "review", daily_quota: 1, sheet_status: "ready" },
+          ] : [], truncated: staleContainsTarget },
+      },
+    }}));
+    await page.goto("/clients");
+    const targeted = page.getByRole("region", { name: "Confirmed paused registration" });
+    await expect(targeted.getByRole("heading", { name: "Synthetic newly registered client" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Synthetic newly registered client", exact: true })).toHaveCount(1);
+    await expect(page.getByText("Stale Sheet", { exact: true })).toHaveCount(0);
+    if (staleContainsTarget) {
+      await expect(page.getByRole("heading", { name: "Synthetic other client", exact: true })).toBeVisible();
+    }
+    await expect(targeted.getByText("Paused", { exact: true })).toBeVisible();
+    await expect(targeted.getByText(/Registration confirmed · Sheet ready · Review first/)).toBeVisible();
+    await expect(targeted.getByText(/Full client state and controls remain unverified/)).toBeVisible();
+    await expect(targeted.getByRole("button")).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: "Connected Sheets (total unverified)" })).toBeVisible();
+    await page.getByText("Manual sourcing", { exact: true }).click();
+    await expect(page.getByRole("button", { name: "Find jobs now" })).toBeDisabled();
+    await expect(page.getByText("0123456789abcdef")).toHaveCount(0);
+  });
+}

@@ -10,6 +10,7 @@ export type GooglePickerConfig = {
   projectNumber: string;
   origin: string;
   serviceAccountEmail: string;
+  headerVersion?: "v2";
 };
 
 type CodeClient = { requestCode(): void };
@@ -70,7 +71,9 @@ export function readGooglePickerConfig(value: unknown, origin: string): GooglePi
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const v = value as Record<string, unknown>;
   const expected = ["enabled", "clientId", "pickerApiKey", "projectNumber", "origin", "serviceAccountEmail"];
-  if (Object.keys(v).length !== expected.length || expected.some((key) => !(key in v)) ||
+  if (Object.hasOwn(v, "headerVersion")) expected.push("headerVersion");
+  if ((Object.hasOwn(v, "headerVersion") && v.headerVersion !== "v2") ||
+      Object.keys(v).length !== expected.length || expected.some((key) => !(key in v)) ||
       v.enabled !== true || v.origin !== origin || !/^https:\/\//.test(origin) || !validOrigin(origin) ||
       typeof v.clientId !== "string" || !/^[A-Za-z0-9.-]+\.apps\.googleusercontent\.com$/.test(v.clientId) ||
       typeof v.pickerApiKey !== "string" || !/^[A-Za-z0-9_-]{20,128}$/.test(v.pickerApiKey) ||

@@ -29,9 +29,10 @@ export async function getGoogleSetupConfig(origin: string, fetcher: typeof fetch
 
 export async function startGoogleSetup(url: string, config: GooglePickerConfig, fetcher: typeof fetch = fetch, clientName?: string): Promise<string> {
   const response = await post({ action: "start", spreadsheet_url: url, consent: true,
-    ...(clientName === undefined ? {} : { client_name: clientName }) }, fetcher);
+    ...(clientName === undefined ? {} : { client_name: clientName }),
+    ...(config.headerVersion === "v2" ? { header_version: "v2" } : {}) }, fetcher);
   const observed = readGooglePickerConfig(response.config, config.origin);
-  if (!opaque(response.state) || !observed || Object.entries(config).some(([key, value]) => observed[key as keyof GooglePickerConfig] !== value)) throw new Error(genericFailure);
+  if (!opaque(response.state) || !observed || observed.headerVersion !== config.headerVersion || Object.entries(config).some(([key, value]) => observed[key as keyof GooglePickerConfig] !== value)) throw new Error(genericFailure);
   return response.state;
 }
 

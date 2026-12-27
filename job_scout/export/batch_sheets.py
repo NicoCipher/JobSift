@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
+import re
 from collections.abc import Callable
 from datetime import UTC
 from typing import Protocol
 from urllib.parse import quote, unquote, urlparse
+from zoneinfo import ZoneInfo
 
-from job_scout.delivery_destinations import ClientSheetDestination
+from job_scout.delivery_destinations import DELIVERED_ON, DELIVERY_FIELDS_V2, ClientSheetDestination
 from job_scout.domain.daily_batch import (
     BatchConflict,
     DailyBatchResult,
@@ -18,6 +21,10 @@ from job_scout.export.csv_exporter import CSV_COLUMNS
 from job_scout.storage.daily_batches import digest
 
 SHEET_COLUMNS = [*CSV_COLUMNS, "Status", "Batch ID", "Batch Prepared At", "Job ID"]
+MAX_DATE_PROJECTION_ROWS = 2000
+MAX_DATE_PROJECTION_RESPONSE = 512 * 1024
+_DATE_MARKER = re.compile(r"Pending:[0-9a-f]{64}")
+
 
 
 def sheet_destination(spreadsheet_id: str, tab: str) -> str:
@@ -55,6 +62,9 @@ class SheetsGateway(Protocol):
     ) -> None: ...
 
     def sheet_metadata(self, spreadsheet_id: str) -> list[dict[str, object]]: ...
+
+    def replace_delivery_dates(self, spreadsheet_id: str, sheet_id: int, column_index: int,
+                               markers: tuple[str, ...], date: str) -> bool: ...
 
 
 class GoogleSheetsGateway:
@@ -138,6 +148,65 @@ class GoogleSheetsGateway:
             response.raise_for_status()
         except Exception as error:
             raise OSError("Google Sheets append outcome uncertain; retry this batch") from error
+
+    def replace_delivery_dates(self, spreadsheet_id: str, sheet_id: int, column_index: int,
+                               markers: tuple[str, ...], date: str) -> bool:
+        """One bounded, literal cosmetic update; no retry, auth refresh or full read."""
+        if (not re.fullmatch(r"[A-Za-z0-9_-]{1,127}", spreadsheet_id)
+                or type(sheet_id) is not int or sheet_id < 0
+                or type(column_index) is not int or column_index != len(DELIVERY_FIELDS_V2) - 1
+                or type(markers) is not tuple or not 1 <= len(markers) <= MAX_DATE_PROJECTION_ROWS
+                or any(type(value) is not str or _DATE_MARKER.fullmatch(value) is None for value in markers)
+                or len(set(markers)) != len(markers)
+                or type(date) is not str or re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", date) is None):
+            return False
+        # Reuse the token already established by the authoritative append/read.
+        # No AuthorizedSession reauthentication/retry on this optional operation.
+        try:
+            import requests
+
+            credentials = self.session.credentials
+            token = credentials.token
+            if not credentials.valid or not isinstance(token, str) or not re.fullmatch(r"[!-~]{1,8192}", token):
+                return False
+            grid = {"sheetId": sheet_id, "startRowIndex": 1,
+                    "startColumnIndex": column_index, "endColumnIndex": column_index + 1}
+            body = {"requests": [{"findReplace": {
+                "find": marker, "replacement": date, "matchCase": True, "matchEntireCell": True,
+                "searchByRegex": False, "includeFormulas": False, "range": grid,
+            }} for marker in markers]}
+            with requests.Session() as session:
+                session.trust_env = False
+                with session.post(
+                    f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}:batchUpdate",
+                    json=body, headers={"Authorization": "Bearer " + token, "Accept-Encoding": "identity"},
+                    timeout=(5, 5), allow_redirects=False, stream=True,
+                ) as response:
+                    if response.status_code != 200 or response.headers.get("Content-Encoding", "identity") != "identity":
+                        return False
+                    data = bytearray()
+                    for chunk in response.iter_content(chunk_size=4096):
+                        if len(data) + len(chunk) > MAX_DATE_PROJECTION_RESPONSE:
+                            return False
+                        data.extend(chunk)
+            result = json.loads(data)
+            if not isinstance(result, dict) or result.get("spreadsheetId") != spreadsheet_id:
+                return False
+            replies = result.get("replies")
+            if not isinstance(replies, list) or len(replies) != len(markers):
+                return False
+            for reply in replies:
+                if type(reply) is not dict or set(reply) != {"findReplace"}:
+                    return False
+                count = reply["findReplace"]
+                if type(count) is not dict or any(
+                    type(count.get(key)) is not int or count[key] != 1
+                    for key in ("valuesChanged", "rowsChanged", "occurrencesChanged", "sheetsChanged")
+                ) or type(count.get("formulasChanged", 0)) is not int or count.get("formulasChanged", 0) != 0:
+                    return False
+            return True
+        except Exception:  # noqa: BLE001 - cosmetic only; never reappend or expose provider errors
+            return False
 
     def ensure_client_sheet(self, spreadsheet_id: str, tab: str, headers: list[str]) -> None:
         """Create the requested worksheet and seed headers only when it is empty."""
@@ -276,11 +345,12 @@ class ClientSheetPublisher:
         if result.request.destination_config_sha256 != destination.config_sha256:
             raise BatchConflict("client delivery destination changed after batch preparation")
         self.header = list(destination.header)
+        self.project_date = not self.preview and DELIVERED_ON in destination.column_mapping
         self.target_index = {name: self.header.index(name) for name in destination.column_mapping.values()}
         self.owned = {
             self.header.index(target)
             for source, target in destination.column_mapping.items()
-            if source != "Status"
+            if source not in {"Status", DELIVERED_ON}
         }
 
     def _read(self) -> list[list[str]]:
@@ -330,6 +400,36 @@ class ClientSheetPublisher:
             }
         )
 
+    def _date_markers(self) -> tuple[str, ...]:
+        if not self.project_date or not self.result.generation_id:
+            return ()
+        return tuple("Pending:" + digest([
+            self.destination.config_sha256, self.result.batch_id, self.result.generation_id,
+            item.ordinal, item.representative_job_id,
+        ]) for item in self.result.items)
+
+    def project_confirmed_dates(self, committed: DailyBatchResult) -> bool:
+        # Caller invokes only after the existing store's context has committed.
+        # This optional projection does not enter the export journal/digest.
+        if (not self.project_date or committed.status != "delivered" or committed.delivered_at is None
+                or committed.delivered_at.utcoffset() is None or committed.batch_id != self.result.batch_id
+                or committed.generation_id != self.result.generation_id or committed.request != self.result.request
+                or committed.items != self.result.items):
+            return False
+        markers = self._date_markers()
+        if not 1 <= len(markers) <= MAX_DATE_PROJECTION_ROWS:
+            return False
+        try:
+            # Frozen physical destination from the confirmed publication,
+            # not a later rebinding. No extra database or sheet read required.
+            return self.gateway.replace_delivery_dates(
+                self.destination.spreadsheet_id, self.destination.sheet_id,
+                self.header.index(DELIVERED_ON), markers,
+                committed.delivered_at.astimezone(ZoneInfo("Africa/Lagos")).date().isoformat(),
+            ) is True
+        except Exception:  # noqa: BLE001 - best effort display cannot affect delivery receipt
+            return False
+
     def _rows(self, frozen: list[dict[str, str]]) -> list[list[str]]:
         if len(frozen) != len(self.result.items):
             raise BatchConflict("frozen rows do not match prepared batch items")
@@ -343,6 +443,7 @@ class ClientSheetPublisher:
             return [output]
         prepared = self.result.assembled_at.astimezone(UTC).isoformat()
         rows = []
+        markers = self._date_markers()
         for row, item in zip(frozen, self.result.items):
             source_values = {
                 **row,
@@ -350,6 +451,7 @@ class ClientSheetPublisher:
                 "Batch ID": self.result.batch_id,
                 "Batch Prepared At": prepared,
                 "Job ID": item.representative_job_id,
+                **({DELIVERED_ON: markers[item.ordinal - 1] if markers else ""} if self.project_date else {}),
             }
             output = [""] * len(self.header)
             for source, target in self.destination.column_mapping.items():
