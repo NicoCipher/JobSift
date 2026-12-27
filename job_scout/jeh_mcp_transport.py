@@ -34,18 +34,19 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
 
 from job_scout.free_job_indexes import (
     JEH_DEFAULT_COOLDOWN_SECONDS,
+    MAX_COOLDOWN_SECONDS,
     MAX_RESPONSE_BYTES,
     FreeIndexLead,
     _fixture_client,
+    _fixture_store,
     _parse_retry_after,
-    _set_cooldown,
 )
 from job_scout.jeh_resolver import (
     JEH_MCP_ENDPOINT,
@@ -62,7 +63,8 @@ from job_scout.jeh_resolver import (
     verify_jeh_mcp_handshake,
 )
 from job_scout.pegel_fixture_session import _reject_json_constant
-from job_scout.storage.source_discovery import SourceDiscoveryStore
+from job_scout.storage.shared_index_quota import MAX_RUN_REQUESTS
+from job_scout.storage.source_discovery import SourceDiscoveryStore, _begin_write
 
 _MCP_BASE_HEADERS = {
     "Accept": "application/json, text/event-stream",
@@ -208,6 +210,54 @@ def _is_trusted_shared_jeh_admission(shared_admission: Any) -> bool:
     )
 
 
+def _fixture_cooldown_until(row: Any) -> datetime | None:
+    if row is None:
+        return None
+    payload = json.loads(row["crawl_id"], object_pairs_hook=_unique_json_pairs,
+                         parse_constant=_reject_json_constant)
+    until = datetime.fromisoformat(payload["until"])
+    if until.utcoffset() is None:
+        raise ValueError("fixture cooldown timestamp is not timezone aware")
+    return until.astimezone(UTC)
+
+
+def _fixture_cooldown_active(store: SourceDiscoveryStore, now: datetime) -> bool:
+    row = store.get_cursor(discovery_source="free-index:jobseveryhour", query_id="__cooldown__")
+    try:
+        until = _fixture_cooldown_until(row)
+    except (KeyError, TypeError, ValueError, OverflowError, RecursionError):
+        return True
+    return until is not None and now.astimezone(UTC) < until
+
+
+def _record_fixture_cooldown(store: SourceDiscoveryStore, now: datetime, response: httpx.Response) -> None:
+    """Extend only the local JEH fixture cooldown under the existing cursor write lock."""
+    if not _fixture_store(store) or type(now) is not datetime or now.utcoffset() is None:
+        raise ValueError("fixture cooldown authority unavailable")
+    at = now.astimezone(UTC)
+    delay = _parse_retry_after(response.headers.get("Retry-After"), at, JEH_DEFAULT_COOLDOWN_SECONDS)
+    until = at + timedelta(seconds=min(max(delay, 1), MAX_COOLDOWN_SECONDS))
+    with store.repository.connect() as connection:
+        _begin_write(connection)
+        existing = connection.execute(
+            "SELECT crawl_id FROM source_discovery_cursors WHERE discovery_source=? AND query_id=?",
+            ("free-index:jobseveryhour", "__cooldown__"),
+        ).fetchone()
+        previous = _fixture_cooldown_until(existing)
+        if previous is not None:
+            until = max(until, previous)
+        payload = json.dumps({"until": until.isoformat(), "reason": "mcp_http_429",
+                              "seconds": int((until - at).total_seconds())},
+                             sort_keys=True, separators=(",", ":"))
+        connection.execute(
+            "INSERT INTO source_discovery_cursors "
+            "(discovery_source,query_id,crawl_id,page,pages,updated_at) VALUES (?,?,?,?,?,?) "
+            "ON CONFLICT(discovery_source,query_id) DO UPDATE SET "
+            "crawl_id=excluded.crawl_id,updated_at=excluded.updated_at",
+            ("free-index:jobseveryhour", "__cooldown__", payload, 0, 1, at.isoformat()),
+        )
+
+
 def _execute_mcp_session_requests(
     leads: Sequence[FreeIndexLead],
     *,
@@ -250,8 +300,20 @@ def _execute_mcp_session_requests(
     )
     if (
         not has_unresolved
-        or max_resolutions <= 0
-        or max_mcp_requests < 4
+        or type(max_resolutions) is not int
+        or not 1 <= max_resolutions <= MAX_RUN_REQUESTS
+        or type(max_mcp_requests) is not int
+        or not 4 <= max_mcp_requests <= MAX_RUN_REQUESTS
+        or type(allow_unproved_fixture) is not bool
+        or (store is None) != (now is None)
+        or (
+            store is not None and (
+                not _fixture_store(store)
+                or type(now) is not datetime
+                or now.utcoffset() is None
+            )
+        )
+        or (store is not None and _fixture_cooldown_active(store, now))
         or not _fixture_client(client)
         or client.is_closed
         or client.follow_redirects
@@ -276,10 +338,7 @@ def _execute_mcp_session_requests(
         nonlocal rate_limited
         rate_limited = True
         if store is not None and now is not None:
-            delay = _parse_retry_after(
-                resp.headers.get("Retry-After"), now, JEH_DEFAULT_COOLDOWN_SECONDS
-            )
-            _set_cooldown(store, "jobseveryhour", now=now, seconds=delay, reason="mcp_http_429")
+            _record_fixture_cooldown(store, now, resp)
 
     def _client_ok() -> bool:
         return _fixture_client(client) and not client.is_closed and not client.follow_redirects
@@ -469,6 +528,12 @@ def _execute_mcp_session_requests(
                     ):
                         cleanup_failed = True
                         cleanup_error = "cleanup_endpoint_mismatch"
+                    elif _is_rate_limited(del_resp):
+                        _record_429(del_resp)
+                        cleanup_failed = True
+                        cleanup_error = "cleanup_rate_limited"
+                        if not del_sid_ok:
+                            session_id_changed = True
                     elif not del_sid_ok:
                         session_id_changed = True
                         cleanup_failed = True

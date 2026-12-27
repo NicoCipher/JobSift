@@ -779,8 +779,9 @@ def test_jeh_admitted_route_holds_without_resolver_and_routes_with_cap_and_fence
     assert not b2.items
 
 
+@pytest.mark.parametrize("cleanup_status", [500, 429, 403])
 def test_jeh_holds_candidate_on_cleanup_failure_and_session_id_change(
-    tmp_path, monkeypatch: pytest.MonkeyPatch
+    tmp_path, monkeypatch: pytest.MonkeyPatch, cleanup_status: int
 ) -> None:
     """Regressions: failed DELETE cleanup or mid-session Mcp-Session-Id change must hold all candidates."""
     _pin_clock(monkeypatch, NOW)
@@ -807,7 +808,7 @@ def test_jeh_holds_candidate_on_cleanup_failure_and_session_id_change(
         "apply_url": US_URL,
     }
 
-    # Case A: cleanup DELETE returns HTTP 500 -> hold candidate, 0 employer GETs, 0 persisted jobs.
+    # Case A: failed or throttled cleanup holds candidates and prevents writes.
     repo_a, store_a, approved_a = _store_and_admit(tmp_path / "cleanup-fail")
     employer_a: list[str] = []
     mcp_a: list[tuple[str, str]] = []
@@ -815,7 +816,8 @@ def test_jeh_holds_candidate_on_cleanup_failure_and_session_id_change(
     def cleanup_fail_handler(request: httpx.Request) -> httpx.Response:
         mcp_a.append((request.method, str(request.url)))
         if request.method == "DELETE":
-            return httpx.Response(500)
+            headers = {"Retry-After": "7200"} if cleanup_status in {429, 403} else {}
+            return httpx.Response(cleanup_status, headers=headers)
         body = json.loads(request.content.decode("utf-8"))
         method, req_id = body.get("method"), body.get("id")
         headers = {"Mcp-Session-Id": "sid-open"}
@@ -856,8 +858,33 @@ def test_jeh_holds_candidate_on_cleanup_failure_and_session_id_change(
         )
     assert res_a["status"] == "mcp_held"
     assert res_a["mcp_cleanup_failed"] is True
-    assert res_a["mcp_cleanup_error"] == "cleanup_http_500"
+    assert res_a["mcp_cleanup_error"] == (
+        "cleanup_http_500" if cleanup_status == 500 else "cleanup_rate_limited"
+    )
     assert res_a["mcp_cleanup_requests_sent"] == 1
+    assert len(mcp_a) == 5
+    if cleanup_status in {429, 403}:
+        from job_scout.free_job_indexes import fetch_jobseveryhour
+        from job_scout.jeh_mcp_transport import run_jeh_mcp_session
+
+        cursor = store_a.get_cursor(discovery_source="free-index:jobseveryhour", query_id="__cooldown__")
+        assert cursor is not None
+        assert json.loads(cursor["crawl_id"])["seconds"] == 7200
+        later = NOW + timedelta(minutes=61)
+        with httpx.Client(
+            transport=httpx.MockTransport(lambda _r: pytest.fail("cooldown request")), trust_env=False
+        ) as client:
+            blocked = run_jeh_mcp_session(
+                [_lead("jeh-ok")], client=client, max_resolutions=1, max_mcp_requests=5,
+                store=store_a, now=later,
+            )
+            assert blocked.status == "authority_held"
+            assert blocked.requests_sent == 0
+            fetched = fetch_jobseveryhour(
+                client, store=store_a, now=later, enabled=True,
+                feeds=(("us", feed_url),), max_requests=1, max_records=5,
+            )
+            assert fetched.requests_made == 0
     assert res_a["resolutions_succeeded"] == 0
     assert res_a["verified_jobs"] == 0
     assert res_a["persisted_jobs"] == 0
@@ -1144,3 +1171,69 @@ def test_jeh_direct_call_and_replay_bypasses_fail_closed(
     assert cooldown_row is not None
 
 
+def test_jeh_direct_fixture_rejects_nonlocal_store_and_invalid_bounds(tmp_path, monkeypatch) -> None:
+    from job_scout import jeh_mcp_transport as transport
+    from job_scout.storage.shared_index_quota import MAX_RUN_REQUESTS
+    from job_scout.storage.sqlite import SQLiteRepository
+
+    _, local, _ = _store_and_admit(tmp_path)
+    remote_repo = object.__new__(SQLiteRepository)
+    remote_repo.remote_url = "fixture-remote-sentinel"
+    remote = object.__new__(SourceDiscoveryStore)
+    remote.repository = remote_repo
+    monkeypatch.setattr(transport, "_record_fixture_cooldown", lambda *_a, **_kw: pytest.fail("unexpected write"))
+    monkeypatch.setattr(transport, "_fixture_cooldown_active", lambda *_a, **_kw: pytest.fail("unexpected read"))
+    for invalid in (
+        {"store": remote, "now": NOW},
+        {"store": local, "now": None},
+        {"store": None, "now": NOW},
+        {"store": local, "now": NOW.replace(tzinfo=None)},
+        {"max_resolutions": True},
+        {"max_resolutions": MAX_RUN_REQUESTS + 1},
+        {"max_mcp_requests": True},
+        {"max_mcp_requests": MAX_RUN_REQUESTS + 1},
+        {"allow_unproved_fixture": 1},
+    ):
+        args = {"max_resolutions": 1, "max_mcp_requests": 5, **invalid}
+        with httpx.Client(
+            transport=httpx.MockTransport(lambda _r: pytest.fail("unexpected request")), trust_env=False
+        ) as client:
+            result = transport.run_jeh_mcp_session([_lead("jeh-ok")], client=client, **args)
+        assert result.status == "authority_held"
+        assert result.requests_sent == 0
+
+
+def test_jeh_cleanup_cooldown_never_shortens_existing_fence(tmp_path) -> None:
+    from job_scout.free_job_indexes import _set_cooldown
+    from job_scout.jeh_mcp_transport import _record_fixture_cooldown
+
+    _, store, _ = _store_and_admit(tmp_path)
+    _set_cooldown(store, "jobseveryhour", now=NOW, seconds=10800, reason="fixture")
+    _record_fixture_cooldown(store, NOW, httpx.Response(429, headers={"Retry-After": "60"}))
+    cursor = store.get_cursor(discovery_source="free-index:jobseveryhour", query_id="__cooldown__")
+    assert cursor is not None
+    assert json.loads(cursor["crawl_id"])["seconds"] == 10800
+
+
+def test_jeh_direct_fixture_holds_duplicate_cooldown_timestamp(tmp_path) -> None:
+    from job_scout.free_job_indexes import _set_cooldown
+    from job_scout.jeh_mcp_transport import run_jeh_mcp_session
+
+    repo, store, _ = _store_and_admit(tmp_path)
+    _set_cooldown(store, "jobseveryhour", now=NOW, seconds=10800, reason="fixture")
+    future = (NOW + timedelta(hours=3)).isoformat()
+    past = (NOW - timedelta(hours=1)).isoformat()
+    with repo.connect() as conn:
+        conn.execute(
+            "UPDATE source_discovery_cursors SET crawl_id=? WHERE discovery_source=? AND query_id=?",
+            (f'{{"until":"{future}","until":"{past}"}}', "free-index:jobseveryhour", "__cooldown__"),
+        )
+    with httpx.Client(
+        transport=httpx.MockTransport(lambda _r: pytest.fail("unexpected request")), trust_env=False
+    ) as client:
+        result = run_jeh_mcp_session(
+            [_lead("jeh-ok")], client=client, max_resolutions=1, max_mcp_requests=5,
+            store=store, now=NOW,
+        )
+    assert result.status == "authority_held"
+    assert result.requests_sent == 0
