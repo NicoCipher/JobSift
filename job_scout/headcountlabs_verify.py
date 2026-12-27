@@ -712,8 +712,8 @@ def persist_admitted_verified_leads(
     core_limit = core_remaining_requests
     if teamtailor_preparation is not None:
         core_limit = ashby_remaining_requests if core_limit is None else min(core_limit, ashby_remaining_requests)
-    private_fixture = bool(getattr(teamtailor_preparation, "private_fixture_active", False))
-    if private_fixture and (
+    private_only = bool(getattr(teamtailor_preparation, "private_scope_active", False))
+    if private_only and (
         repository is not teamtailor_preparation.repository
         or deferred_review_store is not teamtailor_preparation.store
         or not teamtailor_preparation.fixture_transport_allowed(client)
@@ -734,7 +734,7 @@ def persist_admitted_verified_leads(
     pending_review: dict[tuple[str, str], ReviewEvidence] = {}
     review_requested = private_review_handoff is not None or deferred_review_store is not None
     withdrawals = ({identity for lead in leads if (identity := known_ashby_withdrawal(lead, brief))}
-                   if deferred_review_store is not None and not private_fixture else set())
+                   if deferred_review_store is not None and not private_only else set())
     review_rejected_index_ids = (
         {lead.job_id for lead in leads if lead.rejection_reason}
         if review_requested else set()
@@ -843,8 +843,8 @@ def persist_admitted_verified_leads(
                 counts["private_deferred_review_unavailable"] += 1
         return review_authorized
 
-    if private_fixture:
-        # New private fixture scopes cannot use a static public allowlist's
+    if private_only:
+        # New private employer scopes cannot use a static public allowlist's
         # withdrawal helpers. Hold contradictory exact coordinates for both
         # discovery directions, without retracting unrelated existing cards.
         for lead in leads:
@@ -852,7 +852,7 @@ def persist_admitted_verified_leads(
                 teamtailor_preparation.hold_private_fixture_coordinate(
                     lead.source_platform, lead.private_review_url, brief=brief, client=client,
                 )
-    if deferred_review_store is not None and negative_urls and not private_fixture:
+    if deferred_review_store is not None and negative_urls and not private_only:
         exact_negatives = {
             identity for lead in leads if lead.source_platform in private_providers
             and (identity := private_providers[lead.source_platform][1](lead, brief)) is not None
@@ -870,7 +870,7 @@ def persist_admitted_verified_leads(
         if resume_pending is not None and lead_key not in resume_pending:
             continue
         provider = lead.source_platform
-        if private_fixture and provider not in teamtailor_preparation.providers:
+        if private_only and provider not in teamtailor_preparation.providers:
             continue
         if (
             deferred_review_store is not None and provider in private_providers
@@ -885,11 +885,11 @@ def persist_admitted_verified_leads(
         ):
             approved, _, observe, _ = private_providers[provider]
             coordinates = approved(lead.private_review_url)
-            if coordinates is None and private_fixture:
+            if coordinates is None and private_only:
                 coordinates = teamtailor_preparation.private_coordinates(
                     provider, lead.private_review_url, brief=brief, client=client,
                 )
-            if private_fixture and (
+            if private_only and (
                 coordinates is None or not teamtailor_preparation.includes(provider, coordinates[0])
             ):
                 continue
@@ -960,12 +960,12 @@ def persist_admitted_verified_leads(
                     counts["verified_jobs"] += 1
                 elif status in {"retry", "form_rate_limited", "form_request_held"}:
                     private_throttled.add(provider)
-                elif provider != "recruitee" and status in {"held", "form_closed_signal", "known_edit_or_contradiction"}:
+                elif not private_only and provider != "recruitee" and status in {"held", "form_closed_signal", "known_edit_or_contradiction"}:
                     withdrawals.add((identity, posting))
-                elif not private_fixture and evidence is not None and len(pending_review) < 60:
+                elif not private_only and evidence is not None and len(pending_review) < 60:
                     pending_review.setdefault((identity, posting), evidence)
                 continue
-            if observe is None or private_fixture:  # No ordinary private Review observer under a fixture witness.
+            if observe is None or private_only:  # No ordinary private Review observer under private-only permission.
                 continue
             seen.add(key)
             status, evidence, requests = observe(
@@ -982,8 +982,8 @@ def persist_admitted_verified_leads(
             elif status == "held":
                 withdrawals.add((identity, posting))
             continue
-        if private_fixture:
-            continue  # No ordinary index/provider fallback under fixture-only authority.
+        if private_only:
+            continue  # No ordinary index/provider fallback under private-only authority.
         if lead.rejection_reason or not lead.ats_candidate:
             continue
         candidate = lead.ats_candidate
@@ -1095,7 +1095,7 @@ def persist_admitted_verified_leads(
             private_review_handoff.deliver(review)
             counts["private_review_handoffs"] += 1
 
-    if deferred_review_store is not None and (pending_review or withdrawals):
+    if not private_only and deferred_review_store is not None and (pending_review or withdrawals):
         try:
             counts["private_deferred_review_stored"] += deferred_review_store.stash(
                 brief=brief, items=tuple(pending_review.values()), withdrawn=withdrawals, observed_at=now,
