@@ -9,16 +9,19 @@ repository factory is supplied here. A Python object, caller flag, or the pure
 budget predicate alone is not a security boundary or actual authorization.
 """
 
+import json
 import os
 import re
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from hashlib import sha256
 from uuid import UUID
 
 from job_scout.neon_transfer_budget import (
     TRANSFER_CEILING_BYTES,
+    SharedTransferClaim,
     TransferEvidence,
     transfer_admission,
 )
@@ -172,6 +175,40 @@ def _valid_envelope(value, now):
         start,
         end,
     ) and start <= now < value.operation_deadline < end
+
+
+def shared_schedule_consumer(*, expected, journal, predecessor, evidence):
+    """Adapt the shared durable *injected* journal to the existing callback.
+
+    No real launcher or transport is supplied, no current ref is trusted as
+    its own pin, and the exact schedule parameters remain in the claim.
+    """
+    from job_scout.neon_transfer_journal import SharedTransferJournal
+
+    def consume_once(envelope, now):
+        if (type(journal) is not SharedTransferJournal or type(envelope) is not ScheduleOperationEnvelope
+                or envelope != expected or not _valid_envelope(expected, now)):
+            return None
+        claim = SharedTransferClaim(
+            repository_id=expected.repository_id, workflow_path=expected.workflow_path,
+            event_name=expected.event_name, ref=expected.ref, run_id=expected.run_id,
+            run_attempt=expected.run_attempt, head_sha=expected.head_sha, consumer="automatic",
+            operation=expected.operation, parameters_sha256=sha256(json.dumps(
+                [expected.max_lag_hours, expected.check_auto_proof_receipts], separators=(",", ":")
+            ).encode()).hexdigest(),
+            org_id=expected.org_id, project_id=expected.project_id,
+            period_start=expected.period_start, period_end=expected.period_end,
+            operation_deadline=expected.operation_deadline, operation_ceiling_bytes=expected.operation_ceiling_bytes,
+        )
+        result = journal.consume(pin=predecessor, claim=claim, evidence=evidence, now=now)
+        if result is None or result.proposal.debit is None:
+            return None
+        return ConsumedScheduleReservation(
+            envelope, result.proposal.evidence_before_debit, result.proposal.debit.reservation_id,
+            result.predecessor_checkpoint_sha256, result.claimed_at, result.proposal.debit.reserved_bytes, "consumed",
+        )
+
+    return consume_once
 
 
 def guarded_schedule_prepare(
