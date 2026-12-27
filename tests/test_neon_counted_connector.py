@@ -2,6 +2,7 @@
 
 import ctypes
 import os
+import ssl
 import struct
 import sys
 import threading
@@ -102,12 +103,13 @@ class CountedConnectorTests(unittest.TestCase):
         self.assertEqual(self.pq.PQsslInUse(conn), 1)
         return NativeConnection(self.pq, conn)
 
-    def backend(self):
+    def backend(self, *, allow_cancellation=False):
         import socket
 
         upstream = self.listener()
 
         def serve():
+            ready_sent = False
             try:
                 raw, _ = upstream.accept()
                 with raw:
@@ -125,10 +127,14 @@ class CountedConnectorTests(unittest.TestCase):
                         tls.sendall(native.message(b"R", struct.pack("!I", 0)) +
                                     native.message(b"S", b"server_version\x0017.12\x00") +
                                     native.message(b"Z", b"I"))
+                        ready_sent = True
                         if native.incoming(tls) != (b"X", b"") or tls.recv(1) != b"":
                             raise ValueError("bad termination")
                         self.events.append("finished")
-            except (OSError, ValueError, EOFError):
+            except (EOFError, ConnectionResetError, ssl.SSLEOFError):
+                self.events.append("cancelled" if allow_cancellation and ready_sent else "held")
+            except (OSError, ValueError):
+                # A timeout or malformed wire frame is never clean cancellation.
                 self.events.append("held")
 
         thread = threading.Thread(target=serve, daemon=True)
@@ -191,7 +197,7 @@ class CountedConnectorTests(unittest.TestCase):
         self.assertEqual(len(self.dials), 1)
 
     def test_scheduler_ninth_lease_holds_without_reconnect(self):
-        dial, peer = self.backend()
+        dial, peer = self.backend(allow_cancellation=True)
         adapter = self.connector(dial=dial)
 
         def factory(_scope):
@@ -206,10 +212,19 @@ class CountedConnectorTests(unittest.TestCase):
         peer.join(5)
         self.assertEqual(len(self.dials), 1)
         self.assertEqual(len(self.driver_calls), 1)
-        self.assertEqual(self.events, ["startup", "finished"])
+        # On a rejected lease the counted relay is intentionally cancelled;
+        # libpq's shutdown frame may or may not reach the peer first.
+        self.assertFalse(peer.is_alive())
+        self.assertIn(self.events, (["startup", "finished"], ["startup", "cancelled"]))
+        self.assertEqual(adapter.counters[0], 1)
+        self.assertLessEqual(sum(adapter.counters[1:]), self.reservation.reserved_bytes)
+        with self.assertRaises(RelayHeld), adapter:
+            self.fail("rejected operation reopened")
+        self.assertEqual(len(self.dials), 1)
+        self.assertEqual(len(self.driver_calls), 1)
 
     def test_scheduler_regressed_clock_holds_reused_session(self):
-        dial, peer = self.backend()
+        dial, peer = self.backend(allow_cancellation=True)
         adapter = self.connector(dial=dial)
         moment = [NOW]
 
@@ -227,7 +242,16 @@ class CountedConnectorTests(unittest.TestCase):
         peer.join(5)
         self.assertEqual(len(self.dials), 1)
         self.assertEqual(len(self.driver_calls), 1)
-        self.assertEqual(self.events, ["startup", "finished"])
+        # On a rejected lease the counted relay is intentionally cancelled;
+        # libpq's shutdown frame may or may not reach the peer first.
+        self.assertFalse(peer.is_alive())
+        self.assertIn(self.events, (["startup", "finished"], ["startup", "cancelled"]))
+        self.assertEqual(adapter.counters[0], 1)
+        self.assertLessEqual(sum(adapter.counters[1:]), self.reservation.reserved_bytes)
+        with self.assertRaises(RelayHeld), adapter:
+            self.fail("rejected operation reopened")
+        self.assertEqual(len(self.dials), 1)
+        self.assertEqual(len(self.driver_calls), 1)
 
     def test_direct_adapter_aggregates_two_native_connections(self):
         first_dial, first_peer = self.backend()
