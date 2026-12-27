@@ -94,6 +94,7 @@ jobs:
       proof_receipt_due: ${{ steps.schedule.outputs.proof_receipt_due }}
       cohort: ${{ steps.schedule.outputs.cohort }}
       mode: ${{ steps.trigger.outputs.mode }}
+      backup_slot: ${{ steps.trigger.outputs.backup_slot }}
     steps:
       - uses: actions/checkout@v4
 
@@ -390,7 +391,7 @@ jobs:
         env:
           REFRESH_MODE: ${{ needs.plan.outputs.mode }}
           LOGICAL_COHORT: ${{ needs.plan.outputs.cohort }}
-          BACKUP_SLOT: ${{ inputs.timer_slot }}
+          BACKUP_SLOT: ${{ needs.plan.outputs.backup_slot }}
           BACKUP_REQUESTED: ${{ inputs.timer_backup || false }}
           BACKUP_ENABLED: ${{ vars.JOBSIFT_BACKUP_TIMER_ENABLED }}
           BACKUP_ACTOR_ID: ${{ vars.JOBSIFT_BACKUP_TIMER_ACTOR_ID }}
