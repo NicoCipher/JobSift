@@ -21,7 +21,13 @@ _REDIRECTS = {301, 302, 303, 307, 308}
 _VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
 _INERT = {"script", "style", "template", "noscript", "textarea", "iframe", "head", "svg", "object"}
 _HIDDEN_STYLE = re.compile(r"display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|opacity\s*:\s*0(?:\s|;|$)", re.IGNORECASE)
-_CLOSED = re.compile(r"(?:no longer accepting applications|applications (?:are )?closed|(?:job|position|vacancy) (?:is |has been )?(?:closed|filled|unavailable|no longer available))", re.IGNORECASE)
+_CLOSED = re.compile(
+    r"\b(?:no longer accepting (?:new )?applications"
+    r"|applications (?:are )?(?:closed|no longer (?:being )?accepted)"
+    r"|(?:job(?: posting)?|position|vacancy|opening) (?:is |has (?:been )?)?"
+    r"(?:closed|filled|expired|unavailable|no longer (?:available|open)))\b",
+    re.IGNORECASE,
+)
 _COORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 
 
@@ -251,7 +257,9 @@ class _ApplicationForm(HTMLParser):
                 self.recruitee_visible_labels.add(self.recruitee_current_label)
 
     def status(self) -> str:
-        if _CLOSED.search(" ".join(self.visible_text)):
+        # Stale controls can survive a closure banner. Normalize visible
+        # whitespace across inline tags and non-breaking spaces before proof.
+        if _CLOSED.search(" ".join(" ".join(self.visible_text).split())):
             return "form_closed_signal"
         return ("visible_application_controls" if self.proven == 1 and not self.invalid
                 and self.controls is None else "form_controls_unproven")

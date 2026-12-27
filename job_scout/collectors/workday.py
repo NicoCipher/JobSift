@@ -164,6 +164,10 @@ class _QueryResult:
         return self.total is not None and not self.errors and len(self.paths) == self.total
 
 
+class WorkdayPostingClosed(ValueError):
+    """The matching CXS detail explicitly states it is no longer posted."""
+
+
 class WorkdayCollector:
     """Collect one explicit Workday host/tenant/site target through public CXS."""
 
@@ -682,6 +686,12 @@ class WorkdayCollector:
             external_url, config, expected_path,
         ):
             raise ValueError("externalUrl does not identify the expected Workday vacancy")
+        # A still-readable detail can belong to a withdrawn posting. Only
+        # accept a negative after binding its identity to this exact request.
+        if info.get("posted") is False:
+            raise WorkdayPostingClosed("Workday posting withdrawn")
+        if "posted" in info and info["posted"] is not True:
+            raise ValueError("Workday posted status is malformed")
         description_html = (
             info.get("jobDescription") if isinstance(info.get("jobDescription"), str) else None
         )
@@ -698,7 +708,9 @@ class WorkdayCollector:
             else RemoteStatus.UNKNOWN
         )
         employment = _EMPLOYMENT_TYPES.get(self._normalized_phrase(info.get("timeType")))
-        posted_at = self._date(info.get("startDate"))
+        # Preserve the raw date for Review, but do not use it for automatic
+        # freshness on a detail missing the employer's publication flag.
+        posted_at = self._date(info.get("startDate")) if info.get("posted") is True else None
         job_url = canonicalize_url(external_url)
         evidence = {
             "job_req_id": provider_id.strip(),
@@ -817,6 +829,9 @@ class WorkdayCollector:
         # locale, and then the same exact /job/... path read from CXS.
         # Keep provider query parameters, but do not accept a board home,
         # API endpoint, foreign tenant/site or different vacancy.
+        # urlsplit strips tabs and line breaks, and loses empty fragments.
+        if "#" in value or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value):
+            return False
         parts = urlsplit(value)
         if (
             parts.scheme != "https" or parts.netloc.casefold() != config.host.casefold()
@@ -825,7 +840,7 @@ class WorkdayCollector:
             return False
 
         def segments(path: str) -> list[str] | None:
-            out = [unquote(seg, errors="strict") for seg in path.removeprefix("/").rstrip("/").split("/")]
+            out = [unquote(seg, errors="strict") for seg in path.removeprefix("/").removesuffix("/").split("/")]
             return out if all(
                 seg and seg not in {".", ".."}
                 and not any(c in "/\\?#%" or ord(c) < 32 or ord(c) == 127 for c in seg)

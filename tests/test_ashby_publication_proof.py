@@ -57,6 +57,8 @@ def _route(repo, client, *, leads=None, cap=4, accept=True, destination=None, br
     ("valid", 1, 0, 2),
     ("js_only", 0, 1, 2),
     ("closed", 0, 0, 2),
+    ("closed_banner", 0, 0, 2),
+    ("hidden_banner", 1, 0, 2),
     ("provider_failure", 0, 1, 2),
     ("rate_limited", 0, 1, 2),
     ("stale", 0, 0, 1),
@@ -86,6 +88,10 @@ def test_exact_opt_in_publication_and_application_runtime(repo, tmp_path, scenar
         assert str(request.url) == row["applyUrl"]
         if scenario == "closed":
             return httpx.Response(410)
+        if scenario in ("closed_banner", "hidden_banner"):
+            attr = " hidden" if scenario == "hidden_banner" else ""
+            return httpx.Response(200, text=_FORM + f"<p{attr}>This job is no longer open</p>",
+                                  headers={"Content-Type":"text/html"})
         if scenario in {"provider_failure", "rate_limited"}:
             return httpx.Response(500 if scenario == "provider_failure" else 429)
         if scenario == "wrong_redirect":

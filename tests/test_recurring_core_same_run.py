@@ -31,7 +31,7 @@ from job_scout.storage.source_discovery import SourceDiscoveryStore
 from job_scout.storage.sqlite import SQLiteRepository
 
 
-@pytest.mark.parametrize('provider,case',[('smartrecruiters',case) for case in ('success','closed_first','uncertain','profile_drift','profile_drift_detail','malformed','cookie')]+[('lever','success'),('lever','malformed')])
+@pytest.mark.parametrize('provider,case',[('smartrecruiters',case) for case in ('success','closed_first','uncertain','profile_drift','profile_drift_detail','malformed','cookie')]+[('lever','success'),('lever','malformed'), ('lever','closed_banner'), ('smartrecruiters','closed_banner')])
 def test_core_compact_same_run_receipt_and_no_repeat(tmp_path,provider,case):
     now=datetime.now(UTC)
     hour=now.replace(minute=0,second=0,microsecond=0)
@@ -99,6 +99,11 @@ def test_core_compact_same_run_receipt_and_no_repeat(tmp_path,provider,case):
             return httpx.Response(410)
         if case=='uncertain':
             return httpx.Response(200,text='<script>hydrate()</script>',headers={'content-type':'text/html'})
+        if case=='closed_banner':
+            closed = '<p>This job posting has <strong>expired</strong>.</p>' if provider=='lever' else (
+                '<p>Applications are no&nbsp;longer <span>being accepted</span>.</p>'
+            )
+            return httpx.Response(200,text=FORM+closed,headers={'content-type':'text/html'})
         if case=='profile_drift':
             ClientDeliveryProfileStore(repo).update_controls(profile,daily_quota=2)
         return httpx.Response(200,text=FORM,headers={'content-type':'text/html'})
@@ -118,7 +123,7 @@ def test_core_compact_same_run_receipt_and_no_repeat(tmp_path,provider,case):
         before=len(calls)
         with pytest.raises(IndexJournalHeld): invoke()
         assert len(calls)==before
-    if case in ('uncertain','malformed','cookie'):
+    if case in ('uncertain','malformed','cookie','closed_banner'):
         assert result['core_prepared']==0
         assert DailyBatchStore(repo).recover_unresolved(brief.client_id,dest.logical_uri) is None
         assert gateway.appends==0

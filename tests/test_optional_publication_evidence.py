@@ -56,7 +56,7 @@ PERSONIO_FEED=f"https://{PERSONIO_BOARD}/xml?language=en"
 BREEZY_FEED=f"https://{BREEZY_BOARD}.breezy.hr/json"
 
 
-@pytest.mark.parametrize("scenario",["all_open","throttle_and_undated"])
+@pytest.mark.parametrize("scenario",["all_open","throttle_and_undated","closed_banner"])
 def test_exact_all_seven_official_provider_probes_no_staged_records(monkeypatch,scenario):
     monkeypatch.setattr(evidence,"load_us_brief",lambda:US_BRIEF)
     fixture=Fixture();calls=[]
@@ -87,13 +87,22 @@ def test_exact_all_seven_official_provider_probes_no_staged_records(monkeypatch,
         if url==BREEZY_APPLY:return httpx.Response(200,text=FORM,headers={"content-type":"text/html"})
         if url in {WK_WIDGET,WK_DETAIL,WK_URL,WK_URL+"/apply"}:return fixture.handler(req)
         raise AssertionError("unexpected employer request")
-    def client(**kwargs):return httpx.Client(transport=httpx.MockTransport(respond),**kwargs)
+    def with_banner(req):
+        response = respond(req)
+        if scenario == "closed_banner" and str(req.url) in {
+            PIN_APPLY, GEM_URL, TT_APPLY, REC_APPLY, PERSONIO_APPLY, BREEZY_APPLY, WK_URL+"/apply",
+        }:
+            return httpx.Response(200, text=response.text + "<p>This position has been <b>filled</b>.</p>",
+                                  headers={"content-type":"text/html"})
+        return response
+
+    def client(**kwargs):return httpx.Client(transport=httpx.MockTransport(with_banner),**kwargs)
     result=evidence.run_evidence(SCOPES,now=NOW,client_factory=client)
     rows={row["provider"]:row for row in result["boards"]}
     assert result["production_writes"] is False and result["confirmed_deliveries"]==0
     assert result["request_cap"]==22
-    assert result["verified_candidates"]==(7 if scenario=="all_open" else 5), rows
-    assert result["external_requests"]==len(calls)==(22 if scenario=="all_open" else 19)
+    assert result["verified_candidates"]=={"all_open":7,"throttle_and_undated":5,"closed_banner":0}[scenario], rows
+    assert result["external_requests"]==len(calls)==(19 if scenario=="throttle_and_undated" else 22)
     assert all("link" in row for row in rows.values() if row["verified"])
     assert all("link" not in row for row in rows.values() if not row["verified"])
     if scenario=="throttle_and_undated":assert GEM_API not in calls and BREEZY_APPLY not in calls
