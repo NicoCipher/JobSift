@@ -16,19 +16,28 @@ from job_scout.search_brief import SearchBrief
 from job_scout.storage.shared_index_quota import MAX_RUN_REQUESTS
 from job_scout.storage.sqlite import SQLiteRepository
 
+_MARKET_COUNTRY = {
+    "berlin": "DE",
+    "hamburg": "DE",
+    "munich": "DE",
+    "paris": "FR",
+}
+
 
 def collect_admitted_pegel_fixture_page(*, repository, brief, now, index_client, employer_client,
                                         session, approved_companies, direct_verification_state,
-                                        max_records, remaining_requests, enabled=False):
-    """One exact synthetic Berlin page, settled before the shared writer runs."""
-    held = {"source": "pegel", "status": "authority_held", "index_requests": 0,
+                                        max_records, remaining_requests, market="berlin", enabled=False):
+    """One exact synthetic Pegel market page, settled before the shared writer runs."""
+    held = {"source": "pegel", "market": market, "status": "authority_held", "index_requests": 0,
             "raw_records": 0, "verified_jobs": 0, "persisted_jobs": 0,
             "employer_requests_sent": 0}
     if (enabled is not True or type(session) is not PegelFixtureSession
+            or type(market) is not str or market not in _MARKET_COUNTRY
             or type(repository) is not SQLiteRepository or repository.remote_url
             or session.guard.store.repository is not repository
             or type(brief) is not SearchBrief or not approved_europe_brief(brief)
-            or "DE" not in explicit_europe_countries(brief) or "berlin" not in session.evidence.markets
+            or _MARKET_COUNTRY[market] not in explicit_europe_countries(brief)
+            or market not in session.evidence.markets
             or type(now) is not datetime or now.utcoffset() is None or session.guard.clock() != now
             or session.ordinal != session.evidence.next_ordinal
             or not _fixture_client(index_client) or not _fixture_client(employer_client)
@@ -42,7 +51,7 @@ def collect_admitted_pegel_fixture_page(*, repository, brief, now, index_client,
             or type(remaining_requests) is not int or not 1 <= remaining_requests <= MAX_RUN_REQUESTS):
         return held
     fetched = fetch_pegel(index_client, store=session.guard.store, now=now, enabled=True,
-                          markets=("berlin",), max_requests=1, max_records=max_records,
+                          markets=(market,), max_requests=1, max_records=max_records,
                           fixture_session=session)
     report = {**held, "index_requests": fetched.requests_made, "raw_records": fetched.raw_rows}
     # A partial/unknown response or confirmed overrun cannot trigger employer

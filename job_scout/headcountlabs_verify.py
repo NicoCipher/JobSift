@@ -529,7 +529,8 @@ def persist_admitted_free_index_core_leads(
     from job_scout.storage.sqlite import SQLiteRepository
     from job_scout.workable_private_review import _region_scope
 
-    if (enabled is not True or type(expected_source) is not str or expected_source not in {"yubhub", "pegel"}
+    if (enabled is not True or type(expected_source) is not str
+            or expected_source not in {"yubhub", "pegel", "jobseveryhour"}
             or type(repository) is not SQLiteRepository or repository.remote_url
             or not _fixture_client(client) or client.is_closed or client.follow_redirects
             or type(direct_verification_state) is not DirectVerificationRunState
