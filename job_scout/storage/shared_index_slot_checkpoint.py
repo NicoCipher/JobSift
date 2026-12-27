@@ -21,8 +21,11 @@ from job_scout.storage.shared_index_counter_snapshot import (
     encode_counter_checkpoint,
 )
 from job_scout.storage.shared_index_quota import (
+    MAX_PEGEL_COOLDOWN_SECONDS,
     MAX_RUN_RECORDS,
     MAX_RUN_REQUESTS,
+    PEGEL_COOLDOWN_KEY,
+    PEGEL_COOLDOWN_SOURCE,
     ProviderFloor,
     QuotaDenial,
     Reservation,
@@ -30,7 +33,9 @@ from job_scout.storage.shared_index_quota import (
     SharedIndexQuota,
     _apply_floor,
     _decode,
+    _encode,
     _integer,
+    _pegel_cooldown_until,
     _scope_day,
     _utc,
     _uuid4,
@@ -101,8 +106,9 @@ def _export(store: SourceDiscoveryStore) -> bytes:
     with store.repository.connect() as conn:
         rows = tuple(CursorImage(*tuple(row)) for row in conn.execute(
             "SELECT discovery_source,query_id,crawl_id,page,pages,updated_at "
-            "FROM source_discovery_cursors WHERE discovery_source=?",
-            (SHARED_INDEX_QUOTA_SOURCE,)).fetchall())
+            "FROM source_discovery_cursors WHERE discovery_source=? "
+            "OR (discovery_source=? AND query_id=?)",
+            (SHARED_INDEX_QUOTA_SOURCE, PEGEL_COOLDOWN_SOURCE, PEGEL_COOLDOWN_KEY)).fetchall())
     return encode_counter_checkpoint(rows)
 
 
@@ -191,6 +197,82 @@ def propose_slot_settlement(checkpoint: bytes,
             if guard.settle(reservation, actual_records=actual, floor=floor):
                 accepted += 1
         return SlotSettlementProposal(_export(guard.store), accepted, len(receipts) - accepted)
+
+
+@dataclass(frozen=True)
+class SlotPegelCooldownProposal:
+    checkpoint: bytes = field(repr=False)
+    # A rate-limited response never confirms zero records or grants egress.
+    admission_authority: bool = False
+
+
+def propose_pegel_cooldown(checkpoint: bytes, plan: SlotQuotaPlan, reservation: Reservation, *,
+                           now: datetime, retry_after_seconds: int) -> SlotPegelCooldownProposal:
+    """Persist one independently authenticated exact 429 while retaining its debit.
+
+    The future protected caller must authenticate the physical response and
+    parse Retry-After against the configured provider policy; this transition
+    cannot authorize a request or prove that zero records were charged.
+    """
+    now = _utc(now)
+    scope = _scope(plan, now)
+    if (plan.attempts != (PlannedQuotaAttempt("headcountlabs", 50), PlannedQuotaAttempt("pegel", 10))
+            or type(reservation) is not Reservation or type(reservation.scope) is not RunScope
+            or reservation.scope != scope or reservation.ordinal != 1 or reservation.max_records != 10
+            or reservation.source != "pegel" or reservation.bootstrap is not False
+            or not _uuid4(reservation.token)
+            or not _integer(reservation.ordinal, limit=len(plan.attempts) - 1)
+            or not _integer(reservation.max_records, limit=scope.record_cap)
+            or not reservation.max_records
+            or plan.attempts[reservation.ordinal] != PlannedQuotaAttempt("pegel", reservation.max_records)
+            or not _integer(retry_after_seconds, limit=MAX_PEGEL_COOLDOWN_SECONDS)
+            or retry_after_seconds < 1):
+        raise ValueError("exact pending Pegel receipt and bounded cooldown required")
+    with TemporaryDirectory(prefix="jobsift-quota-pegel-hold-") as directory:
+        store = _restore(directory, checkpoint)
+        guard = SharedIndexQuota(store, clock=lambda: now)
+        with store.repository.connect() as conn:
+            at = guard._begin(conn)
+            run = guard._run(conn, "run:" + reservation.scope.run_id, reservation.scope)
+            if (run is None or len(run["attempts"]) != 2
+                    or run["attempts"][0][1:3] != ["headcountlabs", 50]
+                    or run["attempts"][0][4] is not False
+                    or not _integer(run["attempts"][0][3], limit=50)
+                    or run["attempts"][reservation.ordinal] != [
+                        reservation.token, "pegel", reservation.max_records, None, False]):
+                raise ValueError("Pegel cooldown receipt mismatch")
+            # Existing state validation ensures pending counters are consistent;
+            # this transition leaves the entire debit and attempt unchanged.
+            state = guard._state(conn, at)
+            if _utc(datetime.fromisoformat(state["last_at"])) > at:
+                raise ValueError("Pegel cooldown clock regressed")
+            until = at + timedelta(seconds=retry_after_seconds)
+            existing = conn.execute(
+                "SELECT crawl_id,page,pages,updated_at FROM source_discovery_cursors "
+                "WHERE discovery_source=? AND query_id=?",
+                (PEGEL_COOLDOWN_SOURCE, PEGEL_COOLDOWN_KEY),
+            ).fetchone()
+            if existing is not None:
+                previous, observed = _pegel_cooldown_until(*tuple(existing))
+                if observed > at:
+                    raise ValueError("Pegel cooldown clock regressed")
+                # Exactly one Pegel permit exists in the immutable combined
+                # slot. The observed hour durably consumes its 429 hold,
+                # even when that hold has since expired within the hour.
+                if observed.replace(minute=0, second=0, microsecond=0) == plan.original_hour:
+                    raise ValueError("Pegel cooldown receipt already consumed")
+                until = max(until, previous)
+            payload = _encode({"until": until.isoformat(), "reason": "http_429",
+                               "seconds": int((until - at).total_seconds())})
+            _pegel_cooldown_until(payload, 0, 1, at.isoformat())
+            conn.execute(
+                "INSERT INTO source_discovery_cursors "
+                "(discovery_source,query_id,crawl_id,page,pages,updated_at) VALUES (?,?,?,?,?,?) "
+                "ON CONFLICT(discovery_source,query_id) DO UPDATE SET "
+                "crawl_id=excluded.crawl_id,updated_at=excluded.updated_at",
+                (PEGEL_COOLDOWN_SOURCE, PEGEL_COOLDOWN_KEY, payload, 0, 1, at.isoformat()),
+            )
+        return SlotPegelCooldownProposal(_export(store))
 
 
 def _bootstrap_scope(now: datetime) -> RunScope:
