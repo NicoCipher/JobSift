@@ -68,12 +68,15 @@ def _require(condition):
         raise GenesisHeld("index journal genesis held")
 
 
-def _api(client, token, method, path, *, expected=200, body=None, cap=64 * 1024, array=False):
+def _api(client, token, method, path, *, expected=200, body=None, cap=64 * 1024, array=False, require_uncached=False):
     _require(type(token) is str and 0 < len(token) <= 4096 and token.isascii() and token.strip() == token)
     url = httpx.URL(_API + path)
     headers = {"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
                "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "JobSift-IndexGenesis/1.0",
                "Accept-Encoding": "identity"}
+    if require_uncached:
+        _require(method == "GET")
+        headers["Cache-Control"] = "no-cache, no-store"
     if body is not None:
         headers["Content-Type"] = "application/json"
     request = httpx.Request(method, url, headers=headers, content=None if body is None else _canonical(body),
@@ -82,6 +85,8 @@ def _api(client, token, method, path, *, expected=200, body=None, cap=64 * 1024,
     try:
         _require(response.status_code == expected and not response.history and response.request.url == url
                  and response.request.method == method and not response.headers.get_list("set-cookie"))
+        if require_uncached:
+            _require(response.headers.get_list("age") in ([], ["0"]))
         if expected == 204:
             return None
         media = response.headers.get_list("content-type")

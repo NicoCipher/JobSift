@@ -1,0 +1,158 @@
+"""Exact manual continuation replay; no network, Neon, Sheet or new collector."""
+import base64
+import hashlib
+import json
+import os
+import socket
+import tempfile
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from unittest.mock import patch
+
+import httpx
+import pytest
+from test_headcount_first_journal_run import Fixture
+from test_shared_index_slot_checkpoint import _seed
+
+from job_scout import headcount_first_journal_run as runner
+from job_scout import headcount_manual_continuation_scope as scope
+from job_scout import private_link_report as crypto
+from job_scout.domain.models import SearchBrief
+from job_scout.headcount_usage_fields import _TIME_BASIS, _month_reset
+from job_scout.index_journal_genesis import GenesisHeld
+from job_scout.operator_clients import provisioning_payload_sha256
+from job_scout.private_delivery_evidence import open_private_delivery_evidence
+from job_scout.review_evidence import _stable_brief_fingerprint
+from job_scout.storage.shared_index_checkpoint_encryption import seal_counter_checkpoint
+from job_scout.storage.shared_index_counter_snapshot import decode_counter_checkpoint
+from job_scout.storage.shared_index_journal import (
+    JOURNAL_REF,
+    REPOSITORY_ID,
+    IndexCheckpointRecord,
+)
+from job_scout.storage.shared_index_quota import ProviderFloor
+
+
+@pytest.mark.parametrize("ready",[True,False])
+def test_manual_continuation_existing_pipeline_positive_and_no_replay(ready):
+    now=datetime.now(UTC)
+    hour=now.replace(minute=0,second=0,microsecond=0)
+    key=os.urandom(32)
+    seed_at=now if ready else now-timedelta(days=1)
+    with patch('test_shared_index_slot_checkpoint.NOW',seed_at), patch('test_shared_index_slot_checkpoint._floor',
+                return_value=ProviderFloor(seed_at.date().isoformat(),seed_at.strftime('%Y-%m'),0,0)):
+        fixture=Fixture(key)
+        fixture.record=IndexCheckpointRecord('a'*40,'b'*40,seal_counter_checkpoint(decode_counter_checkpoint(_seed()),
+            key=key,repository_id=REPOSITORY_ID,ref=JOURNAL_REF,parent='b'*40))
+    run=scope.VerifiedManualContinuationRun(12345,'c'*40,hour,now,fixture.pin())
+    brief=SearchBrief.model_validate({'client_id':'synthetic-continuation','target_roles':['Software Engineer'],
+        'target_market':{'countries':['United States'],'intent':'must','unknown_policy':'review'},
+        'work_mode':{'modes':['remote'],'intent':'must','unknown_policy':'review'},
+        'posting_freshness':{'max_age_hours':72,'unknown_policy':'reject'}})
+    stored=provisioning_payload_sha256(brief.model_dump(mode='json'));stable=_stable_brief_fingerprint(brief);profile='e'*64
+    recipient=crypto.generate_recipient_key();calls=[]
+    url='https://jobs.smartrecruiters.com/Example0/7000000000-role'
+    prefix='JOBSIFT_INDEX_HCL_CONTINUATION'
+    policy={'mode':'owner-attested-manual-continuation-v1','repository_id':int(scope.REPOSITORY_ID),'run_id':run.run_id,
+        'run_head':run.head,'run_attempt':1,'ref':'refs/heads/main','pin_head':run.predecessor.head,
+        'pin_parent':run.predecessor.parent,'pin_digest':run.predecessor.ciphertext_sha256,
+        'baseline_run_id':scope.BASELINE_RUN_ID,'baseline_head':scope.BASELINE_HEAD,'baseline_at':scope.BASELINE_AT.isoformat(),
+        'runtime_environment_id':scope.RUNTIME_ENVIRONMENT_ID,'secret_name':'HEADCOUNTLABS_API_KEY',
+        'no_credential_shadow':True,'sole_account_consumer_confirmed':True,'no_intervening_source_run':True,
+        'other_sources_held':True,'owner_paid_usage_off_confirmed':True,'owner_profile_unchanged_confirmed':True,
+        'stored_sha256':stored,'stable_sha256':stable,'profile_control_sha256':profile,'managed_revision':1,
+        'key_updated_at':scope.KEY_UPDATE_MINUTE.isoformat(),'metadata_checked_at':now.isoformat(),
+        'paid_off_checked_at':now.isoformat(),'profile_checked_at':now.isoformat()}
+    raw=json.dumps(policy,sort_keys=True,separators=(',',':'),ensure_ascii=True)
+    def handler(_transport,request):
+        calls.append((request.url.host,request.url.path))
+        if request.url.host=='api.headcountlabs.com':
+            analytics=request.url.path=='/v1/usage/analytics'
+            assert fixture.creations==(1 if analytics or ready else 3)
+            headers={'content-type':'application/json','X-Data-Requests-Window':'day','X-Data-Requests-Used':'1' if analytics else '2',
+                'X-Data-Requests-Limit':'1000','X-Data-Requests-Remaining':'999' if analytics else '998','X-Data-Records-Used':'0' if analytics else '1',
+                'X-Data-Records-Limit':'100000','X-Data-Records-Remaining':'100000' if analytics else '99999',
+                'X-Data-Records-Charged':'0' if analytics else '1','X-Data-Records-Reset':_month_reset(now).strftime('%Y-%m-%dT%H:%M:%SZ')}
+            if analytics:
+                body={'query_timestamp':datetime.now(UTC).isoformat(),'time_basis':_TIME_BASIS,'group_by':None,'data':[]}
+            else:
+                assert request.url.params['limit']=='50'
+                body={'data':[{'job_id':'synthetic-0','employer_name':{'state':'known','value':'Example 0'},
+                    'title':{'state':'known','value':'Senior Software Engineer'},'work_arrangement':{'state':'known','value':'remote'},
+                    'locations':[{'state':'known','value':{'country':'US'}}],'currentness':'current','stale':False,
+                    'postings':[{'source':'smartrecruiters','posting_status':'listed','posting_url':{'state':'known','value':url},
+                                 'application_url':{'state':'known','value':url+'/apply'}}]}]}
+            return httpx.Response(200,headers=headers,stream=httpx.ByteStream(json.dumps(body).encode()))
+        assert fixture.creations==(2 if ready else 4)
+        if request.url.host=='api.smartrecruiters.com':
+            return httpx.Response(200,json={'id':'7000000000','name':'Senior Software Engineer','active':True,
+                'releasedDate':(now-timedelta(hours=8)).isoformat(),'postingUrl':url,'applyUrl':url+'/apply',
+                'company':{'identifier':'Example0','name':'Example 0'},'location':{'country':'us','remote':True,'city':'Remote'},
+                'jobAd':{'sections':{'jobDescription':{'text':'Remote software engineer role'}}}})
+        if request.url.host=='jobs.smartrecruiters.com':
+            return httpx.Response(200,headers={'content-type':'text/html'},text='<form><input type="email"><input type="file" name="resume"><button type="submit">Apply</button></form>')
+        pytest.fail('unexpected transport')
+    with tempfile.TemporaryDirectory() as tmp:
+        env={'RUNNER_TEMP':tmp,'GITHUB_ACTIONS':'true','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_REPOSITORY':'NicoCipher/JobSift',
+             'GITHUB_REPOSITORY_ID':'1356268330','GITHUB_REPOSITORY_OWNER':'NicoCipher','GITHUB_WORKFLOW':'Review source search',
+             'GITHUB_WORKFLOW_REF':'NicoCipher/JobSift/.github/workflows/review-source-search.yml@refs/heads/main',
+             'GITHUB_REF':'refs/heads/main','GITHUB_SHA':run.head,'GITHUB_WORKFLOW_SHA':run.head,'GITHUB_RUN_ID':str(run.run_id),
+             'GITHUB_RUN_ATTEMPT':'1',prefix+'_MODE':'true','JOBSIFT_INDEX_HCL_FIRST_MODE':'false',
+             prefix+'_RECIPIENT':crypto.recipient_public_key(recipient),prefix+'_MANAGED_BRIEF':base64.b64encode(json.dumps(brief.model_dump(mode='json')).encode()).decode(),
+             prefix+'_BRIEF_SHA':stored,prefix+'_STABLE_SHA':stable,prefix+'_PROFILE_SHA':profile,prefix+'_MANAGED_REVISION':'1',
+             prefix+'_CONTINUITY':raw,prefix+'_CONTINUITY_SHA':hashlib.sha256(raw.encode()).hexdigest(),
+             'JOBSIFT_INDEX_JOURNAL_AEAD_KEY':base64.b64encode(key).decode(),'HEADCOUNTLABS_API_KEY':'synthetic-key'}
+        with patch.dict(os.environ,{},clear=True),patch.object(socket.socket,'connect',side_effect=AssertionError('no network')), \
+             patch('socket.getaddrinfo',side_effect=AssertionError('no DNS')),patch.object(httpx.HTTPTransport,'handle_request',handler), \
+             patch.object(runner,'verify_manual_continuation_run',return_value=run),patch.object(runner,'_install_token',return_value='ghs_synthetic'), \
+             patch.object(runner,'_verify_rules'),patch.object(runner,'_api'),patch.object(runner,'_writer',return_value=fixture), \
+             patch.object(runner,'resolve_recurring_predecessor',side_effect=lambda *_a,**_k:fixture.pin()):
+            assert runner._source(env)
+            artifact=Path(tmp,'jobsift-continuation-managed-delivery.enc')
+            evidence=open_private_delivery_evidence(recipient,artifact.read_bytes(),run_id=run.run_id,attempt=1,head_sha=run.head)
+            assert evidence.job.source_job_id=='7000000000'
+            before=list(calls);artifact.unlink()
+            with pytest.raises(GenesisHeld):
+                runner._source(env)
+            assert calls==before
+    assert fixture.creations==(2 if ready else 4)
+    assert [host for host,_ in calls]==(['api.headcountlabs.com'] if ready else ['api.headcountlabs.com']*2)+['api.smartrecruiters.com','jobs.smartrecruiters.com']
+
+
+@pytest.mark.parametrize('failure',[None,'first_pin','cross_mode','foreign_owner','missing_approval'])
+def test_exact_manual_run_owner_and_distinct_pin(failure):
+    now=datetime.now(UTC);prefix='JOBSIFT_INDEX_HCL_CONTINUATION';head='c'*40;run='12345'
+    env={'GITHUB_ACTIONS':'true','GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_REPOSITORY':scope.REPOSITORY,
+        'GITHUB_REPOSITORY_ID':scope.REPOSITORY_ID,'GITHUB_REPOSITORY_OWNER_ID':scope.OWNER_ID,
+        'GITHUB_ACTOR_ID':scope.OWNER_ID,'GITHUB_ACTOR':'NicoCipher','GITHUB_TRIGGERING_ACTOR':'NicoCipher',
+        'GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_WORKFLOW_REF':f'{scope.REPOSITORY}/{scope.WORKFLOW}@refs/heads/main',
+        'GITHUB_SHA':head,'GITHUB_WORKFLOW_SHA':head,'GITHUB_RUN_ID':run,prefix+'_MODE':'true',prefix+'_HEAD':head,
+        prefix+'_RUN_ID':run,prefix+'_PIN_HEAD':'a'*40,prefix+'_PIN_PARENT':'b'*40,prefix+'_PIN_DIGEST':'d'*64,
+        'GITHUB_TOKEN':'fixture'}
+    if failure=='first_pin':
+        env[prefix+'_PIN_HEAD']=scope.FIRST_PIN.head
+    if failure=='cross_mode':
+        env['JOBSIFT_INDEX_HCL_FIRST_MODE']='true'
+    calls=[]
+    def api(_client,_token,method,path,**kwargs):
+        assert method=='GET';calls.append(path)
+        if path.endswith('/actions/runs/'+run):
+            return {'id':int(run),'run_attempt':1,'event':'workflow_dispatch','head_branch':'main','head_sha':head,
+                'path':scope.WORKFLOW,'status':'in_progress','repository':{'id':int(scope.REPOSITORY_ID)},
+                'head_repository':{'id':int(scope.REPOSITORY_ID)},'actor':{'id':1 if failure=='foreign_owner' else int(scope.OWNER_ID)},
+                'triggering_actor':{'id':int(scope.OWNER_ID)},'created_at':now.isoformat()}
+        if path.endswith('/git/ref/heads/main'):
+            return {'ref':'refs/heads/main','object':{'sha':head}}
+        if path.endswith('/approvals'):
+            return [] if failure=='missing_approval' else [{'state':'approved','user':{'id':int(scope.OWNER_ID)},
+                'environments':[{'id':scope.RUNTIME_ENVIRONMENT_ID,'name':'jobsift-index-journal-genesis-dec27'}]}]
+        pytest.fail('unexpected request')
+    with patch.object(scope,'_api',api),patch.object(socket.socket,'connect',side_effect=AssertionError('no network')):
+        if failure is None:
+            assert scope.verify_manual_continuation_run(None,env,now=now).predecessor.head=='a'*40
+            assert len(calls)==3
+        else:
+            with pytest.raises(GenesisHeld):
+                scope.verify_manual_continuation_run(None,env,now=now)
+            if failure in {'first_pin','cross_mode'}:
+                assert calls==[]

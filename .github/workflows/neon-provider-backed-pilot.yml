@@ -1,0 +1,59 @@
+name: Protected provider-backed Neon delivery pilot
+
+# Manual, disabled by default. No scheduled trigger or source operation.
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: jobsift-client-delivery-mutation
+  cancel-in-progress: false
+
+jobs:
+  owner-pilot:
+    if: ${{ github.ref == 'refs/heads/main' && github.run_attempt == 1 && github.actor == 'NicoCipher' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: jobsift-neon-provider-pilot-dec27
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install existing native and Sheets runtime
+        run: python -m pip install -e '.[sheets,postgres]'
+      - name: Execute exact owner-approved already-prepared receipt once
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          JOBSIFT_NEON_TRANSFER_GUARD: 'true'
+          JOBSIFT_NEON_PILOT_ENABLED: ${{ vars.JOBSIFT_NEON_PILOT_ENABLED }}
+          JOBSIFT_NEON_PILOT_WORKFLOW_ID: ${{ vars.JOBSIFT_NEON_PILOT_WORKFLOW_ID }}
+          JOBSIFT_NEON_PILOT_ENV_ID: ${{ vars.JOBSIFT_NEON_PILOT_ENV_ID }}
+          JOBSIFT_NEON_PILOT_ENV_UPDATED_AT: ${{ vars.JOBSIFT_NEON_PILOT_ENV_UPDATED_AT }}
+          JOBSIFT_NEON_PILOT_RUN_ID: ${{ vars.JOBSIFT_NEON_PILOT_RUN_ID }}
+          JOBSIFT_NEON_PILOT_HEAD: ${{ vars.JOBSIFT_NEON_PILOT_HEAD }}
+          JOBSIFT_NEON_PILOT_CREATION_RULE: ${{ vars.JOBSIFT_NEON_PILOT_CREATION_RULE }}
+          JOBSIFT_NEON_PILOT_IMMUTABLE_RULE: ${{ vars.JOBSIFT_NEON_PILOT_IMMUTABLE_RULE }}
+          JOBSIFT_NEON_PILOT_RULES_SHA256: ${{ vars.JOBSIFT_NEON_PILOT_RULES_SHA256 }}
+          JOBSIFT_NEON_PILOT_RULES_MODE: ${{ vars.JOBSIFT_NEON_PILOT_RULES_MODE }}
+          JOBSIFT_NEON_PILOT_OWNER_RULE_WITNESS: ${{ secrets.JOBSIFT_NEON_PILOT_OWNER_RULE_WITNESS }}
+          JOBSIFT_NEON_PILOT_OWNER_RULE_WITNESS_SHA256: ${{ vars.JOBSIFT_NEON_PILOT_OWNER_RULE_WITNESS_SHA256 }}
+          JOBSIFT_NEON_PILOT_SCOPE_SHA256: ${{ vars.JOBSIFT_NEON_PILOT_SCOPE_SHA256 }}
+          JOBSIFT_NEON_PILOT_APPROVAL_SHA256: ${{ vars.JOBSIFT_NEON_PILOT_APPROVAL_SHA256 }}
+          JOBSIFT_NEON_PILOT_SCOPE: ${{ secrets.JOBSIFT_NEON_PILOT_SCOPE }}
+          JOBSIFT_NEON_PILOT_RECEIPT: ${{ secrets.JOBSIFT_NEON_PILOT_RECEIPT }}
+          JOBSIFT_NEON_PILOT_PREPARED_EVIDENCE: ${{ secrets.JOBSIFT_NEON_PILOT_PREPARED_EVIDENCE }}
+          JOBSIFT_NEON_PILOT_DB_HOST: ${{ secrets.JOBSIFT_NEON_PILOT_DB_HOST }}
+          JOBSIFT_NEON_PILOT_DB_NAME: ${{ secrets.JOBSIFT_NEON_PILOT_DB_NAME }}
+          JOBSIFT_NEON_PILOT_DB_ROLE: ${{ secrets.JOBSIFT_NEON_PILOT_DB_ROLE }}
+          JOBSIFT_NEON_PILOT_UPSTREAM_IP: ${{ secrets.JOBSIFT_NEON_PILOT_UPSTREAM_IP }}
+          JOBSIFT_NEON_PILOT_DATABASE_DSN: ${{ secrets.JOBSIFT_NEON_PILOT_DATABASE_DSN }}
+          JOBSIFT_NEON_PILOT_GOOGLE_JSON: ${{ secrets.JOBSIFT_NEON_PILOT_GOOGLE_JSON }}
+          JOBSIFT_NEON_PILOT_METER_KEY: ${{ secrets.JOBSIFT_NEON_PILOT_METER_KEY }}
+          JOBSIFT_INDEX_WRITER_APP_PEM: ${{ secrets.JOBSIFT_INDEX_WRITER_APP_PEM }}
+        run: timeout --signal=TERM --kill-after=2s 540s python -m job_scout.neon_provider_pilot_launcher

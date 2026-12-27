@@ -8,6 +8,11 @@ on:
         required: false
         type: boolean
         default: false
+      headcount_journal_continuation:
+        description: One newly authorized protected journal-backed US Headcount continuation (no delivery)
+        required: false
+        type: boolean
+        default: false
       known_board_review:
         description: Run ranked known-board checks only (ten ATSs, no delivery)
         required: false
@@ -73,7 +78,7 @@ concurrency:
 
 jobs:
   review:
-    if: ${{ inputs.headcount_journal_first != true }}
+    if: ${{ inputs.headcount_journal_first != true && inputs.headcount_journal_continuation != true }}
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
@@ -450,7 +455,7 @@ jobs:
           python -m validation.breezy_identity_structure --fixed-kreative-identity >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || { rc=$?; echo "Isolated identity diagnostic incomplete." >&2; exit "$rc"; }
 
   first_journal_preflight:
-    if: ${{ inputs.headcount_journal_first == true && github.repository_id == '1356268330' && github.actor_id == '155632225' && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
+    if: ${{ ((inputs.headcount_journal_first == true && inputs.headcount_journal_continuation != true) || (inputs.headcount_journal_continuation == true && inputs.headcount_journal_first != true)) && github.repository_id == '1356268330' && github.actor_id == '155632225' && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
     runs-on: ubuntu-latest
     timeout-minutes: 4
     steps:
@@ -474,7 +479,7 @@ jobs:
           sleep 120
   first_journal_source:
     needs: first_journal_preflight
-    if: ${{ needs.first_journal_preflight.result == 'success' && inputs.headcount_journal_first == true && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
+    if: ${{ needs.first_journal_preflight.result == 'success' && ((inputs.headcount_journal_first == true && inputs.headcount_journal_continuation != true) || (inputs.headcount_journal_continuation == true && inputs.headcount_journal_first != true)) && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
     environment: jobsift-index-journal-genesis-dec27
     permissions:
       contents: read
@@ -486,9 +491,19 @@ jobs:
         env:
           APPROVED_HEAD: ${{ vars.JOBSIFT_INDEX_HCL_FIRST_HEAD }}
           APPROVED_RUN: ${{ vars.JOBSIFT_INDEX_HCL_FIRST_RUN_ID }}
+          CONTINUATION_HEAD: ${{ vars.JOBSIFT_INDEX_HCL_CONTINUATION_HEAD }}
+          CONTINUATION_RUN: ${{ vars.JOBSIFT_INDEX_HCL_CONTINUATION_RUN_ID }}
+          FIRST_MODE: ${{ inputs.headcount_journal_first }}
+          CONTINUATION_MODE: ${{ inputs.headcount_journal_continuation }}
         run: |
           set -euo pipefail
-          [[ "$GITHUB_SHA" == "$APPROVED_HEAD" && "$GITHUB_RUN_ID" == "$APPROVED_RUN" ]]
+          if [[ "$FIRST_MODE" == true && "$CONTINUATION_MODE" == false ]]; then
+            [[ "$GITHUB_SHA" == "$APPROVED_HEAD" && "$GITHUB_RUN_ID" == "$APPROVED_RUN" ]]
+          elif [[ "$FIRST_MODE" == false && "$CONTINUATION_MODE" == true ]]; then
+            [[ "$GITHUB_SHA" == "$CONTINUATION_HEAD" && "$GITHUB_RUN_ID" == "$CONTINUATION_RUN" ]]
+          else
+            exit 2
+          fi
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
@@ -503,6 +518,20 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           JOBSIFT_INDEX_HCL_FIRST_MODE: ${{ inputs.headcount_journal_first }}
+          JOBSIFT_INDEX_HCL_CONTINUATION_MODE: ${{ inputs.headcount_journal_continuation }}
+          JOBSIFT_INDEX_HCL_CONTINUATION_HEAD: ${{ vars.JOBSIFT_INDEX_HCL_CONTINUATION_HEAD }}
+          JOBSIFT_INDEX_HCL_CONTINUATION_RUN_ID: ${{ vars.JOBSIFT_INDEX_HCL_CONTINUATION_RUN_ID }}
+          JOBSIFT_INDEX_HCL_CONTINUATION_PIN_HEAD: ${{ vars.JOBSIFT_INDEX_HCL_CONTINUATION_PIN_HEAD }}
+          JOBSIFT_INDEX_HCL_CONTINUATION_PIN_PARENT: ${{ vars.JOBSIFT_INDEX_HCL_CONTINUATION_PIN_PARENT }}
+          JOBSIFT_INDEX_HCL_CONTINUATION_PIN_DIGEST: ${{ vars.JOBSIFT_INDEX_HCL_CONTINUATION_PIN_DIGEST }}
+          JOBSIFT_INDEX_HCL_CONTINUATION_CONTINUITY: ${{ vars.JOBSIFT_INDEX_HCL_CONTINUATION_CONTINUITY }}
+          JOBSIFT_INDEX_HCL_CONTINUATION_CONTINUITY_SHA: ${{ vars.JOBSIFT_INDEX_HCL_CONTINUATION_CONTINUITY_SHA }}
+          JOBSIFT_INDEX_HCL_CONTINUATION_BRIEF_SHA: ${{ vars.JOBSIFT_INDEX_HCL_CONTINUATION_BRIEF_SHA }}
+          JOBSIFT_INDEX_HCL_CONTINUATION_STABLE_SHA: ${{ vars.JOBSIFT_INDEX_HCL_CONTINUATION_STABLE_SHA }}
+          JOBSIFT_INDEX_HCL_CONTINUATION_PROFILE_SHA: ${{ vars.JOBSIFT_INDEX_HCL_CONTINUATION_PROFILE_SHA }}
+          JOBSIFT_INDEX_HCL_CONTINUATION_MANAGED_REVISION: ${{ vars.JOBSIFT_INDEX_HCL_CONTINUATION_MANAGED_REVISION }}
+          JOBSIFT_INDEX_HCL_CONTINUATION_RECIPIENT: ${{ inputs.private_link_report_recipient }}
+          JOBSIFT_INDEX_HCL_CONTINUATION_MANAGED_BRIEF: ${{ secrets.JOBSIFT_INDEX_HCL_CONTINUATION_MANAGED_BRIEF }}
           JOBSIFT_INDEX_HCL_FIRST_HEAD: ${{ vars.JOBSIFT_INDEX_HCL_FIRST_HEAD }}
           JOBSIFT_INDEX_HCL_FIRST_RUN_ID: ${{ vars.JOBSIFT_INDEX_HCL_FIRST_RUN_ID }}
           JOBSIFT_INDEX_HCL_FIRST_PIN_HEAD: ${{ vars.JOBSIFT_INDEX_HCL_FIRST_PIN_HEAD }}
@@ -521,12 +550,22 @@ jobs:
         run: |
           set -euo pipefail
           python -m job_scout.headcount_first_journal_run
-          if [[ -f "$RUNNER_TEMP/jobsift-first-managed-delivery.enc" ]]; then echo "candidate=true" >> "$GITHUB_OUTPUT"; fi
+          if [[ "$JOBSIFT_INDEX_HCL_FIRST_MODE" == true && -f "$RUNNER_TEMP/jobsift-first-managed-delivery.enc" ]]; then echo "candidate=true" >> "$GITHUB_OUTPUT"; fi
+          if [[ "$JOBSIFT_INDEX_HCL_CONTINUATION_MODE" == true && -f "$RUNNER_TEMP/jobsift-continuation-managed-delivery.enc" ]]; then echo "continuation_candidate=true" >> "$GITHUB_OUTPUT"; fi
       - name: Upload only encrypted private managed candidate
         if: ${{ steps.first_source.outputs.candidate == 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: jobsift-first-managed-delivery
           path: ${{ runner.temp }}/jobsift-first-managed-delivery.enc
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload only encrypted private continuation candidate
+        if: ${{ steps.first_source.outputs.continuation_candidate == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: jobsift-continuation-managed-delivery
+          path: ${{ runner.temp }}/jobsift-continuation-managed-delivery.enc
           if-no-files-found: error
           retention-days: 1
