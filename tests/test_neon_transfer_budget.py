@@ -49,13 +49,43 @@ def test_exact_decimal_ceiling_is_only_eligible_for_reservation():
     assert admission() == "eligible_for_reservation"
     assert admission(operation_ceiling_bytes=100_000_001) == "hold_transfer_ceiling"
     assert admission(replace(EVIDENCE, used_bytes=3_800_000_001)) == "hold_transfer_ceiling"
-    # The previous 4.7 GB policy must never admit its old boundary.
+    # Before the new explicit December window, the normal 4.0 GB rule applies.
     assert admission(replace(EVIDENCE, used_bytes=4_500_000_000)) == "hold_transfer_ceiling"
     zero = replace(EVIDENCE, used_bytes=0, outstanding_bytes=0)
     assert admission(zero, operation_ceiling_bytes=4_000_000_000) == "eligible_for_reservation"
     assert admission(zero, operation_ceiling_bytes=4_000_000_001) == "hold_transfer_ceiling"
     # Zero outstanding is permitted only with independent completeness proofs.
     assert admission(replace(EVIDENCE, outstanding_bytes=0)) == "eligible_for_reservation"
+
+
+def test_exact_owner_approved_december_window_and_january_reset():
+    approved_at = datetime(2026, 12, 27, 19, 41, 50, tzinfo=UTC)
+
+    def at(moment, *, used=4_583_726_838, outstanding=100_000_000, ceiling=16_273_162,
+           **evidence_changes):
+        start = moment.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        end = (start.replace(year=2027, month=1) if start.month == 12
+               else start.replace(month=2))
+        evidence = replace(
+            EVIDENCE, period_start=start, period_end=end, captured_at=moment,
+            metadata_updated_at=moment, used_bytes=used, outstanding_bytes=outstanding,
+            **evidence_changes,
+        )
+        return admission(evidence, now=moment, operation_ceiling_bytes=ceiling,
+                         operation_deadline=moment + timedelta(seconds=1))
+
+    assert at(approved_at - timedelta(seconds=1)) == "hold_transfer_ceiling"
+    assert at(approved_at) == "eligible_for_reservation"
+    assert at(approved_at, ceiling=16_273_163) == "hold_transfer_ceiling"
+    assert at(approved_at, used=0, outstanding=0, ceiling=4_000_000_000) == "eligible_for_reservation"
+    assert at(approved_at, used=0, outstanding=0, ceiling=4_000_000_001) == "hold_transfer_ceiling"
+    assert at(approved_at, outstanding_complete=False) == "hold_scope_unverified"
+    assert at(approved_at, other_consumers_accounted=False) == "hold_scope_unverified"
+    assert at(datetime(2026, 12, 31, 23, 59, 58, tzinfo=UTC)) == "eligible_for_reservation"
+    january = datetime(2027, 1, 1, tzinfo=UTC)
+    assert at(january) == "hold_transfer_ceiling"
+    assert at(january, used=3_800_000_000, ceiling=100_000_000) == "eligible_for_reservation"
+    assert at(january, used=3_800_000_000, ceiling=100_000_001) == "hold_transfer_ceiling"
 
 
 @pytest.mark.parametrize(
