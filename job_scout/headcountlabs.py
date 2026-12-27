@@ -855,6 +855,119 @@ def load_us_brief(path: Path = DEFAULT_US_BRIEF_PATH) -> SearchBrief | None:
     return load_search_brief(path)
 
 
+
+_ADMITTED_SIBLING_SELECTION = "admitted_sibling_v1"
+
+
+def _prefer_admitted_sibling(record, legacy, *, region, allowed_countries, brief,
+                            candidate_extractor, admitted):
+    """Prefer one unambiguous exact core sibling, never invent admission.
+
+    The ordinary selector remains the default for old cursor scopes. Optional
+    private-provider leads and record-level failures are never replaced.
+    """
+    from job_scout.exact_core_posting import CORE_DETAIL_PROVIDERS
+
+    if (legacy.rejection_reason is not None or not legacy.ats_candidate
+            or legacy.source_platform not in CORE_DETAIL_PROVIDERS
+            or legacy.ats_candidate.get("source") != legacy.source_platform
+            or not admitted):
+        return legacy
+
+    def exact(url, source=None):
+        if not isinstance(url, str) or not url.strip() or len(url) > 2048:
+            return None
+        url = url.strip()
+        parsed = urlsplit(url)
+        if parsed.scheme != "https" or parsed.username or parsed.password or parsed.fragment:
+            return None
+        candidate = candidate_extractor(url)
+        if not candidate or candidate.get("source") not in CORE_DETAIL_PROVIDERS:
+            return None
+        actual_source = candidate["source"]
+        if source is not None and actual_source != source:
+            return None
+        source = actual_source
+        posting, external = extract_posting_coordinates(url, candidate)
+        requested = external if source == "workday" else posting
+        if not requested or (source == "greenhouse" and (not posting.isdigit() or int(posting) < 1)):
+            return None
+        return (source, candidate["target_identity"], requested,
+                _digest_json(candidate["coordinates"])), posting, external
+
+    try:
+        first = exact(legacy.discovered_url, legacy.source_platform)
+        if first is not None and first[0][1] in admitted:
+            return legacy
+        postings = record.get("postings")
+        if not isinstance(postings, list) or not 2 <= len(postings) <= 64:
+            return legacy
+        observations = {}
+        source_ids = {}
+        possible = []
+        for posting in postings:
+            if isinstance(posting, dict):
+                declared = posting.get("source_posting_id")
+                platform = posting.get("source")
+                if isinstance(declared, str) and declared.strip() and isinstance(platform, str):
+                    key = (platform, declared.strip())
+                    source_ids[key] = source_ids.get(key, 0) + 1
+        for posting in postings:
+            if not isinstance(posting, dict):
+                continue
+            source = str(posting.get("source") or "unknown")
+            matches = {}
+            for field in ("application_url", "posting_url"):
+                coordinate = exact(unwrap_field(posting.get(field)))
+                if coordinate is not None:
+                    key, post_id, external = coordinate
+                    matches[key] = (post_id, external)
+            for key in matches:
+                observations[key] = observations.get(key, 0) + 1
+            if len(matches) != 1:
+                continue
+            key, (post_id, external) = next(iter(matches.items()))
+            if key[0] != source or key[1] not in admitted:
+                continue
+            if posting.get("posting_status") != "listed":
+                continue
+            check = posting.get("latest_application_check")
+            if check is not None and (not isinstance(check, dict)
+                                      or check.get("result") not in {"available", "unknown", "unchecked"}):
+                continue
+            explicit_id = posting.get("source_posting_id")
+            if explicit_id is not None and (
+                not isinstance(explicit_id, str) or not explicit_id.strip()
+                or (post_id is not None and explicit_id.strip() != post_id)
+            ):
+                continue
+            # A contradictory same-source raw ID without a parseable URL
+            # must not be discarded while promoting the other observation.
+            raw_key = (source, explicit_id.strip() if isinstance(explicit_id, str) else post_id)
+            allowed_mentions = int(isinstance(explicit_id, str))
+            if raw_key[1] is not None and source_ids.get(raw_key, 0) > allowed_mentions:
+                continue
+            # Use the same extraction and record eligibility gates; only
+            # examine this actual posting, never combine fields across links.
+            lead = extract_headcountlabs_lead(
+                {**record, "postings": [posting]}, region=region, allowed_countries=allowed_countries,
+                brief=brief, candidate_extractor=candidate_extractor,
+            )
+            if (lead.rejection_reason or not lead.ats_candidate
+                    or lead.source_platform != source
+                    or lead.provider_posting_id != post_id
+                    or lead.external_path != external):
+                continue
+            chosen = exact(lead.discovered_url, source)
+            if chosen is not None and chosen[0] == key:
+                possible.append((key, lead))
+        if len(possible) == 1 and observations[possible[0][0]] == 1:
+            return possible[0][1]
+    except (KeyError, TypeError, ValueError):
+        return legacy
+    return legacy
+
+
 class HeadcountLabsDiscovery:
     """Bounded, quota-guarded, incremental discovery against Headcount Labs REST API."""
 
@@ -876,6 +989,7 @@ class HeadcountLabsDiscovery:
         candidate_extractor: Callable[[str], dict[str, Any] | None] | None = None,
         lead_handler: Callable[..., dict[str, Any]] | None = None,
         resume_context: str | None = None,
+        prefer_admitted_sibling: bool = False,
         only_region: str | None = None,
         publication_cursor_scope: str | None = None,
         clock: Callable[[], datetime] | None = None,
@@ -906,6 +1020,9 @@ class HeadcountLabsDiscovery:
         self.candidate_extractor = candidate_extractor or _default_candidate_extractor
         self.lead_handler = lead_handler
         self.resume_context = resume_context
+        if type(prefer_admitted_sibling) is not bool:
+            raise ValueError("invalid posting selection policy")
+        self.prefer_admitted_sibling = prefer_admitted_sibling and bool(lead_handler and resume_context)
         if (only_region not in (None, "us", "eu")
                 or (only_region is None) != (publication_cursor_scope is None)
                 or publication_cursor_scope is not None and not re.fullmatch(r"[0-9a-f]{64}", publication_cursor_scope)):
@@ -1303,6 +1420,7 @@ class HeadcountLabsDiscovery:
         query_id: str,
         snapshot_id: str,
         queue_board_fallback: bool = True,
+        prefer_admitted_sibling: bool = False,
     ) -> dict[str, Any]:
         """Extract job-level leads and optionally queue secondary board fallback evidence."""
         failures: Counter[str] = Counter()
@@ -1328,6 +1446,12 @@ class HeadcountLabsDiscovery:
                 brief=brief,
                 candidate_extractor=self.candidate_extractor,
             )
+            if prefer_admitted_sibling:
+                lead = _prefer_admitted_sibling(
+                    record, lead, region=region, allowed_countries=allowed_countries,
+                    brief=brief, candidate_extractor=self.candidate_extractor,
+                    admitted=base_target_identities,
+                )
             leads.append(lead)
             if lead.rejection_reason is not None or lead.ats_candidate is None:
                 failures[lead.rejection_reason or "unknown"] += 1
@@ -1439,19 +1563,48 @@ class HeadcountLabsDiscovery:
         # search (without inheriting its incomplete coverage watermark).
         legacy_scope = expected_scope
         expected_scope = {**legacy_scope, "url_filter": "exact_url_local_v1"}
+        old_exact_scope = expected_scope
+        terminal = (
+            state.get("complete") is True
+            and type(state.get("chunk")) is int and state["chunk"] == len(chunks)
+            and state.get("cursor") is None and state.get("page_limit") is None
+            and state.get("page_progress") is None
+        )
+        stored_scope = state.get("scope")
+        new_scope = {**old_exact_scope, "posting_selection": _ADMITTED_SIBLING_SELECTION}
+        # The selection version is local, not a changed provider query.
+        # Legacy unfinished pages retain their original extraction algorithm.
+        if self.prefer_admitted_sibling:
+            if state.get("mode") == "filtered-list-v1" and stored_scope in (legacy_scope, old_exact_scope) and not terminal:
+                expected_scope = stored_scope
+            else:
+                expected_scope = new_scope
         legacy_application_url = (
             state.get("mode") == "filtered-list-v1"
-            and state.get("scope") == legacy_scope
-            and not (
-                state.get("complete") is True
-                and type(state.get("chunk")) is int and state["chunk"] == len(chunks)
-                and state.get("cursor") is None and state.get("page_limit") is None
-                and state.get("page_progress") is None
-            )
+            and stored_scope == legacy_scope and not terminal
         )
         if legacy_application_url:
             expected_scope = legacy_scope
-        if state.get("mode") == "filtered-list-v1" and state.get("scope") == expected_scope:
+
+        def held_selection():
+            return {
+                **{key: 0 for key in ("raw_leads", "canonical_ats_leads", "new_targets",
+                   "evidence_rows_inserted", "duplicates_suppressed", "already_in_frozen_registry")},
+                "region": region, "mode": "filtered_list", "records_consumed": 0,
+                "stopped_reason": "posting_selection_pending", "retry_required": 1,
+                "failures_by_reason": {}, "supported_urls_by_source": {},
+            }, month_used, remaining_run_records
+
+        if (isinstance(stored_scope, dict) and "posting_selection" in stored_scope
+                and (stored_scope["posting_selection"] != _ADMITTED_SIBLING_SELECTION
+                     or not self.prefer_admitted_sibling) and not terminal):
+            return held_selection()
+        same_scope = stored_scope == expected_scope
+        # A completed old exact-URL scope can retain its last watermark.
+        # The original legacy URL-filtered terminal behavior stays unchanged.
+        if self.prefer_admitted_sibling and terminal and stored_scope == old_exact_scope:
+            same_scope = True
+        if state.get("mode") == "filtered-list-v1" and same_scope:
             try:
                 if state.get("complete"):
                     previous = datetime.fromisoformat(state["started_at"]).astimezone(UTC)
@@ -1654,6 +1807,7 @@ class HeadcountLabsDiscovery:
                 region=region, allowed_countries=set(countries), brief=brief,
                 base_target_identities=base_target_identities, observed_at=now,
                 query_id=query_id, snapshot_id=snapshot_id,
+                prefer_admitted_sibling=expected_scope.get("posting_selection") == _ADMITTED_SIBLING_SELECTION,
             )
             leads = ingested.pop("_leads", [])
             if self.lead_handler is not None:

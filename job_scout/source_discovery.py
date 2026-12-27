@@ -1098,6 +1098,7 @@ def run_once(
                     allow_unconfigured_europe=False,
                     lead_handler=handle_leads if direct_limit else None,
                     resume_context=resume_context if direct_limit else None,
+                    prefer_admitted_sibling=bool(direct_limit),
                     **rotation_options,
                 )
                 headcountlabs_report = hcl_runner.discover(
