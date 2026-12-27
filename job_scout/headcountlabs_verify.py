@@ -73,7 +73,14 @@ from job_scout.headcountlabs import (
     load_us_brief,
     resolve_api_key,
 )
+from job_scout.matching.attendance import LEVER_PUBLIC_ATTENDANCE_KEY
 from job_scout.matching.matcher import match_job
+from job_scout.private_delivery_evidence import (
+    PrivateDeliveryEvidence,
+    PrivateJobProjection,
+    seal_private_delivery_evidence,
+    utc_text,
+)
 from job_scout.normalization.country_codes import country_name
 from job_scout.orchestration.daily_batch import prepare_daily_batch
 from job_scout.posting_freshness import AshbyPublicationProof
@@ -1099,6 +1106,9 @@ class _PrivateObservedForm:
     canonical: str = field(repr=False)
     apply: str | None = field(repr=False)
     observed_url: str = field(repr=False)
+    body_sha256: str | None = field(default=None, repr=False)
+    observed_at: datetime | None = field(default=None, repr=False)
+    requests: int = 0
 
     @classmethod
     def capture(cls, job: Job, proof: ApplicationProof) -> _PrivateObservedForm | None:
@@ -1107,7 +1117,8 @@ class _PrivateObservedForm:
         if (proof.status != "visible_application_controls" or not proof.requests or not proof.form_url
                 or not _exact(job, proof.form_url) or not private_report_url_allowed(job.source, proof.form_url)):
             return None
-        return cls(str(job.canonical_url), str(job.apply_url) if job.apply_url else None, proof.form_url)
+        return cls(str(job.canonical_url), str(job.apply_url) if job.apply_url else None,
+                   proof.form_url, proof.body_sha256, datetime.now(UTC), proof.requests)
 
     def matches(self, candidate: _PrivateSelectedCandidate) -> bool:
         return (candidate.canonical, candidate.apply) == (self.canonical, self.apply)
@@ -1124,6 +1135,7 @@ class _PrivateSelectedCandidate:
     apply: str | None = field(repr=False)
     form_status: str | None = None
     observed_form: _PrivateObservedForm | None = field(default=None, repr=False)
+    delivery_evidence: PrivateDeliveryEvidence | None = field(default=None, repr=False)
 
     def row(self, region: str) -> PrivateLinkRow | None:
         if self.form_status == "form_closed_signal":
@@ -1134,6 +1146,84 @@ class _PrivateSelectedCandidate:
         if not private_report_url_allowed(self.provider, url):
             return None
         return PrivateLinkRow(self.provider, region, url, "employer_verified" if visible else "review", visible)
+
+
+def _capture_delivery_evidence(*, job: Job, match: JobMatch, brief: SearchBrief,
+                               record_id: str, detail_observed_at: datetime | None,
+                               form: _PrivateObservedForm | None) -> PrivateDeliveryEvidence | None:
+    if (detail_observed_at is None or form is None or form.observed_at is None
+            or form.body_sha256 is None or not job.apply_url or job.posted_at is None
+            or match.decision != "strong_match" or match.job_id != job.id
+            or match.client_id != brief.client_id or not record_id):
+        return None
+    origin = job.raw_metadata.get("headcountlabs_discovery")
+    if (not isinstance(origin, dict) or origin.get("headcountlabs_job_id") != record_id
+            or origin.get("source_platform") != job.source):
+        return None
+    try:
+        fields = {
+            "id", "source", "source_job_id", "source_board_id", "title", "company", "employer_id",
+            "job_url", "canonical_url", "apply_url", "location_text", "country", "region",
+            "remote_status", "employment_type", "seniority", "content_fingerprint", "discovered_via",
+        }
+        projection = PrivateJobProjection(
+            **job.model_dump(mode="json", include=fields),
+            eligible_countries=tuple(sorted(job.eligible_countries)),
+            posted_at=utc_text(job.posted_at), discovered_at=utc_text(job.discovered_at),
+            last_seen_at=utc_text(job.last_seen_at),
+            lever_recurring_attendance=job.raw_metadata.get(LEVER_PUBLIC_ATTENDANCE_KEY) is True,
+        )
+        return PrivateDeliveryEvidence(
+            job=projection, source="headcountlabs", source_record_id=record_id, region="us",
+            client_id=brief.client_id, brief_sha256=_stable_brief_fingerprint(brief),
+            matcher_version=match.matcher_version, decision="strong_match",
+            match_evaluated_at=utc_text(match.evaluated_at),
+            detail_observed_at=utc_text(detail_observed_at), form_observed_at=utc_text(form.observed_at),
+            form_url=form.observed_url, form_requests=form.requests, form_body_sha256=form.body_sha256,
+            requires_employer_recheck=True,
+        )
+    except (ValueError, ValidationError, TypeError, OverflowError):
+        return None
+
+
+def _private_form_capable_leads(leads: Sequence[HeadcountLabsLead]) -> list[HeadcountLabsLead]:
+    """Exact local prefilter for this one private US proof; no employer I/O."""
+    selected: dict[tuple[str, str, str], HeadcountLabsLead] = {}
+    ambiguous: set[tuple[str, str, str]] = set()
+    for lead in leads:
+        candidate = lead.ats_candidate
+        source = lead.source_platform
+        url = lead.discovered_url
+        if (lead.rejection_reason is not None or lead.region != "us" or candidate is None
+                or source not in {"lever", "smartrecruiters"} or candidate.get("source") != source
+                or not lead.provider_posting_id or not private_report_url_allowed(source, url)):
+            continue
+        try:
+            target = _source_target(lead)
+            parts = urlsplit(url).path.strip("/").split("/")
+            posting = parts[1] if source == "lever" else parts[1].split("-", 1)[0]
+            board = target.board_id
+            if source == "lever":
+                instance, _, site = board.partition(":")
+                host = {"global": "jobs.lever.co", "eu": "jobs.eu.lever.co"}.get(instance)
+                if urlsplit(url).hostname != host or parts[0] != site:
+                    continue
+            elif parts[0].casefold() != board.casefold():
+                continue
+            if posting != lead.provider_posting_id:
+                continue
+            evidence_id = lead.source_posting_evidence.get("source_posting_id")
+            if evidence_id is not None and (type(evidence_id) is not str or evidence_id != posting):
+                ambiguous.add((source, board.casefold() if source == "smartrecruiters" else board, posting))
+                continue
+            key = (source, board.casefold() if source == "smartrecruiters" else board, posting)
+            if key in selected:
+                ambiguous.add(key)  # Don't select conflicting or repeated observations.
+            else:
+                selected[key] = lead
+        except (ValueError, KeyError, TypeError, IndexError):
+            continue
+    return [lead for key, lead in selected.items() if key not in ambiguous]
 
 
 def verify_and_route_leads(
@@ -1158,8 +1248,12 @@ def verify_and_route_leads(
     _capture_private_selected: Callable[[_PrivateSelectedCandidate], None] | None = None,
     _capture_private_negative: Callable[[_PrivateNegativeScope], None] | None = None,
     _capture_private_stale: Callable[[_PrivateNegativeScope], None] | None = None,
+    _private_form_scope: bool = False,
 ) -> dict[str, Any]:
     """Verify preserved leads individually and route only verified matches into Review."""
+    if _private_form_scope and (not check_application_forms or max_employer_requests != 5
+                                or _capture_private_selected is None):
+        raise ValueError("private form proof scope rejected")
     if accept_ashby_publication and (ashby_review_state is None or not ashby_review_boards):
         raise ValueError("Ashby publication proof requires explicit scoped board authorization")
     employer_publication_proofs = {}
@@ -1208,6 +1302,7 @@ def verify_and_route_leads(
     employer_requests = 0
     verified_jobs: list[Job] = []
     matches_by_job_id: dict[str, JobMatch] = {}
+    private_detail_times: dict[str, datetime] = {}
     disposition_counts: Counter[str] = Counter()
     deferred_counts: Counter[str] = Counter()
 
@@ -1221,6 +1316,8 @@ def verify_and_route_leads(
         for lead in leads
     ):
         form_reserve = min(3, max(1, max_employer_requests // 3))
+    if _private_form_scope:
+        form_reserve = 2
     detail_request_cap = max_employer_requests - form_reserve
 
     workable_deferred = False
@@ -1411,6 +1508,8 @@ def verify_and_route_leads(
 
         if result.job is not None:
             job = result.job
+            if _private_form_scope and result.verification_status == "verified" and result.employer_requests == 1:
+                private_detail_times[job.id] = datetime.now(UTC)
             match = match_job(job, brief)
             repository.upsert_job(job)
             repository.save_match(match)
@@ -1434,6 +1533,10 @@ def verify_and_route_leads(
                 }
             )
         results.append(result)
+        if _private_form_scope and result.verification_status in {
+            "network_error", "provider_error", "malformed_response", "rate_limited",
+        }:
+            break
 
     batch_selected_ids: set[str] = set()
     batch_counts: dict[str, int] = {}
@@ -1486,6 +1589,10 @@ def verify_and_route_leads(
     private_observed_forms: dict[str, _PrivateObservedForm] = {}
     if check_application_forms:
         halted = any(res.verification_status == "rate_limited" for res in finalized_results)
+        if _private_form_scope:
+            halted = halted or any(res.verification_status in {
+                "network_error", "provider_error", "malformed_response",
+            } for res in finalized_results)
         for job in verified_jobs:
             if job.id not in batch_selected_ids or job.id in application_proofs:
                 continue
@@ -1498,7 +1605,8 @@ def verify_and_route_leads(
                 application_proof_requests[job.id] = 0
                 continue
             proof = probe_application(
-                job, client, remaining_requests=max_employer_requests - employer_requests,
+                job, client, remaining_requests=(min(2, max_employer_requests - employer_requests)
+                                                 if _private_form_scope else max_employer_requests - employer_requests),
                 **({"retain_observed_form_url": True} if _capture_private_selected is not None else {}),
             )
             if _capture_private_selected is not None and (observed := _PrivateObservedForm.capture(job, proof)) is not None:
@@ -1508,6 +1616,8 @@ def verify_and_route_leads(
             application_proof_requests[job.id] = proof.requests
             if proof.status == "form_rate_limited":
                 halted = True
+            if _private_form_scope and proof.requests:
+                break  # At most one exact selected job's form, including same-job redirect.
 
     if _capture_private_selected is not None:
         # The last actual observation for each selected exact job must itself
@@ -1525,6 +1635,11 @@ def verify_and_route_leads(
                 _private_posting(job.source, job.source_job_id), str(job.canonical_url),
                 str(job.apply_url) if job.apply_url else None, application_proofs.get(job.id),
                 private_observed_forms.get(job.id),
+                _capture_delivery_evidence(
+                    job=job, match=matches_by_job_id[job.id], brief=brief,
+                    record_id=res.headcountlabs_job_id, detail_observed_at=private_detail_times.get(job.id),
+                    form=private_observed_forms.get(job.id),
+                ) if _private_form_scope else None,
             ))
 
     return {
@@ -1911,6 +2026,8 @@ def run_live_job_level_check(
     private_report_output: Path | None = None,
     private_report_run_id: int | None = None,
     private_report_attempt: int | None = None,
+    private_us_once: bool = False,
+    private_delivery_evidence_output: Path | None = None,
 ) -> dict[str, Any]:
     """Bounded, free-tier live auth/count/job-level check into disposable SQLite Review.
 
@@ -1919,15 +2036,28 @@ def run_live_job_level_check(
     private_requested = any(value is not None for value in (
         private_report_recipient, private_report_output, private_report_run_id, private_report_attempt,
     ))
+    if private_delivery_evidence_output is not None and not private_us_once:
+        raise ValueError("private delivery evidence rejected")
+    if private_us_once and (private_delivery_evidence_output is None
+                            or private_delivery_evidence_output.exists()
+                            or private_delivery_evidence_output.is_symlink()
+                            or not private_delivery_evidence_output.parent.is_dir()
+                            or (private_report_output is not None
+                                and private_delivery_evidence_output.resolve() == private_report_output.resolve())
+                            or (output is not None and private_delivery_evidence_output.resolve() == output.resolve())):
+        raise ValueError("private delivery evidence rejected")
+    if private_us_once and (not private_requested or max_records != 10 or max_employer_requests != 5
+                            or not check_application_forms or europe_rehearsal_countries is not None):
+        raise ValueError("private link report rejected")
     if private_requested:
         if (private_report_recipient is None or private_report_output is None
                 or private_report_run_id is None or private_report_attempt is None
-                or europe_rehearsal_countries is None or ashby_review_boards or accept_ashby_publication
+                or (europe_rehearsal_countries is None and not private_us_once) or ashby_review_boards or accept_ashby_publication
                 or not private_report_output.parent.is_dir()
                 or private_report_output.exists() or private_report_output.is_symlink()
                 or (output is not None and output.resolve() == private_report_output.resolve())):
             raise ValueError("private link report rejected")
-        if (private_report_run_id, private_report_attempt) != private_report_workflow_context(os.environ):
+        if (private_report_run_id, private_report_attempt) != private_report_workflow_context(os.environ, us_once=private_us_once):
             raise ValueError("private link report rejected")
         validate_private_report_recipient(private_report_recipient, run_id=private_report_run_id, attempt=private_report_attempt)
     current = (now or datetime.now(UTC)).astimezone(UTC)
@@ -1959,7 +2089,7 @@ def run_live_job_level_check(
 
     us_brief = load_us_brief()
     assert us_brief is not None
-    posted_since = (current - timedelta(hours=84)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    posted_since = (current - timedelta(hours=24 if private_us_once else 84)).strftime("%Y-%m-%dT%H:%M:%SZ")
     title_expr = build_title_advanced(us_brief)
     safe_max_records = min(max(int(max_records), 1), 100)
     safe_max_employer = min(max(int(max_employer_requests), 1), 30)
@@ -1985,6 +2115,43 @@ def run_live_job_level_check(
             timeout=httpx.Timeout(20.0), headers={"User-Agent": _USER_AGENT},
             **({"trust_env": False} if private_requested else {}),
         )
+        # Count physical requests, including redirect hops, before transport.
+        # These fresh private-mode clients have no retry transport configured.
+        physical = {"index": 0, "employer": 0}
+        employer_steps = {"detail": 0, "form": 0}
+        list_attempted = False
+        raw_records = None
+        provider_charge = None
+
+        def charge(kind, maximum):
+            def check(request):
+                nonlocal list_attempted
+                if request.method != "GET" or physical[kind] >= maximum:
+                    raise httpx.RequestError("isolated request held", request=request)
+                if kind == "employer":
+                    host = request.url.host
+                    category = ("detail" if host in {"api.lever.co", "api.eu.lever.co", "api.smartrecruiters.com"}
+                                else "form" if host in {"jobs.lever.co", "jobs.eu.lever.co", "jobs.smartrecruiters.com"}
+                                else None)
+                    if category is None or employer_steps[category] >= (3 if category == "detail" else 2):
+                        raise httpx.RequestError("isolated employer scope held", request=request)
+                    employer_steps[category] += 1
+                physical[kind] += 1
+                if kind == "index" and request.url.path == "/v1/jobs":
+                    list_attempted = True
+            return check
+
+        def observe_charge(response):
+            nonlocal provider_charge
+            if response.request.url.path == "/v1/jobs":
+                value = response.headers.get("X-Data-Records-Charged", "")
+                if re.fullmatch(r"0|[1-9][0-9]{0,8}", value):
+                    provider_charge = int(value)
+
+        if private_us_once:
+            client_hcl.event_hooks["request"].append(charge("index", 3))
+            client_hcl.event_hooks["response"].append(observe_charge)
+            client_ats.event_hooks["request"].append(charge("employer", 5))
         try:
             if eu_brief is not None:
                 private_rows = [] if private_requested else None
@@ -2026,12 +2193,21 @@ def run_live_job_level_check(
                 enabled=True,
                 monthly_record_cap=MONTHLY_RECORD_CAP,
                 max_records_per_run=safe_max_records,
-                max_requests_per_run=12,
+                max_requests_per_run=3 if private_us_once else 12,
                 us_brief=us_brief,
             )
             try:
                 month_used = discovery._preflight_usage(current)
             except HeadcountLabsStopError as exc:
+                if private_us_once:
+                    return {"mode": "headcountlabs_private_us_form_once", "status": "held",
+                            "production_writes": False, "api_requests_sent": physical["index"],
+                            "api_records_consumed": 0,
+                            "raw_indexed_records": 0, "provider_records_charged": 0, "list_attempted": False,
+                            "employer_requests_sent": physical["employer"],
+                            "detail_requests_sent": 0, "form_requests_sent": 0,
+                            "form_capable_leads": 0,
+                            "private_report_rows": 0, "private_report_status": "withheld"}
                 return {
                     "mode": "headcountlabs_live_job_check",
                     "status": "stopped",
@@ -2088,6 +2264,10 @@ def run_live_job_level_check(
                             now=current, expect_records=True, known_used=month_used,
                         )
                         items = list_body.get("data")
+                        if private_us_once:
+                            raw_records = len(items) if isinstance(items, list) else None
+                            if raw_records is None or provider_charge != raw_records:
+                                raise HeadcountLabsStopError("malformed_response", "Unconfirmed record accounting")
                         if (not isinstance(items, list) or len(items) > list_limit
                                 or discovery._records_consumed - charged_before > list_limit):
                             raise HeadcountLabsStopError("malformed_response", "Headcount returned a list beyond the reviewed record allowance")
@@ -2101,8 +2281,12 @@ def run_live_job_level_check(
                     stop_http = exc.http_status
                     stop_detail = str(exc)
 
+            private_selected = {}
+            private_negatives = []
+            eligible_private_leads = (_private_form_capable_leads(collected_leads)
+                                      if private_us_once and not stop_reason else [])
             routing = verify_and_route_leads(
-                collected_leads,
+                eligible_private_leads if private_us_once else collected_leads,
                 repository=repo,
                 brief=us_brief,
                 now=current,
@@ -2114,7 +2298,77 @@ def run_live_job_level_check(
                 ashby_review_state=AshbyBoardReviewState() if approved_ashby else None,
                 ashby_review_boards=approved_ashby,
                 accept_ashby_publication=accept_ashby_publication,
+                _capture_private_selected=(lambda candidate: private_selected.__setitem__(candidate.job_id, candidate))
+                    if private_us_once else None,
+                _capture_private_negative=private_negatives.append if private_us_once else None,
+                _capture_private_stale=private_negatives.append if private_us_once else None,
+                _private_form_scope=private_us_once,
             )
+            if private_us_once:
+                # Separate actual list size from the provider's confirmed charge,
+                # never substitute a fallback estimate for an unknown billed count.
+                accounted = (max(raw_records, provider_charge) if raw_records is not None
+                             and provider_charge is not None else None) if list_attempted else 0
+                # Strictly positive, independently observed exact forms only.
+                # Any unknown provider/transport outcome withholds ciphertext.
+                unknown = bool(stop_reason or any(
+                    job["verification_status"] in {"network_error", "provider_error", "malformed_response", "rate_limited"}
+                    or job["verification_status"].startswith("form_http_") for job in routing["jobs"]
+                ) or any(label in {"form_request_held", "form_rate_limited"} or label.startswith("form_http_")
+                         for label in routing["application_proofs"].values()))
+                private_negatives.extend(
+                    _PrivateNegativeScope(candidate.provider, candidate.board, candidate.posting)
+                    for candidate in private_selected.values() if candidate.form_status == "form_closed_signal"
+                )
+                rows = []
+                selected_evidence = None
+                if not unknown:
+                    for candidate in private_selected.values():
+                        if any(negative.matches(candidate) for negative in private_negatives):
+                            continue
+                        row = candidate.row("us")
+                        if row is not None and row.application_form_visible and row.disposition == "employer_verified":
+                            if candidate.delivery_evidence is None:
+                                unknown = True
+                                break
+                            rows.append(row)
+                            selected_evidence = candidate.delivery_evidence
+                            break
+                if rows and selected_evidence:
+                    envelope = seal_private_link_report(private_report_recipient, tuple(rows),
+                        run_id=private_report_run_id, attempt=private_report_attempt)
+                    delivery_envelope = seal_private_delivery_evidence(
+                        private_report_recipient, selected_evidence, run_id=private_report_run_id,
+                        attempt=private_report_attempt, head_sha=os.environ["GITHUB_SHA"],
+                    )
+                    created = []
+                    try:
+                        for path, payload in ((private_report_output, envelope),
+                                              (private_delivery_evidence_output, delivery_envelope)):
+                            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                            created.append(path)
+                            with os.fdopen(descriptor, "wb") as stream:
+                                stream.write(payload)
+                    except OSError:
+                        for path in created:
+                            path.unlink(missing_ok=True)
+                        raise ValueError("private delivery evidence rejected") from None
+                return {
+                    "mode": "headcountlabs_private_us_form_once",
+                    "status": "held" if unknown else "complete",
+                    "production_writes": False,
+                    "api_requests_sent": physical["index"],
+                    "api_records_consumed": accounted,
+                    "raw_indexed_records": raw_records if list_attempted else 0,
+                    "provider_records_charged": provider_charge if list_attempted else 0,
+                    "list_attempted": list_attempted,
+                    "employer_requests_sent": physical["employer"],
+                    "detail_requests_sent": employer_steps["detail"],
+                    "form_requests_sent": employer_steps["form"],
+                    "form_capable_leads": len(eligible_private_leads),
+                    "private_report_rows": len(rows),
+                    "private_report_status": "sealed" if rows else "withheld",
+                }
 
             # Repeat control: replay exact same verified job IDs through a second Review prepare.
             repeat_selected = 0
@@ -2253,6 +2507,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m job_scout.headcountlabs_verify")
     sub = parser.add_subparsers(dest="command", required=True)
     live = sub.add_parser("verify-live")
+    live.add_argument("--private-us-once", action="store_true")
+    live.add_argument("--private-delivery-evidence-output", type=Path, default=None)
     live.add_argument("--max-records", type=int, default=25)
     live.add_argument("--max-employer-requests", type=int, default=15)
     live.add_argument("--output", type=Path, default=None)
@@ -2333,7 +2589,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     private_context = {}
     if private_requested:
         try:
-            run_id, attempt = private_report_workflow_context(os.environ)
+            run_id, attempt = private_report_workflow_context(os.environ, us_once=args.private_us_once)
             private_context = {"private_report_recipient": args.private_report_recipient,
                                "private_report_output": args.private_report_output,
                                "private_report_run_id": run_id, "private_report_attempt": attempt}
@@ -2342,6 +2598,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
     try:
         report = run_live_job_level_check(
+            private_us_once=args.private_us_once,
+            private_delivery_evidence_output=args.private_delivery_evidence_output,
             max_records=args.max_records,
             max_employer_requests=args.max_employer_requests,
             output=args.output,
