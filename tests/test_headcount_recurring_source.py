@@ -10,6 +10,8 @@ from datetime import timedelta
 from unittest.mock import patch
 
 import httpx
+from test_shared_index_journal import NOW, JournalFixture
+
 from job_scout import headcount_recurring_source as source
 from job_scout.domain.models import SearchBrief
 from job_scout.headcount_usage_fields import _TIME_BASIS, _month_reset
@@ -17,7 +19,6 @@ from job_scout.index_recurring_run_scope import VerifiedRecurringRun
 from job_scout.operator_clients import provisioning_payload_sha256
 from job_scout.review_evidence import _stable_brief_fingerprint
 from job_scout.storage.shared_index_journal import IndexJournalHeld
-from test_shared_index_journal import NOW, JournalFixture
 
 
 class Fixture(JournalFixture):

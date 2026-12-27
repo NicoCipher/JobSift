@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 from threading import Lock
 
 import httpx
+
 from job_scout.headcount_hourly_session import _direct_client
 from job_scout.headcount_usage_fields import (
     ANALYTICS_BODY_CAP,

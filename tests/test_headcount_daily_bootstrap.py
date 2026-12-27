@@ -8,10 +8,11 @@ from datetime import timedelta
 from unittest.mock import patch
 
 import httpx
+from test_shared_index_journal import NOW, JournalFixture
+
 from job_scout.headcount_daily_bootstrap import DailyHeadcountBootstrapSession
 from job_scout.headcount_usage_fields import _TIME_BASIS, _month_reset
 from job_scout.storage.shared_index_journal import IndexJournalHeld, IndexQuotaJournal
-from test_shared_index_journal import NOW, JournalFixture
 
 
 class DailyBootstrapTests(unittest.TestCase):

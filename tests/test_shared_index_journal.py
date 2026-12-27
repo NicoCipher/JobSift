@@ -5,6 +5,8 @@ import unittest
 from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
 
+from test_shared_index_slot_checkpoint import _seed
+
 from job_scout.storage.shared_index_checkpoint_encryption import seal_counter_checkpoint
 from job_scout.storage.shared_index_counter_snapshot import decode_counter_checkpoint
 from job_scout.storage.shared_index_journal import (
@@ -18,7 +20,6 @@ from job_scout.storage.shared_index_journal import (
 )
 from job_scout.storage.shared_index_quota import ProviderFloor
 from job_scout.storage.shared_index_slot_checkpoint import PlannedQuotaAttempt, SlotQuotaPlan
-from test_shared_index_slot_checkpoint import _seed
 
 NOW = datetime(2027, 1, 1, 10, tzinfo=UTC)
 

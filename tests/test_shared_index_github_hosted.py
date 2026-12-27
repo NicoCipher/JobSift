@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import httpx
+
 from job_scout.storage.shared_index_github_hosted import (
     IndexGitHubHostedTransport,
     VerifiedIndexHostedWriter,

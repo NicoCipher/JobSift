@@ -17,6 +17,7 @@ from tempfile import TemporaryDirectory
 from threading import Lock
 
 import httpx
+
 from job_scout.domain.models import RemoteStatus, RuleIntent, SearchBrief, UnknownEligibilityPolicy
 from job_scout.headcount_daily_bootstrap import DailyHeadcountBootstrapSession
 from job_scout.headcount_first_journal_run import MAX_RECORDS, _request_parameters

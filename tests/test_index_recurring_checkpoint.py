@@ -8,6 +8,8 @@ from datetime import UTC, datetime
 from unittest.mock import patch
 
 import httpx
+from test_shared_index_slot_checkpoint import _seed
+
 from job_scout import index_recurring_checkpoint as recurring
 from job_scout.neon_github_journal_transport import _git_sha
 from job_scout.storage.shared_index_checkpoint_encryption import seal_counter_checkpoint
@@ -18,7 +20,6 @@ from job_scout.storage.shared_index_journal import (
     IndexCheckpointPin,
     IndexJournalHeld,
 )
-from test_shared_index_slot_checkpoint import _seed
 
 NOW = datetime(2027, 1, 1, 10, 1, tzinfo=UTC)
 

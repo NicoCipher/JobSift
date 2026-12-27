@@ -8,6 +8,9 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from test_postgres_integration import migration_database  # noqa: F401
+from test_private_delivery_receiver import BOARD, CANONICAL, FORM, POST, Gateway
+
 from job_scout.application_proof import probe_application
 from job_scout.delivery_destinations import ClientSheetDestinationStore
 from job_scout.delivery_profiles import ClientDeliveryProfileStore, delivery_profile_control_id
@@ -30,8 +33,6 @@ from job_scout.review_evidence import _stable_brief_fingerprint
 from job_scout.storage.countable_repository_session import SequentialCountedRepositorySession
 from job_scout.storage.postgres import PostgresRepository
 from job_scout.storage.source_discovery import SourceDiscoveryStore
-from test_postgres_integration import migration_database  # noqa: F401
-from test_private_delivery_receiver import BOARD, CANONICAL, FORM, POST, Gateway
 
 # Gate before pytest resolves the destructive migration_database fixture. Only
 # the known disposable CI loopback service (or explicit identical local test)

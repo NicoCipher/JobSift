@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 import httpx
+
 from job_scout.neon_github_journal_transport import GitHubJournalTransport
 from job_scout.storage.shared_index_github_fixture import (
     APP_ID,
