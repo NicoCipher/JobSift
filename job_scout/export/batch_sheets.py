@@ -70,7 +70,14 @@ class SheetsGateway(Protocol):
 class GoogleSheetsGateway:
     """Application Default Credentials; share the sheet with the runtime identity."""
 
-    def __init__(self):
+    _registration: ClientSheetDestination | None = None
+
+    def __init__(self, *, registration: ClientSheetDestination | None = None,
+                 authorize_write: Callable[[], None] | None = None, approved_link: str | None = None):
+        self._approved_link = approved_link
+        self._registration = registration
+        self._authorize_write = authorize_write
+        self._append_attempted = False
         try:
             import google.auth
             from google.auth.transport.requests import AuthorizedSession
@@ -80,7 +87,8 @@ class GoogleSheetsGateway:
             credentials, _ = google.auth.default(
                 scopes=["https://www.googleapis.com/auth/spreadsheets"]
             )
-            self.session = AuthorizedSession(credentials)
+            self.session = (AuthorizedSession(credentials, max_refresh_attempts=0)
+                            if registration is not None else AuthorizedSession(credentials))
         except Exception as error:
             raise OSError("Google Sheets runtime credentials are unavailable") from error
 
@@ -125,8 +133,45 @@ class GoogleSheetsGateway:
         except Exception as error:
             raise OSError("Google Sheets append outcome uncertain; retry this batch") from error
 
+    def _registered_id(self, spreadsheet_id, tab):
+        registered = self._registration
+        if (registered is None or spreadsheet_id != registered.spreadsheet_id
+                or tab != registered.tab_name or registered.status != "ready"
+                or registered.purpose != "verified"):
+            raise RetryableDestinationConflict("Sheet registration changed")
+        return registered.sheet_id
+
     def read_table_rows(self, spreadsheet_id: str, tab: str) -> list[list[str]]:
         try:
+            if self._registration is not None:
+                # Resolve the quoted tab and verify its numeric identity in
+                # the same read as the cells. Never fall back to a title-only
+                # values response if the tab has been replaced.
+                sheet_id = self._registered_id(spreadsheet_id, tab)
+                response = self.session.get(
+                    f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}",
+                    params={
+                        "ranges": "'" + tab.replace("'", "''") + "'",
+                        "fields": "spreadsheetId,sheets(properties(sheetId,title),"
+                                  "data(startRow,startColumn,rowData(values(formattedValue))))",
+                    },
+                    timeout=30, allow_redirects=False,
+                )
+                response.raise_for_status()
+                body = response.json()
+                sheet, = body["sheets"]
+                grid, = sheet["data"]
+                properties = sheet["properties"]
+                if (response.status_code != 200 or body["spreadsheetId"] != spreadsheet_id
+                        or type(properties["sheetId"]) is not int or properties["sheetId"] != sheet_id
+                        or properties["title"] != tab or grid.get("startRow", 0) != 0
+                        or grid.get("startColumn", 0) != 0):
+                    raise ValueError("unconfirmed Sheet read")
+                rows = [[cell.get("formattedValue", "") for cell in row.get("values", [])]
+                        for row in grid["rowData"]]
+                if not all(type(cell) is str for row in rows for cell in row):
+                    raise ValueError("unconfirmed Sheet values")
+                return rows
             response = self.session.get(self._table_url(spreadsheet_id, tab), timeout=30)
             response.raise_for_status()
             return response.json().get("values", [])
@@ -137,6 +182,27 @@ class GoogleSheetsGateway:
         self, spreadsheet_id: str, tab: str, rows: list[list[str]]
     ) -> None:
         if not rows:
+            return
+        if self._registration is not None:
+            sheet_id = self._registered_id(spreadsheet_id, tab)
+            if (self._append_attempted or len(rows) != 1 or not callable(self._authorize_write)
+                    or len(rows[0]) != len(self._registration.header)
+                    or not all(isinstance(cell, str) for cell in rows[0])):
+                raise RetryableDestinationConflict("registered append held")
+            cells = [{"userEnteredValue": {"stringValue": cell}} for cell in rows[0]]
+            self._authorize_write()
+            self._append_attempted = True
+            try:
+                response = self.session.post(
+                    f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}:batchUpdate",
+                    json={"requests": [{"appendCells": {"sheetId": sheet_id,
+                          "rows": [{"values": cells}], "fields": "userEnteredValue"}}]},
+                    timeout=60, allow_redirects=False,
+                )
+                if response.status_code != 200:
+                    raise OSError("unconfirmed response")
+            except Exception:  # noqa: BLE001 - any network failure is uncertain
+                raise OSError("registered append outcome uncertain; reconcile") from None
             return
         try:
             response = self.session.post(
@@ -175,6 +241,11 @@ class GoogleSheetsGateway:
                 "find": marker, "replacement": date, "matchCase": True, "matchEntireCell": True,
                 "searchByRegex": False, "includeFormulas": False, "range": grid,
             }} for marker in markers]}
+            if self._registration is not None:
+                if (not self._append_attempted or len(markers) != 1
+                        or self._registered_id(spreadsheet_id, self._registration.tab_name) != sheet_id):
+                    return False
+                self._authorize_write()
             with requests.Session() as session:
                 session.trust_env = False
                 with session.post(
@@ -241,11 +312,13 @@ class GoogleSheetsGateway:
             raise OSError("Google Sheets header initialization failed") from error
 
     def sheet_metadata(self, spreadsheet_id: str) -> list[dict[str, object]]:
+        if self._registration is not None and spreadsheet_id != self._registration.spreadsheet_id:
+            raise RetryableDestinationConflict("Sheet registration changed")
         try:
             response = self.session.get(
                 f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}",
                 params={"fields": "sheets(properties(sheetId,title))"},
-                timeout=30,
+                timeout=30, **({"allow_redirects": False} if self._registration is not None else {}),
             )
             response.raise_for_status()
             return [
@@ -474,6 +547,17 @@ class ClientSheetPublisher:
                     "batch marker already exists without a delivery journal"
                 )
         additions = self._rows(frozen)
+        if isinstance(self.gateway, GoogleSheetsGateway) and self.gateway._registration is not None:
+            # Reconciliation may precede planning. Catch an exact link or
+            # its application alias added in the interval, before journaling.
+            from job_scout.delivery_delta import _identity, _url
+
+            col = self.target_index[self.destination.column_mapping["Job Link"]]
+            if len(additions) != 1 or additions[0][col] != self.gateway._approved_link:
+                raise RetryableDestinationConflict("registered application link changed")
+            candidate = _identity(_url(additions[0][col]))
+            if any(row[col].strip() and _identity(_url(row[col])) == candidate for row in values[1:]):
+                raise RetryableDestinationConflict("registered link already visible")
         return self._digest(values), self._digest(values + additions)
 
     def inspect(self) -> str:

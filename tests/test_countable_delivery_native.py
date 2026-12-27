@@ -3,6 +3,7 @@ import hashlib
 import os
 import socket
 import time
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -12,13 +13,22 @@ from test_postgres_integration import migration_database  # noqa: F401
 from test_private_delivery_receiver import BOARD, CANONICAL, FORM, POST, Gateway
 
 from job_scout.application_proof import probe_application
-from job_scout.delivery_destinations import ClientSheetDestinationStore
+from job_scout.delivery_destinations import (
+    DELIVERY_FIELDS,
+    DELIVERY_FIELDS_V2,
+    ClientSheetDestinationStore,
+)
 from job_scout.delivery_profiles import ClientDeliveryProfileStore, delivery_profile_control_id
 from job_scout.domain.models import Job, SearchBrief
 from job_scout.exact_core_posting import (
     DiscoveryOrigin,
     ExactPostingRequest,
     observe_exact_core_posting,
+)
+from job_scout.managed_receipt_release import (
+    ManagedReleaseApproval,
+    ManagedReleaseHeld,
+    release_managed_receipt,
 )
 from job_scout.matching.matcher import match_job
 from job_scout.operator_clients import OperatorClientStore
@@ -51,7 +61,10 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def test_native_counted_compact_stage_and_release(migration_database, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("case", [
+    "manual", "primary", "date_scope", "baseline", "success", "lost", "delayed", "revoked", "wrong_tab", "duplicate", "changed",
+])
+def test_native_counted_compact_stage_and_release(migration_database, monkeypatch, case):  # noqa: F811
     """Exercise the existing native stage and writer, not a hosted receiver."""
     import psycopg
     from psycopg.rows import dict_row
@@ -99,16 +112,24 @@ def test_native_counted_compact_stage_and_release(migration_database, monkeypatc
         return psycopg.connect(_LOCAL_DB, **kwargs)
 
     gateway = Gateway()
-    session = SequentialCountedRepositorySession(
-        controlled_connector=controlled, database_url=_LOCAL_DB, row_factory=dict_row,
-        clock=time.monotonic, deadline=time.monotonic() + 60, max_leases=64,
-    )
+    mapping = {"Job Title": "Role", "Company Name": "Company", "Job Link": "URL"}
+    if case in {"manual", "primary", "date_scope"}:
+        fields = DELIVERY_FIELDS_V2 if case == "date_scope" else DELIVERY_FIELDS
+        mapping = {name: name for name in fields}
+        gateway.rows = [list(fields)]
+    def admitted_session():
+        return SequentialCountedRepositorySession(
+            controlled_connector=controlled, database_url=_LOCAL_DB, row_factory=dict_row,
+            clock=time.monotonic, deadline=time.monotonic() + 60, max_leases=64,
+        )
+
+    session = admitted_session()
     with session, httpx.Client(transport=httpx.MockTransport(employer), trust_env=False) as ats:
         repo = PostgresRepository(_LOCAL_DB, initialized_only=True)
         destination = ClientSheetDestinationStore(repo).register_google_sheet(
             client_id=brief.client_id, destination_id="fixture-dest", display_name="Fixture",
             spreadsheet="fixture-sheet", tab_name="Jobs",
-            column_mapping={"Job Title": "Role", "Company Name": "Company", "Job Link": "URL"},
+            column_mapping=mapping,
             gateway=gateway,
         )
         profiles = ClientDeliveryProfileStore(repo)
@@ -131,56 +152,279 @@ def test_native_counted_compact_stage_and_release(migration_database, monkeypatc
             allow_compact_prepare=True, managed_revision=managed.brief_revision,
             managed_brief_sha256=managed.brief_sha256,
         )
-        grant = {"grant_id":scope.grant_id,"policy_sha256":fixture_scope_sha256(scope),
-                 "expires_at":expiry,"max_requests":2,"now":now}
-        assert SourceDiscoveryStore(repo).claim_publication_grant(**grant)
-        assert not SourceDiscoveryStore(repo).claim_publication_grant(**grant)
+        if case in {"manual", "primary"}:
+            batch, expiry, preparation = _exercise_recurring_handoff(repo, scope, brief, profile, employer, monkeypatch, now, case)
+            assert len(calls) == 2 and not gateway.appends
+        else:
+            grant = {"grant_id":scope.grant_id,"policy_sha256":fixture_scope_sha256(scope),
+                     "expires_at":expiry,"max_requests":2,"now":now}
+            assert SourceDiscoveryStore(repo).claim_publication_grant(**grant)
+            assert not SourceDiscoveryStore(repo).claim_publication_grant(**grant)
 
-        # Mock employer verification is unchanged. This tests only the
-        # compact stage's native transaction sequence, not hosted authority.
-        observed = observe_exact_core_posting(
-            ExactPostingRequest({"source": "smartrecruiters", "coordinates": {"board": BOARD}}, "Fictional", POST, None),
-            origin=DiscoveryOrigin("headcountlabs", "fixture-record", {}), client=ats, now=now,
-        )
-        detail_at = datetime.now(UTC)
-        assert observed.job is not None and observed.status == "verified"
-        assert observed.freshness_status == "fresh_72h"
-        match = match_job(observed.job, brief)
-        assert match.decision.value == "possible_match"
-        form = probe_application(observed.job, ats, remaining_requests=1, retain_observed_form_url=True)
-        form_at = datetime.now(UTC)
-        assert form.status == "visible_application_controls" and len(calls) == 2
-        batch = _stage_compact_fixture(
-            repository=repo, job=observed.job, match=match, brief=brief, scope=scope,
-            expiry=expiry, form=form, now=now, detail_observed_at=detail_at,
-            form_observed_at=form_at, source_record_id="fixture-record",
-        )
-        assert batch.selected_count == 1
-        with repo.connect() as connection:
-            row = connection.execute("SELECT payload_json FROM jobs WHERE id=?", (observed.job.id,)).fetchone()
-        stored = Job.model_validate_json(row["payload_json"])
-        assert stored.description_text is None and stored.description_html is None
-        checked, _, remaining = profiles.guard_batch_release(profile, batch.batch_id, gateway=gateway)
-        assert checked.generation_id == batch.generation_id and remaining == 1
-        # A write that succeeds but loses its reply must retain the first
-        # durable journal transaction. The same generation reconciles only.
-        gateway.lose_ack = True
-        uncertain = finalize_daily_batch(
-            repository=repo, batch_id=batch.batch_id, expected_generation_id=batch.generation_id,
-            sheets_gateway=gateway,
-        )
-        assert uncertain.status != "delivered" and gateway.appends == 1
-        delivered = finalize_daily_batch(
-            repository=repo, batch_id=batch.batch_id, expected_generation_id=batch.generation_id,
-            sheets_gateway=gateway,
-        )
-        assert delivered.status == "delivered" and gateway.appends == 1
-        replay = finalize_daily_batch(
-            repository=repo, batch_id=batch.batch_id, expected_generation_id=batch.generation_id,
-            sheets_gateway=gateway,
-        )
-        assert replay.status == "delivered" and gateway.appends == 1
-        paused = profiles.update_controls(profile, status="paused")
-        assert paused.status == "paused"
-        assert len(physical) == 1 and 4 < session._leases <= 64
+            # Mock employer verification is unchanged. This tests only the
+            # compact stage's native transaction sequence, not hosted authority.
+            observed = observe_exact_core_posting(
+                ExactPostingRequest({"source": "smartrecruiters", "coordinates": {"board": BOARD}}, "Fictional", POST, None),
+                origin=DiscoveryOrigin("headcountlabs", "fixture-record", {}), client=ats, now=now,
+            )
+            detail_at = datetime.now(UTC)
+            assert observed.job is not None and observed.status == "verified"
+            assert observed.freshness_status == "fresh_72h"
+            match = match_job(observed.job, brief)
+            assert match.decision.value == "possible_match"
+            form = probe_application(observed.job, ats, remaining_requests=1, retain_observed_form_url=True)
+            form_at = datetime.now(UTC)
+            assert form.status == "visible_application_controls" and len(calls) == 2
+            batch = _stage_compact_fixture(
+                repository=repo, job=observed.job, match=match, brief=brief, scope=scope,
+                expiry=expiry, form=form, now=now, detail_observed_at=detail_at,
+                form_observed_at=form_at, source_record_id="fixture-record",
+            )
+            assert batch.selected_count == 1
+            with repo.connect() as connection:
+                row = connection.execute("SELECT payload_json FROM jobs WHERE id=?", (observed.job.id,)).fetchone()
+            stored = Job.model_validate_json(row["payload_json"])
+            assert stored.description_text is None and stored.description_html is None
+            if case != "baseline":
+                _exercise_approved_release(case, repo, batch, scope, expiry, gateway, monkeypatch)
+                assert len(physical) == 1 and session._leases <= 64
+                return
+            checked, _, remaining = profiles.guard_batch_release(profile, batch.batch_id, gateway=gateway)
+            assert checked.generation_id == batch.generation_id and remaining == 1
+            # A write that succeeds but loses its reply must retain the first
+            # durable journal transaction. The same generation reconciles only.
+            gateway.lose_ack = True
+            uncertain = finalize_daily_batch(
+                repository=repo, batch_id=batch.batch_id, expected_generation_id=batch.generation_id,
+                sheets_gateway=gateway,
+            )
+            assert uncertain.status != "delivered" and gateway.appends == 1
+            delivered = finalize_daily_batch(
+                repository=repo, batch_id=batch.batch_id, expected_generation_id=batch.generation_id,
+                sheets_gateway=gateway,
+            )
+            assert delivered.status == "delivered" and gateway.appends == 1
+            replay = finalize_daily_batch(
+                repository=repo, batch_id=batch.batch_id, expected_generation_id=batch.generation_id,
+                sheets_gateway=gateway,
+            )
+            assert replay.status == "delivered" and gateway.appends == 1
+            paused = profiles.update_controls(profile, status="paused")
+            assert paused.status == "paused"
+            assert len(physical) == 1 and 4 < session._leases <= 64
     assert len(physical) == 1 and session._raw.closed
+    if case in {"manual", "primary"}:
+        # Release is a separate approval and counted operation. Do not
+        # consume a second connection from the verification reservation.
+        with admitted_session() as release_session:
+            repo = PostgresRepository(_LOCAL_DB, initialized_only=True)
+            _exercise_approved_release("lost", repo, batch, scope, expiry, gateway, monkeypatch, preparation)
+            assert 1 < release_session._leases <= 64
+        assert len(physical) == 2
+
+
+def _exercise_approved_release(case, repo, batch, scope, expiry, gateway, monkeypatch, preparation=None):
+    """Actual counted guard and writer with a fake Google HTTP session only."""
+    import google.auth
+    import google.auth.transport.requests
+
+    approval = ManagedReleaseApproval(
+        scope.client_id, scope.profile_id, scope.destination_id, scope.destination_sha256,
+        scope.spreadsheet_id, scope.sheet_id, batch.batch_id, batch.generation_id,
+        batch.request.evaluation_id, expiry, "append_one",
+    )
+    calls = []
+    writes = []
+    after_reads = []
+    root = f"https://sheets.googleapis.com/v4/spreadsheets/{scope.spreadsheet_id}"
+
+    class Response:
+        status_code = 200
+
+        def __init__(self, body):
+            self.body = body
+
+        def json(self):
+            return self.body
+
+        def raise_for_status(self):
+            pass
+
+    class Session:
+        def get(self, url, **kwargs):
+            assert url == root
+            assert kwargs["allow_redirects"] is False
+            if "ranges" not in kwargs["params"]:
+                calls.append("metadata")
+                return Response({"sheets": [{"properties": {"sheetId": 17, "title": "Jobs"}}]})
+            assert kwargs["params"]["ranges"] == "'Jobs'"
+            assert "rowData(values(formattedValue))" in kwargs["params"]["fields"]
+            calls.append("read")
+            rows = gateway.read_rows("fixture-sheet", "Jobs")
+            if case == "duplicate" and calls.count("read") >= 2:
+                rows.append(["Other", "Fictional", CANONICAL])
+            if writes:
+                after_reads.append(True)
+                if case == "changed" and len(after_reads) == 2:
+                    rows[-1][0] = "Externally changed"
+            return Response({"spreadsheetId": scope.spreadsheet_id, "sheets": [{
+                "properties": {"sheetId": 18 if case == "wrong_tab" else 17, "title": "Jobs"},
+                "data": [{"rowData": [
+                    {"values": [{"formattedValue": value} if value else {} for value in row]}
+                    for row in rows
+                ]}],
+            }]})
+
+        def post(self, url, *, json, allow_redirects, **kwargs):
+            assert allow_redirects is False
+            assert url == root + ":batchUpdate" and not writes
+            request, = json["requests"]
+            append = request["appendCells"]
+            assert append["sheetId"] == 17 and append["fields"] == "userEnteredValue"
+            row, = append["rows"]
+            values = [cell["userEnteredValue"]["stringValue"] for cell in row["values"]]
+            writes.append(values)
+            if case != "delayed":
+                gateway.rows.append(values)
+            if case in {"lost", "delayed"}:
+                raise OSError("synthetic transport interruption")
+            return Response({})
+
+    monkeypatch.setattr(google.auth, "default", lambda **kwargs: (object(), None))
+    monkeypatch.setattr(google.auth.transport.requests, "AuthorizedSession",
+                        lambda credentials, max_refresh_attempts: Session() if max_refresh_attempts == 0 else None)
+
+    def invoke(pin=approval, authorize=lambda _: True):
+        if preparation is not None:
+            return preparation.release(repository=repo, approval=pin, authorize=authorize)
+        return release_managed_receipt(repository=repo, approval=pin, authorize=authorize,
+                                       clock=lambda: datetime.now(UTC))
+
+    if case == "date_scope":
+        with pytest.raises(ManagedReleaseHeld):
+            invoke()
+        assert not calls and not writes
+        result = invoke(replace(approval, action="append_one_with_date"))
+        assert result == {"confirmed_rows": 1, "append_attempts": 1, "replay_appends": 0}
+        assert len(writes) == 1 and writes[0][-1].startswith("Pending:")
+        return
+    if preparation is not None:
+        with pytest.raises(ManagedReleaseHeld):
+            invoke(replace(approval, generation_id="not-this-generation"))
+        assert not calls
+    if case == "success":
+        for changed in (
+            {"generation_id": "wrong"}, {"sheet_id": 19}, {"spreadsheet_id": "wrong"},
+            {"evaluation_id": "wrong"}, {"expires_at": datetime.now(UTC)},
+            {"action": "reconcile_only"}, {"profile_id": "wrong"}, {"destination_sha256": "f" * 64},
+        ):
+            with pytest.raises(ManagedReleaseHeld):
+                invoke(replace(approval, **changed))
+        with pytest.raises(ManagedReleaseHeld):
+            invoke(authorize=lambda _: False)
+        assert not calls
+    if case in {"revoked", "wrong_tab", "duplicate"}:
+        with pytest.raises(ManagedReleaseHeld):
+            invoke(authorize=lambda pin: pin == approval and (case != "revoked" or calls.count("read") < 4))
+        assert not writes
+        return
+    if case == "changed":
+        with pytest.raises(ManagedReleaseHeld):
+            invoke()
+        assert len(writes) == 1 and len(after_reads) == 2
+        return
+    if case == "delayed":
+        for _ in range(2):
+            with pytest.raises(ManagedReleaseHeld):
+                invoke()
+            assert len(writes) == 1 and len(gateway.rows) == 1
+        gateway.rows.append(writes[0])
+        result = invoke(replace(approval, action="reconcile_only"))
+    else:
+        result = invoke()
+    assert result == {"confirmed_rows": 1, "append_attempts": int(case != "delayed"), "replay_appends": 0}
+    assert len(writes) == 1 and len(after_reads) >= 2
+    assert writes[0][:3] == ["Senior Software Engineer", "Fictional", CANONICAL + "/apply"]
+    if preparation is not None:
+        assert len(writes[0]) == len(DELIVERY_FIELDS)
+        assert writes[0][3] == "" and writes[0][6] == batch.batch_id
+        assert writes[0][8] == batch.items[0].representative_job_id
+    assert invoke() == {"confirmed_rows": 1, "append_attempts": 0, "replay_appends": 0}
+    assert len(writes) == 1
+
+def _exercise_recurring_handoff(repo, scope, brief, profile, employer, monkeypatch, now, mode):
+    from test_headcountlabs_verify import _hcl_record
+
+    from job_scout import managed_recurring_verification as runner
+    from job_scout.headcount_precharged_verification import (
+        CorePageGrant,
+        recurring_profile_control_sha256,
+    )
+    from job_scout.headcount_recurring_registry import RecurringRegistrySnapshot
+    from job_scout.headcount_recurring_source import (
+        RecurringDiscoveryPage,
+        VerifiedStandingHeadcountScope,
+    )
+    from job_scout.headcountlabs import extract_headcountlabs_lead
+    from job_scout.index_recurring_run_scope import VerifiedRecurringRun
+    from job_scout.operator_clients import provisioning_payload_sha256
+    from job_scout.storage.daily_batches import DailyBatchStore
+    from job_scout.storage.shared_index_journal import IndexJournalHeld
+
+    hour = now.replace(minute=0, second=0, microsecond=0)
+    expiry = min(hour + timedelta(hours=1), now + timedelta(minutes=10))
+    if expiry - now < timedelta(seconds=5):
+        pytest.skip("hourly boundary")
+    registry = {f"smartrecruiters:{BOARD}": "Fictional"}
+    sha = provisioning_payload_sha256(registry)
+    snapshot = RecurringRegistrySnapshot(tuple(registry.items()), "b"*64, None, sha, "core", False, now)
+    run = VerifiedRecurringRun(1, "a"*40, hour, mode, now)
+    grant = CorePageGrant(brief.client_id, scope.profile_id, scope.destination_id, scope.destination_sha256,
+                          sha, expiry, 5, scope.grant_id, "f"*64)
+    calls = []
+    def policy(_, **kwargs):
+        witness = kwargs["profile_witness"]
+        assert witness.profile_control_sha256 == recurring_profile_control_sha256(profile, grant.destination_sha256)
+        assert witness.stored_brief_sha256 == scope.managed_brief_sha256
+        assert witness.stable_brief_sha256 == scope.brief_sha256
+        assert witness.approved_registry_sha256 == sha and witness.downstream_verification_admitted
+        return VerifiedStandingHeadcountScope(
+            run, "a"*64, expiry, witness.stored_brief_sha256, witness.stable_brief_sha256,
+            witness.profile_control_sha256, witness.managed_revision, "us", 50, True, True, True,
+            True, True, sha, snapshot, now,
+        )
+
+    def source(bound, **kwargs):
+        calls.append("list")
+        assert kwargs["brief"] == brief and bound.run is run and bound.registry_snapshot is snapshot
+        raw = _hcl_record("fictional", CANONICAL, "smartrecruiters", country="US", source_posting_id=POST)
+        raw["postings"][0]["application_url"]["value"] = CANONICAL + "/apply"
+        lead = extract_headcountlabs_lead(raw, region="us", allowed_countries={"US"}, brief=brief)
+        return RecurringDiscoveryPage(hour, (lead,), (), (), _scope=bound)
+
+    monkeypatch.setattr(runner, "verify_recurring_run", lambda *a, **kw: run)
+    monkeypatch.setattr(runner, "parse_standing_headcount_policy", policy)
+    monkeypatch.setattr(runner, "produce_recurring_page", source)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda _, request: employer(request))
+
+    def invoke(approved):
+        return runner.run_admitted_verification(
+            repository=repo, env={}, raw_policy=b"fixture", policy_sha256="a"*64,
+            account_witness=None, registry=snapshot, grant=grant,
+            authorize=lambda *args: approved and args == (run, grant, snapshot),
+            installation_token="fixture", account_key="fixture", checkpoint_key=b"k"*32,
+        )
+
+    with pytest.raises(IndexJournalHeld):
+        invoke(False)
+    assert calls == []
+    result = invoke(True)
+    assert (result.observed, result.employer_requests, result.prepared) == (1, 2, 1)
+    assert result.batch_id not in repr(result)
+    batch = DailyBatchStore(repo).get(result.batch_id)
+    assert batch.generation_id == result.generation_id
+    assert batch.request.evaluation_id == result.evaluation_id == scope.grant_id
+    with pytest.raises(IndexJournalHeld):
+        invoke(True)
+    assert calls == ["list"]
+    return batch, expiry, result
