@@ -211,30 +211,13 @@ def shared_schedule_consumer(*, expected, journal, predecessor, evidence):
     return consume_once
 
 
-def guarded_schedule_prepare(
-    *, expected, clock, consume_once, repository_factory, operation_context_factory=None,
-):
-    """Consume exact trusted authority *before* opening the existing repository.
-
-    `expected` and `clock` come from the protected runtime, not untrusted
-    workflow inputs; `consume_once(expected, now)` must atomically verify and
-    debit the full scope exactly once. `repository_factory(expected)` must be
-    independently bound to that project/connection, never an unverified URL.
-    These are required injected boundaries, with no fallback. The caller may
-    not substitute a true flag or a pure budget predicate for a reservation.
-    Downstream errors never release the debit or retry a connect here.
-    """
-    # Resolve the existing local operation before sampling the deadline; its
-    # import time must not sit between the final admission check and connect.
-    from job_scout.inventory_refresh import prepare_scheduled_cohort
-    from job_scout.storage.refresh_schedule import ScheduleRecoveryBlocked
-
+def consume_schedule_reservation(*, expected, clock, consume_once):
+    """Exact existing preconnection checks, also used before supervised spawn."""
     try:
         before = clock()
         if (
             not _valid_envelope(expected, before)
             or not callable(consume_once)
-            or not callable(repository_factory)
         ):
             _hold()
         reservation = consume_once(expected, before)
@@ -272,6 +255,32 @@ def guarded_schedule_prepare(
             _hold()
     except Exception:  # noqa: BLE001 -- static fail-closed response for uncertain authority.
         _hold()
+    return reservation, before, after
+
+
+def guarded_schedule_prepare(
+    *, expected, clock, consume_once, repository_factory, operation_context_factory=None,
+):
+    """Consume exact trusted authority *before* opening the existing repository.
+
+    `expected` and `clock` come from the protected runtime, not untrusted
+    workflow inputs; `consume_once(expected, now)` must atomically verify and
+    debit the full scope exactly once. `repository_factory(expected)` must be
+    independently bound to that project/connection, never an unverified URL.
+    These are required injected boundaries, with no fallback. The caller may
+    not substitute a true flag or a pure budget predicate for a reservation.
+    Downstream errors never release the debit or retry a connect here.
+    """
+    # Resolve the existing local operation before sampling the deadline; its
+    # import time must not sit between the final admission check and connect.
+    from job_scout.inventory_refresh import prepare_scheduled_cohort
+    from job_scout.storage.refresh_schedule import ScheduleRecoveryBlocked
+
+    if not callable(repository_factory):
+        _hold()
+    reservation, _before, after = consume_schedule_reservation(
+        expected=expected, clock=clock, consume_once=consume_once,
+    )
 
     # The reservation is already consumed; never cancel or retry it even if
     # construction, schedule state, or delivery-proof inspection fails.
@@ -360,7 +369,16 @@ def guarded_schedule_cli_prepare(
             latest = now
             return controlled(site=site, database_url=database_url, **kwargs)
 
-        with guarded_postgres_scope(bounded_connector):
+        # The concrete counted adapter owns its listener and relay lifetime.
+        # Existing synthetic callback fixtures remain unchanged.
+        from job_scout.neon_counted_connector import CountedPostgresConnector
+
+        if type(controlled) is CountedPostgresConnector:
+            controlled.bind(expected, reservation, at)
+            context = controlled
+        else:
+            context = nullcontext()
+        with context, guarded_postgres_scope(bounded_connector):
             yield
 
     return guarded_schedule_prepare(
