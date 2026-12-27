@@ -223,6 +223,11 @@ def match_job(job: Job, profile: SearchBrief | CandidateProfile) -> JobMatch:
         if isinstance(profile, CandidateProfile)
         else profile
     )
+    from job_scout.compact_core_proof import requires_compact_proof
+
+    if requires_compact_proof(job):
+        return JobMatch(job_id=job.id, client_id=brief.client_id, decision=MatchDecision.REJECT,
+                        rejection_reasons=["scoped compact observation cannot be rematched"], matcher_version=MATCHER_VERSION)
     rejects: list[str] = []
     reviews: list[str] = []
     reasons: list[str] = []

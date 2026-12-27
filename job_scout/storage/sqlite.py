@@ -261,7 +261,17 @@ class SQLiteRepository:
                 if getattr(connection, "is_postgres", False) else
                 ", json_extract(payload_json,'$.raw_metadata.employer_publication_required') AS proof_required"
             )
+        from job_scout.compact_core_proof import SOURCES, carried_compact_hold
         from job_scout.greenhouse_pair import CONFLICT, PAIR, field, preserve_pair
+
+        if job.source in SOURCES:
+            marker_column += (
+                ", payload_json::jsonb->'raw_metadata'->'scoped_compact_core_v1' IS NOT NULL AS compact_required,"
+                " payload_json::jsonb->'raw_metadata'->'scoped_compact_core_v1'->>'dedupe_sha256' AS compact_key"
+                if getattr(connection, "is_postgres", False) else
+                ", json_type(payload_json,'$.raw_metadata.scoped_compact_core_v1') IS NOT NULL AS compact_required,"
+                " json_extract(payload_json,'$.raw_metadata.scoped_compact_core_v1.dedupe_sha256') AS compact_key"
+            )
 
         if job.source == "greenhouse":
             marker_column += f", {field(connection, 'jobs', PAIR)} AS greenhouse_pair, {field(connection, 'jobs', CONFLICT)} AS greenhouse_conflict"
@@ -301,6 +311,8 @@ class SQLiteRepository:
         job.id = row["id"]
         if job.source == "greenhouse":
             preserve_pair(job, row["greenhouse_pair"], row["greenhouse_conflict"])
+        if job.source in SOURCES and row["compact_required"] in (True, 1, "true"):
+            carried_compact_hold(job, previous_key=row["compact_key"], same_content=row["content_fingerprint"] == job.content_fingerprint)
         if job.source in {"workable", "ashby"} and row["proof_required"] in (1, "true"):
             job.raw_metadata = {**job.raw_metadata, "employer_publication_required": True}
         connection.execute(
@@ -793,12 +805,27 @@ class SQLiteRepository:
         representatives: dict[str, Job] = {}
         with self.connect() as connection:
             greenhouse_held = pair_holds(connection, jobs)
+            from job_scout.compact_core_proof import SOURCES, requires_compact_proof
+
+            core = sorted({job.id for job in jobs if job.source in SOURCES})
+            compact_held = set()
+            marker = ("payload_json::jsonb->'raw_metadata'->'scoped_compact_core_v1' IS NOT NULL"
+                      if getattr(connection, "is_postgres", False) else
+                      "json_type(payload_json,'$.raw_metadata.scoped_compact_core_v1') IS NOT NULL")
+            for offset in range(0, len(core), 400):
+                chunk = core[offset:offset+400]
+                q = ",".join("?" for _ in chunk)
+                compact_held.update(row[0] for row in connection.execute(
+                    f"SELECT id FROM jobs WHERE id IN ({q}) AND {marker}", chunk,
+                ))
             for job in sorted(jobs, key=representative_key):
                 if job.id in greenhouse_held:
                     continue
                 # The old unjournaled CSV path carries no typed authority.
                 # Check stored proof-stage markers too, not just stale caller data.
                 if job.source in MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS or greenhouse_export_link_held(job):
+                    continue
+                if job.id in compact_held or requires_compact_proof(job):
                     continue
                 if job.source in {"workable", "ashby"}:
                     pg = getattr(connection, "is_postgres", False)

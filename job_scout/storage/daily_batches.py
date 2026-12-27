@@ -1111,6 +1111,7 @@ class DailyBatchStore:
                 or request.ashby_publication_proofs
                 or any(p.source in {"teamtailor", "pinpoint", "gem", "recruitee", "workable", "personio", "breezy"}
                        for p in request.employer_publication_proofs or ())
+                or any(p.source in {"lever", "smartrecruiters"} for p in request.employer_publication_proofs or ())
             )
         ):
             return
@@ -1172,7 +1173,13 @@ class DailyBatchStore:
                 raise BatchConflict(
                     "prepared posting is no longer fresh at delivery: HPE refresh incomplete"
                 )
+        from job_scout.compact_core_proof import CoreCompactPublicationProof, requires_compact_proof
+
         for v in candidates:
+            if requires_compact_proof(v.job):
+                proof = result.request.publication_proof_for(v.job.id, v.job.source)
+                if not isinstance(proof, CoreCompactPublicationProof) or not proof.matches_request_match(result.request, v.match):
+                    raise _OriginalPublicationHeld("prepared posting is no longer fresh at delivery: compact scope changed")
             if v.greenhouse_pair_held:
                 raise _OriginalPublicationHeld("prepared posting is no longer fresh at delivery: conflicting exact Greenhouse vacancy identity")
             if v.lifecycle_blocks_publication:

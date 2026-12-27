@@ -22,6 +22,9 @@ def postgres_match_payload(payload: str, *, omit_stale_text: bool = False) -> st
     # truthy string or numerical value. Provider and URL binding are still
     # checked by the authoritative Python matcher after this projection.
     return f"""CASE
+        WHEN {payload}->>'source' IN ('lever','smartrecruiters')
+          AND {payload}->'raw_metadata'->'scoped_compact_core_v1' IS NOT NULL
+        THEN {base} || jsonb_build_object('raw_metadata', jsonb_build_object('scoped_compact_core_v1', true))
         WHEN {payload}->>'source' = 'lever'
           AND {payload}->'raw_metadata'->'{key}' = 'true'::jsonb
         THEN {base} || jsonb_build_object('raw_metadata', jsonb_build_object('{key}', true))

@@ -381,6 +381,9 @@ class PostgresRepository(SQLiteRepository):
                    "ELSE NULL END AS proof_required " if any(identity[0] in {"workable", "ashby"} for identity in chunk) else "")
                 + (",CASE WHEN source='greenhouse' THEN payload_json::jsonb->'raw_metadata'->>'greenhouse_parent_pair_sha256' END AS greenhouse_pair, "
                    "CASE WHEN source='greenhouse' THEN payload_json::jsonb->'raw_metadata'->>'greenhouse_parent_pair_conflict' END AS greenhouse_conflict " if any(identity[0] == "greenhouse" for identity in chunk) else "")
+                + (",CASE WHEN source IN ('lever','smartrecruiters') THEN payload_json::jsonb->'raw_metadata'->'scoped_compact_core_v1' IS NOT NULL ELSE false END AS compact_required,"
+                   "CASE WHEN source IN ('lever','smartrecruiters') THEN payload_json::jsonb->'raw_metadata'->'scoped_compact_core_v1'->>'dedupe_sha256' END AS compact_key "
+                   if any(identity[0] in {"lever", "smartrecruiters"} for identity in chunk) else "")
                 + "FROM jobs WHERE (source,source_board_id,source_job_id) IN "
                 f"({placeholders})",
                 [value for identity in chunk for value in identity],
@@ -663,6 +666,12 @@ class PostgresRepository(SQLiteRepository):
         if not values:
             return {}
 
+        from job_scout.compact_core_proof import (
+            SOURCES,
+            carried_compact_hold,
+            compact_dedupe_key,
+            requires_compact_proof,
+        )
         from job_scout.greenhouse_pair import CONFLICT, PAIR, preserve_pair
 
         known = self._existing_jobs_in_connection(connection, values)
@@ -673,6 +682,10 @@ class PostgresRepository(SQLiteRepository):
         for job in values:
             identity = (job.source, job.source_board_id, job.source_job_id)
             previous = known.get(identity)
+            if job.source in SOURCES and previous is not None and (
+                "compact_required" in set(previous.keys()) and previous["compact_required"] in (True, 1, "true")
+            ):
+                carried_compact_hold(job, previous_key=previous["compact_key"], same_content=previous["content_fingerprint"] == job.content_fingerprint)
             if job.source in {"workable", "ashby"} and previous is not None and (
                 "proof_required" in set(previous.keys()) and previous["proof_required"] in ("true", True, 1)
             ):
@@ -685,6 +698,8 @@ class PostgresRepository(SQLiteRepository):
                     "id": job.id,
                     "content_fingerprint": job.content_fingerprint,
                     "proof_required": job.source in {"workable", "ashby"} and job.raw_metadata.get("employer_publication_required") is True,
+                    "compact_required": requires_compact_proof(job),
+                    "compact_key": compact_dedupe_key(job),
                     "greenhouse_pair": job.raw_metadata.get(PAIR),
                     "greenhouse_conflict": job.raw_metadata.get(CONFLICT),
                 }
@@ -699,6 +714,8 @@ class PostgresRepository(SQLiteRepository):
                     "id": job.id,
                     "content_fingerprint": job.content_fingerprint,
                     "proof_required": job.source in {"workable", "ashby"} and job.raw_metadata.get("employer_publication_required") is True,
+                    "compact_required": requires_compact_proof(job),
+                    "compact_key": compact_dedupe_key(job),
                     "greenhouse_pair": job.raw_metadata.get(PAIR),
                     "greenhouse_conflict": job.raw_metadata.get(CONFLICT),
                 }
@@ -995,6 +1012,8 @@ class PostgresRepository(SQLiteRepository):
                         'raw_metadata',CASE WHEN source IN ('workable','ashby') AND
                             payload_json::jsonb->'raw_metadata'->>'employer_publication_required'='true'
                             THEN '{"employer_publication_required":true}'::jsonb
+                            WHEN source IN ('lever','smartrecruiters') AND payload_json::jsonb->'raw_metadata'->'scoped_compact_core_v1' IS NOT NULL
+                            THEN jsonb_build_object('scoped_compact_core_v1',jsonb_build_object('scope',NULL,'dedupe_sha256',payload_json::jsonb->'raw_metadata'->'scoped_compact_core_v1'->'dedupe_sha256'))
                             WHEN source='greenhouse' THEN jsonb_strip_nulls(jsonb_build_object(
                                 'greenhouse_parent_pair_sha256',payload_json::jsonb->'raw_metadata'->'greenhouse_parent_pair_sha256',
                                 'greenhouse_parent_pair_conflict',payload_json::jsonb->'raw_metadata'->'greenhouse_parent_pair_conflict'))

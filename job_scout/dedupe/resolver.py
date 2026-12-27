@@ -32,6 +32,10 @@ def delivery_keys(job: Job) -> set[tuple[str, str]]:
         )
         keys.add(("url", normalized))
 
+    from job_scout.compact_core_proof import compact_dedupe_key
+
+    if (retained := compact_dedupe_key(job)) is not None:
+        keys.add((DEDUPE_VERSION, retained))
     description = _text(job.description_text)
     countries = job.eligible_countries or ({job.country} if job.country else set())
     if len(description.split()) < 40 or not countries or job.remote_status is RemoteStatus.UNKNOWN:

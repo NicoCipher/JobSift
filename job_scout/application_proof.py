@@ -330,7 +330,7 @@ def probe_application(job: Job, client: httpx.Client, *, remaining_requests: int
                 if job.source in {"ashby", "gem", "workable", "teamtailor", "pinpoint", "personio", "breezy"} and status == "visible_application_controls":
                     return ApplicationProof(status, calls, url, hashlib.sha256(raw).hexdigest())
                 if retain_observed_form_url and status == "visible_application_controls":
-                    return ApplicationProof(status, calls, url)
+                    return ApplicationProof(status, calls, url, hashlib.sha256(raw).hexdigest())
                 return ApplicationProof(status, calls)
             finally:
                 response.close()
