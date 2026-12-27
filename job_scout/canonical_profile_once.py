@@ -12,6 +12,7 @@ from job_scout.canonical_profile_readonly import (
     CanonicalProfileScope,
     read_profile_display,
 )
+from job_scout.storage.postgres_connect import connect_postgres
 
 REPO = "NicoCipher/JobSift"
 REF = "refs/heads/diagnostic/canonical-profile-once-dec27"
@@ -137,18 +138,19 @@ def run_once(env, *, clock=lambda: datetime.now(UTC), connect=None, wrap=None):
     if not isinstance(key, str) or transport_key(key) is None:
         _hold()
     if connect is None and wrap is None:
-        import psycopg
         from psycopg.rows import dict_row
         from job_scout.storage.postgres import PostgresConnection
 
-        connect = psycopg.connect
         wrap = PostgresConnection
         target["row_factory"] = dict_row
     elif not callable(connect) or not callable(wrap):
         _hold()
     if clock() + timedelta(seconds=15) >= deadline:
         _hold()
-    raw = connect(**target)
+    raw = connect_postgres(
+        "canonical_profile_display", "", legacy_connect=connect,
+        manual_env=env, manual_clock=clock, **target,
+    )
     try:
         # No repository constructor or repair. One native read-only transaction.
         raw.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")

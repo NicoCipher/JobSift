@@ -1,10 +1,17 @@
 import hashlib
 import json
+import os
+import sys
+import threading
 import unittest
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from job_scout.canonical_profile_once import OWNER_ID, REF, REPO, REPO_ID, WORKFLOW, run_once
+from job_scout.storage import postgres_connect
 from job_scout.storage.postgres import PostgresConnection
+from job_scout.storage.postgres_connect import NeonTransferAdmissionHeld, connect_postgres
 from test_canonical_profile_readonly import RAW, SCOPE, FakeConnection, Result
 
 NOW = datetime(2026, 12, 27, 1, tzinfo=UTC)
@@ -12,14 +19,14 @@ HOST = "synthetic.example.invalid"
 POOLER = "synthetic-pooler.example.invalid"
 
 
-def environment():
+def environment(now=NOW):
     scope = dict(
         client_id=SCOPE.client_id, destination_id=SCOPE.destination_id,
         spreadsheet_id=SCOPE.spreadsheet_id, sheet_id=SCOPE.sheet_id,
         client_name=SCOPE.client_name, destination_name=SCOPE.destination_name,
     )
     raw = json.dumps(
-        dict(run_id=SCOPE.run_id, head_sha=SCOPE.head_sha, deadline=(NOW + timedelta(minutes=5)).isoformat(),
+        dict(run_id=SCOPE.run_id, head_sha=SCOPE.head_sha, deadline=(now + timedelta(minutes=5)).isoformat(),
              direct_host=HOST, pooler_host=POOLER, scope=scope), sort_keys=True, separators=(",", ":"),
     )
     return {
@@ -79,7 +86,8 @@ class ManualTests(unittest.TestCase):
         fixture = NativeFixture()
         calls = []
 
-        def connect(**kwargs):
+        def connect(conninfo, **kwargs):
+            self.assertEqual(conninfo, "")
             calls.append(kwargs)
             return fixture
 
@@ -100,7 +108,7 @@ class ManualTests(unittest.TestCase):
         calls = []
         env = environment()
         env["JOBSIFT_CANONICAL_DATABASE_DSN"] = f"postgresql://neondb_owner:synthetic@{POOLER}/jobsift?sslmode=require"
-        marker = run_once(env, clock=lambda: NOW, connect=lambda **kw: calls.append(kw) or fixture,
+        marker = run_once(env, clock=lambda: NOW, connect=lambda conninfo, **kw: calls.append(kw) or fixture,
                           wrap=PostgresConnection)
         self.assertTrue(marker.startswith("JOBSIFT_CANONICAL_PROFILE_DISPLAY_CIPHERTEXT="))
         self.assertEqual(len(calls), 1)
@@ -118,7 +126,7 @@ class ManualTests(unittest.TestCase):
             env["JOBSIFT_CANONICAL_PIN_SHA256"] = hashlib.sha256(env["JOBSIFT_CANONICAL_PIN"].encode()).hexdigest()
             calls = []
             with self.assertRaises(ValueError):
-                run_once(env, clock=lambda: NOW, connect=lambda **kw: calls.append(kw), wrap=PostgresConnection)
+                run_once(env, clock=lambda: NOW, connect=lambda conninfo, **kw: calls.append(kw), wrap=PostgresConnection)
             self.assertEqual(calls, [])
 
     def test_wrong_run_scope_target_and_ambient_hold_before_connect(self):
@@ -136,13 +144,77 @@ class ManualTests(unittest.TestCase):
             env = environment() | patch
             calls = []
             with self.assertRaises(ValueError):
-                run_once(env, clock=lambda: NOW, connect=lambda **kw: calls.append(kw), wrap=lambda raw: raw)
+                run_once(env, clock=lambda: NOW, connect=lambda conninfo, **kw: calls.append(kw), wrap=lambda raw: raw)
             self.assertEqual(calls, [])
+
+    def test_actual_driver_boundary_consumes_before_connect_and_never_retries(self):
+        now = datetime.now(UTC)
+        env = environment(now)
+        fixture = NativeFixture()
+        calls = []
+        row_factory = object()
+
+        def driver(conninfo, **kwargs):
+            calls.append((conninfo, kwargs))
+            return fixture
+
+        modules = {"psycopg": SimpleNamespace(connect=driver),
+                   "psycopg.rows": SimpleNamespace(dict_row=row_factory)}
+        with patch.dict(os.environ, env, clear=True), patch.dict(sys.modules, modules), patch.object(
+            postgres_connect, "_manual_display_consumed", threading.Event(),
+        ):
+            marker = run_once(os.environ)
+            self.assertTrue(marker.startswith("JOBSIFT_CANONICAL_PROFILE_DISPLAY_CIPHERTEXT="))
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0], "")
+            self.assertIs(calls[0][1]["row_factory"], row_factory)
+            with self.assertRaises(NeonTransferAdmissionHeld):
+                run_once(os.environ)
+            self.assertEqual(len(calls), 1)
+
+    def test_actual_driver_failure_is_consumed_before_retry(self):
+        env = environment(datetime.now(UTC))
+        calls = []
+
+        def driver(*args, **kwargs):
+            calls.append((args, kwargs))
+            raise OSError("synthetic driver failure")
+
+        modules = {"psycopg": SimpleNamespace(connect=driver),
+                   "psycopg.rows": SimpleNamespace(dict_row=object())}
+        with patch.dict(os.environ, env, clear=True), patch.dict(sys.modules, modules), patch.object(
+            postgres_connect, "_manual_display_consumed", threading.Event(),
+        ):
+            with self.assertRaises(OSError):
+                run_once(os.environ)
+            with self.assertRaises(NeonTransferAdmissionHeld):
+                run_once(os.environ)
+            self.assertEqual(len(calls), 1)
+
+    def test_seam_rejects_kwargs_mismatch_forged_context_and_guard(self):
+        env = environment()
+        calls = []
+
+        def driver(*args, **kwargs):
+            calls.append((args, kwargs))
+            return NativeFixture()
+
+        with self.assertRaises(NeonTransferAdmissionHeld):
+            connect_postgres("canonical_profile_display", "", manual_env=env, manual_clock=lambda: NOW,
+                             legacy_connect=driver, sslmode="disable")
+        with self.assertRaises(NeonTransferAdmissionHeld):
+            connect_postgres("canonical_profile_display", "", manual_env=env, manual_clock=lambda: NOW)
+        with patch.dict(os.environ, {"JOBSIFT_NEON_TRANSFER_GUARD": "true"}):
+            with self.assertRaises(NeonTransferAdmissionHeld):
+                run_once(env, clock=lambda: NOW, connect=driver, wrap=PostgresConnection)
+        with self.assertRaises(NeonTransferAdmissionHeld):
+            connect_postgres("repository", "", manual_env=env, manual_clock=lambda: NOW, legacy_connect=driver)
+        self.assertEqual(calls, [])
 
     def test_unknown_close_or_rollback_never_returns_receipt(self):
         fixture = NativeFixture(lost=True)
         with self.assertRaises(RuntimeError):
-            run_once(environment(), clock=lambda: NOW, connect=lambda **kw: fixture, wrap=lambda raw: raw)
+            run_once(environment(), clock=lambda: NOW, connect=lambda conninfo, **kw: fixture, wrap=lambda raw: raw)
         self.assertTrue(fixture.closed)
 
 
