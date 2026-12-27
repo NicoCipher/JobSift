@@ -8,9 +8,14 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from test_canonical_profile_readonly import RAW, SCOPE, FakeConnection, Result
 
+from job_scout.canonical_display_pin import PIN_MARKER, open_display_pin
 from job_scout.canonical_profile_once import OWNER_ID, REF, REPO, REPO_ID, WORKFLOW, run_once
+from job_scout.canonical_profile_readonly import CanonicalProfileHeld
+from job_scout.delivery_profiles import delivery_profile_control_id
+from job_scout.private_link_report import recipient_public_key
 from job_scout.storage import postgres_connect
 from job_scout.storage.postgres import PostgresConnection
 from job_scout.storage.postgres_connect import NeonTransferAdmissionHeld, connect_postgres
@@ -18,6 +23,9 @@ from job_scout.storage.postgres_connect import NeonTransferAdmissionHeld, connec
 NOW = datetime(2026, 12, 27, 1, tzinfo=UTC)
 HOST = "synthetic.example.invalid"
 POOLER = "synthetic-pooler.example.invalid"
+RECIPIENT_PRIVATE = X25519PrivateKey.from_private_bytes(bytes(range(32)))
+RECIPIENT = recipient_public_key(RECIPIENT_PRIVATE)
+RECIPIENT_SHA256 = hashlib.sha256(RECIPIENT.encode("ascii")).hexdigest()
 
 
 def environment(now=NOW):
@@ -28,7 +36,8 @@ def environment(now=NOW):
     }
     raw = json.dumps(
         {"run_id": SCOPE.run_id, "head_sha": SCOPE.head_sha, "deadline": (now + timedelta(minutes=5)).isoformat(),
-         "direct_host": HOST, "pooler_host": POOLER, "scope": scope}, sort_keys=True, separators=(",", ":"),
+         "direct_host": HOST, "pooler_host": POOLER, "scope": scope, "recipient": RECIPIENT,
+         "recipient_sha256": RECIPIENT_SHA256}, sort_keys=True, separators=(",", ":"),
     )
     return {
         "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "workflow_dispatch",
@@ -40,6 +49,7 @@ def environment(now=NOW):
         "GITHUB_ACTOR": "nicocipher", "GITHUB_TRIGGERING_ACTOR": "nicocipher",
         "JOBSIFT_CANONICAL_PIN": raw, "JOBSIFT_CANONICAL_PIN_SHA256": hashlib.sha256(raw.encode()).hexdigest(),
         "JOBSIFT_CANONICAL_MANUAL_APPROVAL": "one_read_only_profile",
+        "JOBSIFT_CANONICAL_RECIPIENT_SHA256": RECIPIENT_SHA256,
         "JOBSIFT_CANONICAL_DATABASE_DSN": f"postgresql://neondb_owner:synthetic@{HOST}/jobsift?sslmode=require",
         "JOBSIFT_PROVISIONING_KEY": RAW,
     }
@@ -92,8 +102,9 @@ class ManualTests(unittest.TestCase):
             calls.append(kwargs)
             return fixture
 
-        marker = run_once(environment(), clock=lambda: NOW, connect=connect, wrap=PostgresConnection)
-        self.assertTrue(marker.startswith("JOBSIFT_CANONICAL_PROFILE_DISPLAY_CIPHERTEXT="))
+        markers = run_once(environment(), clock=lambda: NOW, connect=connect, wrap=PostgresConnection)
+        self.assertTrue(markers[0].startswith("JOBSIFT_CANONICAL_PROFILE_DISPLAY_CIPHERTEXT="))
+        self.assertTrue(markers[1].startswith(PIN_MARKER))
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["dbname"], "jobsift")
         self.assertEqual(calls[0]["host"], HOST)
@@ -109,14 +120,55 @@ class ManualTests(unittest.TestCase):
         calls = []
         env = environment()
         env["JOBSIFT_CANONICAL_DATABASE_DSN"] = f"postgresql://neondb_owner:synthetic@{POOLER}/jobsift?sslmode=require"
-        marker = run_once(env, clock=lambda: NOW, connect=lambda conninfo, **kw: calls.append(kw) or fixture,
+        markers = run_once(env, clock=lambda: NOW, connect=lambda conninfo, **kw: calls.append(kw) or fixture,
                           wrap=PostgresConnection)
-        self.assertTrue(marker.startswith("JOBSIFT_CANONICAL_PROFILE_DISPLAY_CIPHERTEXT="))
+        self.assertTrue(markers[0].startswith("JOBSIFT_CANONICAL_PROFILE_DISPLAY_CIPHERTEXT="))
+        self.assertTrue(markers[1].startswith(PIN_MARKER))
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["host"], POOLER)
         self.assertEqual(calls[0]["sslmode"], "verify-full")
         self.assertIsNone(calls[0]["prepare_threshold"])
         self.assertTrue(fixture.closed and fixture.rolled_back)
+
+    def test_pin_recipient_in_same_read_and_no_extra_query(self):
+        env = environment()
+        fixture = NativeFixture()
+        fixture.managed = True
+        fixture.managed_labels = ("Actual synthetic managed", "Actual synthetic destination")
+        markers = run_once(env, clock=lambda: NOW, connect=lambda conninfo, **kw: fixture,
+                           wrap=PostgresConnection)
+        self.assertEqual(len(markers), 2)
+        self.assertTrue(fixture.closed and fixture.rolled_back)
+        self.assertEqual(sum("public.client_delivery_profiles" in q for q, _ in fixture.calls), 1)
+        profile_id = delivery_profile_control_id(SCOPE.client_id, SCOPE.destination_id)
+        value = open_display_pin(RECIPIENT_PRIVATE, markers[1], run_id=SCOPE.run_id,
+                                 head_sha=SCOPE.head_sha, attempt=1, profile_id=profile_id,
+                                 pin_sha256=env["JOBSIFT_CANONICAL_PIN_SHA256"])
+        self.assertEqual(value["clientName"], fixture.managed_labels[0])
+        self.assertEqual(value["destinationName"], fixture.managed_labels[1])
+        self.assertNotIn(fixture.managed_labels[0], "".join(markers))
+        self.assertNotIn(RAW, "".join(markers))
+        self.assertNotIn(SCOPE.spreadsheet_id, "".join(markers))
+
+    def test_wrong_recipient_digest_holds_before_connect(self):
+        env = environment()
+        env["JOBSIFT_CANONICAL_RECIPIENT_SHA256"] = "0" * 64
+        calls = []
+        with self.assertRaises(ValueError):
+            run_once(env, clock=lambda: NOW, connect=lambda conninfo, **kw: calls.append(kw),
+                     wrap=PostgresConnection)
+        self.assertEqual(calls, [])
+
+    def test_additional_recipient_sealing_failure_holds_whole_result(self):
+        fixture = NativeFixture()
+        with (
+            patch("job_scout.canonical_display_pin.seal_display_pin", side_effect=ValueError("private")),
+            self.assertRaisesRegex(CanonicalProfileHeld, "canonical profile display held"),
+        ):
+            run_once(environment(), clock=lambda: NOW, connect=lambda conninfo, **kw: fixture,
+                     wrap=PostgresConnection)
+        self.assertTrue(fixture.closed)
+        self.assertEqual(sum("public.client_delivery_profiles" in q for q, _ in fixture.calls), 1)
 
     def test_distinct_exact_host_pins_required(self):
         for pooler in (HOST, "", "synthetic*.example.invalid"):
@@ -164,8 +216,9 @@ class ManualTests(unittest.TestCase):
         with patch.dict(os.environ, env, clear=True), patch.dict(sys.modules, modules), patch.object(
             postgres_connect, "_manual_display_consumed", threading.Event(),
         ):
-            marker = run_once(os.environ)
-            self.assertTrue(marker.startswith("JOBSIFT_CANONICAL_PROFILE_DISPLAY_CIPHERTEXT="))
+            markers = run_once(os.environ)
+            self.assertTrue(markers[0].startswith("JOBSIFT_CANONICAL_PROFILE_DISPLAY_CIPHERTEXT="))
+            self.assertTrue(markers[1].startswith(PIN_MARKER))
             self.assertEqual(len(calls), 1)
             self.assertEqual(calls[0][0], "")
             self.assertIs(calls[0][1]["row_factory"], row_factory)

@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from job_scout.canonical_display_pin import validate_recipient
 from job_scout.canonical_profile_readonly import (
     WORKFLOW,
     CanonicalProfileScope,
@@ -33,7 +34,7 @@ def _pin(env, now):
         pin = json.loads(raw)
         if (
             not isinstance(pin, dict)
-            or set(pin) != {"run_id", "head_sha", "deadline", "direct_host", "pooler_host", "scope"}
+            or set(pin) != {"run_id", "head_sha", "deadline", "direct_host", "pooler_host", "scope", "recipient", "recipient_sha256"}
             or json.dumps(pin, sort_keys=True, separators=(",", ":"), ensure_ascii=False) != raw
             or hashlib.sha256(raw.encode()).hexdigest() != env.get("JOBSIFT_CANONICAL_PIN_SHA256")
             or env.get("JOBSIFT_CANONICAL_MANUAL_APPROVAL") != "one_read_only_profile"
@@ -65,6 +66,9 @@ def _pin(env, now):
             ))
         ):
             _hold()
+        if pin["recipient_sha256"] != env.get("JOBSIFT_CANONICAL_RECIPIENT_SHA256"):
+            _hold()
+        validate_recipient(pin["recipient"], pin["recipient_sha256"])
         scope = CanonicalProfileScope(
             run_id=pin["run_id"], head_sha=pin["head_sha"], attempt=1, **pin["scope"],
         )
@@ -128,8 +132,13 @@ def run_once(env, *, clock=lambda: datetime.now(UTC), connect=None, wrap=None):
     SQL/result bounds are not a billed-byte cap. No routine activation or
     shared transfer reservation is established by this manual exception.
     """
+    pinned_raw = env.get("JOBSIFT_CANONICAL_PIN")
+    pinned_digest = env.get("JOBSIFT_CANONICAL_PIN_SHA256")
     hosts, scope, deadline = _pin(env, clock())
     target = _target(hosts, env.get("JOBSIFT_CANONICAL_DATABASE_DSN"))
+    if env.get("JOBSIFT_CANONICAL_PIN") != pinned_raw or env.get("JOBSIFT_CANONICAL_PIN_SHA256") != pinned_digest:
+        _hold()
+    recipient_pin = json.loads(pinned_raw)
     from job_scout.canonical_profile_readonly import _validate
     from job_scout.operator_transport import transport_key
 
@@ -146,34 +155,45 @@ def run_once(env, *, clock=lambda: datetime.now(UTC), connect=None, wrap=None):
         target["row_factory"] = dict_row
     elif not callable(connect) or not callable(wrap):
         _hold()
-    if clock() + timedelta(seconds=15) >= deadline:
+    if (clock() + timedelta(seconds=15) >= deadline
+            or env.get("JOBSIFT_CANONICAL_PIN") != pinned_raw
+            or env.get("JOBSIFT_CANONICAL_PIN_SHA256") != pinned_digest):
         _hold()
     raw = connect_postgres(
         "canonical_profile_display", "", legacy_connect=connect,
         manual_env=env, manual_clock=clock, **target,
     )
     try:
+        if (env.get("JOBSIFT_CANONICAL_PIN") != pinned_raw
+                or env.get("JOBSIFT_CANONICAL_PIN_SHA256") != pinned_digest):
+            _hold()
         # No repository constructor or repair. One native read-only transaction.
         raw.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         raw.execute("SET LOCAL transaction_timeout='10s'")
         raw.execute("SET LOCAL idle_in_transaction_session_timeout='5s'")
         raw.execute("SET LOCAL statement_timeout='2s'")
         raw.execute("SET LOCAL lock_timeout='1s'")
-        marker = read_profile_display(wrap(raw), scope=scope, raw_key=key, pin_sha256=env["JOBSIFT_CANONICAL_PIN_SHA256"], initialized_transaction=True)
+        markers = read_profile_display(
+            wrap(raw), scope=scope, raw_key=key, pin_sha256=pinned_digest,
+            initialized_transaction=True, recipient=recipient_pin["recipient"],
+            recipient_sha256=recipient_pin["recipient_sha256"],
+        )
         raw.rollback()
     finally:
         raw.close()
-    if clock() >= deadline:
+    if (clock() >= deadline or env.get("JOBSIFT_CANONICAL_PIN") != pinned_raw
+            or env.get("JOBSIFT_CANONICAL_PIN_SHA256") != pinned_digest):
         _hold()
-    return marker
+    return markers
 
 
 def main():
     try:
-        marker = run_once(os.environ)
+        markers = run_once(os.environ)
     except Exception:  # noqa: BLE001 - fixed public failure only, never retry
         raise SystemExit("CANONICAL_DISPLAY_HELD_NO_RETRY") from None
-    print(marker)
+    for marker in markers:
+        print(marker)
 
 
 if __name__ == "__main__":

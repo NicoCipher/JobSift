@@ -90,7 +90,8 @@ LIMIT 2
 """
 
 
-def read_profile_display(connection, *, scope, raw_key, pin_sha256, initialized_transaction=False):
+def read_profile_display(connection, *, scope, raw_key, pin_sha256, initialized_transaction=False,
+                         recipient=None, recipient_sha256=None):
     """Return one sealed, deliberately incomplete operator-state-v1 projection.
 
     Connection is supplied *after* independent durable admission. No factory,
@@ -104,6 +105,10 @@ def read_profile_display(connection, *, scope, raw_key, pin_sha256, initialized_
             or type(pin_sha256) is not str or not re.fullmatch(r"[0-9a-f]{64}", pin_sha256)):
         _hold()
     try:
+        if recipient is not None or recipient_sha256 is not None:
+            from job_scout.canonical_display_pin import validate_recipient
+
+            validate_recipient(recipient, recipient_sha256)
         if initialized_transaction is not True:
             connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             connection.execute("SET LOCAL statement_timeout = '5s'")
@@ -168,6 +173,20 @@ def read_profile_display(connection, *, scope, raw_key, pin_sha256, initialized_
         }
         context = f"{CONTEXT}:{scope.run_id}:{scope.attempt}:{scope.head_sha}:{profile_id}"
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-        return MARKER + seal_evidence(key, encoded, context=context)
+        marker = MARKER + seal_evidence(key, encoded, context=context)
+        if recipient is None and recipient_sha256 is None:
+            return marker
+        from job_scout.canonical_display_pin import seal_display_pin
+
+        pin = {
+            "runId": scope.run_id, "headSha": scope.head_sha, "profileId": profile_id,
+            "pinSha256": pin_sha256, "clientName": payload["profiles"][0]["client_name"],
+            "destinationName": payload["profiles"][0]["destination_name"],
+        }
+        sealed_pin = seal_display_pin(
+            recipient, recipient_sha256, pin, run_id=scope.run_id, head_sha=scope.head_sha,
+            attempt=scope.attempt, profile_id=profile_id, pin_sha256=pin_sha256,
+        )
+        return marker, sealed_pin
     except Exception:  # noqa: BLE001 - never publish private database/identity details
         _hold()
