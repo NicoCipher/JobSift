@@ -898,7 +898,7 @@ def test_live_refresh_delivers_before_retention_cleanup():
 
     assert "--skip-retention" in workflow[fan_in:deliver]
     assert complete < fan_in < deliver < prune
-    assert "if: ${{ always() }}" in workflow[prune_step:prune]
+    assert "if: ${{ always() && steps.legacy_neon_admission.outcome == 'success' }}" in workflow[prune_step:prune]
 
 
 def test_live_refresh_workflow_enforces_logical_scheduler_contract():
