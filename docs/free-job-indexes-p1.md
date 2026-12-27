@@ -96,6 +96,17 @@ Farro (`#362`) are unchanged.
   Proves shared employer-GET dedupe across HCL/Pegel/YubHub, distinct
   `yub_*`/`pegel_*` counters, separate `Data by YubHub` attribution, 429/unknown
   retention with 0 employer GETs, and disposable batch replay.
+- **YubHub + multi-market Pegel shared slot**
+  (`job_scout/pegel_admitted_fixture.py`,
+  `job_scout/yubhub_pegel_slot_runner.py`): extends Pegel's admitted fixture
+  path to all four configured markets (`berlin`/`hamburg`/`munich` → `DE`,
+  `paris` → `FR`, default `"berlin"`), and coordinates YubHub pages + Pegel
+  markets in one slot sharing one `FixtureSharedIndexQuotaV2` ledger
+  (sequential ordinals, distinct `hcl_*`/`yub_*`/`pegel_*` counters), one
+  `DirectVerificationRunState`, and one decremented
+  `remaining_employer_requests` ceiling. A YubHub 429/unknown holds only YubHub
+  and lets Pegel proceed; a confirmed ledger-halting overrun stops both sources
+  immediately; JEH stays explicitly `held_pending_shared_ledger_admission`.
 - **JEH** (`job_scout/jeh_resolver.py`, `job_scout/jeh_mcp_transport.py`,
   `job_scout/jeh_admitted_fixture.py`): reuses `fetch_jobseveryhour` (persistent
   1-hour-per-feed fence in `source_discovery_cursors`), removes arbitrary
