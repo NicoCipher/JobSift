@@ -244,25 +244,30 @@ def _exercise_approved_release(case, repo, batch, scope, expiry, gateway, monkey
     class Session:
         def get(self, url, **kwargs):
             assert url == root
-            calls.append("metadata")
-            return Response({"sheets": [{"properties": {"sheetId": 17, "title": "Jobs"}}]})
+            assert kwargs["allow_redirects"] is False
+            if "ranges" not in kwargs["params"]:
+                calls.append("metadata")
+                return Response({"sheets": [{"properties": {"sheetId": 17, "title": "Jobs"}}]})
+            assert kwargs["params"]["ranges"] == "'Jobs'"
+            assert "rowData(values(formattedValue))" in kwargs["params"]["fields"]
+            calls.append("read")
+            rows = gateway.read_rows("fixture-sheet", "Jobs")
+            if case == "duplicate" and calls.count("read") >= 2:
+                rows.append(["Other", "Fictional", CANONICAL])
+            if writes:
+                after_reads.append(True)
+                if case == "changed" and len(after_reads) == 2:
+                    rows[-1][0] = "Externally changed"
+            return Response({"spreadsheetId": scope.spreadsheet_id, "sheets": [{
+                "properties": {"sheetId": 18 if case == "wrong_tab" else 17, "title": "Jobs"},
+                "data": [{"rowData": [
+                    {"values": [{"formattedValue": value} if value else {} for value in row]}
+                    for row in rows
+                ]}],
+            }]})
 
         def post(self, url, *, json, allow_redirects, **kwargs):
             assert allow_redirects is False
-            if url == root + "/values:batchGetByDataFilter":
-                calls.append("read")
-                assert json["dataFilters"] == [{"gridRange": {"sheetId": 17}}]
-                rows = gateway.read_rows("fixture-sheet", "Jobs")
-                if case == "duplicate" and calls.count("read") >= 2:
-                    rows.append(["Other", "Fictional", CANONICAL])
-                if writes:
-                    after_reads.append(True)
-                    if case == "changed" and len(after_reads) == 2:
-                        rows[-1][0] = "Externally changed"
-                return Response({"spreadsheetId": scope.spreadsheet_id, "valueRanges": [{
-                    "dataFilters": [{"gridRange": {"sheetId": 18 if case == "wrong_tab" else 17}}],
-                    "valueRange": {"values": rows},
-                }]})
             assert url == root + ":batchUpdate" and not writes
             request, = json["requests"]
             append = request["appendCells"]

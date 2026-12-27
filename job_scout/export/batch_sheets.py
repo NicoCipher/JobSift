@@ -144,24 +144,34 @@ class GoogleSheetsGateway:
     def read_table_rows(self, spreadsheet_id: str, tab: str) -> list[list[str]]:
         try:
             if self._registration is not None:
-                # A tab name can be reassigned between metadata and I/O.
-                # Address the numeric worksheet even for the independent read.
+                # Resolve the quoted tab and verify its numeric identity in
+                # the same read as the cells. Never fall back to a title-only
+                # values response if the tab has been replaced.
                 sheet_id = self._registered_id(spreadsheet_id, tab)
-                response = self.session.post(
-                    f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values:batchGetByDataFilter",
-                    json={"dataFilters": [{"gridRange": {"sheetId": sheet_id}}],
-                          "majorDimension": "ROWS", "valueRenderOption": "FORMATTED_VALUE"},
+                response = self.session.get(
+                    f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}",
+                    params={
+                        "ranges": "'" + tab.replace("'", "''") + "'",
+                        "fields": "spreadsheetId,sheets(properties(sheetId,title),"
+                                  "data(startRow,startColumn,rowData(values(formattedValue))))",
+                    },
                     timeout=30, allow_redirects=False,
                 )
                 response.raise_for_status()
                 body = response.json()
-                matched, = body["valueRanges"]
-                data_filter, = matched["dataFilters"]
-                actual_id = data_filter["gridRange"]["sheetId"]
+                sheet, = body["sheets"]
+                grid, = sheet["data"]
+                properties = sheet["properties"]
                 if (response.status_code != 200 or body["spreadsheetId"] != spreadsheet_id
-                        or type(actual_id) is not int or actual_id != sheet_id):
+                        or type(properties["sheetId"]) is not int or properties["sheetId"] != sheet_id
+                        or properties["title"] != tab or grid.get("startRow", 0) != 0
+                        or grid.get("startColumn", 0) != 0):
                     raise ValueError("unconfirmed Sheet read")
-                return matched["valueRange"].get("values", [])
+                rows = [[cell.get("formattedValue", "") for cell in row.get("values", [])]
+                        for row in grid["rowData"]]
+                if not all(type(cell) is str for row in rows for cell in row):
+                    raise ValueError("unconfirmed Sheet values")
+                return rows
             response = self.session.get(self._table_url(spreadsheet_id, tab), timeout=30)
             response.raise_for_status()
             return response.json().get("values", [])
@@ -308,7 +318,7 @@ class GoogleSheetsGateway:
             response = self.session.get(
                 f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}",
                 params={"fields": "sheets(properties(sheetId,title))"},
-                timeout=30,
+                timeout=30, **({"allow_redirects": False} if self._registration is not None else {}),
             )
             response.raise_for_status()
             return [
