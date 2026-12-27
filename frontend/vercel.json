@@ -1,6 +1,7 @@
 {
   "git": {
     "deploymentEnabled": {
+      "cipher/index-journal-genesis-dec27": false,
       "codex/owner-auth-p1": false,
       "cipher/jobsift-sentry-maintenance-dec25": false,
       "cipher/p2-sheet-history-dec26": false,
