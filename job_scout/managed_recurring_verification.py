@@ -33,6 +33,7 @@ from job_scout.index_recurring_standing_scope import (
     CurrentRecurringProfileWitness,
     parse_standing_headcount_policy,
 )
+from job_scout.managed_employer_access import CurrentEmployerAccess, _BoundEmployerAccess
 from job_scout.operator_clients import OperatorClientStore
 from job_scout.review_evidence import _stable_brief_fingerprint
 from job_scout.storage.countable_repository_session import SequentialCountedRepositorySession
@@ -142,7 +143,9 @@ def run_admitted_verification(*, repository, env, raw_policy, policy_sha256, acc
     authorize(run, grant, registry) must verify current protected permission
     for this exact invocation, employer budget, registry, managed destination
     and preparation action. It cannot be derived from the list or workflow
-    inputs. A separate release decision is needed for the returned generation.
+    inputs. Private-only grants require a CurrentEmployerAccess response
+    from the same protected verifier at every check. Plain True cannot
+    authorize a missing allowlist entry. Release remains separate.
     """
     def clock():
         return datetime.now(UTC)
@@ -151,7 +154,13 @@ def run_admitted_verification(*, repository, env, raw_policy, policy_sha256, acc
         _counted(repository, grant.expires_at)
         with _client() as github, _client() as provider, _client() as employer, TemporaryDirectory() as tmp:
             run = verify_recurring_run(github, env, now=clock())
-            _require(authorize(run, grant, registry) is True)
+            decision = authorize(run, grant, registry)
+            access = None
+            if type(decision) is CurrentEmployerAccess:
+                access = _BoundEmployerAccess(repository=repository, client=employer, run=run,
+                    grant=grant, registry=registry, access=decision, authorize=authorize, clock=clock)
+            else:
+                _require(decision is True)
             with registration_reads(repository) as reader:
                 managed, control = _preflight(reader, grant, registry, clock())
             brief = managed.brief
@@ -167,6 +176,7 @@ def run_admitted_verification(*, repository, env, raw_policy, policy_sha256, acc
                 preparation = TeamtailorDiscoveryPreparation(
                     repository, replace(grant, config=config), private,
                     database=config.database_path, clock=clock, observation_clock=clock,
+                    employer_access=access,
                 )
                 _require(preparation.active(brief) and not preparation.private_fixture_active)
             _require(_direct_client(employer, employer._transport))
@@ -181,14 +191,17 @@ def run_admitted_verification(*, repository, env, raw_policy, policy_sha256, acc
             )
             _require(clock() < grant.expires_at <= scope.expires_at)
             _counted(repository, grant.expires_at)
-            _require(authorize(run, grant, registry) is True)
+            checked = authorize(run, grant, registry)
+            _require(type(checked) is type(decision) and checked == decision)
+            _counted(repository, grant.expires_at)
             page = produce_recurring_page(
                 scope, journal_client=github, installation_token=installation_token,
                 provider_client=provider, account_key=account_key, checkpoint_key=checkpoint_key,
                 brief=brief, clock=clock,
             )
             _counted(repository, grant.expires_at)
-            _require(authorize(run, grant, registry) is True)
+            checked = authorize(run, grant, registry)
+            _require(type(checked) is type(decision) and checked == decision)
             common = {"approved_companies": registry.approved_companies(), "brief": brief,
                           "client": employer, "now": clock()}
             receipts = []

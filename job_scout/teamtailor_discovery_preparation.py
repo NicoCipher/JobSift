@@ -95,7 +95,7 @@ class PublicationPreparationGrant:
 
 class TeamtailorDiscoveryPreparation:
     def __init__(self, repository, grant, private_store, *, database, clock, observation_clock=None,
-                 private_board_fixture=None):
+                 private_board_fixture=None, employer_access=None):
         if type(grant) not in (TeamtailorPreparationGrant, PinpointPreparationGrant, PublicationPreparationGrant):
             raise ValueError("invalid Teamtailor preparation grant")
         config = grant.config
@@ -218,7 +218,19 @@ class TeamtailorDiscoveryPreparation:
         self._private_fixture = private_board_fixture
         self._private_coordinates = frozenset()
         self._private_fixture_holds = set()
-        if private_board_fixture is not None:
+        self._employer_access = employer_access
+        if employer_access is not None:
+            from job_scout.managed_employer_access import _BoundEmployerAccess
+
+            if (type(employer_access) is not _BoundEmployerAccess or private_board_fixture is not None
+                    or employer_access.repository is not repository or employer_access.claimed
+                    or employer_access.coordinates != missing_private
+                    or replace(grant, config=employer_access.grant.config) != employer_access.grant
+                    or grant.config.destination_id != employer_access.grant.config.destination_id
+                    or grant.config.prepare_for_auto_profile):
+                raise ValueError("private employer scope held")
+            self._private_coordinates = employer_access.coordinates
+        elif private_board_fixture is not None:
             from job_scout.private_board_fixture_authority import validate_private_board_fixture
 
             self._private_coordinates = validate_private_board_fixture(
@@ -248,6 +260,8 @@ class TeamtailorDiscoveryPreparation:
         from job_scout.workable_private_review import _region_scope
 
         region = _region_scope(self.registration.brief)
+        if employer_access is not None and (not region or region[0] != "us"):
+            raise ValueError("private employer scope held")
         self.rotation_stride = getattr(grant, "rotation_stride", 1)
         expected_region = getattr(grant, "expected_region", None)
         if (type(self.rotation_stride) is not int
@@ -311,6 +325,9 @@ class TeamtailorDiscoveryPreparation:
 
     def active(self, brief):
         now = self.clock()
+        access = self._employer_access
+        if access is not None and access.claimed and not access.allows(self.repository, access.client):
+            return False
         if not self.started_at <= now < self.grant.expires_at or self.prepared:
             return False
         if (
@@ -343,7 +360,13 @@ class TeamtailorDiscoveryPreparation:
     def private_fixture_active(self):
         return self._private_fixture is not None
 
+    @property
+    def private_scope_active(self):
+        return self.private_fixture_active or self._employer_access is not None
+
     def fixture_transport_allowed(self, client, *, internal_hooks=False):
+        if self._employer_access is not None:
+            return self._employer_access.allows(self.repository, client)
         if not self.private_fixture_active:
             return True
         from job_scout.private_board_fixture_authority import fixture_client_allowed
@@ -351,8 +374,9 @@ class TeamtailorDiscoveryPreparation:
         return fixture_client_allowed(client, internal_hooks=internal_hooks)
 
     def private_coordinates(self, provider, url, *, brief, client):
-        if (not self.private_fixture_active or provider not in self.adapters
-                or not self.fixture_transport_allowed(client) or not self.active(brief)):
+        if (not self.private_scope_active or provider not in self.adapters
+                or not self.fixture_transport_allowed(client)
+                or (self.private_fixture_active and not self.active(brief))):
             return None
         parser = self.adapters[provider][0]
         coordinates = parser(url) if parser is not None else None

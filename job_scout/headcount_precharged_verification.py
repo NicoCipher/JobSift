@@ -258,6 +258,8 @@ def _route_native(page, scope, *, preparation, approved_companies, brief, client
             grant_id=grant.reservation_id, policy_sha256=grant.reservation_sha256,
             expires_at=grant.expires_at, max_requests=grant.max_requests, now=now):
         raise IndexJournalHeld('recurring verification held')
+    if preparation._employer_access is not None:
+        preparation._employer_access.confirm_claim(scope, grant, client)
     # Preserve the existing optional board slice within the physical employer
     # cap. A verification-only request never starts a new board search.
     board_reserve = (
