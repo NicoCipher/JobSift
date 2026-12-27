@@ -28,6 +28,7 @@ from job_scout.exact_core_posting import (
     observe_exact_core_posting,
 )
 from job_scout.headcountlabs import HEADCOUNTLABS_ATTRIBUTION
+from job_scout.mandatory_only_match import blank_optional_preferences, mandatory_only_match
 from job_scout.matching.matcher import MATCHER_VERSION, match_job
 from job_scout.review_evidence import _stable_brief_fingerprint
 from job_scout.storage.source_discovery import SourceDiscoveryStore
@@ -111,12 +112,15 @@ def _scope_check(scope, expected_scope_sha256, envelope, repository, client, bri
     return expiry
 
 
-def _receipt_check(evidence, scope, now):
+def _receipt_check(evidence, scope, brief, now):
     job = evidence.job
     if (
         evidence.source != "headcountlabs" or evidence.region != "us"
         or evidence.client_id != scope.client_id or evidence.brief_sha256 != scope.brief_sha256
-        or evidence.matcher_version != MATCHER_VERSION or evidence.decision != "strong_match"
+        or evidence.matcher_version != MATCHER_VERSION
+        or (evidence.decision == "possible_match" and (
+            not scope.allow_compact_prepare or not blank_optional_preferences(brief)
+        ))
         or evidence.requires_employer_recheck is not True
         or job.source != scope.provider or job.source_board_id != scope.board or job.company != scope.company
         or job.remote_status != "remote" or "United States" not in job.eligible_countries
@@ -204,6 +208,7 @@ def _stage_compact_fixture(*, repository, job, match, brief, scope, expiry, form
             match_scope_id=match_scope, brief_sha256=managed["brief_sha256"],
             destination_sha256=scope.destination_sha256, match_sha256=match_digest(match),
             compact_sha256="0"*64,
+            mandatory_only_verified="mandatory_only_verified" if mandatory_only_match(stored, match) else None,
         )
         compact.raw_metadata[MARKER]["provenance_sha256"] = proof.provenance_sha256()
         proof = CoreCompactPublicationProof.model_validate({
@@ -245,7 +250,7 @@ def recheck_private_delivery_fixture(*, repository, client, brief, scope, expect
 
         evidence = open_private_delivery_evidence(recipient_key, envelope, run_id=scope.run_id,
                                                   attempt=scope.attempt, head_sha=scope.head_sha)
-        _receipt_check(evidence, scope, now)
+        _receipt_check(evidence, scope, brief, now)
         _, _destination = _profile(repository, scope)
         if not SourceDiscoveryStore(repository).claim_publication_grant(
             grant_id=scope.grant_id, policy_sha256=expected_scope_sha256, expires_at=expiry,
@@ -278,7 +283,8 @@ def recheck_private_delivery_fixture(*, repository, client, brief, scope, expect
                 or "United States" not in job.eligible_countries or job.remote_status.value != "remote"):
             _hold()
         match = match_job(job, brief)
-        if match.decision.value != "strong_match" or match.matcher_version != evidence.matcher_version:
+        if (match.decision.value != evidence.decision or match.matcher_version != evidence.matcher_version
+                or (match.decision.value != "strong_match" and not mandatory_only_match(brief, match))):
             _hold()
         form = probe_application(job, client, remaining_requests=scope.max_employer_requests - 1,
                                  retain_observed_form_url=True)
