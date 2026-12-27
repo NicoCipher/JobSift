@@ -26,6 +26,9 @@ from job_scout.storage.source_discovery import (
 MAX_RUN_RECORDS = 60
 MAX_RUN_REQUESTS = 40
 MAX_UNRESOLVED_ATTEMPTS = DAILY_REQUEST_CAP
+PEGEL_COOLDOWN_SOURCE = "free-index:pegel"
+PEGEL_COOLDOWN_KEY = "__cooldown__"
+MAX_PEGEL_COOLDOWN_SECONDS = 86_400
 _STATE = "__state__"
 _BOOTSTRAP = "__bootstrap__"
 _RUN_PREFIX = "run:"
@@ -150,6 +153,26 @@ def _decode(raw, limit):
         return json.loads(raw, object_pairs_hook=unique)
     except (ValueError, RecursionError) as error:
         raise ValueError("shared quota ledger malformed") from error
+
+
+def _pegel_cooldown_until(raw, page, pages, updated_at):
+    """Validate the one bounded source-wide hold; never accept other cursor data."""
+    value = _decode(raw, 4096)
+    if (type(value) is not dict or set(value) != {"until", "reason", "seconds"}
+            or value["reason"] != "http_429"
+            or not _integer(value["seconds"], limit=MAX_PEGEL_COOLDOWN_SECONDS)
+            or value["seconds"] < 1 or type(value["until"]) is not str
+            or type(updated_at) is not str or type(page) is not int or page != 0
+            or type(pages) is not int or pages != 1 or _encode(value) != raw):
+        raise ValueError("invalid Pegel quota cooldown")
+    until = _utc(datetime.fromisoformat(value["until"]))
+    observed = _utc(datetime.fromisoformat(updated_at))
+    seconds = (until - observed).total_seconds()
+    if (until.isoformat() != value["until"] or observed.isoformat() != updated_at
+            or not 1 <= seconds <= MAX_PEGEL_COOLDOWN_SECONDS
+            or int(seconds) != value["seconds"]):
+        raise ValueError("invalid Pegel quota cooldown")
+    return until, observed
 
 
 _COUNTERS = {
@@ -397,7 +420,19 @@ class SharedIndexQuota:
         return None  # default v1 policy unchanged
 
     def _source_admission_held(self, connection, source: str, now: datetime) -> bool:
-        return False  # default v1 policy unchanged
+        if source != "pegel":
+            return False
+        row = connection.execute(
+            "SELECT crawl_id,page,pages,updated_at FROM source_discovery_cursors "
+            "WHERE discovery_source=? AND query_id=?",
+            (PEGEL_COOLDOWN_SOURCE, PEGEL_COOLDOWN_KEY),
+        ).fetchone()
+        if row is None:
+            return False
+        until, observed = _pegel_cooldown_until(*tuple(row))
+        if observed > now:
+            raise ValueError("Pegel cooldown clock regressed")
+        return now < until
 
     def diagnostics(self) -> dict:
         """Last persisted compact state, not a fresh quota/admission authority.

@@ -29,6 +29,7 @@ from job_scout.storage.shared_index_slot_checkpoint import (
     propose_continuity_bootstrap_charge,
     propose_daily_bootstrap_charge,
     propose_daily_bootstrap_settlement,
+    propose_pegel_cooldown,
     propose_slot_charge,
     propose_slot_settlement,
 )
@@ -81,6 +82,12 @@ class ConfirmedQuotaSettlement:
     checkpoint_head: str
     settled_count: int
     held_count: int
+    admission_authority: bool = False
+
+
+@dataclass(frozen=True)
+class ConfirmedQuotaCooldown:
+    checkpoint_head: str
     admission_authority: bool = False
 
 
@@ -231,6 +238,24 @@ class IndexQuotaJournal:
             head = self._commit(record, before, proposal.checkpoint, key)
             return ConfirmedQuotaSettlement(head, proposal.settled_count, proposal.held_count)
         except Exception:  # noqa: BLE001 -- ambiguous commit holds, no raw error.
+            raise IndexJournalHeld("index quota checkpoint held") from None
+
+    def hold_pegel_rate_limit(self, pin: IndexCheckpointPin, plan: SlotQuotaPlan,
+                              reservation: Reservation, *, key: bytes, now: datetime,
+                              retry_after_seconds: int) -> ConfirmedQuotaCooldown:
+        """Commit only an independently authorized exact 429 hold; no debit release.
+
+        Existing hosted operation authorities intentionally do not recognize
+        `pegel_cooldown` yet. Enabling that distinct scope requires future
+        authenticated transport and compatible reader rollout.
+        """
+        try:
+            record, before = self._begin(pin, key, "pegel_cooldown")
+            proposal = propose_pegel_cooldown(before, plan, reservation, now=now,
+                                              retry_after_seconds=retry_after_seconds)
+            head = self._commit(record, before, proposal.checkpoint, key)
+            return ConfirmedQuotaCooldown(head)
+        except Exception:  # noqa: BLE001 -- ambiguous hold never grants egress.
             raise IndexJournalHeld("index quota checkpoint held") from None
 
     def bootstrap_charge(self, pin: IndexCheckpointPin, *, key: bytes,
