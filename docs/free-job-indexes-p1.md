@@ -96,22 +96,34 @@ Farro (`#362`) are unchanged.
   Proves shared employer-GET dedupe across HCL/Pegel/YubHub, distinct
   `yub_*`/`pegel_*` counters, separate `Data by YubHub` attribution, 429/unknown
   retention with 0 employer GETs, and disposable batch replay.
-- **JEH** (`job_scout/jeh_resolver.py`, `job_scout/jeh_admitted_fixture.py`):
-  reuses `fetch_jobseveryhour` (persistent 1-hour-per-feed fence in
-  `source_discovery_cursors`), removes arbitrary `resolver_fn` callables and
-  dict shortcuts, and runs the full JSON-RPC MCP sequence (`initialize` →
-  `notifications/initialized` → `tools/list` → bounded `tools/call`) strictly
-  over `_fixture_client` (`httpx.MockTransport` only, `follow_redirects=False`).
-  No live reviewed MCP transport exists in this repository yet. It enforces
-  JSON-RPC 2.0 envelope and exact integer `id` matching, negotiated handshake
-  contract checks, exact retained JEH listing echo bound to the selected lead
-  (`id`/`slug`/`url`/`company`/`title`), and holds unproved output by default
-  (`allow_unproved_fixture=False`, `JEH_MCP_OUTPUT_SCHEMA_PROVED = False`).
-  Wrong-listing, non-HTTPS, intermediary `jobseveryhour.com`, conflicting,
-  prose-only, error, or non-structured responses never promote a lead or send
-  employer GETs. Routes only via
-  `persist_admitted_free_index_core_leads(..., expected_source="jobseveryhour")`
-  with `authoritative_publication_date=False`.
+- **JEH** (`job_scout/jeh_resolver.py`, `job_scout/jeh_mcp_transport.py`,
+  `job_scout/jeh_admitted_fixture.py`): reuses `fetch_jobseveryhour` (persistent
+  1-hour-per-feed fence in `source_discovery_cursors`), removes arbitrary
+  `resolver_fn` callables and dict shortcuts, and routes both fixture and
+  default-off live modes through one shared bounded MCP executor
+  (`run_jeh_mcp_session`). Sequence: `initialize` → `notifications/initialized`
+  → `tools/list` → bounded `tools/call` `get_job` → conditional `DELETE`
+  cleanup only if `initialize` issued a valid `Mcp-Session-Id`.
+  - **Fixture mode:** requires `_fixture_client` (`httpx.MockTransport` only,
+    `follow_redirects=False`).
+  - **Default-off live mode** (`resolve_jeh_leads_live`,
+    `route_jeh_live_through_shared_pipeline`): requires both `enabled=True` and
+    `JOBSIFT_JEH_LIVE_MCP_ENABLED=true`, explicit `JehLiveMcpAuthorization`,
+    local SQLite `SourceDiscoveryStore`, non-halted `shared_index_quota`
+    (read-only check), inactive `free-index:jobseveryhour` cooldown, and
+    atomic one-shot `mcp-run:<scope_id>` reservation within
+    `remaining_shared_requests <= MAX_RUN_REQUESTS`. Uses `retries=0`,
+    `follow_redirects=False`, `trust_env=False`, persists 429 cooldowns via
+    `Retry-After`, and hard-codes `allow_unproved_fixture=False`.
+  - **Session safety:** any mid-session `Mcp-Session-Id` change (stateless →
+    stateful, stateful → different ID, duplicate/malformed header), cleanup
+    `DELETE` failure (non-200/202/204, redirect, exception, changed header, or
+    exhausted cleanup budget), or rate limit holds **every** candidate from the
+    session with zero employer GETs and zero promotions. Wrong-listing,
+    non-HTTPS, intermediary `jobseveryhour.com`, conflicting, prose-only,
+    error, or non-structured responses stay held. Routes only via
+    `persist_admitted_free_index_core_leads(..., expected_source="jobseveryhour")`
+    with `authoritative_publication_date=False`.
 - **JEH official MCP `get_job` contract** (metadata-only `initialize` +
   `tools/list` against `https://jobseveryhour.com/mcp`, zero job calls consumed;
   plus `Simba0315/jobseveryhour-mcp` `README.md`/`server.json`):
@@ -141,8 +153,10 @@ Farro (`#362`) are unchanged.
    (exit 28) through the HTTPS proxy with 0 confirmed HTTP responses.
 3. **Production storage & pause:** Neon ≥1 GB reserve after the Jan 1 UTC reset,
    and explicit authorization before live sourcing or delivery.
-4. **JEH live MCP transport & output schema:** no live reviewed MCP transport
-   exists in the repo yet; `get_job` output schema and rate limits are unproved.
+4. **JEH output schema & activation:** bounded default-off live MCP transport
+   is implemented (`job_scout/jeh_mcp_transport.py`, local SQLite authority),
+   but `get_job` output schema and rate limits remain unproved until one
+   approved bounded capture.
 5. **Farro:** remains held (`#362`); CC BY 4.0 covers `/v1/stats` only.
 
 ### Consolidated bounded live-test proposal (requires approval)

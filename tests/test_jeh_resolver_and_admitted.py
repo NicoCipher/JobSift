@@ -103,6 +103,7 @@ def _lead(record_id: str, *, company: str = "JEH Fixture", title: str = "Softwar
 
 
 def _store_and_admit(tmp_path):
+    tmp_path.mkdir(parents=True, exist_ok=True)
     repo = create_repository(tmp_path / "jeh.sqlite")
     store = SourceDiscoveryStore(repo)
     candidate = candidate_from_url(US_URL)
@@ -776,3 +777,323 @@ def test_jeh_admitted_route_holds_without_resolver_and_routes_with_cap_and_fence
         ),
     )
     assert not b2.items
+
+
+def test_jeh_holds_candidate_on_cleanup_failure_and_session_id_change(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regressions: failed DELETE cleanup or mid-session Mcp-Session-Id change must hold all candidates."""
+    _pin_clock(monkeypatch, NOW)
+    brief = _us_brief()
+    feed_url = f"{JEH_BASE}/api/v1/remote.json"
+    feed_body = {
+        "jobs": [
+            {
+                "id": "jeh-ok",
+                "title": "Software Engineer",
+                "company": "JEH Fixture",
+                "location": "Remote, United States",
+                "remote": True,
+                "posted_at": NOW.isoformat(),
+                "url": f"{JEH_BASE}/job/jeh-ok/",
+            }
+        ]
+    }
+    good_structured = {
+        "id": "jeh-ok",
+        "url": f"{JEH_BASE}/job/jeh-ok/",
+        "company": "JEH Fixture",
+        "title": "Software Engineer",
+        "apply_url": US_URL,
+    }
+
+    # Case A: cleanup DELETE returns HTTP 500 -> hold candidate, 0 employer GETs, 0 persisted jobs.
+    repo_a, store_a, approved_a = _store_and_admit(tmp_path / "cleanup-fail")
+    employer_a: list[str] = []
+    mcp_a: list[tuple[str, str]] = []
+
+    def cleanup_fail_handler(request: httpx.Request) -> httpx.Response:
+        mcp_a.append((request.method, str(request.url)))
+        if request.method == "DELETE":
+            return httpx.Response(500)
+        body = json.loads(request.content.decode("utf-8"))
+        method, req_id = body.get("method"), body.get("id")
+        headers = {"Mcp-Session-Id": "sid-open"}
+        if method == "initialize":
+            return httpx.Response(200, json=_init_response(req_id), headers=headers)
+        if method == "notifications/initialized":
+            return httpx.Response(202, headers=headers)
+        if method == "tools/list":
+            return httpx.Response(200, json=_tools_response(req_id), headers=headers)
+        return httpx.Response(
+            200,
+            json={"jsonrpc": "2.0", "id": req_id, "result": {"structuredContent": good_structured}},
+            headers=headers,
+        )
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(lambda _r: httpx.Response(200, json=feed_body)), trust_env=False) as i_client,
+        httpx.Client(transport=httpx.MockTransport(cleanup_fail_handler), trust_env=False) as m_client,
+        httpx.Client(transport=httpx.MockTransport(lambda r: (employer_a.append(r.url.path) or httpx.Response(200))), trust_env=False) as e_client,
+    ):
+        res_a = collect_admitted_jeh_fixture_page(
+            repository=repo_a,
+            store=store_a,
+            brief=brief,
+            now=NOW,
+            index_client=i_client,
+            mcp_client=m_client,
+            employer_client=e_client,
+            feed_url=feed_url,
+            approved_companies=approved_a,
+            direct_verification_state=DirectVerificationRunState(),
+            max_records=5,
+            remaining_requests=5,
+            max_resolutions=1,
+            max_mcp_requests=5,
+            allow_unproved_fixture_output=True,
+            enabled=True,
+        )
+    assert res_a["status"] == "mcp_held"
+    assert res_a["mcp_cleanup_failed"] is True
+    assert res_a["mcp_cleanup_error"] == "cleanup_http_500"
+    assert res_a["mcp_cleanup_requests_sent"] == 1
+    assert res_a["resolutions_succeeded"] == 0
+    assert res_a["verified_jobs"] == 0
+    assert res_a["persisted_jobs"] == 0
+    assert res_a["employer_requests_sent"] == 0
+    assert employer_a == []
+    with repo_a.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
+
+    # Case B: stateful Mcp-Session-Id changes from sid-1 -> sid-2 on tools/call -> hold & DELETE only sid-1.
+    repo_b, store_b, approved_b = _store_and_admit(tmp_path / "sid-change-stateful")
+    employer_b: list[str] = []
+    deleted_sids: list[str | None] = []
+
+    def sid_change_stateful(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE":
+            deleted_sids.append(request.headers.get("mcp-session-id"))
+            return httpx.Response(204)
+        body = json.loads(request.content.decode("utf-8"))
+        method, req_id = body.get("method"), body.get("id")
+        if method == "initialize":
+            return httpx.Response(200, json=_init_response(req_id), headers={"Mcp-Session-Id": "sid-1"})
+        if method == "notifications/initialized":
+            return httpx.Response(202, headers={"Mcp-Session-Id": "sid-1"})
+        if method == "tools/list":
+            return httpx.Response(200, json=_tools_response(req_id), headers={"Mcp-Session-Id": "sid-1"})
+        return httpx.Response(
+            200,
+            json={"jsonrpc": "2.0", "id": req_id, "result": {"structuredContent": good_structured}},
+            headers={"Mcp-Session-Id": "sid-2"},
+        )
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(lambda _r: httpx.Response(200, json=feed_body)), trust_env=False) as i_client,
+        httpx.Client(transport=httpx.MockTransport(sid_change_stateful), trust_env=False) as m_client,
+        httpx.Client(transport=httpx.MockTransport(lambda r: (employer_b.append(r.url.path) or httpx.Response(200))), trust_env=False) as e_client,
+    ):
+        res_b = collect_admitted_jeh_fixture_page(
+            repository=repo_b,
+            store=store_b,
+            brief=brief,
+            now=NOW,
+            index_client=i_client,
+            mcp_client=m_client,
+            employer_client=e_client,
+            feed_url=feed_url,
+            approved_companies=approved_b,
+            direct_verification_state=DirectVerificationRunState(),
+            max_records=5,
+            remaining_requests=5,
+            max_resolutions=1,
+            max_mcp_requests=5,
+            allow_unproved_fixture_output=True,
+            enabled=True,
+        )
+    assert res_b["status"] == "mcp_held"
+    assert res_b["mcp_session_id_changed"] is True
+    assert deleted_sids == ["sid-1"]
+    assert res_b["resolutions_succeeded"] == 0
+    assert res_b["verified_jobs"] == 0
+    assert res_b["persisted_jobs"] == 0
+    assert res_b["employer_requests_sent"] == 0
+    assert employer_b == []
+
+    # Case C: stateless initialize (no Mcp-Session-Id) suddenly emits Mcp-Session-Id on tools/call -> hold.
+    repo_c, store_c, approved_c = _store_and_admit(tmp_path / "sid-change-stateless")
+    employer_c: list[str] = []
+
+    def sid_change_stateless(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        method, req_id = body.get("method"), body.get("id")
+        if method == "initialize":
+            return httpx.Response(200, json=_init_response(req_id))
+        if method == "notifications/initialized":
+            return httpx.Response(202)
+        if method == "tools/list":
+            return httpx.Response(200, json=_tools_response(req_id))
+        return httpx.Response(
+            200,
+            json={"jsonrpc": "2.0", "id": req_id, "result": {"structuredContent": good_structured}},
+            headers={"Mcp-Session-Id": "sid-surprise"},
+        )
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(lambda _r: httpx.Response(200, json=feed_body)), trust_env=False) as i_client,
+        httpx.Client(transport=httpx.MockTransport(sid_change_stateless), trust_env=False) as m_client,
+        httpx.Client(transport=httpx.MockTransport(lambda r: (employer_c.append(r.url.path) or httpx.Response(200))), trust_env=False) as e_client,
+    ):
+        res_c = collect_admitted_jeh_fixture_page(
+            repository=repo_c,
+            store=store_c,
+            brief=brief,
+            now=NOW,
+            index_client=i_client,
+            mcp_client=m_client,
+            employer_client=e_client,
+            feed_url=feed_url,
+            approved_companies=approved_c,
+            direct_verification_state=DirectVerificationRunState(),
+            max_records=5,
+            remaining_requests=5,
+            max_resolutions=1,
+            max_mcp_requests=5,
+            allow_unproved_fixture_output=True,
+            enabled=True,
+        )
+    assert res_c["status"] == "mcp_held"
+    assert res_c["mcp_session_id_changed"] is True
+    assert res_c["resolutions_succeeded"] == 0
+    assert res_c["persisted_jobs"] == 0
+    assert employer_c == []
+
+
+def test_jeh_live_mcp_transport_default_off_quota_cooldown_and_hold(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bounded live MCP transport is default-off and reuses shared quota, cooldown, and verification."""
+    from job_scout.jeh_mcp_transport import (
+        JEH_LIVE_MCP_ENV_FLAG,
+        JehLiveMcpAuthorization,
+        resolve_jeh_leads_live,
+        route_jeh_live_through_shared_pipeline,
+    )
+    from job_scout.storage.source_discovery import SHARED_INDEX_QUOTA_SOURCE
+
+    repo, store, approved = _store_and_admit(tmp_path)
+    lead = _lead("jeh-ok")
+    brief = _us_brief()
+    mcp_calls: list[tuple[str, str]] = []
+    employer_calls: list[str] = []
+    transport = _make_mcp_transport(
+        {
+            "jeh-ok": {
+                "id": "jeh-ok",
+                "url": f"{JEH_BASE}/job/jeh-ok/",
+                "company": "JEH Fixture",
+                "title": "Software Engineer",
+                "apply_url": US_URL,
+            }
+        },
+        calls_log=mcp_calls,
+    )
+    auth = JehLiveMcpAuthorization(
+        scope_id="live-slot-1",
+        store=store,
+        now=NOW,
+        remaining_shared_requests=6,
+        max_mcp_requests=5,
+        max_resolutions=1,
+    )
+
+    # 1. Default-off (enabled=False and env unset): 0 requests.
+    monkeypatch.delenv(JEH_LIVE_MCP_ENV_FLAG, raising=False)
+    _, out_off = resolve_jeh_leads_live([lead], authorization=auth, transport=transport)
+    assert out_off.status == "disabled_by_default"
+    assert out_off.requests_sent == 0
+
+    # 2. enabled=True without env flag: still disabled_by_default, 0 requests.
+    _, out_no_env = resolve_jeh_leads_live([lead], authorization=auth, enabled=True, transport=transport)
+    assert out_no_env.status == "disabled_by_default"
+    assert out_no_env.requests_sent == 0
+
+    # 3. Budget exceeding remaining_shared_requests is rejected before any send.
+    monkeypatch.setenv(JEH_LIVE_MCP_ENV_FLAG, "true")
+    bad_auth = replace(auth, remaining_shared_requests=4, max_mcp_requests=5)
+    _, out_bad = resolve_jeh_leads_live([lead], authorization=bad_auth, enabled=True, transport=transport)
+    assert out_bad.status == "authority_held"
+    assert out_bad.requests_sent == 0
+
+    # 4. Halted shared_index_quota blocks live MCP immediately with 0 requests.
+    with repo.connect() as conn:
+        conn.execute(
+            "INSERT INTO source_discovery_cursors "
+            "(discovery_source,query_id,crawl_id,page,pages,updated_at) VALUES (?,?,?,?,?,?) "
+            "ON CONFLICT(discovery_source,query_id) DO UPDATE SET crawl_id=excluded.crawl_id",
+            (SHARED_INDEX_QUOTA_SOURCE, "__state__", json.dumps({"halted": True}), 0, 1, NOW.isoformat()),
+        )
+    _, out_halted = resolve_jeh_leads_live([lead], authorization=auth, enabled=True, transport=transport)
+    assert out_halted.status == "quota_halted"
+    assert out_halted.requests_sent == 0
+
+    # Clear halt; execute bounded live MCP through shared pipeline -> unproved output stays HELD.
+    with repo.connect() as conn:
+        conn.execute(
+            "UPDATE source_discovery_cursors SET crawl_id=? WHERE discovery_source=? AND query_id=?",
+            (json.dumps({"halted": False}), SHARED_INDEX_QUOTA_SOURCE, "__state__"),
+        )
+    with httpx.Client(
+        transport=httpx.MockTransport(lambda r: (employer_calls.append(r.url.path) or httpx.Response(200))),
+        trust_env=False,
+    ) as e_client:
+        routed = route_jeh_live_through_shared_pipeline(
+            [lead],
+            repository=repo,
+            brief=brief,
+            now=NOW,
+            employer_client=e_client,
+            approved_companies=approved,
+            direct_verification_state=DirectVerificationRunState(),
+            authorization=auth,
+            enabled=True,
+            mcp_transport=transport,
+        )
+    assert routed["status"] == "live_routed_held"
+    assert routed["mcp_handshake_verified"] is True
+    assert routed["mcp_requests_sent"] == 4  # 3 handshake + 1 get_job
+    assert routed["verified_jobs"] == 0
+    assert routed["persisted_jobs"] == 0
+    assert routed["employer_requests_sent"] == 0
+    assert employer_calls == []
+
+    # 5. Replaying same scope_id is denied by the atomic one-shot cursor reservation.
+    _, out_replay = resolve_jeh_leads_live([lead], authorization=auth, enabled=True, transport=transport)
+    assert out_replay.status == "run_already_reserved"
+    assert out_replay.requests_sent == 0
+
+    # 6. HTTP 429 on live MCP persists cooldown in free-index:jobseveryhour and blocks next run.
+    def rl_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        method, req_id = body.get("method"), body.get("id")
+        if method == "initialize":
+            return httpx.Response(200, json=_init_response(req_id))
+        if method == "notifications/initialized":
+            return httpx.Response(202)
+        if method == "tools/list":
+            return httpx.Response(200, json=_tools_response(req_id))
+        return httpx.Response(429, headers={"Retry-After": "180"})
+
+    rl_auth = replace(auth, scope_id="live-slot-2")
+    _, out_rl = resolve_jeh_leads_live(
+        [lead], authorization=rl_auth, enabled=True, transport=httpx.MockTransport(rl_handler)
+    )
+    assert out_rl.status == "rate_limited"
+    assert out_rl.rate_limited is True
+
+    next_auth = replace(auth, scope_id="live-slot-3", now=NOW + timedelta(seconds=60))
+    _, out_cd = resolve_jeh_leads_live([lead], authorization=next_auth, enabled=True, transport=transport)
+    assert out_cd.status == "cooldown_active"
+    assert out_cd.requests_sent == 0
+
