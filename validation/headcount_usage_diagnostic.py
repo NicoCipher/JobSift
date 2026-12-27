@@ -145,7 +145,8 @@ def _categories(response, sent, received, report):
         report["control_charge"] = Proof.INVALID_OR_UNSUPPORTED
 
 
-def diagnose(api_key, *, transport=None, clock=lambda: datetime.now(UTC), monotonic=time.monotonic):
+def diagnose(api_key, *, transport=None, clock=lambda: datetime.now(UTC), monotonic=time.monotonic,
+             capture_floor=None):
     """One fixed direct hosted GET or explicit socket-free test transport.
 
     No retry after any attempted stream, including uncertain send. No caller
@@ -156,6 +157,10 @@ def diagnose(api_key, *, transport=None, clock=lambda: datetime.now(UTC), monoto
         return report
     if transport is not None:
         if type(transport) is not httpx.MockTransport:
+            return report
+    elif capture_floor is not None:
+        from validation.headcount_usage_baseline import hosted_baseline_scope
+        if not hosted_baseline_scope(os.environ):
             return report
     elif not _hosted_scope():
         return report
@@ -208,6 +213,10 @@ def diagnose(api_key, *, transport=None, clock=lambda: datetime.now(UTC), monoto
                 bounded = httpx.Response(200, request=response.request, headers=response.headers, content=bytes(body))
                 report["transport"] = Proof.VERIFIED
                 _categories(bounded, sent, received, report)
+                if capture_floor is not None and report["result"] == Result.VERIFIED_SHAPE:
+                    from validation.headcount_usage_baseline import verified_floor_receipt
+                    receipt = verified_floor_receipt(bounded, sent, received)
+                    capture_floor(receipt)
                 return report
     except Exception:  # noqa: BLE001 - provider exception text must never escape this boundary
         # Preserve only the attempt category. Unknown data/transport is held.
