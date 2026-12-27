@@ -238,7 +238,7 @@ def test_native_counted_compact_stage_and_release(migration_database, monkeypatc
 
 
 def _exercise_approved_release(case, repo, batch, scope, expiry, gateway, monkeypatch, preparation=None,
-                               expected_link=CANONICAL + "/apply", expected_description=""):
+                               expected_link=None, expected_description=""):
     """Actual counted guard and writer with a fake Google HTTP session only."""
     import google.auth
     import google.auth.transport.requests
@@ -359,6 +359,8 @@ def _exercise_approved_release(case, repo, batch, scope, expiry, gateway, monkey
         result = invoke()
     assert result == {"confirmed_rows": 1, "append_attempts": int(case != "delayed"), "replay_appends": 0}
     assert len(writes) == 1 and len(after_reads) >= 2
+    if expected_link is None:
+        expected_link = CANONICAL + "/apply"
     assert writes[0][:3] == ["Senior Software Engineer", "Fictional", expected_link]
     if preparation is not None:
         assert len(writes[0]) == len(DELIVERY_FIELDS)
