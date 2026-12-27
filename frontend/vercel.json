@@ -2,6 +2,7 @@
   "git": {
     "deploymentEnabled": {
       "astra/ats27": false,
+      "astra/ashby-route27": false,
       "cipher/first-headcount-journal-source-dec27": false,
       "cipher/managed-blank-preferences-dec27": false,
       "cipher/index-journal-genesis-dec27": false,

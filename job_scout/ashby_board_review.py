@@ -7,10 +7,12 @@ a row to verified inventory. One bounded read per approved board per run.
 from __future__ import annotations
 
 import json
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 from urllib.parse import quote, urlsplit
+from uuid import UUID
 
 import httpx
 
@@ -126,21 +128,31 @@ class AshbyBoardReviewState:
             return _BoardCapture("malformed_response", now)
 
 
-def _mentions_posting(row: dict, posting: str) -> bool:
+def _posting_mentions(row: dict) -> set[str]:
     # Include contradictory ID/link rows in the ambiguity test, not just the
     # first seemingly valid record. No ID/title guessing on unrelated rows.
-    if isinstance(row.get("id"), str) and row["id"].lower() == posting:
-        return True
+    mentions = set()
+
+    def include(value):
+        if not isinstance(value, str):
+            return
+        try:
+            mentions.add(str(UUID(value.strip())))
+        except ValueError:
+            pass
+
+    include(row.get("id"))
     for field_name in ("jobUrl", "applyUrl"):
         link = row.get(field_name)
         if not isinstance(link, str):
             continue
         try:
-            if posting in urlsplit(link).path.lower().strip("/").split("/"):
-                return True
+            for part in urlsplit(link).path.split("/"):
+                if len(part) >= 32:
+                    include(part)
         except ValueError:
             pass
-    return False
+    return mentions
 
 
 def _observe_ashby_posting(
@@ -168,59 +180,149 @@ def _observe_ashby_posting(
     capture, requests = state.capture(board, client, now, remaining_requests)
     if capture.status != "observed":
         return capture.status, None, requests, None
-    rows = [row for row in capture.jobs if _mentions_posting(row, posting)]
+    rows = [row for row in capture.jobs if posting in _posting_mentions(row)]
     if len(rows) != 1:
         return ("ambiguous_identity" if rows else "posting_not_observed"), None, requests, None
-    raw = rows[0]
-    if raw.get("id") not in (None, posting):
-        return "ambiguous_identity", None, requests, None
-    try:
-        item = _AshbyJob.model_validate(raw)
-        if _hosted_posting_route(item.jobUrl, application=False) != (board, posting):
-            return "ambiguous_identity", None, requests, None
-        if item.applyUrl is not None and _hosted_posting_route(item.applyUrl, application=True) != (board, posting):
-            return "ambiguous_identity", None, requests, None
-        if item.isListed is False:
-            return "rejected_unlisted", None, requests, None
-        if item.isListed is not True:
-            return "listing_unproven", None, requests, None
-        job = AshbyCollector(client)._normalize(
-            item, SourceTarget(board_id=board, company=employer), capture.api_version,
-        )
-        if job.source_job_id != posting:
-            return "ambiguous_identity", None, requests, None
-    except ValueError:
-        return "malformed_response", None, requests, None
-    advertised = job.posted_at
-    max_age = timedelta(hours=min(brief.posting_freshness.max_age_hours or 72, 72))
-    if advertised is None or not timedelta(0) <= now - advertised <= max_age or (
-        not allow_boundary and now - advertised == max_age
-    ):
-        return "rejected_freshness", None, requests, None
-    # Require positive explicit employer work-mode evidence, not text inference.
-    if (item.workplaceType != "Remote" and not (item.workplaceType is None and item.isRemote is True)
-            or item.isRemote is False
-            or job.remote_status is not RemoteStatus.REMOTE
-            or match_job(job, brief).decision is not MatchDecision.STRONG_MATCH):
-        return "rejected_brief", None, requests, None
-    matched = tuple(sorted(code for code in scope[1] if country_name(code) in job.eligible_countries))
-    if not matched:
-        return "rejected_brief", None, requests, None
-    expiry = min(capture.observed_at + timedelta(hours=6), advertised + max_age)
-    if expiry <= now:
-        if allow_boundary and now - advertised == max_age and capture.observed_at + timedelta(hours=6) > now:
-            return "employer_review", None, requests, job
-        return "rejected_freshness", None, requests, None
+    status, job, matched, expiry = _captured_job(
+        rows[0], board, posting, capture, employer, brief, scope, now, client, allow_boundary,
+    )
+    if job is None or expiry is None:
+        return status, None, requests, job
     evidence = ReviewEvidence(
         board=board, provider_posting_id=token,
         canonical_url=f"https://jobs.ashbyhq.com/{board}/{posting}",
         title=_compact(job.title, 160), employer=_compact(employer, 160),
         client_id=brief.client_id, brief_sha256=_stable_brief_fingerprint(brief),
         region=lead.region, countries_matching_scope=matched, observed_at=now,
-        advertised_at=advertised, expires_at=expiry,
+        advertised_at=job.posted_at, expires_at=expiry,
         advertised_source="ashby_public_board_latest_publication",
     )
     return "employer_review", evidence, requests, job
+
+
+def _captured_job(raw, board, posting, capture, employer, brief, scope, now, client, allow_boundary):
+    """Apply one employer publication, identity and brief policy to either discovery route."""
+    if raw.get("id") not in (None, posting):
+        return "ambiguous_identity", None, (), None
+    try:
+        item = _AshbyJob.model_validate(raw)
+        if _hosted_posting_route(item.jobUrl, application=False) != (board, posting):
+            return "ambiguous_identity", None, (), None
+        if item.applyUrl is not None and _hosted_posting_route(item.applyUrl, application=True) != (board, posting):
+            return "ambiguous_identity", None, (), None
+        if item.isListed is False:
+            return "rejected_unlisted", None, (), None
+        if item.isListed is not True:
+            return "listing_unproven", None, (), None
+        job = AshbyCollector(client)._normalize(
+            item, SourceTarget(board_id=board, company=employer), capture.api_version,
+        )
+        if job.source_job_id != posting:
+            return "ambiguous_identity", None, (), None
+    except ValueError:
+        return "malformed_response", None, (), None
+    advertised = job.posted_at
+    max_age = timedelta(hours=min(brief.posting_freshness.max_age_hours or 72, 72))
+    if advertised is None or not timedelta(0) <= now - advertised <= max_age or (
+        not allow_boundary and now - advertised == max_age
+    ):
+        return "rejected_freshness", None, (), None
+    # Require positive explicit employer work-mode evidence, not text inference.
+    if (item.workplaceType != "Remote" and not (item.workplaceType is None and item.isRemote is True)
+            or item.isRemote is False
+            or job.remote_status is not RemoteStatus.REMOTE
+            or match_job(job, brief).decision is not MatchDecision.STRONG_MATCH):
+        return "rejected_brief", None, (), None
+    matched = tuple(sorted(code for code in scope[1] if country_name(code) in job.eligible_countries))
+    if not matched:
+        return "rejected_brief", None, (), None
+    expiry = min(capture.observed_at + timedelta(hours=6), advertised + max_age)
+    if expiry <= now:
+        if allow_boundary and now - advertised == max_age and capture.observed_at + timedelta(hours=6) > now:
+            return "employer_review", job, matched, None
+        return "rejected_freshness", None, (), None
+    return "employer_review", job, matched, expiry
+
+
+@dataclass(frozen=True, repr=False)
+class _BoardCandidate:
+    # Do not manufacture an index lead or index-attributed Review evidence.
+    capture: _BoardCapture
+    job: Job
+    checked_at: datetime
+    deadline: datetime
+
+
+def select_board_candidate(*, state, board, employer, brief, now, client, repository, destination):
+    """Choose at most one posting from this run's authorized board read. No HTTP or writes."""
+    from job_scout.workable_private_review import _region_scope
+
+    capture = state.captures.get(board)
+    scope = _region_scope(brief)
+    if (
+        capture is None or state.throttled or capture.status != "observed"
+        or not capture.observed_at <= now < capture.observed_at + timedelta(hours=6)
+        or scope is None or scope[0] != "us" or brief.target_market.countries != {"United States"}
+        or brief.target_market.unknown_policy is UnknownEligibilityPolicy.ALLOW
+        or brief.work_mode.unknown_policy is UnknownEligibilityPolicy.ALLOW
+        or brief.posting_freshness.unknown_policy is not UnknownEligibilityPolicy.REJECT
+        or brief.posting_freshness.max_age_hours != 72
+        or not employer.strip() or not destination
+    ):
+        return None
+    # A contradictory sibling anywhere in the response invalidates the identity.
+    mentions = Counter(token for row in capture.jobs for token in _posting_mentions(row))
+    checked = 0
+    # Vary the starting point without persisting a cursor, so a stable
+    # leading pair of previously delivered jobs cannot starve later rows.
+    start = int(capture.observed_at.timestamp()) // 3600 % max(1, len(capture.jobs))
+    for row in capture.jobs[start:] + capture.jobs[:start]:
+        url = row.get("jobUrl")
+        if not isinstance(url, str) or len(url) > 220:
+            continue
+        posting = url.rsplit("/", 1)[-1]
+        try:
+            if (str(UUID(posting)) != posting or mentions[posting] != 1
+                    or url != f"https://jobs.ashbyhq.com/{board}/{posting}"
+                    or row.get("applyUrl") != url + "/application"):
+                continue
+        except ValueError:
+            continue
+        _, job, _, _ = _captured_job(
+            row, board, posting, capture, employer, brief, scope, now, client, True,
+        )
+        if (job is None or not (job.description_text or "").strip() or str(job.canonical_url) != url
+                or str(job.apply_url) != row["applyUrl"] or job.posted_at > capture.observed_at
+                or (board, posting, job.content_fingerprint) in state.form_observations
+                or (job.id, job.content_fingerprint) in state.staged_observations):
+            continue
+        with repository.connect() as connection:
+            held = _known_edit_or_contradiction_locked(connection, job, capture.observed_at) or (
+                repository._is_historically_surfaced(connection, job, brief.client_id, destination)
+            )
+        if not held:
+            return job, _BoardCandidate(
+                capture, job.model_copy(deep=True), now, job.posted_at + timedelta(hours=72),
+            )
+        checked += 1
+        if checked == 2:
+            break
+    return None
+
+
+def verify_board_candidate(job, evidence, *, state, now, client, repository, remaining_requests):
+    """Probe only the supplied application URL of the selected capture, without rereading the board."""
+    if (type(evidence) is not _BoardCandidate or job != evidence.job
+            or state.captures.get(job.source_board_id) is not evidence.capture
+            or not evidence.checked_at <= now <= evidence.deadline
+            or now >= evidence.capture.observed_at + timedelta(hours=6)
+            or state.throttled or (job.source_board_id, job.source_job_id, job.content_fingerprint)
+            in state.form_observations):
+        return "identity_unproven", None, 0, None, None
+    return _verify_captured_application(
+        job, None, state=state, now=now, client=client, repository=repository,
+        remaining_requests=remaining_requests, requests=0,
+    )
 
 
 def observe_ashby_board_review(
@@ -348,6 +450,13 @@ def verify_ashby_publication(
     )
     if status != "employer_review" or job is None:
         return status, evidence, requests, None, None
+    return _verify_captured_application(
+        job, evidence, state=state, now=now, client=client, repository=repository,
+        remaining_requests=remaining_requests, requests=requests,
+    )
+
+
+def _verify_captured_application(job, evidence, *, state, now, client, repository, remaining_requests, requests):
     observed_at = state.captures[job.source_board_id].observed_at
     if _known_edit_or_contradiction(
         repository, job, observed_at, staged=(job.id, job.content_fingerprint) in state.staged_observations,

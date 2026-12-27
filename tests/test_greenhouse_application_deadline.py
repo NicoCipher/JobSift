@@ -94,3 +94,49 @@ def test_list_response_with_a_date_does_not_force_detail_or_supply_deadline():
 def test_nonexact_or_failed_response_supplies_no_deadline_evidence(options):
     result, _ = collect(**options)
     assert all(KEY not in job.raw_metadata for job in result.jobs)
+
+
+@pytest.mark.parametrize(("deadline", "original", "status", "freshness"), [
+    ("2026-12-14T14:14:59-05:00", POSTED, "closed_at_employer", None),
+    (DETAIL, POSTED, "closed_at_employer", None),
+    ("2026-12-14T19:15:01Z", POSTED, "verified", "fresh_72h"),
+    ("2026-12-14T19:15:01Z", None, "verified", "unknown_posting_age"),
+    ("2026-12-14T19:15:01Z", "2026-12-11T19:14:59Z", "verified", "stale_over_72h"),
+    ("absent", POSTED, "verified", "fresh_72h"),
+    (None, POSTED, "verified", "fresh_72h"),
+    ("2026-12-14T19:15:00", POSTED, "malformed_response", None),
+])
+def test_indexed_exact_detail_holds_elapsed_deadline_without_extra_requests(
+    deadline, original, status, freshness,
+):
+    from job_scout.exact_core_posting import (
+        DiscoveryOrigin,
+        ExactPostingRequest,
+        observe_exact_core_posting,
+    )
+
+    now = datetime(2026, 12, 14, 19, 15, tzinfo=UTC)
+    payload = greenhouse_job(1, first_published=original)
+    if deadline != "absent":
+        payload["application_deadline"] = deadline
+    calls = []
+
+    def respond(request):
+        calls.append((request.method, str(request.url)))
+        return httpx.Response(200, json=payload)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        result = observe_exact_core_posting(
+            ExactPostingRequest({"source": "greenhouse", "coordinates": {"board": "acme"}},
+                                "Acme", "1", None),
+            origin=DiscoveryOrigin("fixture", "one", {"application_deadline": "2025-01-01T00:00:00Z"}),
+            client=client, now=now,
+        )
+    assert calls == [("GET", "https://boards-api.greenhouse.io/v1/boards/acme/jobs/1")]
+    assert result.employer_requests == 1
+    assert (result.status, result.freshness_status) == (status, freshness)
+    if status == "verified":
+        assert result.job is not None and result.job.apply_url is None
+        assert KEY not in result.job.raw_metadata
+    else:
+        assert result.job is None

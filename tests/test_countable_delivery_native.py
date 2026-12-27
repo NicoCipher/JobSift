@@ -62,7 +62,7 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.mark.parametrize("case", [
-    "manual", "primary", "date_scope", "baseline", "success", "lost", "delayed", "revoked", "wrong_tab", "duplicate", "changed",
+    "manual", "primary", "ashby", "date_scope", "baseline", "success", "lost", "delayed", "revoked", "wrong_tab", "duplicate", "changed",
 ])
 def test_native_counted_compact_stage_and_release(migration_database, monkeypatch, case):  # noqa: F811
     """Exercise the existing native stage and writer, not a hosted receiver."""
@@ -91,8 +91,20 @@ def test_native_counted_compact_stage_and_release(migration_database, monkeypatc
     })
     calls = []
 
+    if case == "ashby":
+        from test_ashby_board_review import _row
+        from test_headcountlabs_verify import US_BRIEF
+
+        brief = US_BRIEF.model_copy(update={"client_id": brief.client_id})
+        ashby_row = _row(1, publishedAt=posted.isoformat())
+
     def employer(request):
         calls.append(request.url.host)
+        if case == "ashby":
+            if request.url.host == "api.ashbyhq.com":
+                return httpx.Response(200, json={"jobs":[ashby_row]})
+            assert str(request.url) == ashby_row["applyUrl"]
+            return httpx.Response(200, text=FORM, headers={"Content-Type": "text/html"})
         if request.url.host == "api.smartrecruiters.com":
             return httpx.Response(200, json={
                 "id": POST, "name": "Senior Software Engineer", "active": True,
@@ -113,7 +125,7 @@ def test_native_counted_compact_stage_and_release(migration_database, monkeypatc
 
     gateway = Gateway()
     mapping = {"Job Title": "Role", "Company Name": "Company", "Job Link": "URL"}
-    if case in {"manual", "primary", "date_scope"}:
+    if case in {"manual", "primary", "ashby", "date_scope"}:
         fields = DELIVERY_FIELDS_V2 if case == "date_scope" else DELIVERY_FIELDS
         mapping = {name: name for name in fields}
         gateway.rows = [list(fields)]
@@ -152,7 +164,7 @@ def test_native_counted_compact_stage_and_release(migration_database, monkeypatc
             allow_compact_prepare=True, managed_revision=managed.brief_revision,
             managed_brief_sha256=managed.brief_sha256,
         )
-        if case in {"manual", "primary"}:
+        if case in {"manual", "primary", "ashby"}:
             batch, expiry, preparation = _exercise_recurring_handoff(repo, scope, brief, profile, employer, monkeypatch, now, case)
             assert len(calls) == 2 and not gateway.appends
         else:
@@ -213,17 +225,20 @@ def test_native_counted_compact_stage_and_release(migration_database, monkeypatc
             assert paused.status == "paused"
             assert len(physical) == 1 and 4 < session._leases <= 64
     assert len(physical) == 1 and session._raw.closed
-    if case in {"manual", "primary"}:
+    if case in {"manual", "primary", "ashby"}:
         # Release is a separate approval and counted operation. Do not
         # consume a second connection from the verification reservation.
         with admitted_session() as release_session:
             repo = PostgresRepository(_LOCAL_DB, initialized_only=True)
-            _exercise_approved_release("lost", repo, batch, scope, expiry, gateway, monkeypatch, preparation)
+            link = ashby_row["applyUrl"] if case == "ashby" else CANONICAL + "/apply"
+            _exercise_approved_release("lost", repo, batch, scope, expiry, gateway, monkeypatch, preparation,
+                                       link, ashby_row["descriptionPlain"] if case == "ashby" else "")
             assert 1 < release_session._leases <= 64
         assert len(physical) == 2
 
 
-def _exercise_approved_release(case, repo, batch, scope, expiry, gateway, monkeypatch, preparation=None):
+def _exercise_approved_release(case, repo, batch, scope, expiry, gateway, monkeypatch, preparation=None,
+                               expected_link=CANONICAL + "/apply", expected_description=""):
     """Actual counted guard and writer with a fake Google HTTP session only."""
     import google.auth
     import google.auth.transport.requests
@@ -344,10 +359,10 @@ def _exercise_approved_release(case, repo, batch, scope, expiry, gateway, monkey
         result = invoke()
     assert result == {"confirmed_rows": 1, "append_attempts": int(case != "delayed"), "replay_appends": 0}
     assert len(writes) == 1 and len(after_reads) >= 2
-    assert writes[0][:3] == ["Senior Software Engineer", "Fictional", CANONICAL + "/apply"]
+    assert writes[0][:3] == ["Senior Software Engineer", "Fictional", expected_link]
     if preparation is not None:
         assert len(writes[0]) == len(DELIVERY_FIELDS)
-        assert writes[0][3] == "" and writes[0][6] == batch.batch_id
+        assert writes[0][3] == expected_description and writes[0][6] == batch.batch_id
         assert writes[0][8] == batch.items[0].representative_job_id
     assert invoke() == {"confirmed_rows": 1, "append_attempts": 0, "replay_appends": 0}
     assert len(writes) == 1
@@ -375,12 +390,32 @@ def _exercise_recurring_handoff(repo, scope, brief, profile, employer, monkeypat
     expiry = min(hour + timedelta(hours=1), now + timedelta(minutes=10))
     if expiry - now < timedelta(seconds=5):
         pytest.skip("hourly boundary")
-    registry = {f"smartrecruiters:{BOARD}": "Fictional"}
+    ashby = mode == "ashby"
+    registry = {"ashby:acme": "Fictional"} if ashby else {f"smartrecruiters:{BOARD}": "Fictional"}
     sha = provisioning_payload_sha256(registry)
-    snapshot = RecurringRegistrySnapshot(tuple(registry.items()), "b"*64, None, sha, "core", False, now)
-    run = VerifiedRecurringRun(1, "a"*40, hour, mode, now)
+    snapshot = RecurringRegistrySnapshot(tuple(registry.items()), "b"*64, None, sha, "mixed" if ashby else "core", False, now)
+    run = VerifiedRecurringRun(1, "a"*40, hour, "primary" if ashby else mode, now)
     grant = CorePageGrant(brief.client_id, scope.profile_id, scope.destination_id, scope.destination_sha256,
                           sha, expiry, 5, scope.grant_id, "f"*64)
+    options = {}
+    if ashby:
+        import json
+        from pathlib import Path
+
+        from test_workable_private_review import KEY
+
+        from job_scout.publication_grant_policy import load_publication_grant_bytes
+
+        raw = json.dumps({
+            "version": "publication-preparation-v1", "grant_id": scope.grant_id,
+            "expires_at": expiry.isoformat(), "client_id": brief.client_id,
+            "profile_id": scope.profile_id, "destination_id": scope.destination_id,
+            "destination_sha256": scope.destination_sha256, "brief_sha256": scope.managed_brief_sha256,
+            "provider_boards": [["ashby", ["acme"]]], "max_requests": 5, "board_discovery_enabled": True,
+        }).encode()
+        grant = load_publication_grant_bytes(raw, hashlib.sha256(raw).hexdigest(), database=Path("unused"),
+            output=Path("unused"), client_id=brief.client_id, profile_id=scope.profile_id, now=now)
+        options = {"review_key": KEY, "authorize_ashby_board": lambda *args: args == (run, grant, snapshot)}
     calls = []
     def policy(_, **kwargs):
         witness = kwargs["profile_witness"]
@@ -397,6 +432,8 @@ def _exercise_recurring_handoff(repo, scope, brief, profile, employer, monkeypat
     def source(bound, **kwargs):
         calls.append("list")
         assert kwargs["brief"] == brief and bound.run is run and bound.registry_snapshot is snapshot
+        if ashby:
+            return RecurringDiscoveryPage(hour, (), (("ashby",0),), (), _scope=bound)
         raw = _hcl_record("fictional", CANONICAL, "smartrecruiters", country="US", source_posting_id=POST)
         raw["postings"][0]["application_url"]["value"] = CANONICAL + "/apply"
         lead = extract_headcountlabs_lead(raw, region="us", allowed_countries={"US"}, brief=brief)
@@ -412,18 +449,22 @@ def _exercise_recurring_handoff(repo, scope, brief, profile, employer, monkeypat
             repository=repo, env={}, raw_policy=b"fixture", policy_sha256="a"*64,
             account_witness=None, registry=snapshot, grant=grant,
             authorize=lambda *args: approved and args == (run, grant, snapshot),
-            installation_token="fixture", account_key="fixture", checkpoint_key=b"k"*32,
+            installation_token="fixture", account_key="fixture", checkpoint_key=b"k"*32, **options,
         )
 
     with pytest.raises(IndexJournalHeld):
         invoke(False)
     assert calls == []
     result = invoke(True)
-    assert (result.observed, result.employer_requests, result.prepared) == (1, 2, 1)
+    assert (result.observed, result.employer_requests, result.prepared) == (int(not ashby), 2, 1)
     assert result.batch_id not in repr(result)
     batch = DailyBatchStore(repo).get(result.batch_id)
     assert batch.generation_id == result.generation_id
-    assert batch.request.evaluation_id == result.evaluation_id == scope.grant_id
+    assert batch.request.evaluation_id == result.evaluation_id
+    if ashby:
+        assert len(batch.request.ashby_publication_proofs) == 1
+    else:
+        assert result.evaluation_id == scope.grant_id
     with pytest.raises(IndexJournalHeld):
         invoke(True)
     assert calls == ["list"]
