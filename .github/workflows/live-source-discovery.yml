@@ -26,6 +26,10 @@ concurrency:
 
 jobs:
   discover-and-admit:
+    concurrency:
+      group: jobsift-client-delivery-mutation
+      queue: max
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
