@@ -86,7 +86,11 @@ def test_workflow_trigger_mode(tmp_path, override, offset, mode):
         capture_output=True,
     )
     assert result.returncode == (0 if mode else 3)
-    assert result.stdout == (f"mode={mode}\n" if mode else "")
+    expected = f"mode={mode}\n" if mode else ""
+    trigger = BASE | override
+    if mode == "scheduled" and trigger["EVENT_NAME"] == "workflow_dispatch":
+        expected += f"backup_slot={trigger['BACKUP_SLOT']}\n"
+    assert result.stdout == expected
 
 
 def test_workflow_keeps_mode_in_data_not_executable_inputs():
@@ -98,6 +102,9 @@ def test_workflow_keeps_mode_in_data_not_executable_inputs():
     assert workflow.index("id: trigger") < workflow.index("actions/setup-python@v5")
     assert workflow.count("group: jobsift-live-inventory-refresh") == 1
     assert "REFRESH_MODE: ${{ needs.plan.outputs.mode }}" in workflow
+    assert "backup_slot: ${{ steps.trigger.outputs.backup_slot }}" in workflow
+    assert "BACKUP_SLOT: ${{ needs.plan.outputs.backup_slot }}" in workflow
+    assert "${{ inputs.timer_slot }}" not in workflow.split("      - name: Persist shared inventory", 1)[1]
 
 
 @pytest.mark.parametrize(("mode", "pin", "cypher", "expected"), [

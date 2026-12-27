@@ -94,6 +94,7 @@ jobs:
       proof_receipt_due: ${{ steps.schedule.outputs.proof_receipt_due }}
       cohort: ${{ steps.schedule.outputs.cohort }}
       mode: ${{ steps.trigger.outputs.mode }}
+      backup_slot: ${{ steps.trigger.outputs.backup_slot }}
     steps:
       - uses: actions/checkout@v4
 
@@ -389,6 +390,11 @@ jobs:
         id: persist_inventory
         env:
           REFRESH_MODE: ${{ needs.plan.outputs.mode }}
+          LOGICAL_COHORT: ${{ needs.plan.outputs.cohort }}
+          BACKUP_SLOT: ${{ needs.plan.outputs.backup_slot }}
+          BACKUP_REQUESTED: ${{ inputs.timer_backup || false }}
+          BACKUP_ENABLED: ${{ vars.JOBSIFT_BACKUP_TIMER_ENABLED }}
+          BACKUP_ACTOR_ID: ${{ vars.JOBSIFT_BACKUP_TIMER_ACTOR_ID }}
           INCREMENTAL_FUNNEL_ENABLED: ${{ vars.JOBSIFT_INCREMENTAL_FUNNEL_ENABLED }}
           JOBSIFT_HEADCOUNTLABS_ENABLED: ${{ vars.JOBSIFT_HEADCOUNTLABS_ENABLED }}
         run: |
@@ -400,7 +406,8 @@ jobs:
             defer_args+=(--incremental-checkpoint refresh-plan/incremental-checkpoint.json)
           fi
           if [ "$REFRESH_MODE" = scheduled ]; then
-            defer_args+=(--allow-hpe-deferral)
+            defer_args+=(--allow-hpe-deferral --scheduled-cohort "$LOGICAL_COHORT"
+              --schedule-completion-output refresh-result/schedule-complete.json)
           fi
           python -m job_scout.inventory_refresh fan-in "${defer_args[@]}" \
             --registry refresh-plan/registry.json \
@@ -427,17 +434,8 @@ jobs:
         if: ${{ steps.save_incremental_checkpoint.outcome == 'failure' }}
         run: echo '::warning::Incremental checkpoint not cached; next eligible refresh will bootstrap missing state.'
 
-      # A successful inventory cohort stays complete even if Sheets is
-      # unavailable. Delivery retries reuse the existing profile batch journal
-      # instead of rerunning that same collection.
-      - name: Mark scheduled cohort complete
-        if: ${{ needs.plan.outputs.mode == 'scheduled' }}
-        run: |
-          python -m job_scout.inventory_refresh schedule-complete \
-            --database "$JOBSIFT_DATABASE" \
-            --cohort "${{ needs.plan.outputs.cohort }}" \
-            --fan-in-report refresh-result/report.json \
-            --output refresh-result/schedule-complete.json
+      # Inventory and scheduled completion committed together before delivery.
+      # Delivery retries use the existing profile batch journal.
 
       # The optional board never affects authoritative core fan-in or writes
       # to Sheets. Only a newly completed, healthy native cohort can run it.
