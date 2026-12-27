@@ -176,7 +176,12 @@ class Receiver(unittest.TestCase):
                 from job_scout.orchestration.daily_batch import prepare_daily_batch
                 if scenario in {'compact-blank-rejection', 'compact-blank-needs-review'}:
                     import json
-                    from job_scout.compact_core_proof import MARKER, compact_payload_digest, match_digest
+
+                    from job_scout.compact_core_proof import (
+                        MARKER,
+                        compact_payload_digest,
+                        match_digest,
+                    )
                     from job_scout.storage.daily_batches import posting_evidence
 
                     store = DailyBatchStore(repo, initialize=False)
