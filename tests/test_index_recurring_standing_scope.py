@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 
 from job_scout import index_recurring_standing_scope as standing
 from job_scout.domain.models import SearchBrief
+from job_scout.headcount_recurring_registry import RecurringRegistrySnapshot
 from job_scout.index_recurring_run_scope import VerifiedRecurringRun
 from job_scout.operator_clients import provisioning_payload_sha256
 from job_scout.review_evidence import _stable_brief_fingerprint
@@ -24,6 +25,7 @@ class StandingTests(unittest.TestCase):
         stored=provisioning_payload_sha256(brief.model_dump(mode='json'))
         stable=_stable_brief_fingerprint(brief)
         registry=provisioning_payload_sha256({'greenhouse:fixture':'Fictional'})
+        snapshot=RecurringRegistrySnapshot((('greenhouse:fixture','Fictional'),),'b'*64,None,registry,'core',False,now)
         account=standing.CurrentRecurringAccountWitness(now,now,datetime(2026,12,23,8,2,37,tzinfo=UTC),
             123,True,True,True,True,True,True)
         profile=standing.CurrentRecurringProfileWitness(now,'e'*64,registry,stored,stable,1,True,True)
@@ -42,12 +44,17 @@ class StandingTests(unittest.TestCase):
             'profile_control_sha256':profile.profile_control_sha256,'approved_registry_sha256':registry,
             'issued_at':(now-timedelta(minutes=5)).isoformat(),'expires_at':(now+timedelta(hours=1)).isoformat(),
             'account_binding':hmac.new(key,b'fixture',hashlib.sha256).hexdigest()}
-        def call(policy=p,aw=account,pw=profile):
+        def call(policy=p,aw=account,pw=profile,rs=snapshot):
             raw=standing._canonical(policy)
             return standing.parse_standing_headcount_policy(raw,expected_sha256=hashlib.sha256(raw).hexdigest(),
-                run=run,now=now,account_key='fixture',checkpoint_key=key,brief=brief,account_witness=aw,profile_witness=pw)
+                run=run,now=now,account_key='fixture',checkpoint_key=key,brief=brief,account_witness=aw,profile_witness=pw,registry_snapshot=rs)
         scope=call()
         self.assertEqual(scope.approved_registry_sha256,registry)
+        self.assertIs(scope.registry_snapshot,snapshot)
+        for changed in (None,replace(snapshot,entries=(('greenhouse:other','Fictional'),)),
+                replace(snapshot,observed_at=now-timedelta(minutes=31)),
+                replace(snapshot,mode='unknown'),replace(snapshot,entries=snapshot.entries*2)):
+            with self.assertRaises(IndexJournalHeld): call(rs=changed)
         self.assertEqual(scope.expires_at,now+timedelta(minutes=30))
         with self.assertRaises(IndexJournalHeld): call(pw=replace(profile,approved_registry_sha256='f'*64))
         with self.assertRaises(IndexJournalHeld): call(pw=replace(profile,downstream_verification_admitted=False))

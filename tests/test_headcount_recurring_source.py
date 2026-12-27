@@ -103,9 +103,11 @@ class RecurringSourceTests(unittest.TestCase):
             'target_market':{'countries':['United States'],'intent':'must','unknown_policy':'review'},
             'work_mode':{'modes':['remote'],'intent':'must','unknown_policy':'review'},
             'posting_freshness':{'max_age_hours':72,'unknown_policy':'reject'}})
+        registry=provisioning_payload_sha256({'greenhouse:fixture':'Synthetic'})
+        snapshot=source.RecurringRegistrySnapshot((('greenhouse:fixture','Synthetic'),),'b'*64,None,registry,'core',False,tomorrow)
         scope=source.VerifiedStandingHeadcountScope(run,hmac.new(key,account.encode(),hashlib.sha256).hexdigest(),
             tomorrow+timedelta(minutes=30),provisioning_payload_sha256(brief.model_dump(mode='json')),
-            _stable_brief_fingerprint(brief),'c'*64,1,'us',50,True,True,True,True,True)
+            _stable_brief_fingerprint(brief),'c'*64,1,'us',50,True,True,True,True,True,registry,snapshot,tomorrow)
         calls=[]
         def handler(_transport,request):
             calls.append(request.url.path)
@@ -135,13 +137,19 @@ class RecurringSourceTests(unittest.TestCase):
                 patch.object(source,'_verify_rules'),patch.object(source,'_writer',return_value=fixture), \
                 httpx.Client(transport=httpx.HTTPTransport(retries=0,verify=True),trust_env=False) as provider, \
                 httpx.Client(transport=httpx.HTTPTransport(retries=0,verify=True),trust_env=False) as github:
-            def call():
-                return source.produce_recurring_page(scope,journal_client=github,installation_token='synthetic-app',
+            def call(current=scope):
+                return source.produce_recurring_page(current,journal_client=github,installation_token='synthetic-app',
                     provider_client=provider,account_key=account,checkpoint_key=key,brief=brief,clock=lambda:tomorrow)
             with self.assertRaises(IndexJournalHeld):
                 source.produce_recurring_page(replace(scope,stable_brief_sha256='d'*64),journal_client=github,
                     installation_token='synthetic-app',provider_client=provider,account_key=account,
                     checkpoint_key=key,brief=brief,clock=lambda:tomorrow)
+            for bad in (replace(scope,registry_snapshot=None),
+                    replace(scope,registry_snapshot=replace(snapshot,entries=(('greenhouse:other','Synthetic'),))),
+                    replace(scope,registry_snapshot=replace(snapshot,observed_at=tomorrow-timedelta(minutes=31))),
+                    replace(scope,registry_snapshot=replace(snapshot,mode='invalid')),
+                    replace(scope,approved_registry_sha256='f'*64),replace(scope,registry_issued_at=None)):
+                with self.assertRaises(IndexJournalHeld): call(bad)
             self.assertEqual(calls,[])
             self.assertEqual(fixture.creations,0)
             page=call()

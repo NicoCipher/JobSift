@@ -22,6 +22,7 @@ from job_scout.headcount_hourly_runtime_scope import (
     FIRST_PIN,
     KEY_UPDATE_MINUTE,
 )
+from job_scout.headcount_recurring_registry import validate_recurring_registry_snapshot
 from job_scout.headcount_recurring_source import MAX_RECORDS, VerifiedStandingHeadcountScope
 from job_scout.index_recurring_run_scope import (
     OWNER_ID,
@@ -91,7 +92,7 @@ def _time(value):
 
 
 def parse_standing_headcount_policy(raw, *, expected_sha256, run, now, account_key, checkpoint_key, brief,
-                                    account_witness, profile_witness):
+                                    account_witness, profile_witness, registry_snapshot):
     """Validate the independently approved, revocable current standing policy.
 
     The pinned hash is supplied by protected owner configuration. Witnesses
@@ -126,6 +127,8 @@ def parse_standing_headcount_policy(raw, *, expected_sha256, run, now, account_k
         if any(type(p[k]) is not type(v) or p[k]!=v for k,v in fixed.items()):
             raise ValueError('standing scope held')
         issued,expires=_time(p['issued_at']),_time(p['expires_at'])
+        snapshot=validate_recurring_registry_snapshot(registry_snapshot,
+            expected_registry_sha256=p['approved_registry_sha256'],now=now,issued_at=issued)
         if (not _utc(account_witness.observed_at) or not _utc(account_witness.paid_off_at)
                 or not _utc(account_witness.key_updated_at) or not _utc(profile_witness.observed_at)
                 or not BASELINE_AT<=issued<=now<expires<=issued+timedelta(days=1)
@@ -147,11 +150,11 @@ def parse_standing_headcount_policy(raw, *, expected_sha256, run, now, account_k
             raise ValueError('standing scope held')
         deadline=min(expires,run.original_hour+timedelta(hours=1),
                      account_witness.observed_at+timedelta(minutes=30),account_witness.paid_off_at+timedelta(minutes=30),
-                     profile_witness.observed_at+timedelta(minutes=30))
+                     profile_witness.observed_at+timedelta(minutes=30),snapshot.observed_at+timedelta(minutes=30))
         if not now<deadline:
             raise ValueError('standing scope held')
         return VerifiedStandingHeadcountScope(run,p['account_binding'],deadline,p['stored_brief_sha256'],
             p['stable_brief_sha256'],p['profile_control_sha256'],p['managed_revision'],'us',MAX_RECORDS,True,True,True,True,True,
-            approved_registry_sha256=p['approved_registry_sha256'])
+            approved_registry_sha256=p['approved_registry_sha256'],registry_snapshot=snapshot,registry_issued_at=issued)
     except Exception:  # noqa: BLE001 -- never print private account, profile or policy.
         raise IndexJournalHeld('recurring standing scope held') from None

@@ -1696,6 +1696,8 @@ def verify_and_route_leads(
     application_proofs: dict[str, str] = {}
     application_proof_requests: dict[str, int] = {}
     private_observed_forms: dict[str, _PrivateObservedForm] = {}
+    private_form_requests = 0
+    private_form_attempted: set[tuple[str, str, str]] = set()
     if check_application_forms:
         halted = any(res.verification_status == "rate_limited" for res in finalized_results)
         if _private_form_scope:
@@ -1712,8 +1714,15 @@ def verify_and_route_leads(
                 application_proofs[job.id] = "form_rate_limit_held"
                 application_proof_requests[job.id] = 0
                 continue
+            if _private_form_scope:
+                exact_form_identity = (job.source,_private_board(job.source,job.source_board_id),
+                                       _private_posting(job.source,job.source_job_id))
+                if exact_form_identity in private_form_attempted:
+                    continue
+                if private_form_requests >= 2 or employer_requests >= max_employer_requests:
+                    break
             proof = probe_application(
-                job, client, remaining_requests=(min(2, max_employer_requests - employer_requests)
+                job, client, remaining_requests=(min(2-private_form_requests, max_employer_requests - employer_requests)
                                                  if _private_form_scope else max_employer_requests - employer_requests),
                 **({"retain_observed_form_url": True} if _capture_private_selected is not None else {}),
             )
@@ -1725,7 +1734,15 @@ def verify_and_route_leads(
             if proof.status == "form_rate_limited":
                 halted = True
             if _private_form_scope and proof.requests:
-                break
+                private_form_attempted.add(exact_form_identity)
+                private_form_requests += proof.requests
+                # One definitive closed form must not waste the remaining
+                # reserved form request. Try a different already-selected
+                # candidate only after a canonical closure, never retry an
+                # ambiguous/errored/throttled form or run after success.
+                if (proof.status != "form_closed_signal" or private_form_requests >= 2
+                        or employer_requests >= max_employer_requests):
+                    break
 
     if _capture_private_selected is not None:
         # The last actual observation for each selected exact job must itself
