@@ -10,7 +10,7 @@ import hashlib
 import hmac
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from threading import Lock
 from typing import Protocol
 
@@ -23,7 +23,7 @@ from job_scout.storage.shared_index_counter_snapshot import (
     decode_counter_checkpoint,
     encode_counter_checkpoint,
 )
-from job_scout.storage.shared_index_quota import ProviderFloor, QuotaDenial, Reservation
+from job_scout.storage.shared_index_quota import ProviderFloor, QuotaDenial, Reservation, _decode
 from job_scout.storage.shared_index_slot_checkpoint import (
     SlotQuotaPlan,
     propose_daily_bootstrap_charge,
@@ -153,6 +153,34 @@ class IndexQuotaJournal:
         except Exception:  # noqa: BLE001 -- ambiguous commit holds, no raw error.
             # Do not issue any receipt on an ambiguous update/readback. Any
             # durable charge remains reserved at the authoritative writer.
+            raise IndexJournalHeld("index quota checkpoint held") from None
+
+    def charge_first_headcount(self, pin: IndexCheckpointPin, plan: SlotQuotaPlan, *,
+                               key: bytes, now: datetime) -> tuple[ConfirmedQuotaCharge, ProviderFloor]:
+        """Import only the current-day authenticated staged genesis floor.
+
+        No mutable ref read establishes its own pin. This one-time operation
+        requires the independently authenticated exact genesis predecessor; a
+        successor is not accepted as a fresh genesis or a replay opportunity.
+        """
+        try:
+            record, before = self._begin(pin,key,"charge")
+            if (record.parent != INITIAL_README_HEAD or type(now) is not datetime or now.tzinfo is not UTC
+                    or type(plan) is not SlotQuotaPlan or len(plan.attempts) != 1
+                    or plan.attempts[0].source != "headcountlabs"):
+                raise IndexJournalHeld("index quota checkpoint held")
+            state=_decode(next(row.crawl_id for row in decode_counter_checkpoint(before) if row.query_id=="__state__"),1024)
+            if (state["day"] != now.date().isoformat() or state["month"] != now.strftime("%Y-%m")
+                    or state["halted"] or state["pending_attempts"] != 0 or state["hcl_confirmed"] != 0
+                    or state["hcl_requests"] != 1 or state["pegel_confirmed"] != 0 or state["pegel_requests"] != 0):
+                raise IndexJournalHeld("index quota checkpoint held")
+            floor=ProviderFloor(state["day"],state["month"],state["provider_records"],state["provider_requests"])
+            proposal=propose_slot_charge(before,plan,now=now,floor=floor)
+            if proposal.reservations and proposal.checkpoint==before:
+                raise IndexJournalHeld("index quota checkpoint held")
+            head=self._commit(record,before,proposal.checkpoint,key)
+            return ConfirmedQuotaCharge(head,proposal.reservations,proposal.denial),floor
+        except Exception:  # noqa: BLE001 -- ambiguous or stale genesis holds without egress.
             raise IndexJournalHeld("index quota checkpoint held") from None
 
     def settle(self, pin: IndexCheckpointPin, receipts: tuple[tuple[Reservation, int], ...], *,

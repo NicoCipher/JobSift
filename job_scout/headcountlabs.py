@@ -1211,10 +1211,17 @@ class HeadcountLabsDiscovery:
         self._requests_sent += 1
         url = f"{HEADCOUNTLABS_API_BASE}{path}"
         try:
-            response = self.client.get(
-                url, params=params, headers=self._headers(),
-                **({"follow_redirects": False} if permit is not None else {}),
-            )
+            from job_scout.headcount_hourly_session import JournalBoundHeadcountListSession
+
+            if permit is not None and type(self._shared_index_session) is JournalBoundHeadcountListSession:
+                response = self._shared_index_session.send_observation(
+                    client=self.client, url=url, params=params, headers=self._headers(), permit=permit,
+                )
+            else:
+                response = self.client.get(
+                    url, params=params, headers=self._headers(),
+                    **({"follow_redirects": False} if permit is not None else {}),
+                )
         except httpx.RequestError as exc:
             raise HeadcountLabsStopError(
                 "network_error",

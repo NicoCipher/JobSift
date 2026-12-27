@@ -1,0 +1,176 @@
+"""One protected original-hour Headcount-only source proof, not automatic sourcing.
+
+No Neon, Google or scheduler mutation. One durable journal reservation, one
+fixed list GET, bounded official employer verification, one recipient-only
+candidate receipt after durable actual settlement. Current managed client and
+publication authority must still be independently rechecked before delivery.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import httpx
+
+from job_scout.domain.models import SearchBrief
+from job_scout.headcount_hourly_list_receipt import HeadcountHourlyListEvidence
+from job_scout.headcount_hourly_runtime_scope import VerifiedManagedSourceScope, verify_first_headcount_continuity, verify_first_headcount_run
+from job_scout.headcount_hourly_session import JournalBoundHeadcountListSession
+from job_scout.headcountlabs import LEAD_LIST_FIELDS, LEAD_LIST_PROJECTION, HeadcountLabsDiscovery, build_title_advanced, extract_headcountlabs_lead, resolve_api_key, unwrap_field
+from job_scout.headcountlabs_verify import _PrivateEmployerRequestCounter, _PrivateNegativeScope, verify_and_route_leads
+from job_scout.index_journal_genesis import _api, _install_token, _require, _sha, _verify_rules
+from job_scout.mandatory_only_match import blank_optional_preferences
+from job_scout.operator_clients import provisioning_payload_sha256
+from job_scout.private_delivery_evidence import seal_private_delivery_evidence
+from job_scout.private_link_report import private_report_workflow_context, validate_private_report_recipient
+from job_scout.review_evidence import _stable_brief_fingerprint
+from job_scout.storage.shared_index_github_hosted import IndexGitHubHostedTransport, VerifiedIndexHostedWriter
+from job_scout.storage.shared_index_journal import IndexQuotaJournal
+from job_scout.storage.shared_index_slot_checkpoint import PlannedQuotaAttempt, SlotQuotaPlan
+from job_scout.storage.source_discovery import SourceDiscoveryStore
+from job_scout.storage.sqlite import SQLiteRepository
+
+MAX_RECORDS = 50
+
+
+def _private_brief(env):
+    from job_scout.publication_grant_policy import _unique
+
+    raw=base64.b64decode(env.get("JOBSIFT_INDEX_HCL_FIRST_MANAGED_BRIEF", ""),validate=True)
+    _require(0<len(raw)<=8192)
+    payload=json.loads(raw,object_pairs_hook=_unique)
+    _require(type(payload) is dict)
+    brief=SearchBrief.model_validate(payload)
+    stored=env.get("JOBSIFT_INDEX_HCL_FIRST_BRIEF_SHA", "")
+    stable=env.get("JOBSIFT_INDEX_HCL_FIRST_STABLE_SHA", "")
+    profile=env.get("JOBSIFT_INDEX_HCL_FIRST_PROFILE_SHA", "")
+    _require(_sha(stored,64) and _sha(stable,64) and _sha(profile,64)
+             and provisioning_payload_sha256(payload)==stored
+             and provisioning_payload_sha256(brief.model_dump(mode="json"))==stored
+             and _stable_brief_fingerprint(brief)==stable and blank_optional_preferences(brief))
+    return brief,stored,stable,profile
+
+
+def _writer(client,token,run,pin,operation,now):
+    expiry=min(now+timedelta(minutes=5),run.original_hour+timedelta(hours=1))
+    _require(now<expiry)
+    proof=VerifiedIndexHostedWriter(pin,operation,run.run_id,run.head,hashlib.sha256(token.encode()).hexdigest(),
+        client._transport,now,expiry,True,True,True)
+    return IndexGitHubHostedTransport(proof=proof,token=token,client=client,clock=lambda:datetime.now(UTC))
+
+
+def _request_parameters(brief, now):
+    return {"country":"US","work_arrangement":"remote","currentness":"current","stale":"false",
+            "fields":LEAD_LIST_PROJECTION,"title_advanced":build_title_advanced(brief),
+            "posted_since":(now-timedelta(hours=84)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "sort":"updated","limit":MAX_RECORDS}
+
+
+def _select_private_receipt(routing, candidates, negatives):
+    unknown=any(job["verification_status"] in {"network_error","provider_error","malformed_response","rate_limited"}
+                or job["verification_status"].startswith("form_http_") for job in routing["jobs"])
+    unknown=unknown or any(label in {"form_request_held","form_rate_limited"} or label.startswith("form_http_")
+                           for label in routing["application_proofs"].values())
+    negatives.extend(_PrivateNegativeScope(candidate.provider,candidate.board,candidate.posting)
+                     for candidate in candidates.values() if candidate.form_status=="form_closed_signal")
+    if unknown:
+        return None
+    for candidate in candidates.values():
+        if any(negative.matches(candidate) for negative in negatives):
+            continue
+        row=candidate.row("us")
+        if candidate.delivery_evidence is not None and row is not None and row.application_form_visible and row.disposition=="employer_verified":
+            return candidate.delivery_evidence
+    return None
+
+
+def _source(env):
+    run_id,attempt=private_report_workflow_context(env)
+    recipient=env.get("JOBSIFT_INDEX_HCL_FIRST_RECIPIENT", "")
+    validate_private_report_recipient(recipient,run_id=run_id,attempt=attempt)
+    brief,stored,stable,profile=_private_brief(env)
+    now=datetime.now(UTC)
+    key=base64.b64decode(env.get("JOBSIFT_INDEX_JOURNAL_AEAD_KEY", ""),validate=True)
+    _require(len(key)==32)
+    api_key=resolve_api_key(env.get("HEADCOUNTLABS_API_KEY"))
+    _require(bool(api_key))
+    output=Path(env["RUNNER_TEMP"])/"jobsift-first-managed-delivery.enc"
+    _require(output.is_absolute() and not output.exists())
+    with httpx.Client(transport=httpx.HTTPTransport(retries=0,verify=True),trust_env=False,follow_redirects=False) as github:
+        run=verify_first_headcount_run(github,env,now=now)
+        _require(run.run_id==run_id)
+        token=_install_token(github,env,now)
+        try:
+            _verify_rules(github,token)
+            deadline=verify_first_headcount_continuity(env,run,now=datetime.now(UTC))
+            params=_request_parameters(brief,now)
+            plan=SlotQuotaPlan(run.original_hour,(PlannedQuotaAttempt("headcountlabs",MAX_RECORDS),))
+            writer=_writer(github,token,run,run.predecessor,"charge",datetime.now(UTC))
+            charge,floor=IndexQuotaJournal(writer).charge_first_headcount(run.predecessor,plan,key=key,now=datetime.now(UTC))
+            _require(charge.denial is None and len(charge.reservations)==1 and charge.admission_authority is False)
+            charged_pin=writer.confirmed_successor_pin()
+            _require(charged_pin.head==charge.checkpoint_head)
+            def settle_confirmed(*,permit,actual_records,floor):
+                _verify_rules(github,token)
+                settle_writer=_writer(github,token,run,charged_pin,"settle",datetime.now(UTC))
+                return IndexQuotaJournal(settle_writer).settle(charged_pin,((permit,actual_records),),
+                    key=key,now=datetime.now(UTC),floor=floor)
+            ev=HeadcountHourlyListEvidence(plan,charge,httpx.URL("https://api.headcountlabs.com/v1/jobs",params=params),
+                hashlib.sha256(api_key.encode()).hexdigest(),floor,run.verified_at,True,True,True)
+            with TemporaryDirectory(prefix="jobsift-first-hcl-") as tmp, httpx.Client(
+                    transport=httpx.HTTPTransport(retries=0,verify=True),trust_env=False,follow_redirects=False) as provider:
+                repo=SQLiteRepository(Path(tmp)/"local.sqlite3")
+                store=SourceDiscoveryStore(repo)
+                session=JournalBoundHeadcountListSession(evidence=ev,store=store,client=provider,
+                    clock=lambda:datetime.now(UTC),settle_confirmed=settle_confirmed,send_deadline=deadline)
+                discovery=HeadcountLabsDiscovery(provider,store,api_key=api_key,enabled=True,us_brief=brief,
+                    max_records_per_run=MAX_RECORDS,max_requests_per_run=1,delay_seconds=0,shared_index_session=session)
+                _require(datetime.now(UTC)<deadline)
+                _require(verify_first_headcount_continuity(env,run,now=datetime.now(UTC))==deadline)
+                body,_=discovery._request_json("/v1/jobs",params=params,now=datetime.now(UTC),expect_records=True,known_used=floor.records)
+                page=body["data"]
+                _require(session._phase=="complete" and len(page)<=MAX_RECORDS and all(
+                    type(record) is dict and set(LEAD_LIST_FIELDS)<=record.keys()
+                    and isinstance(record["currentness"],str) and type(record["stale"]) is bool
+                    and isinstance(record["job_id"],str) and bool(record["job_id"])
+                    and isinstance(unwrap_field(record["locations"]),list) and isinstance(record["postings"],list)
+                    and all(isinstance(posting,dict) for posting in record["postings"]) for record in page))
+                leads=[extract_headcountlabs_lead(record,region="us",allowed_countries={"US"},brief=brief) for record in body["data"]]
+                physical={"index":1,"employer":0}
+                steps={"detail":0,"form":0}
+                counter=_PrivateEmployerRequestCounter(physical,steps,run.original_hour+timedelta(hours=1))
+                selected={}
+                negatives=[]
+                managed=VerifiedManagedSourceScope(run,stored,stable,profile,1)
+                with httpx.Client(transport=httpx.HTTPTransport(retries=0,verify=True),trust_env=False,follow_redirects=False,
+                                  event_hooks={"request":[counter]}) as employer:
+                    routing=verify_and_route_leads(leads,repository=repo,brief=brief,now=datetime.now(UTC),client=employer,
+                        max_employer_requests=5,destination=Path(tmp)/"review.csv",idempotency_key="first-hcl-journal",
+                        check_application_forms=True,_capture_private_selected=lambda candidate:selected.__setitem__(candidate.job_id,candidate),
+                        _capture_private_negative=negatives.append,_capture_private_stale=negatives.append,_hourly_managed_scope=managed)
+                evidence=_select_private_receipt(routing,selected,negatives)
+                if evidence is not None:
+                    ciphertext=seal_private_delivery_evidence(recipient,evidence,run_id=run_id,attempt=attempt,head_sha=run.head)
+                    fd=os.open(output,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+                    with os.fdopen(fd,"wb") as stream:
+                        stream.write(ciphertext)
+                return evidence is not None
+        finally:
+            _api(github,token,"DELETE","/installation/token",expected=204)
+
+
+def main():
+    try:
+        selected=_source(os.environ)
+    except Exception:  # noqa: BLE001 -- unknown charge or publication never retries; no private logs.
+        raise SystemExit("protected first Headcount source held; reconcile journal before retry") from None
+    print("protected first Headcount source settled; encrypted verified candidate " + ("present" if selected else "absent"))
+
+
+if __name__=="__main__":
+    main()

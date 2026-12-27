@@ -68,10 +68,10 @@ def _tree_sha(blob_sha):
     return _git_sha("tree", b"100644 " + STATE_PATH.encode() + b"\0" + bytes.fromhex(blob_sha))
 
 
-class IndexGitHubJournalFixtureTransport:
-    """Exact one-step transport usable only with isolated MockTransport."""
+class _IndexGitHubJournalCore:
+    """Shared exact Git-object transaction; subclasses must independently authorize it."""
 
-    def __init__(self, *, proof: IndexJournalFixtureWriter, token: str,
+    def __init__(self, *, proof, token: str,
                  client: httpx.Client, clock: Callable[[], datetime]):
         self._proof = proof
         self._token = token
@@ -87,16 +87,10 @@ class IndexGitHubJournalFixtureTransport:
         raise IndexJournalHeld("protected index journal held") from None
 
     def _client_valid(self):
-        client = self._client
-        return (
-            type(client) is httpx.Client
-            and type(client._transport) is httpx.MockTransport
-            and client._transport is self._proof.bound_transport
-            and not client.trust_env and client.auth is None
-            and not any(client.event_hooks.values()) and not any(client._mounts.values())
-            and not client.follow_redirects and not client.cookies and not client.params
-            and not any(key in client.headers for key in ("authorization", "proxy-authorization", "cookie"))
-        )
+        return False
+
+    def authorize_checkpoint(self, pin, *, operation):
+        self._hold()
 
     def _check_clock(self):
         now = self._clock()
@@ -105,31 +99,6 @@ class IndexGitHubJournalFixtureTransport:
                 or self._at is not None and now < self._at):
             self._hold()
         self._at = now
-
-    def authorize_checkpoint(self, pin, *, operation):
-        try:
-            proof = self._proof
-            if (self._phase != "new" or type(proof) is not IndexJournalFixtureWriter
-                    or type(pin) is not IndexCheckpointPin or pin != proof.predecessor
-                    or not _sha(pin.head, 40) or not _sha(pin.parent, 40)
-                    or pin.head in {pin.parent, INITIAL_README_HEAD}
-                    or not _sha(pin.ciphertext_sha256, 64)
-                    or operation not in {"charge", "settle", "bootstrap_charge", "bootstrap_settle"} or operation != proof.operation
-                    or proof.repository_id != REPOSITORY_ID or proof.app_id != APP_ID
-                    or proof.installation_id != INSTALLATION_ID or proof.exact_ref != JOURNAL_REF
-                    or type(self._token) is not str or not re.fullmatch(r"[!-~]{1,512}", self._token)
-                    or not _sha(proof.token_sha256, 64)
-                    or not hmac.compare_digest(hashlib.sha256(self._token.encode()).hexdigest(), proof.token_sha256)
-                    or type(proof.verified_at) is not datetime or proof.verified_at.tzinfo is not UTC
-                    or type(proof.expires_at) is not datetime or proof.expires_at.tzinfo is not UTC
-                    or not proof.verified_at < proof.expires_at <= proof.verified_at + PROOF_TTL
-                    or not self._client_valid()):
-                self._hold()
-            self._check_clock()
-            self._phase = "authorized"
-            return True
-        except Exception:  # noqa: BLE001 -- static hold, no raw response or retry.
-            self._hold()
 
     def _request(self, method, path, status=200, body=None, cap=META_CAP):
         self._check_clock()
@@ -269,6 +238,12 @@ class IndexGitHubJournalFixtureTransport:
         except Exception:  # noqa: BLE001 -- static error, no raw response or retry.
             self._hold()
 
+    def confirmed_successor_pin(self):
+        """Only the exact independently read-back child, never a mutable ref self-pin."""
+        if self._phase != "complete" or not _record_ok(self._child):
+            self._hold()
+        return IndexCheckpointPin(self._child.head,self._child.parent,hashlib.sha256(self._child.ciphertext).hexdigest())
+
     def create_checkpoint(self, parent, ciphertext):
         try:
             if (self._phase != "observed" or parent != self._observed.head
@@ -311,4 +286,45 @@ class IndexGitHubJournalFixtureTransport:
             self._phase = "advanced"
             return True
         except Exception:  # noqa: BLE001 -- conflict/unknown acknowledgement holds permanently.
+            self._hold()
+
+
+class IndexGitHubJournalFixtureTransport(_IndexGitHubJournalCore):
+    """Unchanged exact one-step mock-only fixture authority."""
+
+    def _client_valid(self):
+        client = self._client
+        return (
+            type(client) is httpx.Client
+            and type(client._transport) is httpx.MockTransport
+            and client._transport is self._proof.bound_transport
+            and not client.trust_env and client.auth is None
+            and not any(client.event_hooks.values()) and not any(client._mounts.values())
+            and not client.follow_redirects and not client.cookies and not client.params
+            and not any(key in client.headers for key in ("authorization", "proxy-authorization", "cookie"))
+        )
+
+    def authorize_checkpoint(self, pin, *, operation):
+        try:
+            proof = self._proof
+            if (self._phase != "new" or type(proof) is not IndexJournalFixtureWriter
+                    or type(pin) is not IndexCheckpointPin or pin != proof.predecessor
+                    or not _sha(pin.head, 40) or not _sha(pin.parent, 40)
+                    or pin.head in {pin.parent, INITIAL_README_HEAD}
+                    or not _sha(pin.ciphertext_sha256, 64)
+                    or operation not in {"charge", "settle", "bootstrap_charge", "bootstrap_settle"} or operation != proof.operation
+                    or proof.repository_id != REPOSITORY_ID or proof.app_id != APP_ID
+                    or proof.installation_id != INSTALLATION_ID or proof.exact_ref != JOURNAL_REF
+                    or type(self._token) is not str or not re.fullmatch(r"[!-~]{1,512}", self._token)
+                    or not _sha(proof.token_sha256, 64)
+                    or not hmac.compare_digest(hashlib.sha256(self._token.encode()).hexdigest(), proof.token_sha256)
+                    or type(proof.verified_at) is not datetime or proof.verified_at.tzinfo is not UTC
+                    or type(proof.expires_at) is not datetime or proof.expires_at.tzinfo is not UTC
+                    or not proof.verified_at < proof.expires_at <= proof.verified_at + PROOF_TTL
+                    or not self._client_valid()):
+                self._hold()
+            self._check_clock()
+            self._phase = "authorized"
+            return True
+        except Exception:  # noqa: BLE001 -- static hold, no raw response or retry.
             self._hold()

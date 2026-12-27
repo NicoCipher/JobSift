@@ -113,6 +113,17 @@ class JournalTests(unittest.TestCase):
             self.charge(IndexQuotaJournal(transport),self.transport.pin())
         transport.read_checkpoint.assert_not_called()
 
+    def test_first_headcount_import_reads_exact_genesis_only(self):
+        self.transport.record=IndexCheckpointRecord('a'*40,INITIAL_README_HEAD,
+            seal_counter_checkpoint(decode_counter_checkpoint(_seed()),key=self.key,
+                repository_id=REPOSITORY_ID,ref=JOURNAL_REF,parent=INITIAL_README_HEAD))
+        result,floor=IndexQuotaJournal(self.transport).charge_first_headcount(self.transport.pin(),self.plan,key=self.key,now=NOW)
+        self.assertEqual(floor,self.floor)
+        self.assertEqual(len(result.reservations),1)
+        self.assertFalse(result.admission_authority)
+        with self.assertRaises(IndexJournalHeld):
+            IndexQuotaJournal(self.transport).charge_first_headcount(self.transport.pin(),self.plan,key=self.key,now=NOW)
+
     def test_bootstrap_receipt_requires_durable_commit_and_exact_settlement(self):
         tomorrow = NOW + timedelta(days=1)
         floor = ProviderFloor("2027-01-02", "2027-01", 300, 12)

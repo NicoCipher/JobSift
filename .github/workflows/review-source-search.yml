@@ -3,6 +3,11 @@ name: Review source search
 on:
   workflow_dispatch:
     inputs:
+      headcount_journal_first:
+        description: One protected first journal-backed US Headcount source proof (no delivery)
+        required: false
+        type: boolean
+        default: false
       known_board_review:
         description: Run ranked known-board checks only (ten ATSs, no delivery)
         required: false
@@ -68,6 +73,7 @@ concurrency:
 
 jobs:
   review:
+    if: ${{ inputs.headcount_journal_first != true }}
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
@@ -442,3 +448,85 @@ jobs:
             exit 2
           fi
           python -m validation.breezy_identity_structure --fixed-kreative-identity >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || { rc=$?; echo "Isolated identity diagnostic incomplete." >&2; exit "$rc"; }
+
+  first_journal_preflight:
+    if: ${{ inputs.headcount_journal_first == true && github.repository_id == '1356268330' && github.actor_id == '155632225' && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Verify exclusive first source request before credentials
+        env:
+          PRIVATE_RECIPIENT: ${{ inputs.private_link_report_recipient }}
+          KNOWN_BOARD_REVIEW: ${{ inputs.known_board_review }}
+          BOARD_URLS: ${{ inputs.board_urls }}
+          USAGE_DIAGNOSTIC: ${{ inputs.headcountlabs_usage_diagnostic }}
+          HEADCOUNT_CHECK: ${{ inputs.headcountlabs_check }}
+          EUROPE_REHEARSAL: ${{ inputs.headcountlabs_europe_rehearsal }}
+          FORM_CHECK: ${{ inputs.headcountlabs_form_check }}
+          INDEX_CHECK: ${{ inputs.headcountlabs_optional_index_check }}
+          SCOPES: ${{ inputs.optional_publication_scopes }}
+          KREATIVE_FOUR: ${{ inputs.optional_publication_kreative_four }}
+          KREATIVE_IDENTITY: ${{ inputs.optional_publication_kreative_identity }}
+        run: |
+          set -euo pipefail
+          [[ -n "$PRIVATE_RECIPIENT" && "$KNOWN_BOARD_REVIEW" == false && -z "$BOARD_URLS" && "$USAGE_DIAGNOSTIC" == false && "$HEADCOUNT_CHECK" == false && -z "$EUROPE_REHEARSAL" && "$FORM_CHECK" == false && "$INDEX_CHECK" == false && -z "$SCOPES" && "$KREATIVE_FOUR" == false && "$KREATIVE_IDENTITY" == false ]]
+          # Allow the owner to set the one exact immutable run pin; no secrets in preflight.
+          sleep 120
+  first_journal_source:
+    needs: first_journal_preflight
+    if: ${{ needs.first_journal_preflight.result == 'success' && inputs.headcount_journal_first == true && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
+    environment: jobsift-index-journal-genesis-dec27
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Verify exact approved run pin before loading secrets
+        env:
+          APPROVED_HEAD: ${{ vars.JOBSIFT_INDEX_HCL_FIRST_HEAD }}
+          APPROVED_RUN: ${{ vars.JOBSIFT_INDEX_HCL_FIRST_RUN_ID }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_SHA" == "$APPROVED_HEAD" && "$GITHUB_RUN_ID" == "$APPROVED_RUN" ]]
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install existing base source package
+        run: python -m pip install -e .
+      - name: Charge and settle one Headcount list, verify one private managed candidate
+        id: first_source
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          JOBSIFT_INDEX_HCL_FIRST_MODE: ${{ inputs.headcount_journal_first }}
+          JOBSIFT_INDEX_HCL_FIRST_HEAD: ${{ vars.JOBSIFT_INDEX_HCL_FIRST_HEAD }}
+          JOBSIFT_INDEX_HCL_FIRST_RUN_ID: ${{ vars.JOBSIFT_INDEX_HCL_FIRST_RUN_ID }}
+          JOBSIFT_INDEX_HCL_FIRST_PIN_HEAD: ${{ vars.JOBSIFT_INDEX_HCL_FIRST_PIN_HEAD }}
+          JOBSIFT_INDEX_HCL_FIRST_PIN_PARENT: ${{ vars.JOBSIFT_INDEX_HCL_FIRST_PIN_PARENT }}
+          JOBSIFT_INDEX_HCL_FIRST_PIN_DIGEST: ${{ vars.JOBSIFT_INDEX_HCL_FIRST_PIN_DIGEST }}
+          JOBSIFT_INDEX_HCL_FIRST_CONTINUITY: ${{ vars.JOBSIFT_INDEX_HCL_FIRST_CONTINUITY }}
+          JOBSIFT_INDEX_HCL_FIRST_CONTINUITY_SHA: ${{ vars.JOBSIFT_INDEX_HCL_FIRST_CONTINUITY_SHA }}
+          JOBSIFT_INDEX_HCL_FIRST_BRIEF_SHA: ${{ vars.JOBSIFT_INDEX_HCL_FIRST_BRIEF_SHA }}
+          JOBSIFT_INDEX_HCL_FIRST_STABLE_SHA: ${{ vars.JOBSIFT_INDEX_HCL_FIRST_STABLE_SHA }}
+          JOBSIFT_INDEX_HCL_FIRST_PROFILE_SHA: ${{ vars.JOBSIFT_INDEX_HCL_FIRST_PROFILE_SHA }}
+          JOBSIFT_INDEX_HCL_FIRST_RECIPIENT: ${{ inputs.private_link_report_recipient }}
+          JOBSIFT_INDEX_HCL_FIRST_MANAGED_BRIEF: ${{ secrets.JOBSIFT_INDEX_HCL_FIRST_MANAGED_BRIEF }}
+          JOBSIFT_INDEX_WRITER_APP_PEM: ${{ secrets.JOBSIFT_INDEX_WRITER_APP_PEM }}
+          JOBSIFT_INDEX_JOURNAL_AEAD_KEY: ${{ secrets.JOBSIFT_INDEX_JOURNAL_AEAD_KEY }}
+          HEADCOUNTLABS_API_KEY: ${{ secrets.HEADCOUNTLABS_API_KEY }}
+        run: |
+          set -euo pipefail
+          python -m job_scout.headcount_first_journal_run
+          if [[ -f "$RUNNER_TEMP/jobsift-first-managed-delivery.enc" ]]; then echo "candidate=true" >> "$GITHUB_OUTPUT"; fi
+      - name: Upload only encrypted private managed candidate
+        if: ${{ steps.first_source.outputs.candidate == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: jobsift-first-managed-delivery
+          path: ${{ runner.temp }}/jobsift-first-managed-delivery.enc
+          if-no-files-found: error
+          retention-days: 1
