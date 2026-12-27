@@ -7,8 +7,9 @@ scan, changes a profile, finalizes a batch or writes a Sheet. A provider without
 an explicit matching scope remains held, regardless of what the index reports.
 """
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 
 import httpx
 
@@ -127,29 +128,47 @@ def _bound_registry_matches(scope, approved_companies, mode):
 
 
 @contextmanager
-def _request_deadline(client, clock, started_at, deadline):
+def _request_deadline(client, clock, started_at, deadline, *, max_requests=None, reject_response_cookies=False):
     """Physical GET fence for both ordinary core and optional native requests."""
     last=started_at
     closed=False
+    physical={'accepted':0,'cookie_held':False}
 
     def fence(request):
         nonlocal last, closed
         try:
             observed=clock()
             valid=(not closed and type(observed) is datetime and observed.tzinfo is UTC
-                   and last<=observed<deadline and request.method=='GET')
+                   and last<=observed<deadline and request.method=='GET'
+                   and not any(name in request.headers for name in ('cookie','authorization','proxy-authorization'))
+                   and (not reject_response_cookies or not client.cookies)
+                   and (max_requests is None or physical['accepted']<max_requests))
         except Exception:  # noqa: BLE001 -- clock uncertainty permanently holds the invocation.
             valid=False
         if not valid:
             closed=True
             raise httpx.RequestError('recurring employer request held',request=request)
         last=observed
+        physical['accepted']+=1
+
+    def response_fence(response):
+        nonlocal closed
+        if 'set-cookie' in response.headers or client.cookies:
+            physical['cookie_held']=True
+            closed=True
 
     client.event_hooks['request'].append(fence)
+    if reject_response_cookies:
+        client.event_hooks['response'].append(response_fence)
     try:
-        yield
+        yield physical
     finally:
         client.event_hooks['request'].remove(fence)
+        if reject_response_cookies:
+            client.event_hooks['response'].remove(response_fence)
+            # The initial fixture guard required an empty jar; never retain
+            # employer response cookies or send a later authenticated request.
+            client.cookies.clear()
 
 
 def _mixed_profile_matches(preparation, scope):
@@ -232,7 +251,8 @@ def route_precharged_page(page, scope, *, preparation, approved_companies, brief
         raise IndexJournalHeld('recurring verification held')
     if not eligible:
         return {'verified_jobs':0, 'employer_requests_sent':0, 'scope_held':len(page.leads)}
-    with _request_deadline(client,preparation.clock,now,min(scope.expires_at,grant.expires_at)):
+    with _request_deadline(client,preparation.clock,now,min(scope.expires_at,grant.expires_at),
+                           max_requests=max_employer_requests):
         result = persist_admitted_verified_leads(
             eligible, repository=preparation.repository, brief=brief, now=now, client=client,
             approved_companies=approved_companies, seen_postings=set(),
@@ -258,7 +278,137 @@ def route_precharged_page(page, scope, *, preparation, approved_companies, brief
     return {**result,'scope_held':len(page.leads)-len(eligible)}
 
 
-def route_precharged_core_page(page, scope, *, repository, grant, approved_companies, brief, client, now, clock):
+def _core_current_matches(repository, grant, scope, now):
+    profile_store=ClientDeliveryProfileStore(repository)
+    profile=profile_store.get(grant.client_id,grant.destination_id)
+    managed=OperatorClientStore(repository).get_for_profile(grant.client_id,grant.destination_id)
+    destination=ClientSheetDestinationStore(repository).get(grant.client_id,grant.destination_id)
+    return (profile.status=='active' and profile.delivery_mode=='review'
+            and grant.profile_id==delivery_profile_control_id(profile.client_id,profile.destination_id)
+            and destination.status=='ready' and destination.purpose=='verified'
+            and destination.config_sha256==grant.destination_sha256
+            and managed is not None and managed.brief_revision==scope.managed_revision
+            and managed.sourcing_plan_id==profile.sourcing_plan_id
+            and managed.brief_sha256==scope.stored_brief_sha256
+            and _stable_brief_fingerprint(managed.brief)==scope.stable_brief_sha256
+            and recurring_profile_control_sha256(profile,grant.destination_sha256)==scope.profile_control_sha256
+            and profile_store.remaining_today(profile,now=now)>0)
+
+
+def _prepare_core_receipt(page, scope, eligible, *, repository, grant, approved_companies,
+                          brief, client, now, clock, destination, physical):
+    """Same-process fixture: one exact native detail/form, existing compact receipt.
+
+    A genuine ephemeral v1 envelope commits to the observed evidence. It is
+    never asserted to be an independent external artifact or an issuer, never
+    uploaded, and never used to reconstruct the complete Job. The prior page,
+    scope and one durable grant claim are the authority for this fixture.
+    """
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+
+    from job_scout.application_proof import probe_application
+    from job_scout.headcountlabs_verify import (
+        _capture_delivery_evidence,
+        _prioritize_admitted_core_hints,
+        _private_form_capable_leads,
+        _PrivateObservedForm,
+        verify_single_posting,
+    )
+    from job_scout.mandatory_only_match import mandatory_only_match
+    from job_scout.matching.matcher import match_job
+    from job_scout.private_delivery_evidence import (
+        open_private_delivery_evidence,
+        seal_private_delivery_evidence,
+    )
+    from job_scout.private_delivery_receiver import (
+        PrivateDeliveryFixtureScope,
+        _profile,
+        _receipt_check,
+        _receipt_scope_check,
+        _stage_compact_prepared_receipt,
+        fixture_scope_sha256,
+    )
+    from job_scout.private_link_report import recipient_public_key
+
+    form_cap=min(2,grant.max_requests-1)
+    detail_cap=grant.max_requests-form_cap
+    forms=0
+    details=0
+    eligible=_prioritize_admitted_core_hints(_private_form_capable_leads(eligible),now,approved_companies)
+    for lead in eligible:
+        if details>=detail_cap or forms>=form_cap or physical['accepted']>=grant.max_requests:
+            break
+        if details and not _core_current_matches(repository,grant,scope,clock()):
+            raise IndexJournalHeld('recurring compact preparation held')
+        identity=lead.ats_candidate['target_identity']
+        before=physical['accepted']
+        result=verify_single_posting(replace(lead,employer_name=approved_companies[identity]),client=client,now=now)
+        actual=physical['accepted']-before
+        if actual!=result.employer_requests or actual>1:
+            raise IndexJournalHeld('recurring compact preparation held')
+        details+=actual
+        if physical['cookie_held'] or result.verification_status in ('network_error','rate_limited','provider_error','malformed_response'):
+            break
+        job=result.job
+        detail_at=clock()
+        if (job is None or result.verification_status!='verified' or actual!=1
+                or result.freshness_status!='fresh_72h' or not job.description_text
+                or job.remote_status.value!='remote' or 'United States' not in job.eligible_countries):
+            continue
+        match=match_job(job,brief)
+        if match.decision.value!='strong_match' and not mandatory_only_match(brief,match):
+            continue
+        if not _core_current_matches(repository,grant,scope,clock()):
+            raise IndexJournalHeld('recurring compact preparation held')
+        before=physical['accepted']
+        form=probe_application(job,client,remaining_requests=min(form_cap-forms,grant.max_requests-before),
+                               retain_observed_form_url=True)
+        actual=physical['accepted']-before
+        if actual!=form.requests or actual>form_cap-forms:
+            raise IndexJournalHeld('recurring compact preparation held')
+        forms+=actual
+        if physical['cookie_held']:
+            break
+        if form.status=='form_closed_signal' and actual:
+            continue  # Only a definitive closure can use the remaining distinct slot.
+        captured=_PrivateObservedForm.capture(job,form)
+        if captured is None or not actual:
+            break
+        evidence=_capture_delivery_evidence(job=job,match=match,brief=brief,record_id=lead.job_id,
+            detail_observed_at=detail_at,form=captured,_managed_mandatory_only_fixture=True)
+        if evidence is None:
+            raise IndexJournalHeld('recurring compact preparation held')
+        recipient=X25519PrivateKey.generate()
+        envelope=seal_private_delivery_evidence(recipient_public_key(recipient),evidence,
+            run_id=scope.run.run_id,attempt=1,head_sha=scope.run.head)
+        decoded=open_private_delivery_evidence(recipient,envelope,run_id=scope.run.run_id,attempt=1,head_sha=scope.run.head)
+        if decoded!=evidence:
+            raise IndexJournalHeld('recurring compact preparation held')
+        expiry=min(scope.expires_at,grant.expires_at,page.original_hour+timedelta(hours=1))
+        receipt_scope=PrivateDeliveryFixtureScope(
+            scope.run.run_id,1,scope.run.head,sha256(envelope).hexdigest(),grant.reservation_id,expiry.isoformat(),1+actual,
+            grant.client_id,grant.profile_id,grant.destination_id,grant.destination_sha256,destination.spreadsheet_id,
+            destination.sheet_id,scope.stable_brief_sha256,job.source,job.source_board_id,job.company,True,
+            scope.managed_revision,scope.stored_brief_sha256,
+        )
+        observed=clock()
+        _receipt_scope_check(receipt_scope,fixture_scope_sha256(receipt_scope),envelope,brief,observed)
+        _receipt_check(decoded,receipt_scope,brief,observed)
+        profile,_=_profile(repository,receipt_scope)
+        if (physical['cookie_held'] or client.cookies
+                or recurring_profile_control_sha256(profile,grant.destination_sha256)!=scope.profile_control_sha256
+                or not _core_current_matches(repository,grant,scope,observed)):
+            raise IndexJournalHeld('recurring compact preparation held')
+        prepared=_stage_compact_prepared_receipt(repository=repository,job=job,match=match,brief=brief,
+            scope=receipt_scope,expiry=expiry,form=form,now=now,detail_observed_at=detail_at,
+            form_observed_at=captured.observed_at,source_record_id=lead.job_id)
+        if prepared.status!='prepared' or prepared.selected_count!=1:
+            raise IndexJournalHeld('recurring compact preparation held')
+        return {'verified_jobs':1,'employer_requests_sent':physical['accepted'],'core_prepared':1}
+    return {'verified_jobs':0,'employer_requests_sent':physical['accepted'],'core_prepared':0}
+
+
+def route_precharged_core_page(page, scope, *, repository, grant, approved_companies, brief, client, now, clock, prepare_core: bool = False):
     """Use precisely the common core verifier when no native grant exists.
 
     This is the complementary choice for the same produced page, not a second
@@ -272,10 +422,12 @@ def route_precharged_core_page(page, scope, *, repository, grant, approved_compa
             or not page.original_hour <= scope.run.verified_at <= now < scope.expires_at
             or not now < page.original_hour + timedelta(hours=1) or scope.region != 'us'
             or len(page.leads)>scope.max_records or type(grant) is not CorePageGrant
+            or type(prepare_core) is not bool
             or not _fixture_transport(repository,client) or grant.client_id != brief.client_id
             or not now < grant.expires_at <= min(scope.expires_at,page.original_hour+timedelta(hours=1))
             or not callable(clock) or not now<=clock()<grant.expires_at
             or type(grant.max_requests) is not int or not 2 <= grant.max_requests <= 15
+            or (prepare_core and grant.max_requests>5)
             or not _sha(grant.reservation_sha256,64) or not _sha(grant.destination_sha256,64)
             or type(approved_companies) is not dict or not approved_companies
             or any(not isinstance(k,str) or not isinstance(v,str) or k.split(':',1)[0] not in CORE
@@ -291,7 +443,7 @@ def route_precharged_core_page(page, scope, *, repository, grant, approved_compa
     profile = profile_store.get(grant.client_id,grant.destination_id)
     managed = OperatorClientStore(repository).get_for_profile(grant.client_id,grant.destination_id)
     destination = ClientSheetDestinationStore(repository).get(grant.client_id,grant.destination_id)
-    if (profile.status != 'active' or grant.profile_id != delivery_profile_control_id(profile.client_id,profile.destination_id)
+    if (profile.status != 'active' or (prepare_core and profile.delivery_mode!='review') or grant.profile_id != delivery_profile_control_id(profile.client_id,profile.destination_id)
             or destination.status != 'ready' or destination.purpose != 'verified'
             or destination.config_sha256 != grant.destination_sha256
             or managed is None or managed.brief_revision != scope.managed_revision
@@ -323,7 +475,13 @@ def route_precharged_core_page(page, scope, *, repository, grant, approved_compa
         raise IndexJournalHeld('recurring verification held')
     if not eligible:
         return {'verified_jobs':0,'employer_requests_sent':0,'scope_held':len(page.leads)}
-    with _request_deadline(client,clock,now,grant.expires_at):
+    with _request_deadline(client,clock,now,grant.expires_at,max_requests=grant.max_requests,
+                           reject_response_cookies=prepare_core) as physical:
+        if prepare_core:
+            result=_prepare_core_receipt(page,scope,eligible,repository=repository,grant=grant,
+                approved_companies=approved_companies,brief=brief,client=client,now=now,clock=clock,
+                destination=destination,physical=physical)
+            return {**result,'scope_held':len(page.leads)-len(eligible)}
         result = persist_admitted_verified_leads(
             eligible,repository=repository,brief=brief,now=now,client=client,
             approved_companies=approved_companies,seen_postings=set(),
