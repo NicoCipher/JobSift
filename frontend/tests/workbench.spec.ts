@@ -2040,6 +2040,8 @@ for (const staleContainsTarget of [false, true]) {
       await expect(page.getByRole("heading", { name: "Synthetic other client", exact: true })).toBeVisible();
     }
     await expect(targeted.getByText("Paused", { exact: true })).toBeVisible();
+    await expect(page.getByText("A saved registration is confirmed below. This is historical evidence, not current delivery activity; live actions remain locked.", { exact: true })).toBeVisible();
+    await expect(page.getByText(/active JobSift operation finishes/)).toHaveCount(0);
     await expect(targeted.getByText(/Registration confirmed · Paused at registration · Review first/)).toBeVisible();
     await expect(targeted.getByText(/full client list and controls are still unverified/)).toBeVisible();
     await expect(targeted.getByRole("button")).toHaveCount(0);
@@ -2067,6 +2069,8 @@ test("canonical stored client remains read-only and no paused diagnostic is merg
   const stored = page.getByRole("region", { name: "Confirmed stored profile" });
   await expect(stored.getByRole("heading", { name: "Synthetic canonical client" })).toBeVisible();
   await expect(stored.getByText("Read-only", { exact: true })).toBeVisible();
+  await expect(page.getByText("A stored client configuration is confirmed below. It is read-only; live actions require verified current client state.", { exact: true })).toBeVisible();
+  await expect(page.getByText(/active JobSift operation finishes/)).toHaveCount(0);
   await expect(stored.getByText(/not confirmation that sourcing or delivery is running/)).toBeVisible();
   await expect(stored.getByRole("button")).toHaveCount(0);
   await expect(page.getByText("Stale diagnostic", { exact: true })).toHaveCount(0);
