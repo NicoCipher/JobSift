@@ -12,10 +12,12 @@ function statusPayload(overrides: {
   state_error?: string | null;
   profiles?: unknown[];
   run?: unknown;
+  source_runtime?: { ready: boolean; request: null };
 }) {
   return {
     data: {
       control_ready: overrides.control_ready ?? true,
+      source_runtime: overrides.source_runtime,
       inventory: {
         name: "Sourcing",
         state: overrides.inventory_state ?? "active",
@@ -338,12 +340,12 @@ test("Sheets summary and cards stay readable without horizontal overflow on 390p
 });
 
 
-test("Protected US search is a fixed owner workflow link, not a live dispatch", async ({ page }) => {
+test("Held protected source remains a fixed workflow link with no live dispatch", async ({ page }) => {
   test.skip(process.env.NEXT_PUBLIC_JOBSIFT_OPERATOR === "1", "Runs in isolated fixture mode.");
   let dispatches = 0;
   await page.route("**/api/control/status**", route => route.fulfill({
     status: 200, contentType: "application/json",
-    body: JSON.stringify(statusPayload({ control_ready: false, inventory_state: "disabled_manually" })),
+    body: JSON.stringify(statusPayload({ control_ready: false, inventory_state: "disabled_manually", source_runtime: { ready: false, request: null } })),
   }));
   await page.route("**/api/control/dispatch**", route => { dispatches++; return route.abort(); });
   await page.goto("/operations");
@@ -354,14 +356,14 @@ test("Protected US search is a fixed owner workflow link, not a live dispatch", 
   }
   const protectedSearch = page.getByRole("region", { name: "Protected US search" });
   await expect(protectedSearch.getByText("Protected US search", { exact: true })).toBeVisible();
-  const link = protectedSearch.getByRole("link", { name: "Open protected search" });
-  await expect(link).toHaveAttribute("href", "https://github.com/NicoCipher/JobSift/actions/workflows/review-source-search.yml");
+  const link = protectedSearch.getByRole("link", { name: "View source workflow" });
+  await expect(link).toHaveAttribute("href", "https://github.com/NicoCipher/JobSift/actions/workflows/refresh-live-inventory.yml");
   await expect(link).toHaveAttribute("rel", "noopener noreferrer");
   await expect(link).toHaveAttribute("target", "_blank");
-  await protectedSearch.getByText("One-time setup and search instructions").click();
-  await expect(protectedSearch.getByText(/cannot confirm that your saved policy is ready/)).toBeVisible();
+  await expect(protectedSearch.getByText(/Standing sourcing is not ready to request yet/)).toBeVisible();
+  await expect(protectedSearch.getByRole("button", { name: "Source now" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Run inventory refresh" })).toBeDisabled();
-  await page.context().route("https://github.com/NicoCipher/JobSift/actions/workflows/review-source-search.yml", route =>
+  await page.context().route("https://github.com/NicoCipher/JobSift/actions/workflows/refresh-live-inventory.yml", route =>
     route.fulfill({ status: 200, contentType: "text/html", body: "<h1>Protected workflow fixture</h1>" }),
   );
   const popup = page.waitForEvent("popup");
@@ -372,4 +374,33 @@ test("Protected US search is a fixed owner workflow link, not a live dispatch", 
   expect(dispatches).toBe(0);
   const width = await page.evaluate(() => ({ scroll: document.documentElement.scrollWidth, client: document.documentElement.clientWidth }));
   expect(width.scroll).toBeLessThanOrEqual(width.client);
+});
+
+
+test("Ready standing source uses one correlated source-only request, not legacy inventory", async ({ page }) => {
+  test.skip(process.env.NEXT_PUBLIC_JOBSIFT_OPERATOR === "1", "Runs in isolated fixture mode.");
+  const dispatches: unknown[] = [];
+  await page.route("**/api/control/status**", route => route.fulfill({
+    status: 200, contentType: "application/json",
+    body: JSON.stringify(statusPayload({ control_ready: false, inventory_state: "active", source_runtime: { ready: true, request: null } })),
+  }));
+  await page.route("**/api/control/dispatch**", route => {
+    dispatches.push(route.request().postDataJSON());
+    return route.fulfill({
+      status: 409, contentType: "application/json",
+      body: JSON.stringify({ error: { code: "SOURCE_HOUR_ALREADY_STARTED", message: "This source hour is already recorded." } }),
+    });
+  });
+  await page.goto("/operations");
+  const manual = page.locator("#manual-controls");
+  if (await manual.locator("summary").first().isVisible() && await manual.evaluate(el => el.tagName === "DETAILS" && !(el as HTMLDetailsElement).open)) {
+    await manual.locator("summary").first().click();
+  }
+  const protectedSearch = page.getByRole("region", { name: "Protected US search" });
+  const source = protectedSearch.getByRole("button", { name: "Source now", exact: true });
+  await expect(source).toBeEnabled();
+  await expect(page.getByRole("button", { name: "Run inventory refresh" })).toBeDisabled();
+  await source.click();
+  await expect(page.getByText("This source hour is already recorded.")).toBeVisible();
+  expect(dispatches).toEqual([{ command: "source-now", control_request_id: expect.stringMatching(/^[0-9a-f-]{36}$/i) }]);
 });
