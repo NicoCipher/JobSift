@@ -558,3 +558,168 @@ def test_reopened_closed_ashby_never_resends_prior_confirmed_delivery(repo, monk
     assert second["employer_requests_sent"] == 1 and len(calls) == 3 and fake.append_calls == 1
     with repo.connect() as c:
         assert c.execute("SELECT lifecycle FROM jobs WHERE id=?", (job_id,)).fetchone()["lifecycle"] == "closed"
+
+
+def _ashby_spa_html(posting_id: str, *, is_listed=True, is_confidential=False, deadline=None, extra_desc="ok;done"):
+    import json
+
+    app_data = {
+        "maintenanceMode": False,
+        "posting": {
+            "id": posting_id,
+            "isListed": is_listed,
+            "isConfidential": is_confidential,
+            "applicationDeadline": deadline,
+            "descriptionHtml": f"<p>{extra_desc}</p>",
+        },
+    }
+    return f"<!doctype html><html><body><script>window.__appData = {json.dumps(app_data)};</script></body></html>"
+
+
+def _ashby_gql_body(
+    posting_id: str,
+    *,
+    is_listed=True,
+    is_confidential=False,
+    published_date=None,
+    deadline=None,
+    email_deactivated=False,
+    include_resume=True,
+):
+    fields = [
+        {"isRequired": True, "field": {"path": "_systemfield_name", "type": "String", "isDeactivated": False}},
+        {"isRequired": True, "field": {"path": "_systemfield_email", "type": "Email", "isDeactivated": email_deactivated}},
+    ]
+    if include_resume:
+        fields.append(
+            {"isRequired": True, "field": {"path": "_systemfield_resume", "type": "File", "isDeactivated": False}}
+        )
+    return {
+        "data": {
+            "jobPosting": {
+                "id": posting_id,
+                "isListed": is_listed,
+                "isConfidential": is_confidential,
+                "publishedDate": published_date,
+                "applicationDeadline": deadline,
+                "applicationForm": {"sections": [{"fieldEntries": fields}]},
+            }
+        }
+    }
+
+
+def test_ashby_spa_form_verifies_via_read_only_graphql_get(repo, tmp_path):
+    import hashlib
+    import json
+
+    row = _row(1)
+    posting_id = row["id"]
+    published_day = datetime.fromisoformat(row["publishedAt"]).date().isoformat()
+    html = _ashby_spa_html(posting_id, extra_desc="semicolon; inside; html")
+    gql_bytes = json.dumps(_ashby_gql_body(posting_id, published_date=published_day)).encode("utf-8")
+    calls = []
+
+    def handler(request):
+        calls.append((request.method, str(request.url)))
+        assert request.method == "GET" and "authorization" not in request.headers
+        if request.url.host == "api.ashbyhq.com":
+            return httpx.Response(200, json={"jobs": [row]})
+        if request.url.path == "/api/non-user-graphql":
+            assert request.url.params.get("op") == "ApiJobPosting"
+            assert json.loads(request.url.params["variables"]) == {
+                "organizationHostedJobsPageName": "acme",
+                "jobPostingId": posting_id,
+            }
+            return httpx.Response(
+                200,
+                content=gql_bytes,
+                headers={"Content-Type": "application/json; charset=utf-8"},
+            )
+        assert str(request.url) == row["applyUrl"]
+        return httpx.Response(200, text=html, headers={"Content-Type": "text/html; charset=utf-8"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=False) as client:
+        result = _route(repo, client, cap=4, destination=tmp_path / "spa.csv")
+
+    assert result["ashby_publication_verified_count"] == result["selected_for_review"] == 1
+    assert result["employer_requests_sent"] == len(calls) == 3
+    proof = _batch(repo).request.ashby_publication_proofs[0]
+    assert isinstance(proof, AshbyPublicationProof)
+    assert proof.observed_form_url == row["applyUrl"]
+    assert proof.form_sha256 == hashlib.sha256(html.encode("utf-8") + b"\n" + gql_bytes).hexdigest()
+
+
+@pytest.mark.parametrize(("case", "expected_status", "expected_requests"), [
+    ("budget_one", "budget_held", 1),
+    ("html_unlisted", "form_closed_signal", 1),
+    ("html_deadline", "form_controls_unproven", 1),
+    ("gql_missing_posting", "form_closed_signal", 2),
+    ("gql_unlisted", "form_closed_signal", 2),
+    ("gql_wrong_id", "form_controls_unproven", 2),
+    ("gql_deadline", "form_controls_unproven", 2),
+    ("gql_date_mismatch", "form_controls_unproven", 2),
+    ("gql_deactivated_email", "form_controls_unproven", 2),
+    ("gql_missing_resume", "form_controls_unproven", 2),
+    ("gql_errors", "form_controls_unproven", 2),
+    ("gql_429", "form_rate_limited", 2),
+    ("gql_500", "form_http_500", 2),
+    ("gql_non_json", "form_controls_unproven", 2),
+    ("gql_network_error", "form_request_held", 2),
+])
+def test_ashby_spa_form_fails_closed_with_exact_request_count(case, expected_status, expected_requests):
+    from job_scout.application_proof import probe_application
+
+    row = _row(1)
+    posting_id = row["id"]
+    published_at = datetime.fromisoformat(row["publishedAt"])
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200))) as dummy:
+        job = AshbyCollector(dummy)._normalize(
+            _AshbyJob.model_validate(row), SourceTarget(board_id="acme", company="Acme"), None
+        )
+    html = _ashby_spa_html(
+        posting_id,
+        is_listed=case != "html_unlisted",
+        deadline="2026-12-30T00:00:00Z" if case == "html_deadline" else None,
+    )
+    calls = []
+
+    def handler(request):
+        calls.append((request.method, str(request.url)))
+        assert request.method == "GET" and "authorization" not in request.headers
+        if request.url.path != "/api/non-user-graphql":
+            return httpx.Response(200, text=html, headers={"Content-Type": "text/html"})
+        if case == "gql_network_error":
+            raise httpx.ConnectError("connection reset", request=request)
+        if case == "gql_429":
+            return httpx.Response(429)
+        if case == "gql_500":
+            return httpx.Response(500)
+        if case == "gql_non_json":
+            return httpx.Response(200, text="<html>oops</html>", headers={"Content-Type": "text/html"})
+        if case == "gql_missing_posting":
+            return httpx.Response(200, json={"data": {"jobPosting": None}})
+        if case == "gql_errors":
+            return httpx.Response(200, json={"errors": [{"message": "failed"}]})
+        return httpx.Response(
+            200,
+            json=_ashby_gql_body(
+                "00000000-0000-0000-0000-000000000000" if case == "gql_wrong_id" else posting_id,
+                is_listed=case != "gql_unlisted",
+                published_date=(
+                    (published_at - timedelta(days=5)).date().isoformat()
+                    if case == "gql_date_mismatch"
+                    else published_at.date().isoformat()
+                ),
+                deadline="2026-12-30T00:00:00Z" if case == "gql_deadline" else None,
+                email_deactivated=case == "gql_deactivated_email",
+                include_resume=case != "gql_missing_resume",
+            ),
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=False) as client:
+        proof = probe_application(job, client, remaining_requests=1 if case == "budget_one" else 2)
+
+    assert proof.status == expected_status
+    assert proof.requests == len(calls) == expected_requests
+    assert proof.form_url is None and proof.body_sha256 is None
+

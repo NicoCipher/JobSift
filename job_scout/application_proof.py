@@ -6,9 +6,11 @@ successful application, delivery permission or an independent freshness check.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import uuid
 from dataclasses import dataclass
+from datetime import date
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
@@ -265,6 +267,181 @@ class _ApplicationForm(HTMLParser):
                 and self.controls is None else "form_controls_unproven")
 
 
+_ASHBY_APP_DATA_MARKER = re.compile(r"window\.__appData\s*=\s*")
+_ASHBY_GQL_URL = "https://jobs.ashbyhq.com/api/non-user-graphql"
+_ASHBY_APPLICATION_FORM_QUERY = (
+    "query ApiJobPosting($organizationHostedJobsPageName: String!, $jobPostingId: String!) {"
+    " jobPosting(organizationHostedJobsPageName: $organizationHostedJobsPageName, jobPostingId: $jobPostingId) {"
+    " id isListed isConfidential publishedDate applicationDeadline"
+    " applicationForm { sections { fieldEntries { isRequired field } } } } }"
+)
+
+
+def _unique_json_object(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError("ambiguous provider JSON")
+        value[key] = item
+    return value
+
+
+def _ashby_spa_posting(html_text: str) -> tuple[bool, dict | None]:
+    """Extract Ashby's window.__appData posting object strictly via raw_decode."""
+    match = _ASHBY_APP_DATA_MARKER.search(html_text)
+    if match is None:
+        return False, None
+    try:
+        data, _ = json.JSONDecoder(object_pairs_hook=_unique_json_object).raw_decode(html_text, match.end())
+    except (ValueError, TypeError, RecursionError):
+        return True, None
+    if not isinstance(data, dict) or data.get("maintenanceMode") is True:
+        return True, None
+    posting = data.get("posting")
+    return True, posting if isinstance(posting, dict) else None
+
+
+def _probe_ashby_application_form(
+    job: Job,
+    client: httpx.Client,
+    url: str,
+    raw_html: bytes,
+    html_text: str,
+    *,
+    calls: int,
+    remaining_requests: int,
+) -> ApplicationProof:
+    """Confirm an Ashby SPA posting exposes active applicationForm controls via public GET."""
+    found, posting = _ashby_spa_posting(html_text)
+    if not found:
+        return ApplicationProof("form_controls_unproven", calls)
+    if posting is None:
+        return ApplicationProof("form_controls_unproven", calls)
+    if posting.get("id") != job.source_job_id:
+        return ApplicationProof("form_controls_unproven", calls)
+    if posting.get("isListed") is False:
+        return ApplicationProof("form_closed_signal", calls)
+    if (
+        posting.get("isListed") is not True
+        or posting.get("isConfidential") is not False
+        or posting.get("applicationDeadline") is not None
+    ):
+        return ApplicationProof("form_controls_unproven", calls)
+    if calls >= remaining_requests:
+        return ApplicationProof("budget_held", calls)
+
+    calls += 1
+    params = {
+        "op": "ApiJobPosting",
+        "query": _ASHBY_APPLICATION_FORM_QUERY,
+        "variables": json.dumps(
+            {
+                "organizationHostedJobsPageName": job.source_board_id,
+                "jobPostingId": job.source_job_id,
+            },
+            separators=(",", ":"),
+        ),
+    }
+    request = httpx.Request(
+        "GET",
+        _ASHBY_GQL_URL,
+        params=params,
+        headers={"Accept": "application/json", "Accept-Encoding": "identity"},
+    )
+    try:
+        response = client.send(request, stream=True, follow_redirects=False, auth=None)
+    except (httpx.HTTPError, ValueError):
+        return ApplicationProof("form_request_held", calls)
+    try:
+        status = response.status_code
+        if status in {404, 410}:
+            return ApplicationProof("form_closed_signal", calls)
+        if status == 429 or (status == 403 and "retry-after" in response.headers):
+            return ApplicationProof("form_rate_limited", calls)
+        if status != 200:
+            return ApplicationProof(f"form_http_{status}", calls)
+        if (
+            response.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json"
+            or response.headers.get("content-encoding", "identity").strip().lower() != "identity"
+            or "content-range" in response.headers
+        ):
+            return ApplicationProof("form_controls_unproven", calls)
+        lengths = response.headers.get_list("content-length")
+        if lengths and (
+            len(lengths) != 1
+            or not lengths[0].isascii()
+            or not lengths[0].isdecimal()
+            or len(lengths[0]) > 8
+            or not 0 < int(lengths[0]) <= _MAX_BODY
+            or "transfer-encoding" in response.headers
+        ):
+            return ApplicationProof("form_body_held", calls)
+        raw_gql = bytearray()
+        for chunk in response.iter_bytes():
+            if len(raw_gql) + len(chunk) > _MAX_BODY:
+                return ApplicationProof("form_body_held", calls)
+            raw_gql.extend(chunk)
+        if not raw_gql or (lengths and len(raw_gql) != int(lengths[0])):
+            return ApplicationProof("form_body_held", calls)
+        payload = json.loads(raw_gql.decode("utf-8"), object_pairs_hook=_unique_json_object)
+        if not isinstance(payload, dict) or payload.get("errors"):
+            return ApplicationProof("form_controls_unproven", calls)
+        data = payload.get("data")
+        if not isinstance(data, dict) or "jobPosting" not in data:
+            return ApplicationProof("form_controls_unproven", calls)
+        jp = data["jobPosting"]
+        if jp is None:
+            return ApplicationProof("form_closed_signal", calls)
+        if not isinstance(jp, dict) or jp.get("id") != job.source_job_id:
+            return ApplicationProof("form_controls_unproven", calls)
+        if jp.get("isListed") is False:
+            return ApplicationProof("form_closed_signal", calls)
+        if (
+            jp.get("isListed") is not True
+            or jp.get("isConfidential") is not False
+            or jp.get("applicationDeadline") is not None
+        ):
+            return ApplicationProof("form_controls_unproven", calls)
+        if job.posted_at is not None and jp.get("publishedDate") is not None:
+            pub_day = jp.get("publishedDate")
+            if type(pub_day) is not str:
+                return ApplicationProof("form_controls_unproven", calls)
+            if abs((date.fromisoformat(pub_day) - job.posted_at.date()).days) > 1:
+                return ApplicationProof("form_controls_unproven", calls)
+        app_form = jp.get("applicationForm")
+        sections = app_form.get("sections") if isinstance(app_form, dict) else None
+        if not isinstance(sections, list) or not sections:
+            return ApplicationProof("form_controls_unproven", calls)
+        has_email = False
+        has_resume = False
+        for section in sections:
+            if not isinstance(section, dict):
+                return ApplicationProof("form_controls_unproven", calls)
+            entries = section.get("fieldEntries")
+            if not isinstance(entries, list):
+                return ApplicationProof("form_controls_unproven", calls)
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                field = entry.get("field")
+                if not isinstance(field, dict) or field.get("isDeactivated") is True:
+                    continue
+                path = field.get("path")
+                ftype = field.get("type")
+                if path == "_systemfield_email" or ftype == "Email":
+                    has_email = True
+                if path == "_systemfield_resume" or ftype == "File":
+                    has_resume = True
+        if not (has_email and has_resume):
+            return ApplicationProof("form_controls_unproven", calls)
+        digest = hashlib.sha256(bytes(raw_html) + b"\n" + bytes(raw_gql)).hexdigest()
+        return ApplicationProof("visible_application_controls", calls, url, digest)
+    except (httpx.HTTPError, UnicodeError, ValueError, RecursionError):
+        return ApplicationProof("form_request_held", calls)
+    finally:
+        response.close()
+
+
 @dataclass(frozen=True)
 class ApplicationProof:
     status: str
@@ -331,10 +508,21 @@ def probe_application(job: Job, client: httpx.Client, *, remaining_requests: int
                     raw.extend(chunk)
                 if not raw or (lengths and len(raw) != int(lengths[0])):
                     return ApplicationProof("form_body_held", calls)
+                html_text = raw.decode("utf-8")
                 parser = _ApplicationForm(job, url)
-                parser.feed(raw.decode("utf-8"))
+                parser.feed(html_text)
                 parser.close()
                 status = parser.status()
+                if job.source == "ashby" and status == "form_controls_unproven":
+                    return _probe_ashby_application_form(
+                        job,
+                        client,
+                        url,
+                        raw,
+                        html_text,
+                        calls=calls,
+                        remaining_requests=remaining_requests,
+                    )
                 if job.source in {"ashby", "gem", "workable", "teamtailor", "pinpoint", "personio", "breezy"} and status == "visible_application_controls":
                     return ApplicationProof(status, calls, url, hashlib.sha256(raw).hexdigest())
                 if retain_observed_form_url and status == "visible_application_controls":
