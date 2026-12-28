@@ -30,6 +30,7 @@ from job_scout.storage.shared_index_journal import (
 
 STAGE_TAG = "refs/tags/jobsift-neon-stage-dec27"
 RESUME_TAG = "refs/tags/jobsift-neon-resume-dec28"
+AUTOMATIC_ACTIVATION_TAG = "refs/tags/jobsift-neon-automatic-activation-v1"
 _REPO = "/repos/" + REPOSITORY_NAME
 _SUFFIX = STAGE_TAG.removeprefix("refs/")
 _ROOT = INITIAL_README_HEAD
@@ -59,7 +60,7 @@ def _time(value):
 def _marker(result, *, tag=STAGE_TAG):
     if (
         type(result) is not dict
-        or tag not in {STAGE_TAG, RESUME_TAG}
+        or tag not in {STAGE_TAG, RESUME_TAG, AUTOMATIC_ACTIVATION_TAG}
         or result.get("ref") != tag
         or type(result.get("object")) is not dict
         or result["object"].get("type") != "commit"
@@ -90,7 +91,7 @@ def _reviewed_rule(rule_id, updated, create, *, tag=STAGE_TAG):
 
 def _rule(rule, *, rule_id, updated, create, owner_verified, tag=STAGE_TAG):
     if (
-        tag not in {STAGE_TAG, RESUME_TAG}
+        tag not in {STAGE_TAG, RESUME_TAG, AUTOMATIC_ACTIVATION_TAG}
         or type(rule) is not dict
         or type(rule.get("id")) is not int
         or rule["id"] != rule_id
@@ -126,7 +127,7 @@ def _rule(rule, *, rule_id, updated, create, owner_verified, tag=STAGE_TAG):
 
 def _consume_fixed_marker(*, client, env, pin, current, tag):
     """Private mechanical transition; typed caller checks owner, meter and pin."""
-    if tag not in {STAGE_TAG, RESUME_TAG} or tag == PILOT_TAG:
+    if tag not in {STAGE_TAG, RESUME_TAG, AUTOMATIC_ACTIVATION_TAG} or tag == PILOT_TAG:
         _hold()
     suffix = tag.removeprefix("refs/")
     token = _install_token(client, env, current())

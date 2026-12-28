@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import os
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -21,7 +22,10 @@ import httpx
 from job_scout.domain.models import RemoteStatus, RuleIntent, SearchBrief, UnknownEligibilityPolicy
 from job_scout.headcount_daily_bootstrap import DailyHeadcountBootstrapSession
 from job_scout.headcount_first_journal_run import MAX_RECORDS, _request_parameters
-from job_scout.headcount_hourly_list_receipt import HeadcountHourlyListEvidence
+from job_scout.headcount_hourly_list_receipt import (
+    HeadcountHourlyListEvidence,
+    HeadcountStandingFreeOnlyListEvidence,
+)
 from job_scout.headcount_hourly_session import JournalBoundHeadcountListSession, _direct_client
 from job_scout.headcount_recurring_registry import (
     RecurringRegistrySnapshot,
@@ -78,6 +82,31 @@ class VerifiedStandingHeadcountScope:
     standing_policy_sha256: str | None = field(default=None, repr=False)
 
 
+@dataclass(frozen=True)
+class VerifiedStandingSourceOnlyScope:
+    """Independent source authority, never a managed delivery grant."""
+    run: VerifiedRecurringRun
+    account_binding: str = field(repr=False)
+    expires_at: datetime
+    stored_brief_sha256: str = field(repr=False)
+    stable_brief_sha256: str = field(repr=False)
+    source_config_sha256: str = field(repr=False)
+    source_revision: int
+    recipient_sha256: str = field(repr=False)
+    region: str
+    max_records: int
+    exact_installation_verified: bool
+    protected_history_verified: bool
+    sole_account_consumer_verified: bool
+    paid_usage_off_verified: bool
+    other_indexes_held: bool
+    approved_registry_sha256: str = field(repr=False)
+    registry_snapshot: RecurringRegistrySnapshot = field(repr=False)
+    registry_issued_at: datetime
+    standing_policy_sha256: str = field(repr=False)
+    free_only_cost_policy: object | None = field(default=None,repr=False)
+
+
 class _VerificationClaim:
     """The in-memory page is never reusable; durable source replay is held separately."""
 
@@ -100,7 +129,7 @@ class RecurringDiscoveryPage:
     selected: tuple[tuple[str,int], ...]
     result: str = 'complete_list_observation'
     native_candidates: tuple[tuple[str,int], ...] = ()
-    _scope: VerifiedStandingHeadcountScope | None = field(default=None, repr=False, compare=False)
+    _scope: VerifiedStandingHeadcountScope | VerifiedStandingSourceOnlyScope | None = field(default=None, repr=False, compare=False)
     _claim: _VerificationClaim = field(default_factory=_VerificationClaim, repr=False, compare=False)
 
 
@@ -136,6 +165,16 @@ def _writer(client,token,run,pin,operation,now,deadline,clock):
     return IndexGitHubHostedTransport(proof=proof,token=token,client=client,clock=clock)
 
 
+def source_only_local_environment():
+    """Reject ambient remote storage or delivery settings before charging a source."""
+    return (os.environ.get("JOBSIFT_PERSISTENCE_BACKEND", "sqlite") == "sqlite"
+            and not any(os.environ.get(name) for name in (
+                "TURSO_DATABASE_URL", "TURSO_AUTH_TOKEN", "NEON_DATABASE_URL", "DATABASE_URL",
+                "GOOGLE_SERVICE_ACCOUNT_JSON", "JOBSIFT_CLIENT_SHEET_REGISTRATION_JSON",
+                "JOBSIFT_EUROPE_SHEET_REGISTRATION_JSON", "JOBSIFT_SHEET_ID", "JOBSIFT_SHEET_TAB",
+            )))
+
+
 def produce_recurring_page(scope, *, journal_client, installation_token, provider_client, account_key,
                            checkpoint_key, brief, clock):
     """One shared-hour charged compact list, daily analytics only when newly due.
@@ -145,12 +184,32 @@ def produce_recurring_page(scope, *, journal_client, installation_token, provide
     """
     try:
         now=clock()
-        if (type(scope) is not VerifiedStandingHeadcountScope or type(scope.run) is not VerifiedRecurringRun
+        from job_scout.headcount_standing_free_only_policy import VerifiedStandingFreeOnlyPolicy
+        from job_scout.headcountlabs import MONTHLY_RECORD_CAP
+
+        cost = scope.free_only_cost_policy if type(scope) is VerifiedStandingSourceOnlyScope else None
+        if cost is None:
+            paid_guard = scope.paid_usage_off_verified is True
+        else:
+            paid_guard = (type(cost) is VerifiedStandingFreeOnlyPolicy and scope.paid_usage_off_verified is False
+                and cost.account_binding==scope.account_binding and cost.source_config_sha256==scope.source_config_sha256
+                and cost.monthly_record_ceiling==MONTHLY_RECORD_CAP and type(cost.planned_records) is int
+                and cost.planned_records==MAX_RECORDS and type(cost.expires_at) is datetime
+                and cost.expires_at.tzinfo is UTC and scope.expires_at<=cost.expires_at
+                and _sha(cost.current_checkpoint_head,40) and _sha(cost.policy_sha256,64))
+        if (type(scope) not in (VerifiedStandingHeadcountScope, VerifiedStandingSourceOnlyScope)
+                or type(scope.run) is not VerifiedRecurringRun
                 or type(now) is not datetime or now.tzinfo is not UTC or type(scope.expires_at) is not datetime
                 or scope.expires_at.tzinfo is not UTC or not scope.run.original_hour<=scope.run.verified_at<=now<scope.expires_at
                 or now>=scope.run.original_hour+timedelta(hours=1) or type(brief) is not SearchBrief
                 or not _sha(scope.stored_brief_sha256,64) or not _sha(scope.stable_brief_sha256,64)
-                or not _sha(scope.profile_control_sha256,64) or type(scope.managed_revision) is not int or scope.managed_revision<1
+                or (type(scope) is VerifiedStandingHeadcountScope and (
+                    not _sha(scope.profile_control_sha256,64) or type(scope.managed_revision) is not int
+                    or scope.managed_revision<1))
+                or (type(scope) is VerifiedStandingSourceOnlyScope and (
+                    not _sha(scope.source_config_sha256,64) or not _sha(scope.recipient_sha256,64)
+                    or type(scope.source_revision) is not int or scope.source_revision<1
+                    or not _sha(scope.standing_policy_sha256,64) or not source_only_local_environment()))
                 or scope.region!='us' or type(scope.max_records) is not int or scope.max_records!=MAX_RECORDS
                 or provisioning_payload_sha256(brief.model_dump(mode='json'))!=scope.stored_brief_sha256
                 or _stable_brief_fingerprint(brief)!=scope.stable_brief_sha256
@@ -161,7 +220,7 @@ def produce_recurring_page(scope, *, journal_client, installation_token, provide
                 or brief.posting_freshness.max_age_hours!=72
                 or brief.posting_freshness.unknown_policy is not UnknownEligibilityPolicy.REJECT
                 or any(value is not True for value in (scope.exact_installation_verified,scope.protected_history_verified,
-                    scope.sole_account_consumer_verified,scope.paid_usage_off_verified,scope.other_indexes_held))
+                    scope.sole_account_consumer_verified,scope.other_indexes_held)) or not paid_guard
                 or type(checkpoint_key) is not bytes or len(checkpoint_key)!=32 or type(account_key) is not str
                 or not account_key or ',' in account_key or any(ch.isspace() for ch in account_key)
                 or not _sha(scope.account_binding,64) or not hmac.compare_digest(
@@ -192,43 +251,52 @@ def produce_recurring_page(scope, *, journal_client, installation_token, provide
             return _writer(journal_client,installation_token,run,pin,operation,clock(),deadline,clock)
         pin=resolve_recurring_predecessor(journal_client,installation_token,checkpoint_key,
             standing_writer_scope_verified=True,protected_history_continuity_verified=True,clock=clock)
-        bootstrap_writer=writer(pin,'bootstrap_charge')
-        bootstrap=IndexQuotaJournal(bootstrap_writer).continuity_bootstrap_charge(pin,key=checkpoint_key,now=clock(),
-            standing_account_scope_verified=True,v3_admission=v3_admission)
-        if bootstrap.reservations:
-            charged=bootstrap_writer.confirmed_successor_pin()
-            settled=[]
-            def bootstrap_settle(*,permit,actual_records,floor):
-                transport=writer(charged,'bootstrap_settle')
-                result=IndexQuotaJournal(transport).bootstrap_settle(charged,permit,key=checkpoint_key,
-                    actual_records=actual_records,now=clock(),floor=floor,v3_admission=v3_admission)
-                if result.settled_count==1 and result.held_count==0:
-                    settled.append(transport.confirmed_successor_pin())
-                return result
-            DailyHeadcountBootstrapSession(charge=bootstrap,account_key_sha256=hashlib.sha256(account_key.encode()).hexdigest(),
-                original_hour=run.original_hour,verified_at=run.verified_at,deadline=deadline,
-                standing_account_scope_verified=True,client=provider_client,clock=clock,
-                settle_confirmed=bootstrap_settle).observe_and_settle(account_key)
-            if len(settled)!=1:
+        if cost is not None:
+            # A standing cost witness refers to the authenticated ready
+            # current-day predecessor. Never bootstrap or rebase it silently.
+            if pin.head!=cost.current_checkpoint_head:
                 raise IndexJournalHeld('recurring source held')
-            pin=settled[0]
-        elif bootstrap.denial is not QuotaDenial.REPLAY_OR_ORDER or bootstrap.checkpoint_head!=pin.head:
-            # An unresolved bootstrap or unrelated denial must not reach list.
-            raise IndexJournalHeld('recurring source held')
+        else:
+            bootstrap_writer=writer(pin,'bootstrap_charge')
+            bootstrap=IndexQuotaJournal(bootstrap_writer).continuity_bootstrap_charge(pin,key=checkpoint_key,now=clock(),
+                standing_account_scope_verified=True,v3_admission=v3_admission)
+            if bootstrap.reservations:
+                charged=bootstrap_writer.confirmed_successor_pin()
+                settled=[]
+                def bootstrap_settle(*,permit,actual_records,floor):
+                    transport=writer(charged,'bootstrap_settle')
+                    result=IndexQuotaJournal(transport).bootstrap_settle(charged,permit,key=checkpoint_key,
+                        actual_records=actual_records,now=clock(),floor=floor,v3_admission=v3_admission)
+                    if result.settled_count==1 and result.held_count==0:
+                        settled.append(transport.confirmed_successor_pin())
+                    return result
+                DailyHeadcountBootstrapSession(charge=bootstrap,account_key_sha256=hashlib.sha256(account_key.encode()).hexdigest(),
+                    original_hour=run.original_hour,verified_at=run.verified_at,deadline=deadline,
+                    standing_account_scope_verified=True,client=provider_client,clock=clock,
+                    settle_confirmed=bootstrap_settle).observe_and_settle(account_key)
+                if len(settled)!=1:
+                    raise IndexJournalHeld('recurring source held')
+                pin=settled[0]
+            elif bootstrap.denial is not QuotaDenial.REPLAY_OR_ORDER or bootstrap.checkpoint_head!=pin.head:
+                # An unresolved bootstrap or unrelated denial must not reach list.
+                raise IndexJournalHeld('recurring source held')
         if clock()>=deadline:
             raise IndexJournalHeld('recurring source held')
         params=_request_parameters(brief,clock(),continuation=True)
         charge_writer=writer(pin,'charge')
         charge,floor=IndexQuotaJournal(charge_writer).charge_recurring_headcount(pin,plan,key=checkpoint_key,now=clock(),
-            standing_account_scope_verified=True,v3_admission=v3_admission)
+            standing_account_scope_verified=True,v3_admission=v3_admission,
+            **({"standing_free_only_policy":cost} if cost is not None else {}))
         if charge.denial is not None or len(charge.reservations)!=1:
             raise IndexJournalHeld('recurring source held')
         charged=charge_writer.confirmed_successor_pin()
         def settle_confirmed(*,permit,actual_records,floor):
             transport=writer(charged,'settle')
             return IndexQuotaJournal(transport).settle(charged,((permit,actual_records),),key=checkpoint_key,now=clock(),floor=floor,v3_admission=v3_admission)
-        evidence=HeadcountHourlyListEvidence(plan,charge,httpx.URL('https://api.headcountlabs.com/v1/jobs',params=params),
-            hashlib.sha256(account_key.encode()).hexdigest(),floor,run.verified_at,True,True,True)
+        evidence_type=HeadcountStandingFreeOnlyListEvidence if cost is not None else HeadcountHourlyListEvidence
+        evidence=evidence_type(plan,charge,httpx.URL('https://api.headcountlabs.com/v1/jobs',params=params),
+            hashlib.sha256(account_key.encode()).hexdigest(),floor,run.verified_at,True,True,cost is None,
+            **({"free_only_cost_policy":cost} if cost is not None else {}))
         with TemporaryDirectory(prefix='jobsift-recurring-source-') as tmp:
             store=SourceDiscoveryStore(SQLiteRepository(Path(tmp)/'source.sqlite3'))
             session=JournalBoundHeadcountListSession(evidence=evidence,store=store,client=provider_client,clock=clock,

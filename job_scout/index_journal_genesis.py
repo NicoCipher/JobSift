@@ -211,13 +211,13 @@ def _check_commit(result, sha, tree):
              and type(parents) is list and len(parents) == 1 and _object(parents[0]).get("sha") == INITIAL_README_HEAD)
 
 
-def _verify_rules(client, token):
+def _verify_rules(client, token, *, require_uncached=False):
     # The owner independently checked bypass identities in the settings UI.
     # Verify that these exact active repository rule IDs still apply now.
     expected = {(30622569, "deletion"), (30622569, "non_fast_forward"),
                 (30622569, "required_linear_history"), (30622677, "update")}
     rules = _api(client, token, "GET", _JOURNAL_PATH + "/rules/branches/" + JOURNAL_REF.removeprefix("refs/heads/"),
-                 array=True)
+                 array=True, require_uncached=require_uncached)
     observed = set()
     for rule in rules:
         rule = _object(rule)

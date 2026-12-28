@@ -45,7 +45,29 @@ class ManagedReleaseApproval:
     action: Literal["append_one", "append_one_with_date", "reconcile_only"]
 
 
-def release_managed_receipt(*, repository, approval, authorize, clock):
+@dataclass(frozen=True, repr=False)
+class ManagedAutomaticReleaseApproval(ManagedReleaseApproval):
+    """An explicit automatic-mode business scope; never inferred from Review."""
+
+    delivery_mode: Literal["auto"] = "auto"
+
+
+def _approval_delivery_mode(approval):
+    if type(approval) is ManagedReleaseApproval:
+        return "review"
+    if type(approval) is ManagedAutomaticReleaseApproval and approval.delivery_mode == "auto":
+        return "auto"
+    _hold()
+
+
+def _matches_prepared_delivery_mode(request, expected_mode):
+    if expected_mode == "review":
+        return request.managed_proof_delivery_mode is None
+    return (expected_mode == "auto" and request.managed_proof_delivery_mode == "auto"
+            and request.include_needs_review is False)
+
+
+def release_managed_receipt(*, repository, approval, authorize, clock, native_projection=None):
     """Recheck current authority, release or reconcile, then prove the row.
 
     authorize is the protected caller's exact, repeatable approval check.
@@ -53,15 +75,22 @@ def release_managed_receipt(*, repository, approval, authorize, clock):
     Reconciliation may commit an already-visible journal, never send again.
     """
     try:
-        return _release(repository, approval, authorize, clock)
+        return _release(repository, approval, authorize, clock, native_projection=native_projection)
     except Exception:  # noqa: BLE001 - keep all private errors inside this boundary
         _hold()
 
 
-def _release(repository, approval, authorize, clock):
+def _release(repository, approval, authorize, clock, *, native_projection=None):
+    expected_mode = _approval_delivery_mode(approval)
+    if expected_mode == "review" and native_projection is not None:
+        _hold()
+    if expected_mode == "auto" and approval.action != "reconcile_only":
+        from job_scout.native_prepared_release_check import native_approval_matches
+
+        if not native_approval_matches(native_projection,approval,clock()):
+            _hold()
     session = _adapter.get()
-    if (type(approval) is not ManagedReleaseApproval
-            or approval.action not in ("append_one", "append_one_with_date", "reconcile_only")
+    if (approval.action not in ("append_one", "append_one_with_date", "reconcile_only")
             or type(approval.sheet_id) is not int
             or not approval.generation_id
             or type(approval.expires_at) is not datetime or approval.expires_at.tzinfo is not UTC
@@ -84,9 +113,19 @@ def _release(repository, approval, authorize, clock):
     check_authority()
     store = DailyBatchStore(repository, initialize=False)
     batch = store.get(approval.batch_id)
-    destination = ClientSheetDestinationStore(repository, initialize=False).get(
-        approval.client_id, approval.destination_id,
-    )
+    profile = managed = None
+    if expected_mode == "auto" and approval.action != "reconcile_only":
+        from job_scout.operator_clients import OperatorClientStore
+        from job_scout.teamtailor_discovery_preparation import registration_reads
+
+        with registration_reads(repository) as reader:
+            destination = ClientSheetDestinationStore(reader, initialize=False).get(approval.client_id, approval.destination_id)
+            profile = ClientDeliveryProfileStore(reader).get(approval.client_id, approval.destination_id)
+            managed = OperatorClientStore(reader).get_for_profile(approval.client_id, approval.destination_id)
+    else:
+        destination = ClientSheetDestinationStore(repository, initialize=False).get(
+            approval.client_id, approval.destination_id,
+        )
     request = batch.request
     if (destination.purpose != "verified" or destination.status != "ready"
             or destination.config_sha256 != approval.destination_sha256
@@ -96,7 +135,7 @@ def _release(repository, approval, authorize, clock):
             or request.destination_config_sha256 != approval.destination_sha256
             or batch.generation_id != approval.generation_id or request.evaluation_id != approval.evaluation_id
             or batch.selected_count != 1 or len(batch.items) != 1
-            or batch.counts.needs_review_postings or request.managed_proof_delivery_mode is not None
+            or batch.counts.needs_review_postings or not _matches_prepared_delivery_mode(request, expected_mode)
             or not (request.brief_revision_id or "").startswith("operator-r")
             or request.max_posting_age_hours is None or request.max_posting_age_hours > 72
             or request.unknown_posting_age_policy != "reject"):
@@ -124,8 +163,14 @@ def _release(repository, approval, authorize, clock):
         if approval.action != action or batch.status != "prepared":
             _hold()
         profiles = ClientDeliveryProfileStore(repository)
-        profile = profiles.get(approval.client_id, approval.destination_id)
-        if profile.status != "active" or profile.delivery_mode != "review":
+        if expected_mode == "auto":
+            from job_scout.native_prepared_release_check import match_loaded_native_preparation
+
+            if not match_loaded_native_preparation(batch,native_projection,approval,clock(),destination,profile,managed):
+                _hold()
+        else:
+            profile = profiles.get(approval.client_id, approval.destination_id)
+        if profile.status != "active" or profile.delivery_mode != expected_mode:
             _hold()
     elif not all(journal) or journal[0] == journal[1]:
         _hold()
@@ -146,7 +191,8 @@ def _release(repository, approval, authorize, clock):
             _hold()
         check_authority()
         try:
-            result = finalize_daily_batch(**release)
+            result = finalize_daily_batch(**release, **({"expected_profile_control_sha256": native_projection.profile_control_sha256}
+                if expected_mode == "auto" else {}))
         except RetryableDestinationConflict:
             if not gateway._append_attempted:
                 _hold()

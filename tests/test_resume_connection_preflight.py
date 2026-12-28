@@ -9,7 +9,7 @@ from types import ModuleType, SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from test_neon_review_resume_runtime import NOW, fixture
+from test_neon_review_resume_runtime import NOW, activation_fixture, fixture
 
 from job_scout import neon_review_resume_launcher as launcher
 from job_scout import neon_review_resume_runtime as runtime
@@ -113,6 +113,7 @@ def test_resolver_rejects_empty_private_mixed_mapped_or_wrong_port(tmp_path, mon
         launcher._resolved_dial(scope, binding)
 
 
+@pytest.mark.parametrize("automatic",[False,True])
 @pytest.mark.parametrize(
     "mode",
     [
@@ -126,10 +127,17 @@ def test_resolver_rejects_empty_private_mixed_mapped_or_wrong_port(tmp_path, mon
         "valid_preclaim",
     ],
 )
-def test_static_binding_meter_and_resolution_before_marker(tmp_path, monkeypatch, mode):
+def test_static_binding_meter_and_resolution_before_marker(tmp_path, monkeypatch, mode,automatic):
     import sys
 
-    scope, a, binding, recipient = resolved_fixture(tmp_path, monkeypatch)
+    scope,a,binding,recipient=resolved_fixture(tmp_path,monkeypatch)
+    if automatic:
+        scope,a,_,_,_,recipient=activation_fixture(True)
+        identity=runtime._binding_identity_digest(binding)
+        scope=replace(scope,binding_identity_sha256=identity,
+            resolution_policy_sha256=runtime._automatic_resolution_policy_sha256(identity))
+    activate=runtime.activate_provider_backed_automatic if automatic else runtime.resume_provider_backed_review
+    receipt_type=runtime.ConsumedAutomaticActivation if automatic else runtime.ConsumedResume
     if mode == "bad_binding":
         binding = replace(binding, database="wrong")
     if mode == "bad_policy":
@@ -183,7 +191,7 @@ def test_static_binding_meter_and_resolution_before_marker(tmp_path, monkeypatch
     def marker(actual_scope, observation, free_plan, observed):
         calls.append("marker")
         if mode == "ca_changed_after_claim":
-            return runtime.ConsumedResume(
+            return receipt_type(
                 actual_scope,
                 runtime._observation_digest(observation, free_plan),
                 observed,
@@ -204,7 +212,7 @@ def test_static_binding_meter_and_resolution_before_marker(tmp_path, monkeypatch
     monkeypatch.setattr(runtime, "read_free_plan_observation", free)
     monkeypatch.setattr(runtime, "read_project_transfer_observation", meter)
     with pytest.raises(ProviderPilotHeld):
-        runtime.resume_provider_backed_review(
+        activate(
             scope=scope,
             approval=a,
             recipient=recipient,
@@ -311,3 +319,85 @@ def test_queue_window_version_only_extends_exact_registered_scope(tmp_path, monk
     assert not gate(queued, approval)
     with pytest.raises(ProviderPilotHeld):
         runtime.verify_resume_owner_run(object(), {}, scope=extended, approval=approval, host=object(), clock=lambda:NOW)
+
+
+@pytest.mark.parametrize("case",["valid","old_claim","meter_over","unreconciled","owner_held"])
+def test_automatic_counted_runtime_uses_only_existing_automatic_writer(tmp_path,monkeypatch,case):
+    import sys
+    from contextlib import nullcontext
+    from datetime import timedelta
+
+    from job_scout.managed_review_resume import ResumeReviewReceipt
+    from job_scout.storage import postgres
+
+    _,_,binding,_=resolved_fixture(tmp_path,monkeypatch)
+    scope,approval,_,_,key,recipient=activation_fixture(True)
+    identity=runtime._binding_identity_digest(binding)
+    scope=replace(scope,binding_identity_sha256=identity,
+        resolution_policy_sha256=runtime._automatic_resolution_policy_sha256(identity),
+        outstanding_reconciled=case!="unreconciled",
+        outstanding_reserved_bytes=90_000_000 if case=="meter_over" else 0)
+    calls=[]
+    rows=ModuleType("psycopg.rows")
+    rows.dict_row=object()
+    package=ModuleType("psycopg")
+    package.rows=rows
+    monkeypatch.setitem(sys.modules,"psycopg",package)
+    monkeypatch.setitem(sys.modules,"psycopg.rows",rows)
+    monkeypatch.setenv("JOBSIFT_NEON_TRANSFER_GUARD","true")
+    def free(*_,**__):
+        calls.append("free")
+        return FreePlanObservation(scope.org_id,NOW)
+    def meter(*_,**__):
+        calls.append("meter")
+        return ProjectTransferObservation(scope.org_id,scope.project_id,NOW.replace(day=1,hour=0),
+            NOW.replace(year=2027,month=1,day=1,hour=0),NOW,NOW,4_700_000_000,
+            4_650_000_000 if case=="meter_over" else 4_000_000_000)
+    def claim(actual,observation,free_plan,observed):
+        calls.append("claim")
+        cls=runtime.ConsumedResume if case=="old_claim" else runtime.ConsumedAutomaticActivation
+        return cls(actual,runtime._observation_digest(observation,free_plan),observed,approval.reservation_id)
+    class Transport:
+        def __init__(self,**kwargs):
+            calls.append("transport")
+            assert type(kwargs["receipt"]) is runtime.ConsumedAutomaticActivation
+            assert kwargs["scope"]==scope
+            self.counters=(1,100,100)
+        def __enter__(self):return self
+        def __exit__(self,*_):return False
+    session=object()
+    def counted(**kwargs):
+        calls.append("session")
+        assert kwargs["max_leases"]==2 and isinstance(kwargs["controlled_connector"],Transport)
+        return nullcontext(session)
+    def writer(*,repository,approval,authorize):
+        calls.append("automatic")
+        assert authorize(approval,session)
+        return ResumeReviewReceipt(scope.approval_sha256,approval.grant_id,approval.paused_control_sha256,
+            "2"*64,NOW)
+    monkeypatch.setattr(runtime,"read_free_plan_observation",free)
+    monkeypatch.setattr(runtime,"read_project_transfer_observation",meter)
+    monkeypatch.setattr(runtime,"_ResumeTransport",Transport)
+    monkeypatch.setattr(runtime,"SequentialCountedRepositorySession",counted)
+    monkeypatch.setattr(runtime,"activate_verified_automatic_one",writer)
+    monkeypatch.setattr(runtime,"resume_review_one",lambda **_:pytest.fail("Review used"))
+    monkeypatch.setattr(runtime,"resume_registered_review_one",lambda **_:pytest.fail("Review used"))
+    monkeypatch.setattr(postgres,"PostgresRepository",lambda *_a,**_k:object())
+    def run():
+        return runtime.activate_provider_backed_automatic(scope=scope,approval=approval,recipient=recipient,
+            authorize=lambda *_:case!="owner_held",consume_once=claim,meter_client=object(),meter_api_key="fixture",
+            load_binding=lambda:binding,dial=None,driver=lambda **_:pytest.fail("no network"),
+            clock=lambda:NOW,prepare_resolved_dial=lambda _: lambda *_: pytest.fail("no network"))
+    if case=="valid":
+        try:
+            sealed,count=run()
+        except ProviderPilotHeld:
+            pytest.fail(f"synthetic held after {calls}")
+        assert count==200
+        assert runtime.open_automatic_activation_receipt(scope,approval,key,sealed,NOW+timedelta(seconds=1)).active_control_sha256=="2"*64
+        assert calls==["free","meter","claim","transport","session","automatic"]
+    else:
+        with pytest.raises(ProviderPilotHeld):run()
+        assert "transport" not in calls and "automatic" not in calls
+        if case in {"unreconciled","owner_held","meter_over"}:
+            assert "claim" not in calls

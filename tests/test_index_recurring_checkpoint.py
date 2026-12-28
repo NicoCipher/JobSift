@@ -4,7 +4,7 @@ import hashlib
 import os
 import socket
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 import httpx
@@ -37,7 +37,7 @@ class RecurringCheckpointTests(unittest.TestCase):
                   'ruleset_id': identity, 'type': kind} for identity, kind in (
                       (30622569, 'deletion'), (30622569, 'non_fast_forward'),
                       (30622569, 'required_linear_history'), (30622677, 'update'))]
-        for mode in ('valid', 'diverged', 'wrong-parent', 'tip-changed', 'missing-attestation'):
+        for mode in ('valid', 'floor', 'floor-stale', 'diverged', 'wrong-parent', 'tip-changed', 'missing-attestation'):
             seen = []
             def handle(_transport, request, seen=seen, mode=mode):
                 self.assertEqual(request.method, 'GET')
@@ -74,9 +74,16 @@ class RecurringCheckpointTests(unittest.TestCase):
                 def call(mode=mode):
                     return recurring.resolve_recurring_predecessor(client, 'synthetic-app-token', key,
                         standing_writer_scope_verified=mode != 'missing-attestation',
-                        protected_history_continuity_verified=True, clock=lambda: NOW)
+                        protected_history_continuity_verified=True, clock=lambda: NOW+timedelta(days=1) if mode=='floor-stale' else NOW,
+                        read_ready_floor=mode.startswith('floor'))
                 if mode == 'valid':
                     self.assertEqual(call(), IndexCheckpointPin(head, genesis.head, hashlib.sha256(ciphertext).hexdigest()))
+                elif mode=='floor':
+                    pin,floor=call()
+                    self.assertEqual(pin,IndexCheckpointPin(head,genesis.head,hashlib.sha256(ciphertext).hexdigest()))
+                    self.assertEqual(floor.checkpoint_head,head)
+                    self.assertEqual(floor.floor.day,NOW.date().isoformat())
+                    self.assertFalse(floor.admission_authority)
                 else:
                     with self.assertRaises(IndexJournalHeld):
                         call()

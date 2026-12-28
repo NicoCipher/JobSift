@@ -17,7 +17,11 @@ import httpcore
 import httpx
 
 from job_scout.headcount_hourly_list_receipt import (
+    HeadcountCombinedV3ListEvidence,
     HeadcountHourlyListEvidence,
+    HeadcountStandingFreeOnlyListEvidence,
+    _combined_member,
+    _cost_evidence_valid,
     validate_hourly_list_receipt,
 )
 from job_scout.headcount_usage_authority import ResponseObservation
@@ -36,10 +40,12 @@ from job_scout.storage.sqlite import SQLiteRepository
 MAX_BODY = 2 * 1024 * 1024
 
 
-def _direct_client(client, bound_transport) -> bool:
+def _direct_client(client, bound_transport, *, request_hooks=(), response_hooks=()) -> bool:
     if (type(client) is not httpx.Client or type(client._transport) is not httpx.HTTPTransport
             or client._transport is not bound_transport or client.is_closed or client.trust_env
-            or client.auth is not None or any(client.event_hooks.values()) or any(client._mounts.values())
+            or client.auth is not None or set(client.event_hooks)!={'request','response'}
+            or tuple(client.event_hooks['request'])!=request_hooks
+            or tuple(client.event_hooks['response'])!=response_hooks or any(client._mounts.values())
             or client.follow_redirects or client.cookies or client.params
             or any(name in client.headers for name in ("authorization", "proxy-authorization", "cookie"))):
         return False
@@ -57,7 +63,8 @@ class JournalBoundHeadcountListSession(SharedIndexSession):
     def __init__(self, *, evidence: HeadcountHourlyListEvidence, store: SourceDiscoveryStore,
                  client: httpx.Client, clock: Callable[[], datetime],
                  settle_confirmed: Callable[..., ConfirmedQuotaSettlement],
-                 send_deadline: datetime | None = None):
+                 send_deadline: datetime | None = None,
+                 authorize_combined=None, claim_combined_send=None):
         self.evidence = evidence
         self.store = store
         self.client = client
@@ -65,6 +72,8 @@ class JournalBoundHeadcountListSession(SharedIndexSession):
         self.clock = clock
         self.settle_confirmed = settle_confirmed
         self.send_deadline = send_deadline
+        self.authorize_combined = authorize_combined
+        self.claim_combined_send = claim_combined_send
         self.floor = evidence.floor
         self.last_confirmed_charge = None
         self._phase = "new"
@@ -89,13 +98,43 @@ class JournalBoundHeadcountListSession(SharedIndexSession):
         except (ValueError, TypeError, AttributeError):
             return False
 
+    def _combined_current(self):
+        # Both callbacks belong to the protected caller. This transport cannot
+        # substitute for genuine independent authorization or a shared claim.
+        ev = self.evidence
+        try:
+            before = self.clock()
+            permit = _combined_member(ev,before)
+            if (permit is None or not self._within_hour() or not _direct_client(self.client,self.transport)
+                    or not callable(self.authorize_combined) or not callable(self.claim_combined_send)
+                    or self.authorize_combined(ev,permit) is not True):
+                return None
+            after = self.clock()
+            if (type(after) is not datetime or after.tzinfo is not UTC or after<before
+                    or _combined_member(ev,after)!=permit or not self._within_hour()
+                    or not _direct_client(self.client,self.transport)):
+                return None
+            return permit
+        except Exception:  # noqa: BLE001 -- any unknown authorization is held.
+            return None
+
     def validates(self, key: str, store, records: int, requests: int, client: httpx.Client) -> bool:
         ev = self.evidence
+        if type(ev) is HeadcountCombinedV3ListEvidence:
+            permit=self._combined_current()
+            self._validated=(self._phase == 'new' and permit is not None and self._valid_url(ev.exact_url,permit)
+                and type(store) is SourceDiscoveryStore and store is self.store
+                and type(store.repository) is SQLiteRepository and not store.repository.remote_url
+                and client is self.client and isinstance(key,str)
+                and hashlib.sha256(key.encode()).hexdigest()==ev.account_key_sha256
+                and type(records) is int and records==permit.max_records
+                and type(requests) is int and requests==1)
+            return self._validated
         self._validated = (
-            self._phase == "new" and type(ev) is HeadcountHourlyListEvidence
+            self._phase == "new" and type(ev) in (HeadcountHourlyListEvidence,HeadcountStandingFreeOnlyListEvidence)
             and type(ev.plan) is SlotQuotaPlan and type(ev.confirmed_charge) is ConfirmedQuotaCharge
             and _sha(ev.confirmed_charge.checkpoint_head,40) and ev.headcount_continuity_verified is True
-            and ev.other_indexes_held is True and ev.paid_usage_off_verified is True
+            and ev.other_indexes_held is True and _cost_evidence_valid(ev,self.clock())
             and len(ev.plan.attempts) == 1 and ev.plan.attempts[0].source == "headcountlabs"
             and ev.confirmed_charge.denial is None and ev.confirmed_charge.admission_authority is False
             and type(ev.confirmed_charge.reservations) is tuple and len(ev.confirmed_charge.reservations) == 1
@@ -121,10 +160,15 @@ class JournalBoundHeadcountListSession(SharedIndexSession):
         if path != "/v1/jobs" or not self._within_hour() or not _direct_client(self.client, self.transport):
             return None
         url = httpx.URL("https://api.headcountlabs.com" + path, params=params)
-        permit = self.evidence.confirmed_charge.reservations[0]
-        if (not self._valid_url(url,permit) or permit.ordinal != 0 or permit.source != "headcountlabs"
-                or permit.bootstrap is not False or permit.max_records != self.evidence.plan.attempts[0].maximum_records):
-            return None
+        if type(self.evidence) is HeadcountCombinedV3ListEvidence:
+            permit=self._combined_current()
+            if permit is None or not self._valid_url(url,permit):
+                return None
+        else:
+            permit = self.evidence.confirmed_charge.reservations[0]
+            if (not self._valid_url(url,permit) or permit.ordinal != 0 or permit.source != "headcountlabs"
+                    or permit.bootstrap is not False or permit.max_records != self.evidence.plan.attempts[0].maximum_records):
+                return None
         with self._lock:
             self._permit = permit
             self._phase = "reserved"
@@ -145,10 +189,21 @@ class JournalBoundHeadcountListSession(SharedIndexSession):
                 or not hmac.compare_digest(hashlib.sha256(auth[0][7:].encode()).hexdigest(),self.evidence.account_key_sha256)
                 or request.headers.get_list("Cookie") or request.headers.get_list("Proxy-Authorization")):
             raise httpx.RequestError("hourly Headcount observation held")
+        if type(self.evidence) is HeadcountCombinedV3ListEvidence:
+            try:
+                if (self._combined_current()!=permit
+                        or self.claim_combined_send(self.evidence,permit) is not True
+                        or self._combined_current()!=permit):
+                    raise ValueError('combined member held')
+            except Exception:  # noqa: BLE001 -- failed or unknown shared claim remains held.
+                raise httpx.RequestError('hourly Headcount observation held') from None
         sent = self.clock()
         hour = self.evidence.plan.original_hour
         if type(sent) is not datetime or sent.tzinfo is not UTC or not hour <= sent < hour + timedelta(hours=1) or sent.date()!=hour.date() or (self.send_deadline is not None and sent >= self.send_deadline):
             raise httpx.RequestError("hourly Headcount observation held")
+        if (type(self.evidence) is HeadcountCombinedV3ListEvidence
+                and (_combined_member(self.evidence,sent)!=permit or not _direct_client(client,self.transport))):
+            raise httpx.RequestError('hourly Headcount observation held')
         response = client.send(request,stream=True,follow_redirects=False)
         try:
             if (response.request is not request or response.history or response.headers.get_list("set-cookie")

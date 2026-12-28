@@ -1349,10 +1349,38 @@ def verify_and_route_leads(
     _capture_private_negative: Callable[[_PrivateNegativeScope], None] | None = None,
     _capture_private_stale: Callable[[_PrivateNegativeScope], None] | None = None,
     _hourly_managed_scope=None,
+    _source_only_private_scope=None,
 ) -> dict[str, Any]:
     """Verify preserved leads individually and route only verified matches into Review."""
     _private_form_scope = _hourly_managed_scope is not None
+    source_only_controls = _source_only_private_scope is not None
+    private_controls = _private_form_scope or source_only_controls
     _managed_mandatory_only_fixture = False
+    source_mandatory_only = False
+    if source_only_controls:
+        from job_scout.headcount_recurring_source import (
+            VerifiedStandingSourceOnlyScope,
+            source_only_local_environment,
+        )
+        from job_scout.operator_clients import provisioning_payload_sha256
+        from job_scout.storage.sqlite import SQLiteRepository
+
+        scope = _source_only_private_scope
+        # This is private verification behavior only; source authorization and
+        # physical request permission remain with the trusted scoped caller.
+        if (_private_form_scope or type(scope) is not VerifiedStandingSourceOnlyScope
+                or type(repository) is not SQLiteRepository or repository.remote_url or not source_only_local_environment()
+                or not check_application_forms
+                or max_employer_requests != 5 or _capture_private_selected is None
+                or not scope.run.original_hour <= scope.run.verified_at <= now < scope.expires_at
+                or provisioning_payload_sha256(brief.model_dump(mode="json")) != scope.stored_brief_sha256
+                or _stable_brief_fingerprint(brief) != scope.stable_brief_sha256
+                or ashby_review_state is not None or accept_ashby_publication or ashby_review_boards
+                or employer_publication_gem_boards or employer_publication_teamtailor_boards
+                or employer_publication_recruitee_boards):
+            raise ValueError("source-only private controls held")
+        source_mandatory_only = blank_optional_preferences(brief)
+        leads = _private_form_capable_leads(leads)
     if _private_form_scope:
         from job_scout.headcount_hourly_runtime_scope import validate_managed_source_scope
 
@@ -1423,7 +1451,7 @@ def verify_and_route_leads(
         for lead in leads
     ):
         form_reserve = min(3, max(1, max_employer_requests // 3))
-    if _private_form_scope:
+    if private_controls:
         form_reserve = 2
     detail_request_cap = max_employer_requests - form_reserve
 
@@ -1628,7 +1656,7 @@ def verify_and_route_leads(
             elif fresh in {"unknown_posting_age", "future_timestamp"}:
                 disposition = "rejected_unknown_age"
             elif match.decision != "strong_match" and not (
-                _managed_mandatory_only_fixture and mandatory_only_match(brief, match)
+                (_managed_mandatory_only_fixture or source_mandatory_only) and mandatory_only_match(brief, match)
             ):
                 disposition = "rejected_brief"
             else:
@@ -1642,7 +1670,7 @@ def verify_and_route_leads(
                 }
             )
         results.append(result)
-        if _private_form_scope and result.verification_status in {
+        if private_controls and result.verification_status in {
             "network_error", "provider_error", "malformed_response", "rate_limited",
         }:
             break
@@ -1700,7 +1728,7 @@ def verify_and_route_leads(
     private_form_attempted: set[tuple[str, str, str]] = set()
     if check_application_forms:
         halted = any(res.verification_status == "rate_limited" for res in finalized_results)
-        if _private_form_scope:
+        if private_controls:
             halted = halted or any(res.verification_status in {"network_error", "provider_error", "malformed_response"}
                                    for res in finalized_results)
         for job in verified_jobs:
@@ -1714,7 +1742,7 @@ def verify_and_route_leads(
                 application_proofs[job.id] = "form_rate_limit_held"
                 application_proof_requests[job.id] = 0
                 continue
-            if _private_form_scope:
+            if private_controls:
                 exact_form_identity = (job.source,_private_board(job.source,job.source_board_id),
                                        _private_posting(job.source,job.source_job_id))
                 if exact_form_identity in private_form_attempted:
@@ -1723,7 +1751,7 @@ def verify_and_route_leads(
                     break
             proof = probe_application(
                 job, client, remaining_requests=(min(2-private_form_requests, max_employer_requests - employer_requests)
-                                                 if _private_form_scope else max_employer_requests - employer_requests),
+                                                 if private_controls else max_employer_requests - employer_requests),
                 **({"retain_observed_form_url": True} if _capture_private_selected is not None else {}),
             )
             if _capture_private_selected is not None and (observed := _PrivateObservedForm.capture(job, proof)) is not None:
@@ -1733,7 +1761,9 @@ def verify_and_route_leads(
             application_proof_requests[job.id] = proof.requests
             if proof.status == "form_rate_limited":
                 halted = True
-            if _private_form_scope and proof.requests:
+            if source_only_controls and proof.status not in {"visible_application_controls", "form_closed_signal"}:
+                break
+            if private_controls and proof.requests:
                 private_form_attempted.add(exact_form_identity)
                 private_form_requests += proof.requests
                 # One definitive closed form must not waste the remaining
@@ -1753,7 +1783,7 @@ def verify_and_route_leads(
             res = latest.get(job_id)
             if (res is None or res.freshness_status != "fresh_72h" or (
                     res.match_decision != "strong_match" and not (
-                        _managed_mandatory_only_fixture and mandatory_only_match(brief, matches_by_job_id[job_id])
+                        (_managed_mandatory_only_fixture or source_mandatory_only) and mandatory_only_match(brief, matches_by_job_id[job_id])
                     )) or res.review_disposition != "selected_for_review" or res.job is None):
                 continue
             job = res.job

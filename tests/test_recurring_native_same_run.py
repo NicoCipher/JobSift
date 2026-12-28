@@ -35,7 +35,7 @@ from job_scout.teamtailor_discovery_preparation import (
 )
 
 
-@pytest.mark.parametrize("case", ["success", "expiry", "changed_profile", "priority", "priority_reverse", "freshness", "freshness_reverse"])
+@pytest.mark.parametrize("case", ["success", "rate_limit", "expiry", "changed_profile", "priority", "priority_reverse", "freshness", "freshness_reverse"])
 def test_same_run_native_proof_prepared_once_without_second_fetch(repo, monkeypatch, tmp_path, case):  # noqa: F811
     brief, sheet, dest, prior = setup(repo, monkeypatch, tmp_path)
     grant=PublicationPreparationGrant(prior.config,prior.client_id,prior.profile_id,prior.brief_sha256,
@@ -99,7 +99,10 @@ def test_same_run_native_proof_prepared_once_without_second_fetch(repo, monkeypa
         if str(request.url)==APPLY:
             if case=='changed_profile':
                 ClientDeliveryProfileStore(repo).update_controls(profile,daily_quota=6)
-            return httpx.Response(200,text=FORM,headers={'content-type':'text/html'})
+            headers={'content-type':'text/html'}
+            if case=='rate_limit':
+                headers['retry-after']='30'
+            return httpx.Response(200,text=FORM,headers=headers)
         if case in ("priority", "priority_reverse") and request.url.host == "boards-api.greenhouse.io":
             return httpx.Response(404)
         pytest.fail("unexpected request")
@@ -125,6 +128,12 @@ def test_same_run_native_proof_prepared_once_without_second_fetch(repo, monkeypa
             return
         result=route_precharged_page(settled,scope,preparation=prep,approved_companies=approved,
                                      brief=brief,client=client,now=NOW,max_employer_requests=budget,prepare_native=True)
+        if case == "rate_limit":
+            assert calls == [URL, APPLY]
+            assert result.get("native_prepared", 0) == 0
+            assert DailyBatchStore(repo).recover_unresolved(brief.client_id,dest.logical_uri) is None
+            assert sheet.append_calls == 0
+            return
         expected = [URL, APPLY]
         if case in ("priority", "priority_reverse"):
             assert calls[:2] == expected

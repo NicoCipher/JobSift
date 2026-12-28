@@ -65,6 +65,13 @@ class ResumeReviewApproval:
 
 
 @dataclass(frozen=True, repr=False)
+class ActivateVerifiedAutomaticApproval(ResumeReviewApproval):
+    """Distinct automatic-mode intent bound to the current paused controls."""
+
+    action: Literal["activate_verified_automatic_one"]
+
+
+@dataclass(frozen=True, repr=False)
 class RegisteredReviewResumeApproval:
     """Owner-pinned original paused registration, not a guessed control hash."""
 
@@ -117,10 +124,13 @@ def _uuid4(value):
 
 def _valid(approval, now):
     registered = type(approval) is RegisteredReviewResumeApproval
-    if not registered and type(approval) is not ResumeReviewApproval:
+    automatic = type(approval) is ActivateVerifiedAutomaticApproval
+    if not registered and not automatic and type(approval) is not ResumeReviewApproval:
         return False
+    action = ("resume_registered_review_one" if registered else
+              "activate_verified_automatic_one" if automatic else "resume_review_one")
     return (
-        approval.action == ("resume_registered_review_one" if registered else "resume_review_one")
+        approval.action == action
         and type(approval.stage_run_id) is str
         and approval.stage_run_id.isascii()
         and approval.stage_run_id.isdecimal()
@@ -269,7 +279,7 @@ def _registered_prior(c, approval, paused, dest, managed, now):
     return recurring_profile_control_sha256(expected, expected_destination)
 
 
-def _read_exact(c, approval):
+def _read_exact(c, approval, *, expected_mode="review"):
     coords = (approval.client_id, approval.destination_id)
     row = ClientDeliveryProfileStore._select(c, *coords)
     dest = c.execute(
@@ -287,7 +297,7 @@ def _read_exact(c, approval):
         (profile.client_id, profile.destination_id) != coords
         or profile.sourcing_plan_id != approval.sourcing_plan_id
         or profile.daily_quota != 1
-        or profile.delivery_mode != "review"
+        or profile.delivery_mode != expected_mode
         or profile.timezone != "Africa/Lagos"
         or (destination.client_id, destination.destination_id) != coords
         or destination.status != "ready"
@@ -321,6 +331,13 @@ def resume_registered_review_one(*, repository, approval, authorize):
     return _resume(repository=repository, approval=approval, authorize=authorize)
 
 
+def activate_verified_automatic_one(*, repository, approval, authorize):
+    """Atomic active/automatic control change on the existing counted writer."""
+    if type(approval) is not ActivateVerifiedAutomaticApproval:
+        _hold()
+    return _resume(repository=repository, approval=approval, authorize=authorize)
+
+
 def _resume(*, repository, approval, authorize):
     try:
         now = datetime.now(UTC)
@@ -328,6 +345,7 @@ def _resume(*, repository, approval, authorize):
             _hold()
         session = _adapter.get()
         deadline = approval.expires_at
+        target_mode = "auto" if type(approval) is ActivateVerifiedAutomaticApproval else "review"
 
         def permission():
             if (
@@ -373,17 +391,17 @@ def _resume(*, repository, approval, authorize):
             if legacy is not None:
                 require_no_unresolved_legacy_append(c, approval.client_id, legacy)
             active = ClientDeliveryProfile.model_validate(
-                {**paused.model_dump(), "status": "active", "updated_at": now}
+                {**paused.model_dump(), "status": "active", "delivery_mode": target_mode, "updated_at": now}
             )
             permission()
             ClientDeliveryProfileStore.write_prepared(c, active)
-            if _read_exact(c, approval) != (active, dest, managed):
+            if _read_exact(c, approval, expected_mode=target_mode) != (active, dest, managed):
                 _hold()
             permission()
         current()
         with repository.connect() as c:
             c.execute("SET TRANSACTION READ ONLY")
-            if _read_exact(c, approval) != (active, dest, managed):
+            if _read_exact(c, approval, expected_mode=target_mode) != (active, dest, managed):
                 _hold()
         current()
         return ResumeReviewReceipt(

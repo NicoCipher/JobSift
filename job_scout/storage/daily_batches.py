@@ -1100,7 +1100,7 @@ class DailyBatchStore:
                 )
 
     @staticmethod
-    def _verify_managed_publication_scope(c, request):
+    def _verify_managed_publication_scope(c, request, *, expected_profile_control_sha256=None):
         from job_scout.compact_core_proof import CoreCompactPublicationProof
         from job_scout.mandatory_only_match import blank_optional_preferences
 
@@ -1122,6 +1122,8 @@ class DailyBatchStore:
                 or any(p.source in {"lever", "smartrecruiters"} for p in request.employer_publication_proofs or ())
             )
         ):
+            if expected_profile_control_sha256 is not None:
+                raise _OriginalPublicationHeld("prepared posting is no longer fresh at delivery: automatic control scope missing")
             return
         from job_scout.operator_clients import provisioning_payload_sha256
 
@@ -1130,16 +1132,29 @@ class DailyBatchStore:
             "FROM operator_clients WHERE client_id=? AND destination_id=?",
             (request.client_id, request.destination_id),
         ).fetchone()
-        profile = c.execute(
-            "SELECT sourcing_plan_id,status,delivery_mode FROM client_delivery_profiles "
-            "WHERE client_id=? AND destination_id=?",
+        if expected_profile_control_sha256 is not None:
+            from job_scout.delivery_profiles import ClientDeliveryProfileStore
+
+            if (request.managed_proof_delivery_mode != "auto" or type(expected_profile_control_sha256) is not str
+                    or not re.fullmatch(r"[0-9a-f]{64}", expected_profile_control_sha256)):
+                raise _OriginalPublicationHeld("prepared posting is no longer fresh at delivery: automatic control scope invalid")
+            profile = ClientDeliveryProfileStore._select(c,request.client_id,request.destination_id)
+        else:
+            profile = c.execute(
+                "SELECT sourcing_plan_id,status,delivery_mode FROM client_delivery_profiles "
+                "WHERE client_id=? AND destination_id=?",
+                (request.client_id, request.destination_id),
+            ).fetchone()
+        from job_scout.delivery_destinations import ClientSheetDestinationStore
+
+        destination_row = c.execute(
+            "SELECT * FROM client_sheet_destinations WHERE client_id=? AND destination_id=?",
             (request.client_id, request.destination_id),
         ).fetchone()
-        destination = c.execute(
-            "SELECT config_sha256,status,purpose FROM client_sheet_destinations "
-            "WHERE client_id=? AND destination_id=?",
-            (request.client_id, request.destination_id),
-        ).fetchone()
+        # The existing registered-destination decoder supports the genuine
+        # legacy schema that predates the purpose column. Never infer a
+        # verified purpose from a projected or partially loaded row.
+        destination = ClientSheetDestinationStore._from_row(destination_row) if destination_row is not None else None
         if (
             managed is None or profile is None or destination is None
             or request.brief_revision_id != f"operator-r{managed['brief_revision']}"
@@ -1148,10 +1163,16 @@ class DailyBatchStore:
             or managed["sourcing_plan_id"] != profile["sourcing_plan_id"]
             or not (request.evidence_scope_id or "").startswith(managed["sourcing_plan_id"] + ":")
             or profile["status"] != "active" or profile["delivery_mode"] != (request.managed_proof_delivery_mode or "review")
-            or destination["status"] != "ready" or destination["purpose"] != "verified"
-            or destination["config_sha256"] != request.destination_config_sha256
+            or destination.status != "ready" or destination.purpose != "verified"
+            or destination.config_sha256 != request.destination_config_sha256
         ):
             raise _OriginalPublicationHeld("prepared posting is no longer fresh at delivery: managed proof scope changed")
+        if expected_profile_control_sha256 is not None:
+            from job_scout.headcount_precharged_verification import recurring_profile_control_sha256
+
+            if recurring_profile_control_sha256(ClientDeliveryProfileStore._from_row(profile),
+                    destination.config_sha256) != expected_profile_control_sha256:
+                raise _OriginalPublicationHeld("prepared posting is no longer fresh at delivery: automatic controls changed")
         if mandatory_only:
             from job_scout.domain.models import SearchBrief
 
@@ -1161,8 +1182,10 @@ class DailyBatchStore:
             return current_brief
         return None
 
-    def _verify_selected(self, c, result):
-        current_brief = self._verify_managed_publication_scope(c, result.request)
+    def _verify_selected(self, c, result, *, expected_profile_control_sha256=None):
+        current_brief = self._verify_managed_publication_scope(c, result.request,
+            **({"expected_profile_control_sha256": expected_profile_control_sha256}
+               if expected_profile_control_sha256 is not None else {}))
         self._verify_observation_window(result)
         candidates = self._candidates(
             c,
@@ -1316,6 +1339,7 @@ class DailyBatchStore:
         publish_checked=None,
         preview_gate=None,
         after_commit=None,
+        expected_profile_control_sha256=None,
     ):
         """Journal and deliver only the exact generation that was guarded."""
         if confirmed_existing_only and (not reconcile_only or expected_generation_id is None):
@@ -1323,6 +1347,8 @@ class DailyBatchStore:
         from job_scout.strict_release_guard import _scope_errors, check_locked_scope
 
         preview = preview_gate is not None
+        if expected_profile_control_sha256 is not None and (preview or reconcile_only or publish_checked is None):
+            raise ValueError("automatic control commitment requires a fresh checked append")
         if after_commit is not None and (preview or reconcile_only or not callable(after_commit)):
             raise ValueError("post-commit presentation requires ordinary verified delivery")
         if preview and (confirmed_existing_only or publish_checked is None):
@@ -1332,7 +1358,9 @@ class DailyBatchStore:
             if preview:
                 preview_gate.verify(c, result)
                 return ()
-            return self._verify_selected(c, result)
+            return self._verify_selected(c, result,
+                **({"expected_profile_control_sha256": expected_profile_control_sha256}
+                   if expected_profile_control_sha256 is not None else {}))
 
         def check_peer(c, result):
             if not preview:
@@ -1585,7 +1613,9 @@ class DailyBatchStore:
                                     raise _StrictPreSendHold(str(error)) from None
                             if require_original_proof:
                                 try:
-                                    self._verify_managed_publication_scope(c, result.request)
+                                    self._verify_managed_publication_scope(c, result.request,
+                                        **({"expected_profile_control_sha256": expected_profile_control_sha256}
+                                           if expected_profile_control_sha256 is not None else {}))
                                 except _OriginalPublicationHeld as refusal:
                                     raise _StrictPreSendHold(str(refusal)) from None
                                 if current == after:
