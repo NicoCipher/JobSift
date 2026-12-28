@@ -120,6 +120,8 @@ def test_native_counted_driver_requires_exact_active_pilot_loopback(monkeypatch,
             assert not calls
             with pytest.raises(seam.NeonTransferAdmissionHeld):
                 seam.connect_counted_preparation_relay(**params)
+            with pytest.raises(seam.NeonTransferAdmissionHeld):
+                seam.connect_counted_resume_relay(**params)
             assert not calls
             assert seam.connect_counted_provider_relay(**params) is sentinel
             with pytest.raises(seam.NeonTransferAdmissionHeld):

@@ -214,9 +214,45 @@ class CountedConnectorTests(unittest.TestCase):
         def stage_driver(**params):
             with self.assertRaises(NeonTransferAdmissionHeld):
                 seam.connect_counted_provider_relay(**params)
+            with self.assertRaises(NeonTransferAdmissionHeld):
+                seam.connect_counted_resume_relay(**params)
             return seam.connect_counted_preparation_relay(**params)
         transport=_PreparationTransport(binding=self.binding,scope=scope,receipt=receipt,
             deadline=time.monotonic()+15,dial=dial,driver=stage_driver,clock=time.monotonic)
+        session=SequentialCountedRepositorySession(controlled_connector=transport,database_url=DSN,
+            row_factory=row_factory,clock=lambda:NOW,deadline=NOW+timedelta(minutes=1),max_leases=2)
+        with patch.object(seam,"_native_connect",self.driver),transport,session:
+            for _ in range(2):
+                logical=connect_postgres("repository",DSN,row_factory=row_factory,autocommit=False,connect_timeout=5)
+                logical.close()
+            self.assertEqual(session._leases,2)
+        peer.join(5)
+        self.assertEqual(self.events,["startup","finished"])
+        self.assertEqual(len(self.dials),1)
+        self.assertEqual(len(self.driver_calls),1)
+        self.assertEqual(transport.counters[0],1)
+        self.assertGreater(sum(transport.counters[1:]),1000)
+
+    def test_resume_exact_native_seam_rejects_other_scopes_and_uses_one_tls_connection(self):
+        from test_neon_review_resume_runtime import fixture
+
+        from job_scout.neon_review_resume_runtime import ConsumedResume, _ResumeTransport
+        from job_scout.storage import postgres_connect as seam
+        from job_scout.storage.countable_repository_session import (
+            SequentialCountedRepositorySession,
+        )
+
+        scope,approval,_,_,_,_=fixture()
+        receipt=ConsumedResume(scope,"b"*64,NOW,approval.reservation_id)
+        dial,peer=self.backend()
+        def resume_driver(**params):
+            with self.assertRaises(NeonTransferAdmissionHeld):
+                seam.connect_counted_provider_relay(**params)
+            with self.assertRaises(NeonTransferAdmissionHeld):
+                seam.connect_counted_preparation_relay(**params)
+            return seam.connect_counted_resume_relay(**params)
+        transport=_ResumeTransport(binding=self.binding,scope=scope,receipt=receipt,
+            deadline=time.monotonic()+15,dial=dial,driver=resume_driver,clock=time.monotonic)
         session=SequentialCountedRepositorySession(controlled_connector=transport,database_url=DSN,
             row_factory=row_factory,clock=lambda:NOW,deadline=NOW+timedelta(minutes=1),max_leases=2)
         with patch.object(seam,"_native_connect",self.driver),transport,session:
