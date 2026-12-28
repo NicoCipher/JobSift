@@ -1659,3 +1659,40 @@ def test_greenhouse_sibling_exact_link_never_changes_existing_bound_board_or_id(
     assert lead.source_url_field == expected_field
     assert lead.ats_candidate["target_identity"] == "greenhouse:acme"
     assert lead.source_posting_evidence["authoritative_publication_proof"] is False
+
+
+@pytest.mark.parametrize("source", ["ashby", "lever"])
+@pytest.mark.parametrize("form_attr,button_attr,visible", [
+    ('method="post"', '', True),
+    ('method="dialog"', '', False),
+    ('method="post"', 'formmethod="DIALOG"', False),
+    ('method="post"', 'style="opacity:0!important"', False),
+    ('method="post"', 'style="content-visibility:hidden"', False),
+])
+def test_form_requires_visible_submitting_control(source, form_attr, button_attr, visible):
+    from job_scout.application_proof import probe_application
+    from job_scout.domain.models import Job
+
+    posting = "aabbccdd-1234-4444-8888-111122223333"
+    host, board, suffix = (
+        ("jobs.ashbyhq.com", "acme", "application") if source == "ashby"
+        else ("jobs.lever.co", "global:acme", "apply")
+    )
+    canonical = f"https://{host}/acme/{posting}"
+    job = Job(
+        id="example", source=source, source_job_id=posting, source_board_id=board,
+        title="Software Engineer", company="Acme", job_url=canonical,
+        canonical_url=canonical, apply_url=f"{canonical}/{suffix}", content_fingerprint="fixture",
+    )
+
+    def handler(request):
+        assert request.method == "GET" and str(request.url) == str(job.apply_url)
+        return httpx.Response(200, html=(
+            f'<form {form_attr}><input type="email"><input type="file" name="resume">'
+            f'<button type="submit" {button_attr}>Submit application</button></form>'
+        ))
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        proof = probe_application(job, client, remaining_requests=1)
+    assert proof.requests == 1
+    assert proof.status == ("visible_application_controls" if visible else "form_controls_unproven")

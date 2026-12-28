@@ -1,6 +1,7 @@
 {
   "git": {
     "deploymentEnabled": {
+      "astra/ats-application-evidence": false,
       "astra/ashby-route27": false,
       "astra/ats27": false,
       "astra/counted-preparation27": false,
@@ -37,7 +38,13 @@
       "cipher/protected-counted-preparation-dec28": false,
       "cipher/protected-test-review-resume-dec28": false,
       "cipher/shared-quota-reset-v3-dec28": false,
-      "cipher/January-owner-reset-headcount-compat": false
+      "cipher/January-owner-reset-headcount-compat": false,
+      "cipher/review-original-registration-dec28": false,
+      "cipher/native-freshness-priority": false,
+      "cipher/review-resume-connection-preflight": false,
+      "cipher/direct-verified-private-report": false,
+      "cipher/review-links-and-activation-window": false,
+      "cipher/recurring-query-parity-and-client-notice": false
     }
   }
 }

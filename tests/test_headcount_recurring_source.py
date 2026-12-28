@@ -147,6 +147,13 @@ class RecurringSourceTests(unittest.TestCase):
             else:
                 self.assertEqual(request.url.path,'/v1/jobs')
                 self.assertEqual(request.url.params['limit'],'50')
+                self.assertEqual(request.url.params['title_advanced'],'(software) AND engineer')
+                self.assertEqual(request.url.params['country'],'US')
+                self.assertEqual(request.url.params['work_arrangement'],'remote')
+                self.assertEqual(request.url.params['currentness'],'current')
+                self.assertEqual(request.url.params['stale'],'false')
+                self.assertEqual(request.url.params['posted_since'],(tomorrow-timedelta(hours=84)).strftime('%Y-%m-%dT%H:%M:%SZ'))
+                self.assertNotIn('has_application_url',request.url.params)
                 def posting(board, ident):
                     url=f'https://job-boards.greenhouse.io/{board}/jobs/{ident}'
                     return {'source':'greenhouse','posting_status':'listed',

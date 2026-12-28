@@ -80,12 +80,17 @@ class _PreparationOwnerGate:
             return False
 
 
-def _verify_same_environment_run(client, env, *, scope, host, clock, workflow, prefix, scope_valid):
+def _verify_same_environment_run(client, env, *, scope, host, clock, workflow, prefix, scope_valid,
+                                 witness_window=timedelta(minutes=5)):
     try:
         before = clock()
         transport = client._transport
         if (
             not scope_valid(scope, before)
+            or (witness_window != timedelta(minutes=5) and not (
+                witness_window == timedelta(minutes=10)
+                and (workflow, prefix) == (".github/workflows/neon-provider-backed-resume.yml", "JOBSIFT_NEON_RESUME")
+            ))
             or (workflow, prefix)
             not in {
                 (_WORKFLOW, "JOBSIFT_NEON_PREP"),
@@ -108,7 +113,7 @@ def _verify_same_environment_run(client, env, *, scope, host, clock, workflow, p
         run = _positive_id(scope.stage_run_id)
         pinned_time = datetime.fromisoformat(host.environment_updated_at)
         captured = datetime.fromisoformat(host.captured_at)
-        witness_expires = captured + timedelta(minutes=5)
+        witness_expires = captured + witness_window
         if (
             not _utc(pinned_time)
             or not _utc(captured)

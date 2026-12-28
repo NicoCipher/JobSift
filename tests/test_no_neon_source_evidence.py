@@ -66,3 +66,58 @@ def test_only_verified_same_posting_can_affect_rank(failure):
 def test_contradictory_job_version_never_earns_credit():
     job = subject()
     assert not tally(job, evidence(job), jobs=[job, job.model_copy(update={"title": "Other role"})])
+
+
+# These are deliberately fictional inputs, including the verifier's open signal.
+_POST = "aabbccdd-1234-4444-8888-111122223333"
+_WD = "https://fixture.wd5.myworkdayjobs.com/en-US/Careers/job/Remote/Engineer_R-99"
+_ROUTES = [
+    ("greenhouse", "fixture", "101", URL, URL),
+    ("workday", "fixture.wd5.myworkdayjobs.com:fixture:Careers", "R-99", _WD, _WD + "/apply"),
+    ("ashby", "fixture", _POST, f"https://jobs.ashbyhq.com/fixture/{_POST}",
+     f"https://jobs.ashbyhq.com/fixture/{_POST}/application"),
+    ("lever", "global:fixture", _POST, f"https://jobs.lever.co/fixture/{_POST}",
+     f"https://jobs.lever.co/fixture/{_POST}/apply"),
+]
+
+
+@pytest.mark.parametrize("source,board,posting,canonical,application", _ROUTES)
+def test_acceptance_is_bound_to_the_exact_employer_link(source, board, posting, canonical, application):
+    def credit(apply, provider_id=posting, *, opened=True):
+        job = subject(source=source, source_board_id=board, source_job_id=provider_id,
+                      job_url=canonical, canonical_url=canonical, apply_url=apply)
+        proof = evidence(job, authority="employer_verified_first_publication")
+        return tally(job, proof, board=f"{source}:{board}", open_ids={job.id} if opened else set())
+
+    assert credit(application)
+    assert not credit(application, opened=False)
+    assert not credit(None)
+    assert not credit("https://example.org/careers")
+    assert not credit(application.replace(posting, "102" if posting == "101" else "R-100"))
+    assert not credit(application, provider_id="other")
+    assert not credit(application + "?redirect=elsewhere")
+    if source == "workday":
+        assert not credit(application.replace("/Engineer_", "/Different_"))
+    if source == "lever":
+        assert not credit(application.replace("jobs.lever", "jobs.eu.lever"))
+
+
+def test_each_supported_route_requires_an_exact_link_even_with_upstream_acceptance():
+    from test_private_link_report import URLS
+
+    from job_scout.history import source_identity
+    from validation.no_neon_discovery.source_evidence import _bound_application
+
+    assert len(URLS) == 12
+    for source, application in URLS.items():
+        provider, board, posting = source_identity(application)
+        assert provider == source
+        canonical = application.partition("?")[0]
+        for suffix in ("/apply", "/applications/new", "/application", "/c/new"):
+            canonical = canonical.removesuffix(suffix)
+        values = {
+            "source": source, "source_board_id": board, "source_job_id": posting,
+            "job_url": canonical, "canonical_url": canonical,
+        }
+        assert _bound_application(subject(**values, apply_url=application)), source
+        assert not _bound_application(subject(**values, apply_url="https://example.org/jobs")), source

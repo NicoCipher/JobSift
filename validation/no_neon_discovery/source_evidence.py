@@ -2,6 +2,7 @@
 
 from collections.abc import Iterable, Mapping
 
+from job_scout.application_proof import _exact
 from job_scout.domain.models import Job, MatchDecision, SearchBrief, UnknownEligibilityPolicy
 from job_scout.history import source_identity
 from job_scout.matching.matcher import match_job
@@ -9,8 +10,29 @@ from job_scout.posting_freshness import (
     OriginalPublicationProof,
     delivery_posting_freshness_disposition,
 )
+from job_scout.private_link_report import private_report_url_allowed
 from job_scout.provider_delivery_policy import known_duplicate_or_stale_posting
 from validation.no_neon_discovery.board_history import VerifiedJobEvidence
+
+
+def _bound_application(job: Job) -> bool:
+    """An open signal cannot authorize a different tenant, vacancy or application."""
+    if job.apply_url is None or job.apply_url.scheme != "https":
+        return False
+    canonical, application = str(job.canonical_url), str(job.apply_url)
+    expected = (job.source, job.source_board_id, job.source_job_id)
+    if any(
+        not private_report_url_allowed(job.source, url) or source_identity(url) != expected
+        for url in (canonical, application)
+    ):
+        return False
+    # Requisition IDs may recur across different Workday external paths.
+    # Compare only supplied links. Never construct a URL to fetch or publish.
+    if job.source == "workday":
+        return application.rstrip("/").removesuffix("/apply") == canonical.rstrip("/")
+    if job.source == "greenhouse":
+        return application == canonical
+    return _exact(job, application)
 
 
 def verified_board_yield(
@@ -43,7 +65,7 @@ def verified_board_yield(
         proof = proofs.get(job.id)
         if (
             posting in conflicts or job.id not in accepting_jobs
-            or job.apply_url is None or job.apply_url.scheme != "https"
+            or not _bound_application(job)
             or job.raw_metadata.get("review_only") is True
             or known_duplicate_or_stale_posting(job.source, job.source_board_id, posting)
             or delivery_posting_freshness_disposition(

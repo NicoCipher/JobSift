@@ -760,7 +760,7 @@ export function ClientWorkspace({
           </Link>
         </div>
 
-        {status && !status.control_ready ? (
+        {status && !status.control_ready && !canonical && !targeted && !canonicalOnly ? (
           <div className="notice" role="status">
             Client controls are unavailable. {operatorMode ? <Link href="/settings#client-state-recovery">Check connection settings</Link> : <Link href="/operations">Check Search</Link>} before making changes.
           </div>
@@ -768,9 +768,12 @@ export function ClientWorkspace({
         <OperatorFeedback error={statusError} message={message} messageTone={messageTone} onRetry={() => void loadStatus()} />
         <OperatorTraceNotice trace={latestSnapshot?.control_trace} existingMessage={message} />
         {!stateVerified && status ? (
-          <div className="notice">
-            Current client state is not fully verified. Actions stay locked until the
-            active JobSift operation finishes.
+          <div className="notice" role="status">
+            {canonical ? "A stored client configuration is confirmed below. It is read-only; live actions require verified current client state."
+              : targeted ? "A saved registration is confirmed below. This is historical evidence, not current delivery activity; live actions remain locked."
+              : canonicalOnly ? "Read-only mode is active, but no confirmed client record is available. The full list and live controls are unverified."
+              : awaitingFreshState ? "A previous command is awaiting confirmation. Actions remain locked until its result and current client state are verified."
+              : "Current client state is not confirmed. Actions stay locked until it is verified."}
           </div>
         ) : null}
 

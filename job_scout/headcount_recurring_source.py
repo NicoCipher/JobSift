@@ -217,7 +217,7 @@ def produce_recurring_page(scope, *, journal_client, installation_token, provide
             raise IndexJournalHeld('recurring source held')
         if clock()>=deadline:
             raise IndexJournalHeld('recurring source held')
-        params=_request_parameters(brief,clock())
+        params=_request_parameters(brief,clock(),continuation=True)
         charge_writer=writer(pin,'charge')
         charge,floor=IndexQuotaJournal(charge_writer).charge_recurring_headcount(pin,plan,key=checkpoint_key,now=clock(),
             standing_account_scope_verified=True,v3_admission=v3_admission)

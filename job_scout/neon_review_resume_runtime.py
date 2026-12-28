@@ -10,22 +10,26 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+import stat
 import threading
 import time
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from job_scout.headcount_hourly_session import _direct_client
 from job_scout.managed_review_resume import (
+    RegisteredReviewResumeApproval,
     ResumeReviewApproval,
     ResumeReviewReceipt,
     _valid,
+    resume_registered_review_one,
     resume_review_one,
 )
-from job_scout.neon_counted_connector import _CountedNativeTransport
+from job_scout.neon_counted_connector import CountedDatabaseBinding, _CountedNativeTransport
 from job_scout.neon_preparation_owner_gate import _verify_same_environment_run
 from job_scout.neon_preparation_tag_claim import (
     RESUME_TAG,
@@ -85,6 +89,23 @@ class ReviewResumeProviderScope:
 
 
 @dataclass(frozen=True, repr=False)
+class ResolvedReviewResumeProviderScope:
+    org_id: str
+    project_id: str
+    stage_run_id: str
+    stage_head_sha: str
+    approval_sha256: str
+    host_pin_sha256: str
+    marker_pin_sha256: str
+    recipient_sha256: str
+    binding_identity_sha256: str
+    resolution_policy_sha256: str
+    approved_at: datetime
+    deadline: datetime
+    max_bytes: int
+
+
+@dataclass(frozen=True, repr=False)
 class ResumeMarkerPin:
     creation_rule_id: int
     creation_updated_at: str
@@ -98,16 +119,80 @@ class ResumeMarkerPin:
 
 @dataclass(frozen=True, repr=False)
 class ConsumedResume:
-    scope: ReviewResumeProviderScope
+    scope: ReviewResumeProviderScope | ResolvedReviewResumeProviderScope
     observation_sha256: str
     consumed_at: datetime
     reservation_id: str
 
 
+def _resolution_policy_sha256(binding_identity_sha256, *, queue_window=False):
+    data = {
+        "version": "resume-direct-neon-hosted-system-ca-v1",
+        "binding_identity_sha256": binding_identity_sha256,
+        "policy": "system-dns-once-global-tcp-exact-tls-host",
+    }
+    if queue_window is True:
+        # New explicit digest version. Previously issued five-minute scopes
+        # cannot acquire a longer window by being replayed or reinterpreted.
+        data.update(version="resume-direct-neon-hosted-system-ca-v2", owner_queue_window_minutes=10)
+    return _digest(data)
+
+
+def _review_window(scope):
+    if type(scope) is ReviewResumeProviderScope:
+        return timedelta(minutes=5)
+    if type(scope) is ResolvedReviewResumeProviderScope:
+        if scope.resolution_policy_sha256 == _resolution_policy_sha256(scope.binding_identity_sha256):
+            return timedelta(minutes=5)
+        if scope.resolution_policy_sha256 == _resolution_policy_sha256(scope.binding_identity_sha256, queue_window=True):
+            return timedelta(minutes=10)
+    return None
+
+
+_HOSTED_CA_FILE = "/etc/ssl/certs/ca-certificates.crt"
+
+
+def _binding_identity_digest(binding):
+    """Explicit hosted-system-CA policy; no caller-specified trust store."""
+    if type(binding) is not CountedDatabaseBinding or binding.ca_file != _HOSTED_CA_FILE:
+        _hold()
+    binding.driver_parameters()  # strict DSN shape and exact target/role/database
+    return _digest(
+        {
+            "version": "review-resume-hosted-system-ca-v1",
+            "target": asdict(binding.target),
+            "database": binding.database,
+            "role": binding.role,
+            "ca_file": _HOSTED_CA_FILE,
+        }
+    )
+
+
+def _trusted_system_ca_digest(binding):
+    _binding_identity_digest(binding)
+    path = Path(_HOSTED_CA_FILE)
+    # Trusted hosted runner trust store; ensure it is not a mutable user file
+    # or a symlink. Retain the actual byte hash within this run, not a guess
+    # from a different runner image.
+    for node in (path, *path.parents):
+        st = node.lstat()
+        valid_type = stat.S_ISREG(st.st_mode) if node == path else stat.S_ISDIR(st.st_mode)
+        if not valid_type or st.st_uid != 0 or st.st_mode & 0o022:
+            _hold()
+        if node == path and not 0 < st.st_size <= 2_000_000:
+            _hold()
+    return _binding_digest(binding)
+
+
 def _scope_valid(scope, now):
+    resolved = type(scope) is ResolvedReviewResumeProviderScope
+    if not resolved and type(scope) is not ReviewResumeProviderScope:
+        return False
+    window = _review_window(scope)
+    if window is None:
+        return False
     return (
-        type(scope) is ReviewResumeProviderScope
-        and _utc(now)
+        _utc(now)
         and _utc(scope.approved_at)
         and _utc(scope.deadline)
         and datetime(2026, 12, 27, 19, 47, 27, tzinfo=UTC)
@@ -115,7 +200,7 @@ def _scope_valid(scope, now):
         <= now
         < scope.deadline
         < _PILOT_END
-        and scope.deadline <= scope.approved_at + timedelta(minutes=5)
+        and scope.deadline <= scope.approved_at + window
         and type(scope.org_id) is str
         and bool(scope.org_id)
         and scope.org_id == scope.org_id.strip()
@@ -133,8 +218,8 @@ def _scope_valid(scope, now):
                 scope.host_pin_sha256,
                 scope.marker_pin_sha256,
                 scope.recipient_sha256,
-                scope.binding_sha256,
-                scope.upstream_ip_sha256,
+                scope.binding_identity_sha256 if resolved else scope.binding_sha256,
+                scope.resolution_policy_sha256 if resolved else scope.upstream_ip_sha256,
             )
         )
         and type(scope.max_bytes) is int
@@ -146,6 +231,10 @@ def _approval_valid(scope, approval, now):
     return (
         _scope_valid(scope, now)
         and _valid(approval, now)
+        and (
+            type(scope) is not ResolvedReviewResumeProviderScope
+            or type(approval) is RegisteredReviewResumeApproval
+        )
         and approval.stage_run_id == scope.stage_run_id
         and approval.stage_head_sha == scope.stage_head_sha
         and scope.deadline <= approval.expires_at
@@ -188,6 +277,7 @@ def verify_resume_owner_run(client, env, *, scope, approval, host, clock):
             workflow=WORKFLOW,
             prefix=PREFIX,
             scope_valid=_scope_valid,
+            witness_window=_review_window(scope),
         )
 
         def authorize(actual, actual_approval):
@@ -195,9 +285,9 @@ def verify_resume_owner_run(client, env, *, scope, approval, host, clock):
                 now = clock()
                 return (
                     actual == scope
-                    and type(actual) is ReviewResumeProviderScope
+                    and type(actual) is type(scope)
                     and actual_approval == approval
-                    and type(actual_approval) is ResumeReviewApproval
+                    and type(actual_approval) is type(approval)
                     and latest <= now < witness_expires
                     and _approval_valid(actual, actual_approval, now)
                 )
@@ -246,7 +336,7 @@ class OneUseResumeTagClaim:
                 )
                 or not _time(p.creation_updated_at) <= _time(p.captured_at) <= scope.approved_at
                 or not _time(p.immutable_updated_at) <= _time(p.captured_at) <= scope.approved_at
-                or scope.deadline > _time(p.captured_at) + timedelta(minutes=5)
+                or scope.deadline > _time(p.captured_at) + _review_window(scope)
                 or not free_plan.captured_at <= observation.captured_at <= observed
             ):
                 _hold()
@@ -256,7 +346,7 @@ class OneUseResumeTagClaim:
                 nonlocal latest
                 now = self.clock()
                 if (
-                    not latest <= now < _time(p.captured_at) + timedelta(minutes=5)
+                    not latest <= now < _time(p.captured_at) + _review_window(scope)
                     or not _meter_valid(scope, observation, now)
                     or not _free_plan_valid(scope, free_plan, now)
                     or self.authorize(scope, self.approval) is not True
@@ -278,16 +368,23 @@ class OneUseResumeTagClaim:
 
 def _receipt_context(scope, approval, recipient):
     if (
-        type(scope) is not ReviewResumeProviderScope
-        or type(approval) is not ResumeReviewApproval
-        or approval.action != "resume_review_one"
+        type(scope) not in (ReviewResumeProviderScope, ResolvedReviewResumeProviderScope)
+        or (type(approval), approval.action)
+        not in (
+            (ResumeReviewApproval, "resume_review_one"),
+            (RegisteredReviewResumeApproval, "resume_registered_review_one"),
+        )
         or _digest(asdict(approval)) != scope.approval_sha256
         or hashlib.sha256(recipient.encode()).hexdigest() != scope.recipient_sha256
     ):
         _hold()
     validate_private_report_recipient(recipient, run_id=int(scope.stage_run_id), attempt=1)
     return {
-        "version": "review-resume-receipt-v1",
+        "version": (
+            "review-registered-resume-receipt-v2"
+            if type(approval) is RegisteredReviewResumeApproval
+            else "review-resume-receipt-v1"
+        ),
         "purpose": "active-control-digest-not-admission",
         "run_id": scope.stage_run_id,
         "head_sha": scope.stage_head_sha,
@@ -303,7 +400,11 @@ def _receipt_payload(scope, approval, receipt, seal_time):
         or type(receipt) is not ResumeReviewReceipt
         or receipt.approval_sha256 != scope.approval_sha256
         or receipt.grant_id != approval.grant_id
-        or receipt.prior_control_sha256 != approval.paused_control_sha256
+        or not _hex(receipt.prior_control_sha256, 64)
+        or (
+            type(approval) is ResumeReviewApproval
+            and receipt.prior_control_sha256 != approval.paused_control_sha256
+        )
         or not _hex(receipt.active_control_sha256, 64)
         or receipt.active_control_sha256 == receipt.prior_control_sha256
         or not _utc(receipt.committed_at)
@@ -401,6 +502,7 @@ def resume_provider_backed_review(
     driver,
     clock,
     monotonic=time.monotonic,
+    prepare_resolved_dial=None,
 ):
     try:
         from psycopg.rows import dict_row
@@ -415,6 +517,24 @@ def resume_provider_backed_review(
         ):
             _hold()
         _receipt_context(scope, approval, recipient)
+        if any(name.startswith("PG") for name in os.environ):
+            _hold()
+        # Parse and authenticate the stable exact connection binding without
+        # issuing a DB connection. A wrong DSN cannot consume the marker.
+        binding = load_binding()
+        resolved = type(scope) is ResolvedReviewResumeProviderScope
+        if resolved:
+            if _binding_identity_digest(binding) != scope.binding_identity_sha256:
+                _hold()
+            runtime_binding_sha = _trusted_system_ca_digest(binding)
+        else:
+            if _binding_digest(binding) != scope.binding_sha256:
+                _hold()
+            runtime_binding_sha = scope.binding_sha256
+        if resolved != callable(prepare_resolved_dial):
+            _hold()
+        if resolved and dial is not None or not resolved and not callable(dial):
+            _hold()
         free_plan = read_free_plan_observation(
             meter_client, api_key=meter_api_key, expected_org_id=scope.org_id, clock=clock
         )
@@ -436,6 +556,18 @@ def resume_provider_backed_review(
             or authorize(scope, approval) is not True
         ):
             _hold()
+        if resolved:
+            prior_observed = observed
+            dial = prepare_resolved_dial(binding)
+            observed = clock()
+            if (
+                observed < prior_observed
+                or not callable(dial)
+                or not _meter_valid(scope, observation, observed)
+                or not _free_plan_valid(scope, free_plan, observed)
+                or authorize(scope, approval) is not True
+            ):
+                _hold()
         receipt = consume_once(scope, observation, free_plan, observed)
         at = clock()
         if (
@@ -450,8 +582,9 @@ def resume_provider_backed_review(
             or authorize(scope, approval) is not True
         ):
             _hold()
-        binding = load_binding()
-        if _binding_digest(binding) != scope.binding_sha256:
+        if (
+            _trusted_system_ca_digest(binding) if resolved else _binding_digest(binding)
+        ) != runtime_binding_sha:
             _hold()
         latest = at
         clock_lock = threading.Lock()
@@ -477,6 +610,8 @@ def resume_provider_backed_review(
 
         def checked_dial(target, timeout):
             now = checked_clock()
+            if resolved and _trusted_system_ca_digest(binding) != runtime_binding_sha:
+                _hold()
             if (
                 target != binding.target
                 or not _meter_valid(scope, observation, now)
@@ -517,7 +652,12 @@ def resume_provider_backed_review(
             ) as session,
         ):
             repository = PostgresRepository(binding.database_url, initialized_only=True)
-            result = resume_review_one(
+            activate = (
+                resume_registered_review_one
+                if type(approval) is RegisteredReviewResumeApproval
+                else resume_review_one
+            )
+            result = activate(
                 repository=repository,
                 approval=approval,
                 authorize=lambda actual, actual_session: (
