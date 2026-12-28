@@ -20,7 +20,11 @@ _MAX_BODY = 2 * 1024 * 1024
 _REDIRECTS = {301, 302, 303, 307, 308}
 _VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
 _INERT = {"script", "style", "template", "noscript", "textarea", "iframe", "head", "svg", "object"}
-_HIDDEN_STYLE = re.compile(r"display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|opacity\s*:\s*0(?:\s|;|$)", re.IGNORECASE)
+_HIDDEN_STYLE = re.compile(
+    r"display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)"
+    r"|opacity\s*:\s*(?:0+(?:\.0*)?|\.0+)%?(?=\s|;|!|$)",
+    re.IGNORECASE,
+)
 _CLOSED = re.compile(
     r"\b(?:no longer accepting (?:new )?applications"
     r"|applications (?:are )?(?:closed|no longer (?:being )?accepted)"
@@ -177,7 +181,8 @@ class _ApplicationForm(HTMLParser):
         if tag == "form":
             if self.controls is not None:
                 self.invalid = True
-            if not disabled:
+            # A dialog submission only dismisses the dialog.
+            if not disabled and (a.get("method") or "").strip().lower() != "dialog":
                 action = a.get("action") or self.url
                 resolved = urljoin(self.url, action)
                 if (
@@ -201,7 +206,8 @@ class _ApplicationForm(HTMLParser):
                 }.get(name, name)
             # Controls explicitly associated with other forms or another action
             # cannot establish the current exact candidate application path.
-            if "form" in a or "formaction" in a or "readonly" in a or kind == "hidden":
+            if ("form" in a or "formaction" in a or "readonly" in a or kind == "hidden"
+                    or (a.get("formmethod") or "").strip().lower() == "dialog"):
                 pass
             elif self.job.source == "recruitee" and tag == "input" and kind == "text" and name == "candidatename":
                 self.controls.add("full")
