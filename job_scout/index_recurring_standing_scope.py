@@ -155,6 +155,7 @@ def parse_standing_headcount_policy(raw, *, expected_sha256, run, now, account_k
             raise ValueError('standing scope held')
         return VerifiedStandingHeadcountScope(run,p['account_binding'],deadline,p['stored_brief_sha256'],
             p['stable_brief_sha256'],p['profile_control_sha256'],p['managed_revision'],'us',MAX_RECORDS,True,True,True,True,True,
-            approved_registry_sha256=p['approved_registry_sha256'],registry_snapshot=snapshot,registry_issued_at=issued)
+            approved_registry_sha256=p['approved_registry_sha256'],registry_snapshot=snapshot,registry_issued_at=issued,
+            standing_policy_sha256=expected_sha256)
     except Exception:  # noqa: BLE001 -- never print private account, profile or policy.
         raise IndexJournalHeld('recurring standing scope held') from None

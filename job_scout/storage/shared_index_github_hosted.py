@@ -54,6 +54,12 @@ class VerifiedIndexHostedWriter:
     owner_id: int = OWNER_ID
 
 
+@dataclass(frozen=True)
+class VerifiedIndexResetMigrationWriter(VerifiedIndexHostedWriter):
+    """Separate protected owner reset-only receipt, never ordinary source authority."""
+    reset_witness: object = field(default=None, repr=False)
+
+
 class IndexGitHubHostedTransport(_IndexGitHubJournalCore):
     """Shared transaction core with a separate real direct-transport gate."""
 
@@ -70,11 +76,36 @@ class IndexGitHubHostedTransport(_IndexGitHubJournalCore):
     def authorize_checkpoint(self, pin, *, operation):
         try:
             proof = self._proof
-            if (self._phase != "new" or type(proof) is not VerifiedIndexHostedWriter
+            normal = (type(proof) is VerifiedIndexHostedWriter
+                      and operation in {"charge", "settle", "bootstrap_charge", "bootstrap_settle"})
+            reset = False
+            if type(proof) is VerifiedIndexResetMigrationWriter and operation == "migrate_v2_after_reset":
+                from job_scout.headcount_daily_bootstrap import VerifiedBootstrapReset
+                from job_scout.storage.shared_index_journal import ConfirmedQuotaSettlement
+                from job_scout.storage.shared_index_reset_migration import (
+                    VerifiedResetMigrationWitness,
+                )
+                witness = proof.reset_witness
+                reset = (type(witness) is VerifiedResetMigrationWitness and witness.predecessor == pin
+                         and _sha(witness.source_continuity_sha256,64) and _sha(witness.account_key_sha256,64)
+                         and type(witness.bootstrap) is VerifiedBootstrapReset
+                         and witness.bootstrap.account_key_sha256 == witness.account_key_sha256
+                         and witness.bootstrap.charge_head == pin.parent
+                         and type(witness.bootstrap.settlement) is ConfirmedQuotaSettlement
+                         and witness.bootstrap.settlement.checkpoint_head == pin.head
+                         and witness.bootstrap.settlement.settled_count == 1
+                         and witness.bootstrap.settlement.held_count == 0
+                         and witness.bootstrap.settlement.admission_authority is False
+                         and witness.bootstrap.observed_at <= witness.verified_at <= proof.verified_at
+                         < proof.expires_at <= witness.expires_at
+                         and proof.verified_at.tzinfo is UTC and proof.verified_at.date().isoformat() == "2027-01-01"
+                         and all(flag is True for flag in (witness.all_non_headcount_sources_held,
+                             witness.no_unjournaled_new_month_usage,witness.no_unresolved_prior_egress)))
+            if (self._phase != "new" or not (normal or reset)
                     or type(pin) is not IndexCheckpointPin or type(proof.predecessor) is not IndexCheckpointPin
                     or pin != proof.predecessor or not _sha(pin.head, 40) or not _sha(pin.parent, 40)
                     or pin.head in {pin.parent, INITIAL_README_HEAD} or not _sha(pin.ciphertext_sha256, 64)
-                    or operation not in {"charge", "settle", "bootstrap_charge", "bootstrap_settle"} or operation != proof.operation
+                    or operation != proof.operation
                     or type(proof.run_id) is not int or not 1 <= proof.run_id < 10**20 or not _sha(proof.run_head, 40)
                     or proof.repository_id != REPOSITORY_ID or proof.app_id != APP_ID
                     or proof.installation_id != INSTALLATION_ID or proof.exact_ref != JOURNAL_REF
@@ -94,3 +125,10 @@ class IndexGitHubHostedTransport(_IndexGitHubJournalCore):
             return True
         except Exception:  # noqa: BLE001 -- static hold, no provider or secret details.
             self._hold()
+
+    def validate_reset_migration_witness(self, witness):
+        if (self._phase != "observed" or type(self._proof) is not VerifiedIndexResetMigrationWriter
+                or witness is not self._proof.reset_witness):
+            self._hold()
+        self._check_clock()
+        return True
