@@ -24,6 +24,7 @@ from job_scout.headcount_recurring_source import (
 )
 from job_scout.headcountlabs_verify import (
     DirectVerificationRunState,
+    _headcount_freshness_hint_key,
     persist_admitted_verified_leads,
 )
 from job_scout.operator_clients import OperatorClientStore, provisioning_payload_sha256
@@ -194,6 +195,44 @@ def route_precharged_page(page, scope, *, preparation, approved_companies, brief
                          prepare_native=prepare_native)
 
 
+def _prioritize_admitted_native_hints(eligible, preparation, now):
+    """Rank only positive, exact admitted native slots. Index dates are hints only.
+
+    Same coordinate uses its least-promising hint and keeps relative order.
+    Preserve provider/board slots and any negative or malformed lead positions.
+    """
+    from job_scout.review_evidence import _exact_ashby_identity
+
+    slots = {}
+    priorities = {}
+    for i, lead in enumerate(eligible):
+        provider = lead.source_platform
+        if provider not in preparation.adapters or lead.rejection_reason not in (None, 'unsupported_source'):
+            continue
+        try:
+            if provider == 'ashby':
+                identity = _exact_ashby_identity(lead)
+                coords = (identity[0], str(identity[1])) if identity else None
+            else:
+                parser = preparation.adapters[provider][0]
+                coords = parser(lead.private_review_url) if parser and lead.private_review_url else None
+        except (TypeError, ValueError, KeyError):
+            continue
+        if (not coords or len(coords) != 2 or not all(type(part) is str and part for part in coords)
+                or not preparation.includes(provider, coords[0])):
+            continue
+        identity = (provider, *coords)
+        hint = _headcount_freshness_hint_key(lead, now)
+        priorities[identity] = max(priorities.get(identity, hint), hint)
+        slots.setdefault(identity[:2], []).append((i, identity, lead))
+    ranked = list(eligible)
+    for group in slots.values():
+        ordered = sorted(group, key=lambda slot: priorities[slot[1]])
+        for (i, _, _), (_, _, lead) in zip(group, ordered, strict=True):
+            ranked[i] = lead
+    return tuple(ranked)
+
+
 def _route_native(page, scope, *, preparation, approved_companies, brief, client, now,
                   max_employer_requests, prepare_native, authorize_ashby_board=None):
     """Route authorized candidates through the unchanged shared ATS verifier once.
@@ -255,8 +294,9 @@ def _route_native(page, scope, *, preparation, approved_companies, brief, client
         eligible = tuple(lead for lead in eligible if lead.source_platform not in COMPACT_SOURCES)
         # Spend the existing indexed budget on candidates capable of preparing
         # a receipt before ordinary inventory-only detail checks. Preserve the
-        # scope/negative filters and the original order within both groups.
+        # scope/negative filters; only rank exact positive same-board native slots.
         eligible = tuple(sorted(eligible, key=lambda lead: lead.source_platform not in preparation.providers))
+        eligible = _prioritize_admitted_native_hints(eligible, preparation, now)
     page._claim.take()
     if not SourceDiscoveryStore(preparation.repository).claim_publication_grant(
             grant_id=grant.reservation_id, policy_sha256=grant.reservation_sha256,

@@ -2,8 +2,10 @@
 
 import hashlib
 import socket
+import stat
 from dataclasses import asdict, replace
-from types import ModuleType
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -19,11 +21,15 @@ from job_scout.neon_project_meter import FreePlanObservation, ProjectTransferObs
 from job_scout.neon_provider_backed_pilot import ProviderPilotHeld, _binding_digest, _digest
 from job_scout.operator_provisioning import _client_id
 
+_REAL_CA_DIGEST = runtime._trusted_system_ca_digest
 
-def resolved_fixture(tmp_path):
+
+def resolved_fixture(tmp_path, monkeypatch):
     scope, old, _, _, _, recipient = fixture()
     ca = tmp_path / "ca.pem"
     ca.write_text("synthetic no-network fixture")
+    monkeypatch.setattr(runtime, "_HOSTED_CA_FILE", str(ca))
+    monkeypatch.setattr(runtime, "_trusted_system_ca_digest", _binding_digest)
     binding = CountedDatabaseBinding(
         RelayTarget("fixture.neon.tech", 5432),
         "neondb",
@@ -53,9 +59,10 @@ def resolved_fixture(tmp_path):
     approval = RegisteredReviewResumeApproval(**fields)
     raw = asdict(scope)
     raw.pop("upstream_ip_sha256")
-    binding_sha = _binding_digest(binding)
+    raw.pop("binding_sha256")
+    binding_sha = runtime._binding_identity_digest(binding)
     raw.update(
-        binding_sha256=binding_sha,
+        binding_identity_sha256=binding_sha,
         approval_sha256=_digest(asdict(approval)),
         resolution_policy_sha256=runtime._resolution_policy_sha256(binding_sha),
     )
@@ -63,7 +70,7 @@ def resolved_fixture(tmp_path):
 
 
 def test_exact_resolver_selects_one_address_without_alternate_dial(tmp_path, monkeypatch):
-    scope, a, binding, _ = resolved_fixture(tmp_path)
+    scope, a, binding, _ = resolved_fixture(tmp_path, monkeypatch)
     assert runtime._approval_valid(scope, a, NOW)
     calls = []
 
@@ -99,7 +106,7 @@ def test_exact_resolver_selects_one_address_without_alternate_dial(tmp_path, mon
     ],
 )
 def test_resolver_rejects_empty_private_mixed_mapped_or_wrong_port(tmp_path, monkeypatch, answer):
-    scope, _, binding, _ = resolved_fixture(tmp_path)
+    scope, _, binding, _ = resolved_fixture(tmp_path, monkeypatch)
     monkeypatch.setattr(launcher, "_dns_addresses", lambda _: answer)
     monkeypatch.setattr(launcher, "_literal_dial", lambda *_: pytest.fail("no connection"))
     with pytest.raises(ProviderPilotHeld):
@@ -114,13 +121,15 @@ def test_resolver_rejects_empty_private_mixed_mapped_or_wrong_port(tmp_path, mon
         "meter_held",
         "resolver_held",
         "regressed_clock",
+        "ca_held",
+        "ca_changed_after_claim",
         "valid_preclaim",
     ],
 )
 def test_static_binding_meter_and_resolution_before_marker(tmp_path, monkeypatch, mode):
     import sys
 
-    scope, a, binding, recipient = resolved_fixture(tmp_path)
+    scope, a, binding, recipient = resolved_fixture(tmp_path, monkeypatch)
     if mode == "bad_binding":
         binding = replace(binding, database="wrong")
     if mode == "bad_policy":
@@ -171,9 +180,26 @@ def test_static_binding_meter_and_resolution_before_marker(tmp_path, monkeypatch
             now[0] = NOW + timedelta(seconds=1)
         return lambda *_: pytest.fail("no DB")
 
-    def marker(*args):
+    def marker(actual_scope, observation, free_plan, observed):
         calls.append("marker")
+        if mode == "ca_changed_after_claim":
+            return runtime.ConsumedResume(
+                actual_scope,
+                runtime._observation_digest(observation, free_plan),
+                observed,
+                a.reservation_id,
+            )
         raise ProviderPilotHeld("stop before marker mutation")
+
+    if mode == "ca_held":
+
+        def invalid_ca(_):
+            raise ProviderPilotHeld("held")
+
+        monkeypatch.setattr(runtime, "_trusted_system_ca_digest", invalid_ca)
+    if mode == "ca_changed_after_claim":
+        hashes = iter(["1" * 64, "2" * 64])
+        monkeypatch.setattr(runtime, "_trusted_system_ca_digest", lambda _: next(hashes))
 
     monkeypatch.setattr(runtime, "read_free_plan_observation", free)
     monkeypatch.setattr(runtime, "read_project_transfer_observation", meter)
@@ -200,6 +226,8 @@ def test_static_binding_meter_and_resolution_before_marker(tmp_path, monkeypatch
             "meter_held": ["binding", "free"],
             "resolver_held": ["binding", "free", "meter", "resolve"],
             "regressed_clock": ["binding", "free", "meter", "resolve"],
+            "ca_held": ["binding"],
+            "ca_changed_after_claim": ["binding", "free", "meter", "resolve", "marker"],
             "valid_preclaim": ["binding", "free", "meter", "resolve", "marker"],
         }[mode]
     )
@@ -217,3 +245,33 @@ def test_resolver_subprocess_has_no_protected_environment(monkeypatch):
 
     monkeypatch.setattr(launcher.subprocess, "run", fake)
     assert launcher._dns_addresses("fixture.neon.tech") == []
+
+
+@pytest.mark.parametrize("bad", [None, "owner", "writable", "symlink", "parent_writable"])
+def test_hosted_ca_requires_fixed_root_owned_regular_trust_store(tmp_path, monkeypatch, bad):
+    _, _, binding, _ = resolved_fixture(tmp_path, monkeypatch)
+    path = Path(binding.ca_file)
+    original_lstat = Path.lstat
+
+    def meta(node):
+        if node != path and node not in path.parents:
+            return original_lstat(node)
+        mode = (stat.S_IFREG | 0o644) if node == path else (stat.S_IFDIR | 0o755)
+        owner = 0
+        if node == path:
+            if bad == "owner":
+                owner = 1000
+            elif bad == "writable":
+                mode |= 0o020
+            elif bad == "symlink":
+                mode = stat.S_IFLNK | 0o777
+        elif bad == "parent_writable" and node == path.parent:
+            mode |= 0o002
+        return SimpleNamespace(st_mode=mode, st_uid=owner, st_size=100)
+
+    monkeypatch.setattr(Path, "lstat", meta)
+    if bad is None:
+        assert _REAL_CA_DIGEST(binding) == _binding_digest(binding)
+    else:
+        with pytest.raises(ProviderPilotHeld):
+            _REAL_CA_DIGEST(binding)

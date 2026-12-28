@@ -18,13 +18,14 @@ from job_scout.managed_review_resume import RegisteredReviewResumeApproval, Resu
 from job_scout.neon_counted_connector import CountedDatabaseBinding
 from job_scout.neon_counted_relay import RelayTarget
 from job_scout.neon_preparation_owner_gate import PreparationHostPin
-from job_scout.neon_provider_backed_pilot import _binding_digest, _hold
+from job_scout.neon_provider_backed_pilot import _hold
 from job_scout.neon_provider_pilot_launcher import _CA_FILE, _literal_dial, _now, _record
 from job_scout.neon_review_resume_runtime import (
     OneUseResumeTagClaim,
     ResolvedReviewResumeProviderScope,
     ResumeMarkerPin,
     ReviewResumeProviderScope,
+    _binding_identity_digest,
     _resolution_policy_sha256,
     resume_provider_backed_review,
     verify_resume_owner_run,
@@ -54,8 +55,9 @@ print(json.dumps([[family,kind,protocol,address] for family,kind,protocol,_,addr
 def _resolved_dial(scope, binding):
     if (
         type(scope) is not ResolvedReviewResumeProviderScope
-        or _binding_digest(binding) != scope.binding_sha256
-        or scope.resolution_policy_sha256 != _resolution_policy_sha256(scope.binding_sha256)
+        or _binding_identity_digest(binding) != scope.binding_identity_sha256
+        or scope.resolution_policy_sha256
+        != _resolution_policy_sha256(scope.binding_identity_sha256)
     ):
         _hold()
     host = binding.target.host
