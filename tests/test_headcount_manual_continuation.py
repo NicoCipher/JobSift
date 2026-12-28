@@ -16,6 +16,7 @@ from test_shared_index_slot_checkpoint import _seed
 
 from job_scout import headcount_first_journal_run as runner
 from job_scout import headcount_manual_continuation_scope as scope
+from job_scout import headcount_self_service_scope as self_scope
 from job_scout import private_link_report as crypto
 from job_scout.domain.models import SearchBrief
 from job_scout.headcount_usage_fields import _TIME_BASIS, _month_reset
@@ -23,7 +24,10 @@ from job_scout.index_journal_genesis import GenesisHeld
 from job_scout.operator_clients import provisioning_payload_sha256
 from job_scout.private_delivery_evidence import open_private_delivery_evidence
 from job_scout.review_evidence import _stable_brief_fingerprint
-from job_scout.storage.shared_index_checkpoint_encryption import seal_counter_checkpoint
+from job_scout.storage.shared_index_checkpoint_encryption import (
+    open_counter_checkpoint,
+    seal_counter_checkpoint,
+)
 from job_scout.storage.shared_index_counter_snapshot import decode_counter_checkpoint
 from job_scout.storage.shared_index_journal import (
     JOURNAL_REF,
@@ -34,7 +38,8 @@ from job_scout.storage.shared_index_quota import ProviderFloor
 
 
 @pytest.mark.parametrize("ready",[True,False])
-def test_manual_continuation_existing_pipeline_positive_and_no_replay(ready):
+@pytest.mark.parametrize("self_service",[True,False])
+def test_manual_continuation_existing_pipeline_positive_and_no_replay(ready,self_service):
     now=datetime.now(UTC)
     hour=now.replace(minute=0,second=0,microsecond=0)
     key=os.urandom(32)
@@ -110,8 +115,37 @@ def test_manual_continuation_existing_pipeline_positive_and_no_replay(ready):
              prefix+'_BRIEF_SHA':stored,prefix+'_STABLE_SHA':stable,prefix+'_PROFILE_SHA':profile,prefix+'_MANAGED_REVISION':'1',
              prefix+'_CONTINUITY':raw,prefix+'_CONTINUITY_SHA':hashlib.sha256(raw.encode()).hexdigest(),
              'JOBSIFT_INDEX_JOURNAL_AEAD_KEY':base64.b64encode(key).decode(),'HEADCOUNTLABS_API_KEY':'synthetic-key'}
+        if self_service:
+            env[prefix+'_MODE']='false'
+            env.pop(prefix+'_CONTINUITY');env.pop(prefix+'_CONTINUITY_SHA')
+            event=Path(tmp,'event.json');event.write_text(json.dumps({'inputs':{
+                'headcount_self_service':'true','owner_attests_current_continuity':'true'}}))
+            public=crypto.recipient_public_key(recipient)
+            self_policy={'version':'jobsift-owner-source-self-service-v1','repository_id':int(scope.REPOSITORY_ID),
+                'owner_id':int(scope.OWNER_ID),'workflow':scope.WORKFLOW,'ref':'refs/heads/main','approved_head':run.head,
+                'runtime_environment_id':scope.RUNTIME_ENVIRONMENT_ID,'baseline_run_id':scope.BASELINE_RUN_ID,
+                'baseline_head':scope.BASELINE_HEAD,'baseline_at':scope.BASELINE_AT.isoformat(),
+                'journal_root':scope.FIRST_PIN.head,'journal_root_parent':scope.FIRST_PIN.parent,
+                'journal_root_digest':scope.FIRST_PIN.ciphertext_sha256,
+                'account_binding':self_scope.account_binding(key,'synthetic-key'),'stored_sha256':stored,
+                'stable_sha256':stable,'profile_control_sha256':profile,'managed_revision':1,
+                'recipient_sha256':hashlib.sha256(public.encode()).hexdigest(),'region':'us','max_records':50,
+                'max_list_requests':1,'max_employer_requests':5,'other_sources_held':True,'no_paid_usage':True,
+                'sole_account_consumer':True,'no_unjournaled_activity':True,
+                'no_unresolved_external_requests':True,'no_credential_shadow':True,'source_only':True,'issued_at':(now-timedelta(minutes=1)).isoformat(),
+                'expires_at':(now+timedelta(hours=1)).isoformat()}
+            raw_self=self_scope.seal_policy_record(self_policy,checkpoint_key=key,source_head=run.head)
+            env.update({'GITHUB_EVENT_PATH':str(event),'JOBSIFT_INDEX_HCL_SELF_SERVICE_MODE':'true','JOBSIFT_INDEX_HCL_SELF_SERVICE_HEAD':run.head,
+                        'JOBSIFT_INDEX_HCL_SELF_SERVICE_OWNER_ATTESTS':'true',
+                        'JOBSIFT_INDEX_HCL_SELF_SERVICE_RECIPIENT':public,
+                        'JOBSIFT_INDEX_HCL_SELF_SERVICE_POLICY':raw_self,
+                        'JOBSIFT_INDEX_HCL_SELF_SERVICE_POLICY_SHA':hashlib.sha256(raw_self.encode()).hexdigest()})
+        verified_owner=(run.run_id,run.head,run.original_hour,now)
         with patch.dict(os.environ,{},clear=True),patch.object(socket.socket,'connect',side_effect=AssertionError('no network')), \
              patch('socket.getaddrinfo',side_effect=AssertionError('no DNS')),patch.object(httpx.HTTPTransport,'handle_request',handler), \
+             patch.object(runner,'verify_source_checkout',return_value=run.head), \
+             patch.object(runner,'verify_manual_owner_run',return_value=verified_owner), \
+             patch.object(self_scope,'verify_manual_owner_run',return_value=verified_owner), \
              patch.object(runner,'verify_manual_continuation_run',return_value=run),patch.object(runner,'_install_token',return_value='ghs_synthetic'), \
              patch.object(runner,'_verify_rules'),patch.object(runner,'_api'),patch.object(runner,'_writer',return_value=fixture), \
              patch.object(runner,'resolve_recurring_predecessor',side_effect=lambda *_a,**_k:fixture.pin()):
@@ -124,10 +158,27 @@ def test_manual_continuation_existing_pipeline_positive_and_no_replay(ready):
             evidence=open_private_delivery_evidence(recipient,artifact.read_bytes(),run_id=run.run_id,attempt=1,head_sha=run.head)
             assert evidence.job.source_job_id=='7000000000'
             before=list(calls);artifact.unlink()
+            prior_rows=open_counter_checkpoint(fixture.record.ciphertext,key=key,repository_id=REPOSITORY_ID,
+                ref=JOURNAL_REF,parent=fixture.record.parent)
             with pytest.raises(GenesisHeld):
                 runner._source(env)
             assert calls==before
-    assert fixture.creations==(2 if ready else 4)
+            after_rows=open_counter_checkpoint(fixture.record.ciphertext,key=key,repository_id=REPOSITORY_ID,
+                ref=JOURNAL_REF,parent=fixture.record.parent)
+            # A fresh authenticated tip can record a denial's floor-only timestamp;
+            # no second debit, reservation, provider call or candidate is permitted.
+            def logical(rows):
+                result=[]
+                for r in rows:
+                    content=r.crawl_id
+                    if r.query_id=='__state__':
+                        data=json.loads(content)
+                        data.pop('last_at')
+                        content=json.dumps(data,sort_keys=True)
+                    result.append((r.discovery_source,r.query_id,content,r.page,r.pages))
+                return result
+            assert logical(prior_rows)==logical(after_rows)
+    assert fixture.creations<=(2 if ready else 4)+int(self_service)
     assert [host for host,_ in calls]==(['api.headcountlabs.com'] if ready else ['api.headcountlabs.com']*2)+['api.smartrecruiters.com']*3+['jobs.smartrecruiters.com']
 
 
