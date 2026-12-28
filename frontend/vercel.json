@@ -34,6 +34,8 @@
       "cipher/owner-self-service-runner-dec28": false,
       "cipher/native-delivery-priority-dec28": false,
       "cipher/protected-search-owner-link-dec28": false,
+      "cipher/protected-counted-preparation-dec28": false,
+      "cipher/protected-test-review-resume-dec28": false,
       "cipher/shared-quota-reset-v3-dec28": false
     }
   }

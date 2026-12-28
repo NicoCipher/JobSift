@@ -18,6 +18,7 @@ from test_private_delivery_receiver import BOARD, CANONICAL, FORM, POST, Gateway
 
 from job_scout import managed_candidate_preparation as preparation
 from job_scout import neon_provider_backed_pilot as pilot
+from job_scout import neon_provider_backed_preparation as hosted_preparation
 from job_scout.application_proof import probe_application
 from job_scout.delivery_destinations import (
     DELIVERY_FIELDS,
@@ -310,6 +311,46 @@ def test_one_counted_preparation_from_encrypted_observation(
             invoke()
         assert calls[2:] == [detail, apply]
     assert physical == [1] and staging._raw.closed
+    # Exercise the hosted stage's exact encrypted handoff on a real committed
+    # generation, only after the one counted native session has closed.
+    # Keep the temporary December cut-off synthetic so this regression remains
+    # runnable after the pilot expires; never change a production setting.
+    monkeypatch.setattr(hosted_preparation, "_PILOT_END", now + timedelta(days=1))
+    receipt_key = generate_recipient_key()
+    receipt_public = recipient_public_key(receipt_key)
+    stage_scope = hosted_preparation.ProviderPreparationScope(
+        org_id="fixture-org", project_id="withered-sound-28731894",
+        stage_run_id="456", stage_head_sha="b" * 40,
+        approval_sha256=pilot._digest(asdict(approval)),
+        source_artifact_sha256=approval.artifact_sha256,
+        source_artifact_pin_sha256="8"*64,
+        host_pin_sha256="9"*64,
+        marker_pin_sha256="7"*64,
+        source_recipient_sha256=hashlib.sha256(recipient_public_key(key).encode()).hexdigest(),
+        receipt_recipient_sha256=hashlib.sha256(receipt_public.encode()).hexdigest(),
+        binding_sha256="c" * 64, upstream_ip_sha256="d" * 64,
+        approved_at=now, deadline=expiry, max_bytes=1_000_000,
+        client_age_hours=brief.posting_freshness.max_age_hours,
+    )
+    # Writer proof clock is real UTC in the native fixture. Confirm a closed,
+    # committed result is distinct from the source observation and release.
+    sealed_at = datetime.now(UTC)
+    encrypted_receipt = hosted_preparation._seal_committed_receipt(
+        stage_scope, approval, receipt, receipt_public, sealed_at,
+    )
+    assert receipt.batch_id.encode() not in encrypted_receipt
+    assert receipt.generation_id.encode() not in encrypted_receipt
+    assert not gateway.appends
+    reopened = hosted_preparation.open_committed_preparation(
+        stage_scope, approval, receipt_key, encrypted_receipt, datetime.now(UTC),
+    )
+    assert reopened == receipt and reopened.batch_id == batch.batch_id
+    assert reopened.generation_id == batch.generation_id
+    assert reopened.target_sha256 == preparation._target_digest(approval, release.action)
+    with pytest.raises(pilot.ProviderPilotHeld):
+        hosted_preparation.open_committed_preparation(
+            stage_scope, approval, key, encrypted_receipt, datetime.now(UTC),
+        )
     with counted():
         if case == "lever":
             import test_countable_delivery_native
