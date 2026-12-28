@@ -137,7 +137,7 @@ def _preflight(repository, grant, registry, now):
 
 def run_admitted_verification(*, repository, env, raw_policy, policy_sha256, account_witness,
                               registry, grant, authorize, installation_token, account_key,
-                              checkpoint_key, review_key=None):
+                              checkpoint_key, review_key=None, authorize_ashby_board=None):
     """Trusted launcher only, after independent admission.
 
     authorize(run, grant, registry) must verify current protected permission
@@ -146,6 +146,10 @@ def run_admitted_verification(*, repository, env, raw_policy, policy_sha256, acc
     inputs. Private-only grants require a CurrentEmployerAccess response
     from the same protected verifier at every check. Plain True cannot
     authorize a missing allowlist entry. Release remains separate.
+
+    Optional authorize_ashby_board(run, grant, registry) must independently
+    authorize the exact single-board search and employer publication policy
+    under the existing request cap. An index permission alone never enables it.
     """
     def clock():
         return datetime.now(UTC)
@@ -161,6 +165,25 @@ def run_admitted_verification(*, repository, env, raw_policy, policy_sha256, acc
                     grant=grant, registry=registry, access=decision, authorize=authorize, clock=clock)
             else:
                 _require(decision is True)
+            board_permission = None
+            if authorize_ashby_board is not None:
+                _require(decision is True and callable(authorize_ashby_board)
+                         and type(grant) is PublicationPreparationGrant
+                         and grant.board_discovery_enabled is True and grant.max_requests >= 5
+                         and not grant.config.prepare_for_auto_profile
+                         and len(grant.provider_boards) == 1)
+                provider_name, boards = grant.provider_boards[0]
+                _require(provider_name == "ashby" and len(boards) == 1
+                         and f"ashby:{next(iter(boards))}" in registry.approved_companies())
+
+                def board_permission():
+                    _counted(repository, grant.expires_at)
+                    _require(authorize(run, grant, registry) is True
+                             and authorize_ashby_board(run, grant, registry) is True)
+                    _counted(repository, grant.expires_at)
+                    return True
+
+                board_permission()
             with registration_reads(repository) as reader:
                 managed, control = _preflight(reader, grant, registry, clock())
             brief = managed.brief
@@ -210,7 +233,8 @@ def run_admitted_verification(*, repository, env, raw_policy, policy_sha256, acc
                                      prepare_core=True, on_prepared=receipts.append, **common)
             else:
                 result = _route_native(page, scope, preparation=preparation,
-                                       max_employer_requests=grant.max_requests, prepare_native=True, **common)
+                                       max_employer_requests=grant.max_requests, prepare_native=True,
+                                       authorize_ashby_board=board_permission, **common)
                 if preparation.prepared_batch is not None:
                     receipts.append(preparation.prepared_batch)
             sent = result["employer_requests_sent"]

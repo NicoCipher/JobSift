@@ -195,7 +195,7 @@ def route_precharged_page(page, scope, *, preparation, approved_companies, brief
 
 
 def _route_native(page, scope, *, preparation, approved_companies, brief, client, now,
-                  max_employer_requests, prepare_native):
+                  max_employer_requests, prepare_native, authorize_ashby_board=None):
     """Route authorized candidates through the unchanged shared ATS verifier once.
 
     ``approved_companies`` must come from the existing authenticated registry,
@@ -266,7 +266,21 @@ def _route_native(page, scope, *, preparation, approved_companies, brief, client
         min(max_employer_requests, preparation.board_budget)
         if prepare_native and grant.board_discovery_enabled is True and max_employer_requests >= 3 else 0
     )
-    if not eligible and not board_reserve:
+    # An Ashby index observation (including an unselected or closed sibling)
+    # precludes this independent fallback. Never manufacture an index record.
+    ashby_target = None
+    if (prepare_native and not admitted and callable(authorize_ashby_board)
+            and grant.board_discovery_enabled is True and max_employer_requests >= 5
+            and not grant.config.prepare_for_auto_profile and not preparation.private_scope_active
+            and scope.registry_snapshot is not None and len(grant.provider_boards) == 1
+            and grant.provider_boards[0][0] == "ashby" and len(grant.provider_boards[0][1]) == 1
+            and [count for name, count in page.present if name == "ashby"] == [0]
+            and all(lead.source_platform != "ashby" for lead in page.leads)):
+        board, = grant.provider_boards[0][1]
+        employer = approved_companies.get(f"ashby:{board}")
+        if employer and employer.strip():
+            ashby_target = board, employer
+    if not eligible and not board_reserve and ashby_target is None:
         return {'verified_jobs':0, 'employer_requests_sent':0, 'scope_held':len(page.leads)}
     indexed_budget = max_employer_requests - board_reserve
     throttled = set()
@@ -280,7 +294,19 @@ def _route_native(page, scope, *, preparation, approved_companies, brief, client
             ashby_remaining_requests=indexed_budget, core_remaining_requests=indexed_budget,
             track_retry_leads=True, teamtailor_preparation=preparation,
         )
-        if board_reserve:
+        if ashby_target is not None:
+            if physical["accepted"] or result["employer_requests_sent"]:
+                raise IndexJournalHeld("recurring verification held")
+            verified = _ashby_board_fallback(
+                preparation, scope, brief, client, ashby_target, authorize_ashby_board,
+            )
+            if physical["accepted"] != preparation.spent or preparation.spent > 2:
+                raise IndexJournalHeld("recurring verification held")
+            result.update(board_publication_requests=preparation.spent,
+                          board_publication_verified=verified, employer_requests_sent=preparation.spent)
+            result["verified_jobs"] += verified
+            result["persisted_jobs"] += verified
+        elif board_reserve:
             from job_scout.headcountlabs import _lead_resume_key
 
             # Match discovery's board exclusions across the *whole* page. A
@@ -345,6 +371,8 @@ def _route_native(page, scope, *, preparation, approved_companies, brief, client
         if (not now <= preparation.clock() < min(scope.expires_at, grant.expires_at)
                 or not _mixed_profile_matches(preparation, scope) or not preparation.active(brief)):
             raise IndexJournalHeld('recurring verification held')
+        if ashby_target is not None and preparation.page and authorize_ashby_board() is not True:
+            raise IndexJournalHeld("recurring verification held")
         completed, selected = preparation.prepare_page(brief)
         retry = set(result.get('_retry_lead_keys', ()))
         result['_retry_lead_keys'] = sorted(retry - completed)
@@ -354,6 +382,78 @@ def _route_native(page, scope, *, preparation, approved_companies, brief, client
             for provider, count in preparation.prepared_counts.items():
                 result[f'{provider}_publication_prepared'] = count
     return {**result,'scope_held':len(page.leads)-len(eligible)}
+
+
+def _ashby_board_fallback(preparation, scope, brief, client, target, authorize):
+    """Reuse one Ashby capture and one form under the claimed native grant."""
+    from job_scout.ashby_board_review import (
+        select_board_candidate,
+        stage_verified_ashby_publication,
+        verify_board_candidate,
+    )
+    from job_scout.matching.matcher import match_job
+    from job_scout.scoped_provider_requests import public_stateless_cookies, scoped_job_get_urls
+
+    board, employer = target
+    state = AshbyBoardReviewState()
+    repository = preparation.repository
+    destination = f"client-sheet://{preparation.grant.config.destination_id}"
+    preparation.board_attempted = True
+    expected = scoped_job_get_urls("ashby", (board, ""), None)[0]
+
+    def current():
+        if (not preparation.active(brief) or not _mixed_profile_matches(preparation, scope)
+                or authorize() is not True or preparation.clock() >= preparation.grant.expires_at):
+            raise IndexJournalHeld("recurring verification held")
+
+    def fence(request):
+        nonlocal expected
+        if expected is None or str(request.url) != expected or preparation.spent >= 2:
+            raise IndexJournalHeld("recurring verification held")
+        current()
+        expected = None
+        preparation.spent += 1
+
+    def respect_throttle(response):
+        if response.status_code in (403, 429) or "retry-after" in response.headers:
+            state.throttled = True
+
+    client.event_hooks["request"].append(fence)
+    client.event_hooks["response"].append(respect_throttle)
+    try:
+        with public_stateless_cookies(client):
+            capture, used = state.capture(board, client, preparation.clock(), 1)
+            if state.throttled or capture.status != "observed" or used != 1:
+                return 0
+            current()
+            candidate = select_board_candidate(
+                state=state, board=board, employer=employer, brief=brief, now=preparation.clock(),
+                client=client, repository=repository, destination=destination,
+            )
+            if candidate is None:
+                return 0
+            job, binding = candidate
+            expected = scoped_job_get_urls("ashby", (board, job.source_job_id), None)[1]
+            if str(job.apply_url) != expected:
+                return 0
+            status, _, requests, verified, proof = verify_board_candidate(
+                job, binding, state=state, now=preparation.clock(), client=client,
+                repository=repository, remaining_requests=1,
+            )
+            if (state.throttled or status != "employer_publication_verified" or requests != 1 or proof is None
+                    or verified is None or verified.id != job.id or preparation.spent != 2):
+                return 0
+    finally:
+        client.event_hooks["response"].remove(respect_throttle)
+        client.event_hooks["request"].remove(fence)
+    current()
+    if (repository.is_historically_surfaced(verified, brief.client_id, destination)
+            or not stage_verified_ashby_publication(
+                repository, verified, match_job(verified, brief), proof, state, preparation.clock(),
+            )):
+        return 0
+    preparation.page[f"direct-board:ashby:{board}:{verified.source_job_id}"] = verified, proof
+    return 1
 
 
 def _core_current_matches(repository, grant, scope, now):
