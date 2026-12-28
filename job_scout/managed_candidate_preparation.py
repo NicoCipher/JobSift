@@ -12,11 +12,13 @@ from __future__ import annotations
 import hashlib
 import os
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Literal
 from uuid import UUID
 
+from job_scout.delivery_destinations import DELIVERED_ON
 from job_scout.delivery_profiles import ClientDeliveryProfileStore
 from job_scout.headcount_hourly_session import _direct_client
 from job_scout.headcount_precharged_verification import (
@@ -24,8 +26,10 @@ from job_scout.headcount_precharged_verification import (
     _require_clear_destination,
     recurring_profile_control_sha256,
 )
+from job_scout.managed_receipt_release import ManagedReleaseApproval
 from job_scout.managed_recurring_verification import ManagedPreparation, _client, _counted
 from job_scout.mandatory_only_match import blank_optional_preferences
+from job_scout.neon_provider_backed_pilot import PreparedPilotEvidence, _candidate_digest, _digest
 from job_scout.operator_clients import OperatorClientStore
 from job_scout.private_delivery_evidence import (
     MAX_DELIVERY_ENVELOPE_BYTES,
@@ -58,6 +62,71 @@ class ManagedCandidateApproval(_ReceiptScope):
     reservation_id: str
 
     __repr__ = object.__repr__
+
+
+def _target_digest(binding, action):
+    return _digest({
+        "client_id": binding.client_id, "profile_id": binding.profile_id,
+        "destination_id": binding.destination_id, "destination_sha256": binding.destination_sha256,
+        "spreadsheet_id": binding.spreadsheet_id, "sheet_id": binding.sheet_id, "action": action,
+    })
+
+
+@dataclass(frozen=True, repr=False, kw_only=True)
+class ManagedCandidateReceipt(ManagedPreparation):
+    """Private projection from the existing batch. No employer or Sheet identifiers."""
+
+    target_sha256: str
+    candidate_sha256: str
+    source: str
+    brief_revision_id: str
+    brief_sha256: str
+    published_at: datetime
+    verified_at: datetime
+    proof_expires_at: datetime
+    observation_expires_at: datetime
+    request_age_hours: int
+    client_age_hours: int
+
+    def pilot_evidence(self, approval: ManagedReleaseApproval) -> PreparedPilotEvidence:
+        """Bind a separate release proposal. The protected pilot still verifies and consumes approval."""
+        now = datetime.now(UTC)
+        if (type(approval) is not ManagedReleaseApproval or self.prepared != 1
+                or type(approval.sheet_id) is not int
+                or type(approval.expires_at) is not datetime or approval.expires_at.tzinfo is not UTC
+                or not self.verified_at <= now < min(approval.expires_at, self.proof_expires_at,
+                                                    self.observation_expires_at)
+                or (self.batch_id, self.generation_id, self.evaluation_id) != (
+                    approval.batch_id, approval.generation_id, approval.evaluation_id)
+                or self.target_sha256 != _target_digest(approval, approval.action)):
+            _hold()
+        return PreparedPilotEvidence(
+            source=self.source, candidate_sha256=self.candidate_sha256, receipt_sha256=_digest(asdict(approval)),
+            batch_id=self.batch_id, generation_id=self.generation_id, evaluation_id=self.evaluation_id,
+            brief_revision_id=self.brief_revision_id, brief_sha256=self.brief_sha256,
+            published_at=self.published_at, verified_at=self.verified_at, proof_expires_at=self.proof_expires_at,
+            observation_expires_at=self.observation_expires_at, request_age_hours=self.request_age_hours,
+            client_age_hours=self.client_age_hours,
+        )
+
+
+def _committed_receipt(batch, scope, brief, action, requests):
+    request = batch.request
+    proof, = request.employer_publication_proofs
+    # Match the pilot's exact candidate commitment before any release authority exists.
+    identity = SimpleNamespace(
+        client_id=scope.client_id, destination_id=scope.destination_id, destination_sha256=scope.destination_sha256,
+        batch_id=batch.batch_id, generation_id=batch.generation_id, evaluation_id=request.evaluation_id,
+    )
+    return ManagedCandidateReceipt(
+        1, requests, 1, batch.batch_id, batch.generation_id, request.evaluation_id,
+        target_sha256=_target_digest(scope, action), candidate_sha256=_candidate_digest(batch, identity),
+        source=proof.source, brief_revision_id=request.brief_revision_id, brief_sha256=request.brief_sha256,
+        published_at=proof.published_at.astimezone(UTC), verified_at=proof.verified_at.astimezone(UTC),
+        proof_expires_at=proof.expires_at.astimezone(UTC),
+        observation_expires_at=request.observation_expires_at.astimezone(UTC),
+        request_age_hours=request.max_posting_age_hours, client_age_hours=brief.posting_freshness.max_age_hours,
+    )
 
 
 def _uuid4(value):
@@ -98,7 +167,8 @@ def _controls(repository, reader, scope, job):
             c, job, scope.client_id, destination.logical_uri,
         ):
             _hold()
-    return managed.brief
+    action = "append_one_with_date" if DELIVERED_ON in destination.column_mapping else "append_one"
+    return managed.brief, action
 
 
 def prepare_managed_candidate(*, repository, approval, authorize, envelope, recipient_key):
@@ -151,7 +221,7 @@ def _prepare(repository, scope, authorize, envelope, recipient_key):
     digest = _receipt_scope_sha256(scope)
     current()
     with registration_reads(repository) as reader:
-        brief = _controls(repository, reader, scope, evidence.job)
+        brief, action = _controls(repository, reader, scope, evidence.job)
         _receipt_scope_check(scope, digest, envelope, brief, datetime.now(UTC))
         _receipt_check(evidence, scope, brief, datetime.now(UTC))
     current()
@@ -184,7 +254,7 @@ def _prepare(repository, scope, authorize, envelope, recipient_key):
                 _hold()
             current()
             with registration_reads(repository) as reader:
-                if _controls(repository, reader, scope, job) != brief:
+                if _controls(repository, reader, scope, job) != (brief, action):
                     _hold()
             form, form_at = _recheck_form(client, scope, evidence, job)
             if physical["accepted"] != 1 + form.requests or physical["cookie_held"]:
@@ -194,7 +264,7 @@ def _prepare(repository, scope, authorize, envelope, recipient_key):
         connection.execute("BEGIN IMMEDIATE")
         bound = _PreparationTransaction(repository, connection)
         permission()
-        if _controls(repository, bound, scope, job) != brief:
+        if _controls(repository, bound, scope, job) != (brief, action):
             _hold()
         batch = _stage_compact_prepared_receipt(
             repository=bound, job=job, match=match, brief=brief, scope=scope, expiry=deadline,
@@ -210,5 +280,5 @@ def _prepare(repository, scope, authorize, envelope, recipient_key):
     stored = DailyBatchStore(repository, initialize=False).get(batch.batch_id)
     if stored != batch or datetime.now(UTC) >= deadline:
         _hold()
-    return ManagedPreparation(1, physical["accepted"], 1, stored.batch_id, stored.generation_id,
-                              stored.request.evaluation_id)
+    current()
+    return _committed_receipt(stored, scope, brief, action, physical["accepted"])
