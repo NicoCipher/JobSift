@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
+import ipaddress
 import json
 import os
+import socket
+import subprocess
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 
@@ -16,12 +22,82 @@ from job_scout.neon_provider_backed_pilot import _hold
 from job_scout.neon_provider_pilot_launcher import _CA_FILE, _literal_dial, _now, _record
 from job_scout.neon_review_resume_runtime import (
     OneUseResumeTagClaim,
+    ResolvedReviewResumeProviderScope,
     ResumeMarkerPin,
     ReviewResumeProviderScope,
+    _binding_identity_digest,
+    _resolution_policy_sha256,
     resume_provider_backed_review,
     verify_resume_owner_run,
 )
 from job_scout.storage.postgres_connect import connect_counted_resume_relay
+
+
+def _dns_addresses(host):
+    # A fixed subprocess bounds the system resolver call. It never opens a
+    # database connection and cannot return a URL, port or alternate target.
+    command = """import json,socket,sys
+rows=socket.getaddrinfo(sys.argv[1],5432,socket.AF_UNSPEC,socket.SOCK_STREAM,socket.IPPROTO_TCP)
+print(json.dumps([[family,kind,protocol,address] for family,kind,protocol,_,address in rows]))"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", command, host],
+        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        env={},  # Never pass protected credentials to the resolver subprocess.
+        timeout=5,
+    )
+    if not 0 < len(result.stdout) <= 8192:
+        _hold()
+    return json.loads(result.stdout)
+
+
+def _resolved_dial(scope, binding):
+    if (
+        type(scope) is not ResolvedReviewResumeProviderScope
+        or _binding_identity_digest(binding) != scope.binding_identity_sha256
+        or scope.resolution_policy_sha256
+        != _resolution_policy_sha256(scope.binding_identity_sha256)
+    ):
+        _hold()
+    host = binding.target.host
+    if host != host.lower() or not host.endswith(".neon.tech") or "-pooler" in host:
+        _hold()
+    rows = _dns_addresses(host)
+    if type(rows) is not list or not 0 < len(rows) <= 32:
+        _hold()
+    addresses = set()
+    for row in rows:
+        if type(row) is not list or len(row) != 4:
+            _hold()
+        family, kind, protocol, address = row
+        if (
+            family not in (socket.AF_INET, socket.AF_INET6)
+            or kind != socket.SOCK_STREAM
+            or protocol != socket.IPPROTO_TCP
+            or type(address) is not list
+            or len(address) != (2 if family == socket.AF_INET else 4)
+            or address[1] != 5432
+            or (family == socket.AF_INET6 and address[2:] != [0, 0])
+        ):
+            _hold()
+        ip = ipaddress.ip_address(address[0])
+        if (
+            not ip.is_global
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_loopback
+            or str(ip) != address[0]
+            or ip.version != (4 if family == socket.AF_INET else 6)
+            or getattr(ip, "ipv4_mapped", None) is not None
+        ):
+            _hold()
+        addresses.add(ip)
+    # No alternate address or DNS on retry. The existing literal dial and
+    # native verify-full TLS still use the independently pinned exact hostname.
+    address = str(min(addresses, key=lambda ip: (ip.version, int(ip))))
+    pin = SimpleNamespace(upstream_ip_sha256=hashlib.sha256(address.encode()).hexdigest())
+    return _literal_dial(pin, host, address)
 
 
 def run_protected_resume(env, *, clock=_now):
@@ -31,11 +107,15 @@ def run_protected_resume(env, *, clock=_now):
             or env.get("JOBSIFT_NEON_TRANSFER_GUARD") != "true"
         ):
             _hold()
-        scope = _record(
-            env.get("JOBSIFT_NEON_RESUME_SCOPE"),
-            ReviewResumeProviderScope,
-            ("approved_at", "deadline"),
+        raw_scope = env.get("JOBSIFT_NEON_RESUME_SCOPE")
+        if type(raw_scope) is not str or not 0 < len(raw_scope.encode()) <= 16_384:
+            _hold()
+        scope_model = (
+            ResolvedReviewResumeProviderScope
+            if "resolution_policy_sha256" in json.loads(raw_scope)
+            else ReviewResumeProviderScope
         )
+        scope = _record(raw_scope, scope_model, ("approved_at", "deadline"))
         raw_approval = env.get("JOBSIFT_NEON_RESUME_APPROVAL")
         if type(raw_approval) is not str or not 0 < len(raw_approval.encode()) <= 16_384:
             _hold()
@@ -64,7 +144,14 @@ def run_protected_resume(env, *, clock=_now):
             host = env.get("JOBSIFT_NEON_PREP_DB_HOST")
             if type(host) is not str:
                 _hold()
-            dial = _literal_dial(scope, host, env.get("JOBSIFT_NEON_PREP_UPSTREAM_IP"))
+            if type(scope) is ResolvedReviewResumeProviderScope:
+                if env.get("JOBSIFT_NEON_PREP_UPSTREAM_IP"):
+                    _hold()  # Distinct explicit mode, no fallback or shadowed address.
+                dial = None
+                prepare_resolved_dial = lambda binding: _resolved_dial(scope, binding)
+            else:
+                dial = _literal_dial(scope, host, env.get("JOBSIFT_NEON_PREP_UPSTREAM_IP"))
+                prepare_resolved_dial = None
             claim = OneUseResumeTagClaim(
                 client=github,
                 env=env,
@@ -98,6 +185,7 @@ def run_protected_resume(env, *, clock=_now):
                     dial=dial,
                     driver=connect_counted_resume_relay,
                     clock=clock,
+                    prepare_resolved_dial=prepare_resolved_dial,
                 )
     except Exception:  # noqa: BLE001 -- never expose private configuration or result.
         _hold()
