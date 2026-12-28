@@ -1,7 +1,7 @@
 """Exact typed YubHub mock source, shared quota, and employer qualification proof."""
 
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import httpx
 import pytest
@@ -37,7 +37,15 @@ def _row(ident,board,posting,loc):
             "enriched_at":int(NOW.timestamp()*1000)}
 
 
-def test_exact_yubhub_us_eu_shared_source_quota_and_disposable_delivery(tmp_path):
+def test_exact_yubhub_us_eu_shared_source_quota_and_disposable_delivery(tmp_path, monkeypatch):
+    from job_scout.storage import daily_batches
+
+    class FixtureDeliveryTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.replace(tzinfo=None) if tz is None else NOW.astimezone(tz)
+
+    monkeypatch.setattr(daily_batches, "datetime", FixtureDeliveryTime)
     guard,store,_,_,_=_seed_fixture(tmp_path,records=4,requests=3)
     us=_row("synthetic-us","fixtureus",101,"Remote, United States")
     eu=_row("synthetic-eu","fixtureeu",202,"Remote, Germany")
@@ -112,9 +120,9 @@ def test_exact_yubhub_us_eu_shared_source_quota_and_disposable_delivery(tmp_path
                 candidate_job_ids=ids,evidence_sha256=batches.evidence_digest(brief.client_id,ids)))
         batch=prepare(f"fictional-{region}")
         assert len(batch.items)==1
-        finalize_daily_batch(repository=repo,batch_id=batch.batch_id)
+        assert finalize_daily_batch(repository=repo,batch_id=batch.batch_id).status=="delivered"
         original=path.read_bytes()
-        finalize_daily_batch(repository=repo,batch_id=batch.batch_id)
+        assert finalize_daily_batch(repository=repo,batch_id=batch.batch_id).status=="delivered"
         assert path.read_bytes()==original
         assert not prepare(f"fictional-{region}-next").items
 
