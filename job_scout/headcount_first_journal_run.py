@@ -12,9 +12,11 @@ import hashlib
 import json
 import os
 import re
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -36,8 +38,10 @@ from job_scout.headcountlabs import (
     LEAD_LIST_PROJECTION,
     MAX_TITLE_ADVANCED_LENGTH,
     HeadcountLabsDiscovery,
+    _default_candidate_extractor,
     build_title_advanced,
     extract_headcountlabs_lead,
+    extract_posting_coordinates,
     resolve_api_key,
     unwrap_field,
 )
@@ -54,6 +58,7 @@ from job_scout.mandatory_only_match import blank_optional_preferences
 from job_scout.operator_clients import provisioning_payload_sha256
 from job_scout.private_delivery_evidence import seal_private_delivery_evidence
 from job_scout.private_link_report import (
+    private_report_url_allowed,
     private_report_workflow_context,
     validate_private_report_recipient,
 )
@@ -130,6 +135,83 @@ def _request_parameters(brief, now, *, continuation=False):
                                                            else build_title_advanced(brief)),
             "posted_since":(now-timedelta(hours=84)).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "sort":"updated","limit":MAX_RECORDS}
+
+
+def _private_continuation_lead(record, brief):
+    """Select one exact pilot sibling without hiding duplicate/negative observations.
+
+    The record remains one charged result. The existing private prefilter and
+    employer verification still decide every request and final candidate.
+    """
+    common = {"region": "us", "allowed_countries": {"US"}, "brief": brief}
+    legacy = extract_headcountlabs_lead(record, **common)
+    if legacy.rejection_reason not in (None, "unsupported_source"):
+        return legacy
+    postings = record.get("postings")
+    if not isinstance(postings, list) or len(postings) < 2:
+        return legacy
+    private_legacy = bool(_private_form_capable_leads([legacy]))
+    held = replace(legacy, ats_candidate=None, rejection_reason="ambiguous_private_posting") if private_legacy else legacy
+    if len(postings) > 64 or any(not isinstance(item, dict) for item in postings):
+        return held
+
+    def identity(url):
+        try:
+            if not isinstance(url, str) or not url or len(url) > 2048:
+                return None
+            candidate = _default_candidate_extractor(url)
+            if candidate is None or not private_report_url_allowed(candidate.get("source"), url):
+                return None
+            posting_id, _external = extract_posting_coordinates(url, candidate)
+            source = candidate.get("source")
+            if source not in {"lever", "smartrecruiters"} or not posting_id:
+                return None
+            return source, candidate["target_identity"], posting_id
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def contradiction_identity(url):
+        # A disallowed tracking/fragment/whitespace alias may still identify
+        # a conflicting observation. Normalize only to deny, never to fetch.
+        if not isinstance(url, str) or len(url) > 2048:
+            return None
+        try:
+            parsed = urlsplit(url.strip())
+            if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+                return None
+            clean = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+            return identity(clean)
+        except ValueError:
+            return None
+
+    observations = []
+    for posting in postings:
+        urls = tuple(unwrap_field(posting.get(field)) for field in ("application_url", "posting_url"))
+        coordinates = {key for url in urls if (key := contradiction_identity(url)) is not None}
+        observations.append((posting, urls, coordinates))
+    possible = []
+    for index, (posting, urls, coordinates) in enumerate(observations):
+        source = posting.get("source")
+        if source not in {"lever", "smartrecruiters"} or posting.get("posting_status") != "listed" or len(coordinates) != 1:
+            continue
+        key, = coordinates
+        if key[0] != source or any(url is not None and identity(url) != key for url in urls):
+            continue
+        check = posting.get("latest_application_check")
+        if check is not None and (not isinstance(check, dict) or check.get("result") not in {"available", "unknown", "unchecked"}):
+            continue
+        raw_id = posting.get("source_posting_id")
+        if raw_id is not None and (not isinstance(raw_id, str) or raw_id.strip() != key[2]):
+            continue
+        if any(other_index != index and (key in other_coordinates or (
+                other.get("source") == source and isinstance(other.get("source_posting_id"), str)
+                and other["source_posting_id"].strip() == key[2]))
+                for other_index, (other, _urls, other_coordinates) in enumerate(observations)):
+            continue
+        lead = extract_headcountlabs_lead({**record, "postings": [posting]}, **common)
+        if _private_form_capable_leads([lead]) and identity(lead.discovered_url) == key:
+            possible.append(lead)
+    return possible[0] if len(possible) == 1 else held
 
 
 def _rank_continuation_leads(leads, now):
@@ -295,7 +377,9 @@ def _source(env, *, summary_out=None):
                     and isinstance(record["job_id"],str) and bool(record["job_id"])
                     and isinstance(unwrap_field(record["locations"]),list) and isinstance(record["postings"],list)
                     and all(isinstance(posting,dict) for posting in record["postings"]) for record in page))
-                leads=[extract_headcountlabs_lead(record,region="us",allowed_countries={"US"},brief=brief) for record in body["data"]]
+                leads=[_private_continuation_lead(record,brief) if continuation else
+                       extract_headcountlabs_lead(record,region="us",allowed_countries={"US"},brief=brief)
+                       for record in body["data"]]
                 if continuation:
                     leads, eligible = _rank_continuation_leads(leads, datetime.now(UTC))
                 physical={"index":1,"employer":0}
