@@ -47,6 +47,7 @@ from test_workable_publication_proof import URL as WK_URL
 from test_workable_publication_proof import WIDGET as WK_WIDGET
 from test_workable_publication_proof import Fixture
 
+from job_scout import private_link_report as crypto
 from validation import optional_publication_evidence as evidence
 
 SCOPES=[f"pinpoint|{PIN_BOARD}|US","gem|gem-fixture|US",f"teamtailor|{TT_BOARD}|US",
@@ -56,8 +57,19 @@ PERSONIO_FEED=f"https://{PERSONIO_BOARD}/xml?language=en"
 BREEZY_FEED=f"https://{BREEZY_BOARD}.breezy.hr/json"
 
 
+def private_context(tmp_path):
+    return {"GITHUB_ACTIONS":"true", "GITHUB_RUN_ID":"123456", "GITHUB_RUN_ATTEMPT":"1",
+        "GITHUB_EVENT_NAME":"workflow_dispatch", "GITHUB_REF":"refs/heads/main",
+        "GITHUB_REPOSITORY":"NicoCipher/JobSift", "GITHUB_REPOSITORY_ID":"1356268330",
+        "GITHUB_REPOSITORY_OWNER":"NicoCipher", "GITHUB_WORKFLOW":"Review source search",
+        "GITHUB_WORKFLOW_REF":"NicoCipher/JobSift/.github/workflows/review-source-search.yml@refs/heads/main",
+        "GITHUB_SHA":"a"*40, "GITHUB_WORKFLOW_SHA":"a"*40, "GITHUB_ACTOR_ID":"155632225",
+        "GITHUB_ACTOR":"NicoCipher", "GITHUB_TRIGGERING_ACTOR":"NicoCipher", "RUNNER_TEMP":str(tmp_path)}
+
+
+@pytest.mark.parametrize("private",[False,True])
 @pytest.mark.parametrize("scenario",["all_open","throttle_and_undated","closed_banner"])
-def test_exact_all_seven_official_provider_probes_no_staged_records(monkeypatch,scenario):
+def test_exact_all_seven_official_provider_probes_no_staged_records(monkeypatch,scenario,private,tmp_path):
     monkeypatch.setattr(evidence,"load_us_brief",lambda:US_BRIEF)
     fixture=Fixture();calls=[]
     def respond(req):
@@ -97,14 +109,32 @@ def test_exact_all_seven_official_provider_probes_no_staged_records(monkeypatch,
         return response
 
     def client(**kwargs):return httpx.Client(transport=httpx.MockTransport(with_banner),**kwargs)
-    result=evidence.run_evidence(SCOPES,now=NOW,client_factory=client)
+    private_args={}
+    if private:
+        key=crypto.generate_recipient_key()
+        path=tmp_path/"jobsift-optional-private-link-report.enc"
+        private_args={"private_recipient":crypto.recipient_public_key(key),"private_output":str(path),
+                      "private_env":private_context(tmp_path)}
+    result=evidence.run_evidence(SCOPES,now=NOW,client_factory=client,**private_args)
     rows={row["provider"]:row for row in result["boards"]}
     assert result["production_writes"] is False and result["confirmed_deliveries"]==0
     assert result["request_cap"]==22
     assert result["verified_candidates"]=={"all_open":7,"throttle_and_undated":5,"closed_banner":0}[scenario], rows
     assert result["external_requests"]==len(calls)==(19 if scenario=="throttle_and_undated" else 22)
-    assert all("link" in row for row in rows.values() if row["verified"])
-    assert all("link" not in row for row in rows.values() if not row["verified"])
+    if private:
+        assert all("link" not in row and "title" not in row for row in rows.values())
+        if result["verified_candidates"]:
+            assert result["private_report_status"]=="sealed"
+            encrypted=path.read_bytes()
+            assert GEM_URL.encode() not in encrypted and TT_APPLY.encode() not in encrypted
+            opened=crypto.open_private_link_report(key,encrypted,run_id=123456,attempt=1)
+            assert len(opened)==result["verified_candidates"]
+            assert all(row.disposition=="employer_verified" and row.application_form_visible for row in opened)
+        else:
+            assert result["private_report_status"]=="no_verified_rows" and not path.exists()
+    else:
+        assert all("link" in row for row in rows.values() if row["verified"])
+        assert all("link" not in row for row in rows.values() if not row["verified"])
     if scenario=="throttle_and_undated":assert GEM_API not in calls and BREEZY_APPLY not in calls
 
 
@@ -489,3 +519,33 @@ def test_kreative_summary_only_aggregate_verified_counts(tmp_path,monkeypatch,ca
     assert "kreative-technologies-llc" not in out
     assert "publication_time_unproven (1)" in out and "stale_publication (1)" in out
     assert "unproven.invalid" not in out and "PRIVATE-HELD" not in out
+
+
+def test_optional_private_mode_invalid_recipient_and_path_hold_before_http(tmp_path):
+    key=crypto.generate_recipient_key()
+    output=tmp_path / "jobsift-optional-private-link-report.enc"
+    for recipient,path,env in (("A"*43,output,private_context(tmp_path)),
+           (crypto.recipient_public_key(key),tmp_path/"other.enc",private_context(tmp_path)),
+           (crypto.recipient_public_key(key),output,private_context(tmp_path)|{"GITHUB_ACTOR_ID":"1"})):
+        with pytest.raises(ValueError):
+            evidence.run_evidence(["gem|gem-fixture|US"],private_recipient=recipient,private_output=str(path),
+                private_env=env,client_factory=lambda **_:pytest.fail("HTTP must not be created"))
+    assert not output.exists()
+
+
+def test_private_parseable_rate_limit_never_exports_candidate(tmp_path,monkeypatch):
+    monkeypatch.setattr(evidence,"load_us_brief",lambda:US_BRIEF)
+    calls=[]
+    def respond(req):
+        url=str(req.url);calls.append(url)
+        if url==GEM_FEED:return httpx.Response(200,json=[GEM_PAYLOAD])
+        if url==GEM_API:return httpx.Response(200,json=GEM_PAYLOAD)
+        if url==GEM_URL:return httpx.Response(200,text=GEM_FORM,headers={"content-type":"text/html","Retry-After":"60"})
+        pytest.fail("unexpected request")
+    key=crypto.generate_recipient_key()
+    path=tmp_path/"jobsift-optional-private-link-report.enc"
+    result=evidence.run_evidence(["gem|gem-fixture|US"],now=NOW,
+       client_factory=lambda **kwargs:httpx.Client(transport=httpx.MockTransport(respond),**kwargs),
+       private_recipient=crypto.recipient_public_key(key),private_output=str(path),private_env=private_context(tmp_path))
+    assert calls==[GEM_FEED,GEM_API,GEM_URL]
+    assert result["verified_candidates"]==0 and result["private_report_status"]=="no_verified_rows" and not path.exists()

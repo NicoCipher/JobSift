@@ -268,3 +268,40 @@ exec "$REAL_PYTHON" "$@"
         else:
             assert output.read_text() == "private_report_ready=true\n"
     assert SYNTHETIC_LINK not in summary.read_text() and "synthetic-PRIVATE-RAW-NOT-JSON" not in summary.read_text()
+
+
+@pytest.mark.parametrize("changes,expected", [({},0), ({"HEADCOUNT_CHECK":"true"},2),
+    ({"EUROPE_REHEARSAL":"DE"},2), ({"GITHUB_ACTOR_ID":"1"},2),
+    ({"FORM_CHECK":"true"},2), ({"KNOWN_BOARD_REVIEW":"true"},2)])
+def test_optional_private_mode_exclusive_first_owner_preflight(changes,expected):
+    key=crypto.generate_recipient_key()
+    env={"PATH":str(Path(sys.executable).parent)+os.pathsep+"/usr/bin:/bin","PYTHONPATH":os.getcwd(),
+         **CONTEXT,**MODES,"HEADCOUNT_CHECK":"false","EUROPE_REHEARSAL":"","SCOPES":"gem|fixture|US",
+         "GITHUB_ACTOR_ID":"155632225","GITHUB_ACTOR":"NicoCipher","GITHUB_TRIGGERING_ACTOR":"NicoCipher",
+         "PRIVATE_RECIPIENT":crypto.recipient_public_key(key),**changes}
+    result=subprocess.run(["bash","-c",preflight_script()],env=env,capture_output=True,text=True,check=False,timeout=10)
+    assert result.returncode==expected
+    assert env["PRIVATE_RECIPIENT"] not in result.stdout+result.stderr
+
+
+@pytest.mark.parametrize("state",["sealed","no_verified_rows","bad_cipher"])
+def test_optional_workflow_summary_readies_only_exact_ciphertext(tmp_path,monkeypatch,capsys,state):
+    key=crypto.generate_recipient_key()
+    _,outputs=setup_summary(tmp_path,monkeypatch,key)
+    path=tmp_path/"jobsift-optional-private-link-report.enc"
+    count=0 if state=="no_verified_rows" else 1
+    report={"verified_candidates":count,"external_requests":3,"request_cap":3,"private_report_rows":count,
+        "private_report_status":"no_verified_rows" if state=="no_verified_rows" else "sealed","boards":[]}
+    if state=="sealed":path.write_bytes(ciphertext(key))
+    elif state=="bad_cipher":path.write_text(SYNTHETIC_LINK)
+    report_file=tmp_path/"aggregate.json";report_file.write_text(json.dumps(report))
+    step=WORKFLOW.split("- name: Check exact optional employer publication",1)[1].split("- name: Search public sources",1)[0]
+    script=step.split('python - "$report" <<\'PY\' >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || { rc=$?; echo "Isolated summary incomplete." >&2; exit "$rc"; }\n',1)[1].split("\n          PY",1)[0]
+    summary=tmp_path/"optional_summary.py";summary.write_text("\n".join(line[10:] for line in script.splitlines()))
+    monkeypatch.setattr(sys,"argv",["summary",str(report_file)])
+    if state=="bad_cipher":
+        with pytest.raises(ValueError):runpy.run_path(str(summary))
+    else:runpy.run_path(str(summary))
+    if state=="sealed":assert outputs.read_text()=="optional_private_ready=true\n"
+    else:assert not outputs.exists()
+    assert SYNTHETIC_LINK not in capsys.readouterr().out

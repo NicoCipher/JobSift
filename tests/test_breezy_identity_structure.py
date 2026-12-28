@@ -116,7 +116,8 @@ def test_workflow_exclusive_before_python(tmp_path,conflict):
     review, protected = text.split("\n  first_journal_preflight:", 1)
     assert "inputs.headcount_journal_first != true" in review
     assert "inputs.headcount_journal_first == true" in protected
-    step=review.split("- name: Inspect fixed Breezy identity structure",1)[1]
+    # End at the next workflow step, not the end of the review job.
+    step=review.split("- name: Inspect fixed Breezy identity structure",1)[1].split("\n      - name:",1)[0]
     assert "secrets." not in step and "inputs.optional_publication_kreative_identity == true" in step
     script=dedent(step.split("run: |",1)[1])
     fake=tmp_path/"python"

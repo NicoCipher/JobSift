@@ -27,7 +27,23 @@ from job_scout.personio_breezy_board_publication import collect_breezy_board, co
 from job_scout.personio_identity import exact_personio_coordinates, valid_personio_identity
 from job_scout.pinpoint_identity import _PINPOINT_BOARD, exact_pinpoint_coordinates
 from job_scout.pinpoint_publication import verify_pinpoint_publication
-from job_scout.posting_freshness import delivery_posting_freshness_disposition
+from job_scout.posting_freshness import (
+    BreezyPublicationProof,
+    GemPublicationProof,
+    PersonioPublicationProof,
+    PinpointPublicationProof,
+    RecruiteePublicationProof,
+    TeamtailorPublicationProof,
+    WorkablePublicationProof,
+    delivery_posting_freshness_disposition,
+)
+from job_scout.private_link_report import (
+    PrivateLinkRow,
+    private_report_url_allowed,
+    private_report_workflow_context,
+    seal_private_link_report,
+    validate_private_report_recipient,
+)
 from job_scout.production_registry import WORKABLE_ALLOWED_BOARDS
 from job_scout.recruitee_board_publication import collect_recruitee_board
 from job_scout.recruitee_identity import _BOARD as RECRUITEE_BOARD
@@ -144,10 +160,49 @@ def _order(lead):
             lead.provider_posting_id,lead.private_review_url)
 
 
-def run_evidence(raw_scopes,*,now=None,client_factory=None,kreative_four=False):
+def _private_report_context(recipient, output, env):
+    if not recipient or not output or env.get("GITHUB_ACTOR_ID") != "155632225" or env.get("GITHUB_ACTOR") != "NicoCipher" or env.get("GITHUB_TRIGGERING_ACTOR") != "NicoCipher":
+        raise ValueError("private optional source report held")
+    run, attempt = private_report_workflow_context(env)
+    validate_private_report_recipient(recipient, run_id=run, attempt=attempt)
+    root = Path(env.get("RUNNER_TEMP", ""))
+    path = Path(output)
+    if (not root.is_absolute() or not root.is_dir() or path != root / "jobsift-optional-private-link-report.enc"
+            or path.exists() or path.is_symlink()):
+        raise ValueError("private optional source report held")
+    return run, attempt, path
+
+
+def _private_verified_row(scope, status, job, proof):
+    expected = {"gem":GemPublicationProof, "workable":WorkablePublicationProof,
+        "teamtailor":TeamtailorPublicationProof, "pinpoint":PinpointPublicationProof,
+        "recruitee":RecruiteePublicationProof, "personio":PersonioPublicationProof,
+        "breezy":BreezyPublicationProof}.get(scope.provider)
+    url = str(job.apply_url)
+    if (expected is None or type(proof) is not expected or proof.source != scope.provider
+            or job.source != scope.provider or not proof.matches(job)
+            or status not in {"employer_publication_verified", "employer_calendar_publication_verified"}
+            or getattr(proof, "application_evidence", None) != "visible_application_controls"
+            or getattr(proof, "application_url", None) != url
+            or not private_report_url_allowed(scope.provider, url)):
+        return None
+    return PrivateLinkRow(scope.provider, "us" if scope.country == "US" else "eu", url,
+                          "employer_verified", True)
+
+
+def run_evidence(raw_scopes,*,now=None,client_factory=None,kreative_four=False,
+                 private_recipient=None, private_output=None, private_env=None):
     if type(kreative_four) is not bool or kreative_four and list(raw_scopes)!=[KREATIVE_SCOPE]:
         raise ValueError("four-candidate evidence requires only the exact Kreative US Breezy scope")
     scopes=parse_scopes(raw_scopes)
+    private = None
+    private_rows = []
+    private_held = False
+    if private_recipient is not None or private_output is not None:
+        if kreative_four:
+            raise ValueError("private optional source report held")
+        private = _private_report_context(private_recipient, private_output,
+                                          os.environ if private_env is None else private_env)
     request_cap=KREATIVE_SAMPLE_CAP if kreative_four else sum(scope.cap for scope in scopes)
     sample_limit=4 if kreative_four else 1
     if any(os.getenv(name) for name in _REMOTE_ENV) or os.getenv("JOBSIFT_PERSISTENCE_BACKEND", "sqlite") not in ("", "sqlite"):
@@ -264,6 +319,11 @@ def run_evidence(raw_scopes,*,now=None,client_factory=None,kreative_four=False):
                             status="retry"
                             if not diagnostics:
                                 diagnostics.append("provider_retry")
+                        # A held provider contributes no private row. Other
+                        # independently completed providers remain useful.
+                        if private is not None and (state["blocked"] or state["request_holds"]):
+                            confirmed=False
+                            status="retry" if state["blocked"] else "evidence_held"
                         attempted=state["used"]>before_attempt
                         result["attempted_candidates"]+=int(attempted)
                         result["status"]=status
@@ -272,7 +332,13 @@ def run_evidence(raw_scopes,*,now=None,client_factory=None,kreative_four=False):
                                   "proof_type":type(proof).__name__,"published_at":job.posted_at.isoformat() if job.posted_at else None}
                             verified_links.append(item)
                             result["verified"]=True
-                            if not kreative_four:
+                            if private is not None:
+                                row = _private_verified_row(scope,status,job,proof)
+                                if row is None or any(old.url == row.url for old in private_rows):
+                                    private_held = True
+                                else:
+                                    private_rows.append(row)
+                            elif not kreative_four:
                                 result.update(item)
                         else:
                             reason=_first_failure(status,diagnostics,state["http_statuses"][first_http_status:])
@@ -305,7 +371,21 @@ def run_evidence(raw_scopes,*,now=None,client_factory=None,kreative_four=False):
             for table in ("jobs","daily_batches","exports"):
                 if connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]!=0:
                     raise RuntimeError("disposable evidence unexpectedly staged records")
+    private_summary = {}
+    if private is not None:
+        run, attempt, path = private
+        if private_held or len(private_rows) != sum(int(row["verified"]) for row in results):
+            private_summary = {"private_report_status":"held", "private_report_rows":0}
+        elif not private_rows:
+            private_summary = {"private_report_status":"no_verified_rows", "private_report_rows":0}
+        else:
+            envelope = seal_private_link_report(private_recipient, tuple(private_rows), run_id=run, attempt=attempt)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(envelope)
+            private_summary = {"private_report_status":"sealed", "private_report_rows":len(private_rows)}
     return {"mode":"optional_board_publication_evidence","production_writes":False,
+            **private_summary,
             "confirmed_deliveries":0,"external_requests":total,"request_cap":request_cap,
             "verified_candidates":sum(row.get("verified_candidates",int(row["verified"])) for row in results),
             **{key:sum(row[key] for row in results) for key in (
@@ -317,9 +397,12 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scope",action="append",required=True,help="Explicit provider|board|country; one per provider")
     parser.add_argument("--kreative-four",action="store_true",help="Explicit exact Kreative US Breezy sample, max four distinct candidates and nine GETs")
+    parser.add_argument("--private-report-recipient", help="Recipient public key only")
+    parser.add_argument("--private-report-output", help="Fixed protected runner ciphertext output")
     args=parser.parse_args()
     try:
-        print(json.dumps(run_evidence(args.scope,kreative_four=args.kreative_four),sort_keys=True))
+        print(json.dumps(run_evidence(args.scope,kreative_four=args.kreative_four,
+            private_recipient=args.private_report_recipient,private_output=args.private_report_output),sort_keys=True))
     except (ValueError,RuntimeError):
         parser.error("disposable evidence scope rejected or failed")
 

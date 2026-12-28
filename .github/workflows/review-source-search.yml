@@ -53,7 +53,7 @@ on:
         type: string
         default: ""
       private_link_report_recipient:
-        description: Optional new recipient PUBLIC key for encrypted isolated dual verification only (never supply private key)
+        description: Optional recipient PUBLIC key for isolated dual verification or exact optional employer evidence (never supply private key)
         required: false
         type: string
         default: ""
@@ -113,6 +113,7 @@ jobs:
           BOARD_URLS: ${{ inputs.board_urls }}
           USAGE_DIAGNOSTIC: ${{ inputs.headcountlabs_usage_diagnostic }}
           HEADCOUNT_CHECK: ${{ inputs.headcountlabs_check }}
+          FORM_CHECK: ${{ inputs.headcountlabs_form_check }}
           EUROPE_REHEARSAL: ${{ inputs.headcountlabs_europe_rehearsal }}
           INDEX_CHECK: ${{ inputs.headcountlabs_optional_index_check }}
           SCOPES: ${{ inputs.optional_publication_scopes }}
@@ -120,8 +121,16 @@ jobs:
           KREATIVE_IDENTITY: ${{ inputs.optional_publication_kreative_identity }}
         run: |
           set -euo pipefail
-          if [[ "$KNOWN_BOARD_REVIEW" != "false" || -n "$BOARD_URLS" || "$USAGE_DIAGNOSTIC" != "false" || "$HEADCOUNT_CHECK" != "true" || -z "$EUROPE_REHEARSAL" || "$INDEX_CHECK" != "false" || -n "$SCOPES" || "$KREATIVE_FOUR" != "false" || "$KREATIVE_IDENTITY" != "false" ]]; then
-            echo "Choose only the isolated dual verification for a private report." >&2
+          if [[ "$KNOWN_BOARD_REVIEW" != "false" || -n "$BOARD_URLS" || "$USAGE_DIAGNOSTIC" != "false" || "$INDEX_CHECK" != "false" || "$KREATIVE_FOUR" != "false" || "$KREATIVE_IDENTITY" != "false" ]]; then
+            echo "Choose only one isolated private report mode." >&2
+            exit 2
+          fi
+          if [[ "$HEADCOUNT_CHECK" == "true" && -n "$EUROPE_REHEARSAL" && -z "$SCOPES" ]]; then
+            : # Existing exact dual verification path.
+          elif [[ "$HEADCOUNT_CHECK" == "false" && "${FORM_CHECK:-false}" == "false" && -z "$EUROPE_REHEARSAL" && -n "$SCOPES" && "${GITHUB_ACTOR_ID:-}" == "155632225" && "${GITHUB_ACTOR:-}" == "NicoCipher" && "${GITHUB_TRIGGERING_ACTOR:-}" == "NicoCipher" ]]; then
+            : # Exact optional employer source-only evidence, no Headcount key.
+          else
+            echo "Choose only the isolated dual verification for a private report, or an exclusive optional employer scope." >&2
             exit 2
           fi
           python - <<'PY' 2>/dev/null || { echo "Private link report rejected." >&2; exit 2; }
@@ -262,8 +271,10 @@ jobs:
           retention-days: 1
           compression-level: 0
       - name: Check exact optional employer publication and application form (no Neon/Sheets)
+        id: optional_job_check
         if: ${{ inputs.headcountlabs_usage_diagnostic != true && ((inputs.optional_publication_scopes != '' && inputs.headcountlabs_optional_index_check != true) || inputs.optional_publication_kreative_four == true) && inputs.optional_publication_kreative_identity != true }}
         env:
+          PRIVATE_RECIPIENT: ${{ inputs.private_link_report_recipient }}
           SCOPES: ${{ inputs.optional_publication_scopes }}
           KREATIVE_FOUR: ${{ inputs.optional_publication_kreative_four }}
           INDEX_CHECK: ${{ inputs.headcountlabs_optional_index_check }}
@@ -291,10 +302,15 @@ jobs:
           # GitHub uses a single-line workflow input; semicolons preserve scope boundaries.
           done <<< "${SCOPES//;/$'\n'}"
           if [[ "${KREATIVE_FOUR:-false}" == "true" ]]; then args+=(--kreative-four); fi
+          if [[ -n "${PRIVATE_RECIPIENT:-}" ]]; then
+            if [[ "${KREATIVE_FOUR:-false}" != "false" ]]; then exit 2; fi
+            args+=("--private-report-recipient=$PRIVATE_RECIPIENT" --private-report-output "$RUNNER_TEMP/jobsift-optional-private-link-report.enc")
+          fi
           python -m validation.optional_publication_evidence "${args[@]}" > "$report" 2>/dev/null || { rc=$?; echo "Isolated employer diagnostic failed before summary." >&2; exit "$rc"; }
           python - "$report" <<'PY' >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || { rc=$?; echo "Isolated summary incomplete." >&2; exit "$rc"; }
           import html
           import json
+          import os
           import sys
           from validation.public_review_summary import count, counts, label, labels, http_codes
           with open(sys.argv[1], encoding="utf-8") as f:
@@ -320,6 +336,21 @@ jobs:
                   codes = ", ".join(str(int(code)) for code in http_codes(row.get("http_statuses", []))) or "none"
                   holds = ", ".join(label(reason) for reason in labels(row.get("request_holds", []))) or "none"
                   print(f"  - HTTP statuses: {codes}; local holds: {holds}")
+          if os.environ.get("PRIVATE_RECIPIENT"):
+              from pathlib import Path
+              from job_scout.private_link_report import MAX_ENVELOPE_BYTES, private_report_workflow_context, validate_private_report_envelope
+              run, attempt = private_report_workflow_context(os.environ)
+              state, rows = report.get("private_report_status"), report.get("private_report_rows")
+              path = Path(os.environ["RUNNER_TEMP"]) / "jobsift-optional-private-link-report.enc"
+              if state == "sealed":
+                  if type(rows) is not int or not 1 <= rows <= 7 or rows != report["verified_candidates"] or path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_ENVELOPE_BYTES:
+                      raise ValueError("private report held")
+                  validate_private_report_envelope(path.read_bytes(), os.environ["PRIVATE_RECIPIENT"], run_id=run, attempt=attempt)
+                  with open(os.environ["GITHUB_OUTPUT"], "a", encoding="ascii") as handle:
+                      handle.write("optional_private_ready=true\n")
+              elif state not in {"held", "no_verified_rows"} or rows != 0 or path.exists() or path.is_symlink():
+                  raise ValueError("private report held")
+              print(f"Private encrypted source report: {state}; rows {rows}")
           print("No production admission, real history checks, database/Sheets writes, application submissions, or delivery. Valid candidates are not confirmed new Sheet links.")
           PY
       - name: Search public sources and show only aggregate evidence
@@ -468,6 +499,16 @@ jobs:
             exit 2
           fi
           python -m validation.breezy_identity_structure --fixed-kreative-identity >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || { rc=$?; echo "Isolated identity diagnostic incomplete." >&2; exit "$rc"; }
+
+      - name: Preserve private optional source ciphertext only
+        if: ${{ !cancelled() && inputs.private_link_report_recipient != '' && steps.optional_job_check.outputs.optional_private_ready == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: jobsift-optional-private-link-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/jobsift-optional-private-link-report.enc
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
 
   first_journal_preflight:
     if: ${{ ((inputs.headcount_journal_first == true && inputs.headcount_journal_continuation != true && inputs.headcount_self_service != true && inputs.owner_attests_current_continuity != true) || (inputs.headcount_journal_continuation == true && inputs.headcount_journal_first != true && inputs.headcount_self_service != true && inputs.owner_attests_current_continuity != true) || (inputs.headcount_self_service == true && inputs.owner_attests_current_continuity == true && inputs.headcount_journal_first != true && inputs.headcount_journal_continuation != true)) && inputs.headcount_self_service_setup != true && github.repository_id == '1356268330' && github.actor_id == '155632225' && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
