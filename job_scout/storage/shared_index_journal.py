@@ -91,6 +91,12 @@ class ConfirmedQuotaCooldown:
     admission_authority: bool = False
 
 
+@dataclass(frozen=True)
+class ConfirmedCounterMigration:
+    checkpoint_head: str
+    admission_authority: bool = False
+
+
 def _sha(value, length):
     return type(value) is str and re.fullmatch(f"[0-9a-f]{{{length}}}", value) is not None and value != "0" * length
 
@@ -280,4 +286,86 @@ class IndexQuotaJournal:
             head = self._commit(record, before, proposal.checkpoint, key)
             return ConfirmedQuotaSettlement(head, proposal.settled_count, proposal.held_count)
         except Exception:  # noqa: BLE001 -- ambiguous commit holds, no raw error.
+            raise IndexJournalHeld("index quota checkpoint held") from None
+
+
+    def migrate_after_reset(self, pin: IndexCheckpointPin, *, key: bytes, now: datetime, witness) -> ConfirmedCounterMigration:
+        """One exact new-month CAS; existing hosted authorities deny this distinct operation."""
+        try:
+            from job_scout.storage.shared_index_reset_migration import (
+                propose_post_reset_v3_migration,
+            )
+
+            record, before = self._begin(pin, key, "migrate_v2_after_reset")
+            successor = propose_post_reset_v3_migration(before, now=now, witness=witness, predecessor=pin)
+            if successor == before:
+                raise IndexJournalHeld("index quota checkpoint held")
+            head = self._commit(record, before, successor, key)
+            return ConfirmedCounterMigration(head)
+        except Exception:  # noqa: BLE001 -- ambiguous migration cannot issue authority or retry.
+            raise IndexJournalHeld("index quota checkpoint held") from None
+
+    def charge_v3(self, pin: IndexCheckpointPin, plan: SlotQuotaPlan, *, key: bytes,
+                  now: datetime, floor: ProviderFloor, admission) -> ConfirmedQuotaCharge:
+        """Distinct operation; no existing hosted writer grants it."""
+        try:
+            from job_scout.storage.shared_index_v3_slot_checkpoint import propose_v3_slot_charge
+            record,before=self._begin(pin,key,"v3_charge")
+            proposal=propose_v3_slot_charge(before,plan,now=now,floor=floor,admission=admission)
+            if proposal.reservations and proposal.checkpoint==before:
+                raise IndexJournalHeld("index quota checkpoint held")
+            head=self._commit(record,before,proposal.checkpoint,key)
+            return ConfirmedQuotaCharge(head,proposal.reservations,proposal.denial)
+        except Exception:  # noqa: BLE001 -- no ambiguous charge or retry.
+            raise IndexJournalHeld("index quota checkpoint held") from None
+
+    def settle_v3(self, pin: IndexCheckpointPin, receipts, *, key: bytes,
+                  now: datetime, floor: ProviderFloor) -> ConfirmedQuotaSettlement:
+        try:
+            from job_scout.storage.shared_index_v3_slot_checkpoint import propose_v3_slot_settlement
+            record,before=self._begin(pin,key,"v3_settle")
+            proposal=propose_v3_slot_settlement(before,receipts,now=now,floor=floor)
+            head=self._commit(record,before,proposal.checkpoint,key)
+            return ConfirmedQuotaSettlement(head,proposal.settled_count,proposal.held_count)
+        except Exception:  # noqa: BLE001 -- exact authenticated receipt only.
+            raise IndexJournalHeld("index quota checkpoint held") from None
+
+    def bootstrap_charge_v3(self, pin: IndexCheckpointPin, *, key: bytes, now: datetime,
+                            floor: ProviderFloor|None, standing_scope_verified: bool) -> ConfirmedQuotaCharge:
+        try:
+            from job_scout.storage.shared_index_v3_slot_checkpoint import (
+                propose_v3_bootstrap_charge,
+            )
+            record,before=self._begin(pin,key,"v3_bootstrap_charge")
+            proposal=propose_v3_bootstrap_charge(before,now=now,floor=floor,standing_scope_verified=standing_scope_verified)
+            if proposal.reservations and proposal.checkpoint==before:
+                raise IndexJournalHeld("index quota checkpoint held")
+            head=self._commit(record,before,proposal.checkpoint,key)
+            return ConfirmedQuotaCharge(head,proposal.reservations,proposal.denial)
+        except Exception:  # noqa: BLE001 -- no ambiguous receipt.
+            raise IndexJournalHeld("index quota checkpoint held") from None
+
+    def bootstrap_settle_v3(self,pin:IndexCheckpointPin,reservation:Reservation,*,key:bytes,now:datetime,
+                            actual_records:int,floor:ProviderFloor)->ConfirmedQuotaSettlement:
+        try:
+            from job_scout.storage.shared_index_v3_slot_checkpoint import (
+                propose_v3_bootstrap_settlement,
+            )
+            record,before=self._begin(pin,key,"v3_bootstrap_settle")
+            proposal=propose_v3_bootstrap_settlement(before,reservation,actual_records=actual_records,now=now,floor=floor)
+            head=self._commit(record,before,proposal.checkpoint,key)
+            return ConfirmedQuotaSettlement(head,proposal.settled_count,proposal.held_count)
+        except Exception:  # noqa: BLE001 -- no ambiguous receipt.
+            raise IndexJournalHeld("index quota checkpoint held") from None
+
+    def source_cooldown_v3(self,pin:IndexCheckpointPin,plan:SlotQuotaPlan,reservation:Reservation,*,key:bytes,
+                           now:datetime,observed_at:datetime,retry_after_seconds:int,admission)->ConfirmedQuotaCooldown:
+        try:
+            from job_scout.storage.shared_index_v3_slot_checkpoint import propose_v3_source_cooldown
+            record,before=self._begin(pin,key,"v3_cooldown")
+            proposal=propose_v3_source_cooldown(before,plan,reservation,now=now,
+                observed_at=observed_at,retry_after_seconds=retry_after_seconds,admission=admission)
+            head=self._commit(record,before,proposal.checkpoint,key)
+            return ConfirmedQuotaCooldown(head)
+        except Exception:  # noqa: BLE001 -- uncertain response never relaxes hold.
             raise IndexJournalHeld("index quota checkpoint held") from None

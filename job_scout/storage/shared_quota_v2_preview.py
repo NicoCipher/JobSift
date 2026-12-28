@@ -141,22 +141,27 @@ def _validate_hold(row):
         raise ValueError("unreconciled egress hold schema")
 
 
-def _validate_v1_snapshot(rows):
+def _validate_snapshot(rows, *, version, sources, prefixes):
     quota={row.query_id:row for row in rows if row.discovery_source==SHARED_INDEX_QUOTA_SOURCE}
     state_row=quota.get("__state__")
     if state_row is None or state_row.page!=0 or state_row.pages!=1:
         raise ValueError("authoritative predecessor aggregate missing")
     state=_decode(state_row.crawl_id,1024)
-    _validate_state(state)
+    if version == 1:
+        _validate_state(state)
+    elif version == 2:
+        validate_proposed_v2_aggregate(state)
+    else:
+        raise ValueError("unsupported aggregate schema")
     if state_row.updated_at!=state["last_at"]:
         raise ValueError("predecessor aggregate time mismatch")
     runs={}
     bootstrap_by_day={}
     tokens=set()
-    pending={"hcl":0,"pegel":0}
+    pending=dict.fromkeys(prefixes,0)
     pending_attempts=day_pending=0
-    known_confirmed={"hcl":0,"pegel":0}
-    known_requests={"hcl":0,"pegel":0}
+    known_confirmed=dict.fromkeys(prefixes,0)
+    known_requests=dict.fromkeys(prefixes,0)
     for row in rows:
         if row.discovery_source!=SHARED_INDEX_QUOTA_SOURCE:
             _validate_hold(row)
@@ -175,7 +180,7 @@ def _validate_v1_snapshot(rows):
             raise ValueError("future predecessor run")
         if _timestamp(row.updated_at).date().isoformat()<day or _timestamp(row.updated_at)>_timestamp(state["last_at"]):
             raise ValueError("predecessor run timestamp inconsistent")
-        _validate_run(value,scope,row.page)
+        _validate_run(value,scope,row.page,sources=sources)
         # A known overrun always halts v1. Even then the non-overrun
         # capped sum could never exceed the immutable run allowance:
         # pending maxima were reserved before any GET; settlement can
@@ -254,6 +259,17 @@ def _validate_v1_snapshot(rows):
                     or bootstrap is not True or marker["ready"]!=(actual==0)):
                 raise ValueError("ambiguous predecessor bootstrap owner")
     return state_row,state
+
+
+def _validate_v1_snapshot(rows):
+    return _validate_snapshot(rows, version=1, sources=frozenset(("headcountlabs","pegel")),
+                              prefixes=("hcl","pegel"))
+
+
+def validate_v2_snapshot(rows):
+    """Exact structural validation only; no migration or source admission."""
+    return _validate_snapshot(rows, version=2, sources=frozenset(source.value for source in ProposedSource),
+                              prefixes=("hcl","pegel","yub"))
 
 
 def validate_proposed_v2_aggregate(value: dict) -> None:
