@@ -41,7 +41,8 @@
       "cipher/native-freshness-priority": false,
       "cipher/review-resume-connection-preflight": false,
       "cipher/direct-verified-private-report": false,
-      "cipher/review-links-and-activation-window": false
+      "cipher/review-links-and-activation-window": false,
+      "cipher/recurring-query-parity-and-client-notice": false
     }
   }
 }

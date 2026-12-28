@@ -202,7 +202,7 @@ def produce_recurring_page(scope, *, journal_client, installation_token, provide
             raise IndexJournalHeld('recurring source held')
         if clock()>=deadline:
             raise IndexJournalHeld('recurring source held')
-        params=_request_parameters(brief,clock())
+        params=_request_parameters(brief,clock(),continuation=True)
         plan=SlotQuotaPlan(run.original_hour,(PlannedQuotaAttempt('headcountlabs',MAX_RECORDS),))
         charge_writer=writer(pin,'charge')
         charge,floor=IndexQuotaJournal(charge_writer).charge_recurring_headcount(pin,plan,key=checkpoint_key,now=clock(),
