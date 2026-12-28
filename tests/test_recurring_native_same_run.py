@@ -35,7 +35,7 @@ from job_scout.teamtailor_discovery_preparation import (
 )
 
 
-@pytest.mark.parametrize("case", ["success", "expiry", "changed_profile"])
+@pytest.mark.parametrize("case", ["success", "expiry", "changed_profile", "priority", "priority_reverse"])
 def test_same_run_native_proof_prepared_once_without_second_fetch(repo, monkeypatch, tmp_path, case):  # noqa: F811
     brief, sheet, dest, prior = setup(repo, monkeypatch, tmp_path)
     grant=PublicationPreparationGrant(prior.config,prior.client_id,prior.profile_id,prior.brief_sha256,
@@ -62,6 +62,14 @@ def test_same_run_native_proof_prepared_once_without_second_fetch(repo, monkeypa
         core_lead=extract_headcountlabs_lead(core,region='us',allowed_countries={'US'},brief=brief)
         assert core_lead.ats_candidate['target_identity']=='greenhouse:fixture'
         leads+=(core_lead,)
+    if case in ("priority", "priority_reverse"):
+        core_leads = tuple(extract_headcountlabs_lead(
+            _hcl_record(f"core-{post_id}", f"https://job-boards.greenhouse.io/fixture/jobs/{post_id}",
+                        "greenhouse", country="US", source_posting_id=post_id),
+            region="us", allowed_countries={"US"}, brief=brief)
+            for post_id in ("1234567", "7654321"))
+        assert all(item.ats_candidate["target_identity"] == "greenhouse:fixture" for item in core_leads)
+        leads = core_leads + leads if case == "priority" else leads + core_leads
     settled=RecurringDiscoveryPage(NOW,leads,(),(),_scope=scope)
     detail={**DETAIL,'applicantLocationRequirements':{'@type':'Country','name':'United States'}}
     calls=[]
@@ -76,7 +84,9 @@ def test_same_run_native_proof_prepared_once_without_second_fetch(repo, monkeypa
             if case=='changed_profile':
                 ClientDeliveryProfileStore(repo).update_controls(profile,daily_quota=6)
             return httpx.Response(200,text=FORM,headers={'content-type':'text/html'})
-        pytest.fail('unexpected request')
+        if case in ("priority", "priority_reverse") and request.url.host == "boards-api.greenhouse.io":
+            return httpx.Response(404)
+        pytest.fail("unexpected request")
     with httpx.Client(transport=httpx.MockTransport(respond),trust_env=False) as client:
         # A changed map cannot consume the page or make an employer request.
         with pytest.raises(IndexJournalHeld):
@@ -89,7 +99,7 @@ def test_same_run_native_proof_prepared_once_without_second_fetch(repo, monkeypa
                                   brief=brief,client=client,now=NOW,max_employer_requests=3,prepare_native=True)
         prep.page.clear()
         assert calls==[]
-        if case!='success':
+        if case in ("expiry", "changed_profile"):
             with pytest.raises(IndexJournalHeld):
                 route_precharged_page(settled,scope,preparation=prep,approved_companies=approved,
                     brief=brief,client=client,now=NOW,max_employer_requests=3,prepare_native=True)
@@ -99,13 +109,18 @@ def test_same_run_native_proof_prepared_once_without_second_fetch(repo, monkeypa
             return
         result=route_precharged_page(settled,scope,preparation=prep,approved_companies=approved,
                                      brief=brief,client=client,now=NOW,max_employer_requests=3,prepare_native=True)
-        assert calls==[URL,APPLY]
-        assert result['employer_requests_sent']==2
+        expected = [URL, APPLY]
+        if case in ("priority", "priority_reverse"):
+            assert calls[:2] == expected
+            assert len(calls) == 3 and "boards-api.greenhouse.io" in calls[2]
+            expected = list(calls)
+        assert calls == expected
+        assert result["employer_requests_sent"] == len(expected)
         assert result['native_prepared']==result['teamtailor_publication_prepared']==1
         with pytest.raises(IndexJournalHeld):
             route_precharged_page(settled,scope,preparation=prep,approved_companies=approved,
                                   brief=brief,client=client,now=NOW,max_employer_requests=3,prepare_native=True)
-        assert calls==[URL,APPLY]
+        assert calls == expected
     receipt=DailyBatchStore(repo).recover_unresolved(brief.client_id,dest.logical_uri)
     assert receipt.selected_count==1
     assert len(receipt.request.employer_publication_proofs)==1
