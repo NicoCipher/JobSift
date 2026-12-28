@@ -196,7 +196,7 @@ test("operations control fails closed without server command credentials", async
   await expect(page.getByRole("heading", { name: "Find Jobs" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Clients & Sheets" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "System Status" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Run sourcing now" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Run inventory refresh" })).toBeDisabled();
 
   await page.getByText("Advanced sourcing controls", { exact: true }).click();
   await expect(
@@ -635,7 +635,7 @@ test("unverified latest operator state locks state-dependent controls", async ({
     page.locator(".operator-command-center").getByRole("alert"),
   ).toContainText("Client state could not be verified");
   await expect(page.getByText(/No review batch is blocking/)).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Run sourcing now" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Run inventory refresh" })).toBeDisabled();
   await expect(page.getByRole("button", { name: "Check Sheet", exact: true }).last()).toBeDisabled();
   await expect(page.getByLabel("What do you want to do?")).toBeDisabled();
 
@@ -806,7 +806,7 @@ test("a newer authoritative snapshot can prove a dispatched command was supersed
   // Technical controls stay hidden during normal use; open them explicitly
   // for legacy backend-control regression coverage.
   await page.locator("#manual-controls > summary").click();
-  const runNow = page.getByRole("button", { name: "Run sourcing now" });
+  const runNow = page.getByRole("button", { name: "Run inventory refresh" });
   await expect(runNow).toBeEnabled();
   await runNow.click();
   await expect(runNow).toBeDisabled();

@@ -336,3 +336,40 @@ test("Sheets summary and cards stay readable without horizontal overflow on 390p
     expect(scrollWidth).toBeLessThanOrEqual(width + 1);
   }
 });
+
+
+test("Protected US search is a fixed owner workflow link, not a live dispatch", async ({ page }) => {
+  test.skip(process.env.NEXT_PUBLIC_JOBSIFT_OPERATOR === "1", "Runs in isolated fixture mode.");
+  let dispatches = 0;
+  await page.route("**/api/control/status**", route => route.fulfill({
+    status: 200, contentType: "application/json",
+    body: JSON.stringify(statusPayload({ control_ready: false, inventory_state: "disabled_manually" })),
+  }));
+  await page.route("**/api/control/dispatch**", route => { dispatches++; return route.abort(); });
+  await page.goto("/operations");
+  await page.setViewportSize({ width: 360, height: 800 });
+  const manual = page.locator("#manual-controls");
+  if (await manual.locator("summary").first().isVisible() && await manual.evaluate(el => el.tagName === "DETAILS" && !(el as HTMLDetailsElement).open)) {
+    await manual.locator("summary").first().click();
+  }
+  const protectedSearch = page.getByRole("region", { name: "Protected US search" });
+  await expect(protectedSearch.getByText("Protected US search", { exact: true })).toBeVisible();
+  const link = protectedSearch.getByRole("link", { name: "Open protected search" });
+  await expect(link).toHaveAttribute("href", "https://github.com/NicoCipher/JobSift/actions/workflows/review-source-search.yml");
+  await expect(link).toHaveAttribute("rel", "noopener noreferrer");
+  await expect(link).toHaveAttribute("target", "_blank");
+  await protectedSearch.getByText("One-time setup and search instructions").click();
+  await expect(protectedSearch.getByText(/cannot confirm that your saved policy is ready/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Run inventory refresh" })).toBeDisabled();
+  await page.context().route("https://github.com/NicoCipher/JobSift/actions/workflows/review-source-search.yml", route =>
+    route.fulfill({ status: 200, contentType: "text/html", body: "<h1>Protected workflow fixture</h1>" }),
+  );
+  const popup = page.waitForEvent("popup");
+  await link.click();
+  const newPage = await popup;
+  await expect(newPage.getByRole("heading", { name: "Protected workflow fixture" })).toBeVisible();
+  await newPage.close();
+  expect(dispatches).toBe(0);
+  const width = await page.evaluate(() => ({ scroll: document.documentElement.scrollWidth, client: document.documentElement.clientWidth }));
+  expect(width.scroll).toBeLessThanOrEqual(width.client);
+});

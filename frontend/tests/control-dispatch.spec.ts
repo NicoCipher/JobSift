@@ -205,7 +205,7 @@ for (const path of ["operations", "clients"] as const) {
     await page.goto("/" + path);
     const summary = path === "operations" ? "#manual-controls > summary" : ".client-extra-tools > summary";
     await page.locator(summary).click();
-    const button = page.getByRole("button", { name: path === "operations" ? "Run sourcing now" : "Find jobs now" });
+    const button = page.getByRole("button", { name: path === "operations" ? "Run inventory refresh" : "Find jobs now" });
     await expect(button).toBeEnabled();
     await button.click();
     await expect(page.locator(".operator-notice[data-tone=warning]")).toContainText("could not confirm");
@@ -226,7 +226,7 @@ for (const path of ["operations", "clients"] as const) {
     const peer = await page.context().newPage();
     await peer.goto("/" + path);
     await peer.locator(summary).click();
-    const peerButton = peer.getByRole("button", { name: path === "operations" ? "Run sourcing now" : "Find jobs now" });
+    const peerButton = peer.getByRole("button", { name: path === "operations" ? "Run inventory refresh" : "Find jobs now" });
     await expect(peerButton).toBeDisabled();
     expect(await page.evaluate(id => localStorage.getItem("jobsift:unconfirmed-dispatch:v1:" + id), requestedId)).toBe("1");
     confirmed = true;
