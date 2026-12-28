@@ -66,7 +66,7 @@ class SlotChargeProposal:
     admission_authority: bool = False
 
 
-def _scope(plan: SlotQuotaPlan, now: datetime) -> RunScope:
+def _scope(plan: SlotQuotaPlan, now: datetime, *, allow_yub=False) -> RunScope:
     if type(plan) is not SlotQuotaPlan or type(plan.attempts) is not tuple:
         raise ValueError("immutable quota plan required")
     hour = _utc(plan.original_hour)
@@ -74,7 +74,7 @@ def _scope(plan: SlotQuotaPlan, now: datetime) -> RunScope:
             or not 0 < len(plan.attempts) <= MAX_RUN_REQUESTS):
         raise ValueError("original quota hour or plan expired")
     if any(type(item) is not PlannedQuotaAttempt
-           or item.source not in {"headcountlabs", "pegel"}
+           or item.source not in ({"headcountlabs","pegel","yubhub"} if allow_yub else {"headcountlabs", "pegel"})
            or type(item.maximum_records) is not int
            or not 0 < item.maximum_records <= MAX_RUN_RECORDS
            for item in plan.attempts):
@@ -107,8 +107,8 @@ def _export(store: SourceDiscoveryStore) -> bytes:
         rows = tuple(CursorImage(*tuple(row)) for row in conn.execute(
             "SELECT discovery_source,query_id,crawl_id,page,pages,updated_at "
             "FROM source_discovery_cursors WHERE discovery_source=? "
-            "OR (discovery_source=? AND query_id=?)",
-            (SHARED_INDEX_QUOTA_SOURCE, PEGEL_COOLDOWN_SOURCE, PEGEL_COOLDOWN_KEY)).fetchall())
+            "OR (discovery_source IN (?,?) AND query_id=?)",
+            (SHARED_INDEX_QUOTA_SOURCE, PEGEL_COOLDOWN_SOURCE, "free-index:yubhub", PEGEL_COOLDOWN_KEY)).fetchall())
     return encode_counter_checkpoint(rows)
 
 

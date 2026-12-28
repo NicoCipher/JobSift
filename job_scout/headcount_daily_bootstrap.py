@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from threading import Lock
 
@@ -39,6 +40,22 @@ from job_scout.storage.shared_index_quota import ProviderFloor, Reservation, Run
 from job_scout.storage.shared_index_slot_checkpoint import _bootstrap_scope
 
 
+@dataclass(frozen=True, repr=False)
+class VerifiedBootstrapReset:
+    """In-memory evidence of the actual prior provider observation + durable settlement.
+
+    The protected host must still independently bind this object to the exact
+    authenticated account, checkpoint parent and current source continuity.
+    """
+    charge_head: str
+    permit: Reservation = field(repr=False)
+    settlement: ConfirmedQuotaSettlement
+    floor: ProviderFloor
+    account_key_sha256: str = field(repr=False)
+    observed_at: datetime
+    next_reset: datetime
+
+
 class DailyHeadcountBootstrapSession:
     def __init__(self, *, charge, account_key_sha256, original_hour, verified_at, deadline,
                  standing_account_scope_verified, client, clock, settle_confirmed):
@@ -53,7 +70,12 @@ class DailyHeadcountBootstrapSession:
         self.clock = clock
         self.settle_confirmed = settle_confirmed
         self._claimed = False
+        self._confirmed_reset = None
         self._lock = Lock()
+
+    @property
+    def confirmed_reset(self):
+        return self._confirmed_reset
 
     def _send_time_valid(self, now):
         return (type(now) is datetime and now.tzinfo is UTC and type(self.hour) is datetime
@@ -119,7 +141,8 @@ class DailyHeadcountBootstrapSession:
             _check_response_freshness(observed,sent,received)
             requests = _triad(observed,'X-Data-Requests',DAILY_REQUEST_CAP)
             records = _triad(observed,'X-Data-Records',FREE_TIER_RECORD_ALLOWANCE)
-            if _canonical_utc(_header(observed,'X-Data-Records-Reset'))!=_month_reset(sent):
+            next_reset = _canonical_utc(_header(observed,'X-Data-Records-Reset'))
+            if next_reset!=_month_reset(sent):
                 raise IndexJournalHeld('daily Headcount refresh held')
             body = _unique_json(observed)
             records = max(records,_analytics_records(body,request,sent,received,requests))
@@ -134,6 +157,8 @@ class DailyHeadcountBootstrapSession:
                     or type(result.settled_count) is not int or result.settled_count!=1
                     or type(result.held_count) is not int or result.held_count!=0 or actual!=0):
                 raise IndexJournalHeld('daily Headcount refresh held')
+            self._confirmed_reset=VerifiedBootstrapReset(charge.checkpoint_head,permit,result,floor,
+                                                        self.key_sha256,received,next_reset)
             return floor
         except Exception:  # noqa: BLE001 -- unknown request or settlement stays charged, no raw logs.
             raise IndexJournalHeld('daily Headcount refresh held') from None
