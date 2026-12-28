@@ -25,7 +25,10 @@ from job_scout.storage.shared_index_counter_snapshot import (
 )
 from job_scout.storage.shared_index_quota import ProviderFloor, QuotaDenial, Reservation, _decode
 from job_scout.storage.shared_index_slot_checkpoint import (
+    PlannedQuotaAttempt,
+    SlotChargeProposal,
     SlotQuotaPlan,
+    _scope,
     propose_continuity_bootstrap_charge,
     propose_daily_bootstrap_charge,
     propose_daily_bootstrap_settlement,
@@ -106,6 +109,27 @@ def _record_ok(record):
             and _sha(record.parent, 40) and record.head != record.parent
             and type(record.ciphertext) is bytes
             and 28 < len(record.ciphertext) <= MAX_COUNTER_CHECKPOINT_BYTES + 28)
+
+
+def _headcount_v3_plan(admission, now):
+    """Existing hosted HCL operation authority stays HCL-only after migration."""
+    from job_scout.storage.shared_index_v3_slot_checkpoint import V3SlotAdmission, _authorize
+    from job_scout.storage.shared_quota_v2_preview import ProposedSource
+
+    if type(admission) is not V3SlotAdmission:
+        raise ValueError("V3 Headcount scope held")
+    plan = SlotQuotaPlan(admission.original_hour, (PlannedQuotaAttempt("headcountlabs", 50),))
+    _authorize(plan, admission, now)
+    if len(admission.source_grants) != 1 or admission.source_grants[0][0] is not ProposedSource.HEADCOUNT:
+        raise ValueError("V3 Headcount scope held")
+    return plan
+
+
+def _checkpoint_aggregate(checkpoint):
+    rows = decode_counter_checkpoint(checkpoint)
+    state = _decode(next(row.crawl_id for row in rows if row.query_id == "__state__"), 1024)
+    marker = next((_decode(row.crawl_id, 1024) for row in rows if row.query_id == "__bootstrap__"), None)
+    return state, marker
 
 
 class IndexQuotaJournal:
@@ -198,7 +222,7 @@ class IndexQuotaJournal:
             raise IndexJournalHeld("index quota checkpoint held") from None
 
     def charge_recurring_headcount(self, pin: IndexCheckpointPin, plan: SlotQuotaPlan, *, key: bytes,
-                                   now: datetime, standing_account_scope_verified: bool):
+                                   now: datetime, standing_account_scope_verified: bool, v3_admission=None):
         """Read a same-day authenticated stored floor; no separate analytics GET hourly."""
         try:
             record, before = self._begin(pin, key, "charge")
@@ -206,15 +230,20 @@ class IndexQuotaJournal:
                     or type(plan) is not SlotQuotaPlan or len(plan.attempts) != 1
                     or plan.attempts[0].source != "headcountlabs"):
                 raise IndexJournalHeld("index quota checkpoint held")
-            rows = decode_counter_checkpoint(before)
-            state = _decode(next(row.crawl_id for row in rows if row.query_id == "__state__"), 1024)
-            marker = next((_decode(row.crawl_id, 1024) for row in rows if row.query_id == "__bootstrap__"), None)
+            state, marker = _checkpoint_aggregate(before)
             if (state["day"] != now.date().isoformat() or state["month"] != now.strftime("%Y-%m")
-                    or not marker or marker["day"] != state["day"] or marker["ready"] is not True
-                    or state["pegel_pending"] or state["pegel_confirmed"] or state["pegel_requests"]):
+                    or not marker or marker["day"] != state["day"] or marker["ready"] is not True):
                 raise IndexJournalHeld("index quota checkpoint held")
             floor = ProviderFloor(state["day"], state["month"], state["provider_records"], state["provider_requests"])
-            proposal = propose_slot_charge(before, plan, now=now, floor=floor)
+            if state["version"] == 2:
+                from job_scout.storage.shared_index_v3_slot_checkpoint import propose_v3_slot_charge
+                if plan != _headcount_v3_plan(v3_admission, now):
+                    raise IndexJournalHeld("index quota checkpoint held")
+                proposal = propose_v3_slot_charge(before, plan, now=now, floor=floor, admission=v3_admission)
+            else:
+                if state["pegel_pending"] or state["pegel_confirmed"] or state["pegel_requests"]:
+                    raise IndexJournalHeld("index quota checkpoint held")
+                proposal = propose_slot_charge(before, plan, now=now, floor=floor)
             if proposal.reservations and proposal.checkpoint == before:
                 raise IndexJournalHeld("index quota checkpoint held")
             head = self._commit(record, before, proposal.checkpoint, key)
@@ -223,12 +252,41 @@ class IndexQuotaJournal:
             raise IndexJournalHeld("index quota checkpoint held") from None
 
     def continuity_bootstrap_charge(self, pin: IndexCheckpointPin, *, key: bytes, now: datetime,
-                                    standing_account_scope_verified: bool) -> ConfirmedQuotaCharge:
+                                    standing_account_scope_verified: bool, v3_admission=None, migration_only=False) -> ConfirmedQuotaCharge:
         """One durable zero-record analytics reservation from real prior continuity."""
         try:
             record, before = self._begin(pin, key, "bootstrap_charge")
-            proposal = propose_continuity_bootstrap_charge(before, now=now,
-                            standing_account_scope_verified=standing_account_scope_verified)
+            state, marker = _checkpoint_aggregate(before)
+            if type(migration_only) is not bool:
+                raise IndexJournalHeld("index quota checkpoint held")
+            if migration_only:
+                # The one January migration can only start before today's
+                # bootstrap from a reconciled legacy predecessor.
+                if (standing_account_scope_verified is not True
+                        or type(now) is not datetime or now.tzinfo is not UTC
+                        or now.date().isoformat() != "2027-01-01"
+                        or state["version"] != 1 or state["halted"] is not False
+                        or state["day"] >= now.date().isoformat()
+                        or any(state[name] for name in ("pending_attempts", "day_pending_attempts",
+                            "hcl_pending", "pegel_pending"))
+                        or marker is not None and marker["day"] == now.date().isoformat()):
+                    raise IndexJournalHeld("index quota checkpoint held")
+                _headcount_v3_plan(v3_admission, now)
+            if state["version"] == 2:
+                from job_scout.storage.shared_index_v3_slot_checkpoint import (
+                    propose_v3_bootstrap_charge,
+                )
+                if standing_account_scope_verified is not True:
+                    raise IndexJournalHeld("index quota checkpoint held")
+                _headcount_v3_plan(v3_admission, now)
+                if marker is not None and marker["day"] == now.date().isoformat():
+                    proposal = SlotChargeProposal(
+                        before, (), QuotaDenial.REPLAY_OR_ORDER if marker["ready"] else QuotaDenial.BOOTSTRAP_HELD)
+                else:
+                    proposal = propose_v3_bootstrap_charge(before, now=now, floor=None, standing_scope_verified=True)
+            else:
+                proposal = propose_continuity_bootstrap_charge(before, now=now,
+                                standing_account_scope_verified=standing_account_scope_verified)
             if proposal.reservations and proposal.checkpoint == before:
                 raise IndexJournalHeld("index quota checkpoint held")
             head = self._commit(record, before, proposal.checkpoint, key)
@@ -237,10 +295,23 @@ class IndexQuotaJournal:
             raise IndexJournalHeld("index quota checkpoint held") from None
 
     def settle(self, pin: IndexCheckpointPin, receipts: tuple[tuple[Reservation, int], ...], *,
-               key: bytes, now: datetime, floor: ProviderFloor) -> ConfirmedQuotaSettlement:
+               key: bytes, now: datetime, floor: ProviderFloor, v3_admission=None) -> ConfirmedQuotaSettlement:
         try:
             record, before = self._begin(pin, key, "settle")
-            proposal = propose_slot_settlement(before, receipts, now=now, floor=floor)
+            state, _ = _checkpoint_aggregate(before)
+            if state["version"] == 2:
+                from job_scout.storage.shared_index_v3_slot_checkpoint import (
+                    propose_v3_slot_settlement,
+                )
+                plan = _headcount_v3_plan(v3_admission, now)
+                if (type(receipts) is not tuple or len(receipts) != 1 or type(receipts[0]) is not tuple
+                        or len(receipts[0]) != 2 or type(receipts[0][0]) is not Reservation
+                        or receipts[0][0].source != "headcountlabs" or receipts[0][0].ordinal != 0
+                        or receipts[0][0].max_records != 50 or receipts[0][0].scope != _scope(plan, now, allow_yub=True)):
+                    raise IndexJournalHeld("index quota checkpoint held")
+                proposal = propose_v3_slot_settlement(before, receipts, now=now, floor=floor)
+            else:
+                proposal = propose_slot_settlement(before, receipts, now=now, floor=floor)
             head = self._commit(record, before, proposal.checkpoint, key)
             return ConfirmedQuotaSettlement(head, proposal.settled_count, proposal.held_count)
         except Exception:  # noqa: BLE001 -- ambiguous commit holds, no raw error.
@@ -278,11 +349,20 @@ class IndexQuotaJournal:
 
     def bootstrap_settle(self, pin: IndexCheckpointPin, reservation: Reservation, *,
                          key: bytes, actual_records: int, now: datetime,
-                         floor: ProviderFloor) -> ConfirmedQuotaSettlement:
+                         floor: ProviderFloor, v3_admission=None) -> ConfirmedQuotaSettlement:
         try:
             record, before = self._begin(pin, key, "bootstrap_settle")
-            proposal = propose_daily_bootstrap_settlement(before, reservation, actual_records=actual_records,
-                                                          now=now, floor=floor)
+            state, _ = _checkpoint_aggregate(before)
+            if state["version"] == 2:
+                from job_scout.storage.shared_index_v3_slot_checkpoint import (
+                    propose_v3_bootstrap_settlement,
+                )
+                _headcount_v3_plan(v3_admission, now)
+                proposal = propose_v3_bootstrap_settlement(before, reservation, actual_records=actual_records,
+                                                            now=now, floor=floor)
+            else:
+                proposal = propose_daily_bootstrap_settlement(before, reservation, actual_records=actual_records,
+                                                              now=now, floor=floor)
             head = self._commit(record, before, proposal.checkpoint, key)
             return ConfirmedQuotaSettlement(head, proposal.settled_count, proposal.held_count)
         except Exception:  # noqa: BLE001 -- ambiguous commit holds, no raw error.
@@ -290,13 +370,17 @@ class IndexQuotaJournal:
 
 
     def migrate_after_reset(self, pin: IndexCheckpointPin, *, key: bytes, now: datetime, witness) -> ConfirmedCounterMigration:
-        """One exact new-month CAS; existing hosted authorities deny this distinct operation."""
+        """One exact new-month CAS; ordinary hosted source authority remains excluded."""
         try:
+            from job_scout.storage.shared_index_github_hosted import IndexGitHubHostedTransport
             from job_scout.storage.shared_index_reset_migration import (
                 propose_post_reset_v3_migration,
             )
 
             record, before = self._begin(pin, key, "migrate_v2_after_reset")
+            if (type(self._transport) is IndexGitHubHostedTransport
+                    and self._transport.validate_reset_migration_witness(witness) is not True):
+                raise IndexJournalHeld("index quota checkpoint held")
             successor = propose_post_reset_v3_migration(before, now=now, witness=witness, predecessor=pin)
             if successor == before:
                 raise IndexJournalHeld("index quota checkpoint held")

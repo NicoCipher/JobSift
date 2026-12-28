@@ -23,6 +23,11 @@ on:
         required: false
         type: boolean
         default: false
+      headcount_january_reset_migration:
+        description: January 1 quota reset only (with self-service and owner attestation; no job search)
+        required: false
+        type: boolean
+        default: false
       owner_attests_current_continuity:
         description: Confirm paid usage off, JobSift-only account, other sources held, unchanged credential and client profile, no key shadow, no unjournaled requests or unresolved external activity
         required: false
@@ -93,7 +98,7 @@ concurrency:
 
 jobs:
   review:
-    if: ${{ inputs.headcount_journal_first != true && inputs.headcount_journal_continuation != true && inputs.headcount_self_service != true && inputs.headcount_self_service_setup != true && inputs.owner_attests_current_continuity != true }}
+    if: ${{ inputs.headcount_journal_first != true && inputs.headcount_journal_continuation != true && inputs.headcount_self_service != true && inputs.headcount_self_service_setup != true && inputs.owner_attests_current_continuity != true && inputs.headcount_january_reset_migration != true }}
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
@@ -470,7 +475,7 @@ jobs:
           python -m validation.breezy_identity_structure --fixed-kreative-identity >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || { rc=$?; echo "Isolated identity diagnostic incomplete." >&2; exit "$rc"; }
 
   first_journal_preflight:
-    if: ${{ ((inputs.headcount_journal_first == true && inputs.headcount_journal_continuation != true && inputs.headcount_self_service != true && inputs.owner_attests_current_continuity != true) || (inputs.headcount_journal_continuation == true && inputs.headcount_journal_first != true && inputs.headcount_self_service != true && inputs.owner_attests_current_continuity != true) || (inputs.headcount_self_service == true && inputs.owner_attests_current_continuity == true && inputs.headcount_journal_first != true && inputs.headcount_journal_continuation != true)) && inputs.headcount_self_service_setup != true && github.repository_id == '1356268330' && github.actor_id == '155632225' && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
+    if: ${{ ((inputs.headcount_journal_first == true && inputs.headcount_journal_continuation != true && inputs.headcount_self_service != true && inputs.owner_attests_current_continuity != true && inputs.headcount_january_reset_migration != true) || (inputs.headcount_journal_continuation == true && inputs.headcount_journal_first != true && inputs.headcount_self_service != true && inputs.owner_attests_current_continuity != true && inputs.headcount_january_reset_migration != true) || (inputs.headcount_self_service == true && inputs.owner_attests_current_continuity == true && inputs.headcount_journal_first != true && inputs.headcount_journal_continuation != true)) && inputs.headcount_self_service_setup != true && github.repository_id == '1356268330' && github.actor_id == '155632225' && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
     runs-on: ubuntu-latest
     timeout-minutes: 4
     steps:
@@ -478,6 +483,7 @@ jobs:
         env:
           PRIVATE_RECIPIENT: ${{ inputs.private_link_report_recipient }}
           SELF_SERVICE_MODE: ${{ inputs.headcount_self_service }}
+          JANUARY_MIGRATION: ${{ inputs.headcount_january_reset_migration }}
           KNOWN_BOARD_REVIEW: ${{ inputs.known_board_review }}
           BOARD_URLS: ${{ inputs.board_urls }}
           USAGE_DIAGNOSTIC: ${{ inputs.headcountlabs_usage_diagnostic }}
@@ -491,6 +497,9 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$KNOWN_BOARD_REVIEW" == false && -z "$BOARD_URLS" && "$USAGE_DIAGNOSTIC" == false && "$HEADCOUNT_CHECK" == false && -z "$EUROPE_REHEARSAL" && "$FORM_CHECK" == false && "$INDEX_CHECK" == false && -z "$SCOPES" && "$KREATIVE_FOUR" == false && "$KREATIVE_IDENTITY" == false ]]
+          if [[ "$JANUARY_MIGRATION" == true ]]; then
+            [[ "$SELF_SERVICE_MODE" == true && "$(date -u +%F)" == "2027-01-01" ]]
+          fi
           if [[ "$SELF_SERVICE_MODE" == true ]]; then
             [[ -z "$PRIVATE_RECIPIENT" ]]
           else
@@ -500,7 +509,7 @@ jobs:
           fi
   first_journal_source:
     needs: first_journal_preflight
-    if: ${{ needs.first_journal_preflight.result == 'success' && ((inputs.headcount_journal_first == true && inputs.headcount_journal_continuation != true && inputs.headcount_self_service != true && inputs.owner_attests_current_continuity != true) || (inputs.headcount_journal_continuation == true && inputs.headcount_journal_first != true && inputs.headcount_self_service != true && inputs.owner_attests_current_continuity != true) || (inputs.headcount_self_service == true && inputs.owner_attests_current_continuity == true && inputs.headcount_journal_first != true && inputs.headcount_journal_continuation != true)) && inputs.headcount_self_service_setup != true && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
+    if: ${{ needs.first_journal_preflight.result == 'success' && ((inputs.headcount_journal_first == true && inputs.headcount_journal_continuation != true && inputs.headcount_self_service != true && inputs.owner_attests_current_continuity != true && inputs.headcount_january_reset_migration != true) || (inputs.headcount_journal_continuation == true && inputs.headcount_journal_first != true && inputs.headcount_self_service != true && inputs.owner_attests_current_continuity != true && inputs.headcount_january_reset_migration != true) || (inputs.headcount_self_service == true && inputs.owner_attests_current_continuity == true && inputs.headcount_journal_first != true && inputs.headcount_journal_continuation != true)) && inputs.headcount_self_service_setup != true && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
     environment: jobsift-index-journal-genesis-dec27
     permissions:
       contents: read
@@ -568,6 +577,7 @@ jobs:
           JOBSIFT_INDEX_HCL_SELF_SERVICE_MODE: ${{ inputs.headcount_self_service }}
           JOBSIFT_INDEX_HCL_SELF_SERVICE_HEAD: ${{ vars.JOBSIFT_INDEX_HCL_SELF_SERVICE_HEAD }}
           JOBSIFT_INDEX_HCL_SELF_SERVICE_OWNER_ATTESTS: ${{ inputs.owner_attests_current_continuity }}
+          JOBSIFT_INDEX_HCL_JANUARY_MIGRATION: ${{ inputs.headcount_january_reset_migration }}
           JOBSIFT_INDEX_HCL_SELF_SERVICE_RECIPIENT: ${{ vars.JOBSIFT_INDEX_HCL_SELF_SERVICE_RECIPIENT }}
           JOBSIFT_INDEX_HCL_SELF_SERVICE_POLICY: ${{ secrets.JOBSIFT_INDEX_HCL_SELF_SERVICE_POLICY }}
           JOBSIFT_INDEX_HCL_SELF_SERVICE_POLICY_SHA: ${{ vars.JOBSIFT_INDEX_HCL_SELF_SERVICE_POLICY_SHA }}
@@ -609,7 +619,7 @@ jobs:
             python -m job_scout.headcount_first_journal_run
           fi
           if [[ "$JOBSIFT_INDEX_HCL_FIRST_MODE" == true && -f "$RUNNER_TEMP/jobsift-first-managed-delivery.enc" ]]; then echo "candidate=true" >> "$GITHUB_OUTPUT"; fi
-          if [[ ( "$JOBSIFT_INDEX_HCL_CONTINUATION_MODE" == true || "$JOBSIFT_INDEX_HCL_SELF_SERVICE_MODE" == true ) && -f "$RUNNER_TEMP/jobsift-continuation-managed-delivery.enc" ]]; then echo "continuation_candidate=true" >> "$GITHUB_OUTPUT"; fi
+          if [[ "$JOBSIFT_INDEX_HCL_JANUARY_MIGRATION" != true && ( "$JOBSIFT_INDEX_HCL_CONTINUATION_MODE" == true || "$JOBSIFT_INDEX_HCL_SELF_SERVICE_MODE" == true ) && -f "$RUNNER_TEMP/jobsift-continuation-managed-delivery.enc" ]]; then echo "continuation_candidate=true" >> "$GITHUB_OUTPUT"; fi
       - name: Upload only encrypted private managed candidate
         if: ${{ steps.first_source.outputs.candidate == 'true' }}
         uses: actions/upload-artifact@v4
@@ -629,7 +639,7 @@ jobs:
           retention-days: 1
 
   self_service_setup:
-    if: ${{ inputs.headcount_self_service_setup == true && inputs.owner_attests_current_continuity == true && inputs.headcount_self_service != true && inputs.headcount_journal_first != true && inputs.headcount_journal_continuation != true && github.repository_id == '1356268330' && github.actor_id == '155632225' && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
+    if: ${{ inputs.headcount_self_service_setup == true && inputs.owner_attests_current_continuity == true && inputs.headcount_january_reset_migration != true && inputs.headcount_self_service != true && inputs.headcount_journal_first != true && inputs.headcount_journal_continuation != true && github.repository_id == '1356268330' && github.actor_id == '155632225' && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
     environment: jobsift-index-journal-genesis-dec27
     permissions:
       contents: read

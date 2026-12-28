@@ -31,6 +31,8 @@ from job_scout.headcountlabs import (
     LEAD_LIST_FIELDS,
     HeadcountLabsDiscovery,
     HeadcountLabsLead,
+    _default_candidate_extractor,
+    _prefer_admitted_sibling,
     extract_headcountlabs_lead,
     unwrap_field,
 )
@@ -73,6 +75,7 @@ class VerifiedStandingHeadcountScope:
     approved_registry_sha256: str | None = field(default=None, repr=False)
     registry_snapshot: RecurringRegistrySnapshot | None = field(default=None, repr=False)
     registry_issued_at: datetime | None = field(default=None, repr=False)
+    standing_policy_sha256: str | None = field(default=None, repr=False)
 
 
 class _VerificationClaim:
@@ -172,6 +175,18 @@ def produce_recurring_page(scope, *, journal_client, installation_token, provide
             raise IndexJournalHeld('recurring source held')
         run=scope.run
         deadline=min(scope.expires_at,run.original_hour+timedelta(hours=1))
+        plan=SlotQuotaPlan(run.original_hour,(PlannedQuotaAttempt('headcountlabs',MAX_RECORDS),))
+        v3_admission=None
+        if scope.standing_policy_sha256 is not None:
+            from job_scout.storage.shared_index_v3_slot_checkpoint import (
+                V3SlotAdmission,
+                v3_plan_digest,
+            )
+            from job_scout.storage.shared_quota_v2_preview import ProposedSource
+            if not _sha(scope.standing_policy_sha256,64):
+                raise IndexJournalHeld('recurring source held')
+            v3_admission=V3SlotAdmission(run.original_hour,v3_plan_digest(plan),
+                ((ProposedSource.HEADCOUNT,scope.standing_policy_sha256),),run.verified_at,deadline)
         def writer(pin,operation):
             _verify_rules(journal_client,installation_token)
             return _writer(journal_client,installation_token,run,pin,operation,clock(),deadline,clock)
@@ -179,14 +194,14 @@ def produce_recurring_page(scope, *, journal_client, installation_token, provide
             standing_writer_scope_verified=True,protected_history_continuity_verified=True,clock=clock)
         bootstrap_writer=writer(pin,'bootstrap_charge')
         bootstrap=IndexQuotaJournal(bootstrap_writer).continuity_bootstrap_charge(pin,key=checkpoint_key,now=clock(),
-            standing_account_scope_verified=True)
+            standing_account_scope_verified=True,v3_admission=v3_admission)
         if bootstrap.reservations:
             charged=bootstrap_writer.confirmed_successor_pin()
             settled=[]
             def bootstrap_settle(*,permit,actual_records,floor):
                 transport=writer(charged,'bootstrap_settle')
                 result=IndexQuotaJournal(transport).bootstrap_settle(charged,permit,key=checkpoint_key,
-                    actual_records=actual_records,now=clock(),floor=floor)
+                    actual_records=actual_records,now=clock(),floor=floor,v3_admission=v3_admission)
                 if result.settled_count==1 and result.held_count==0:
                     settled.append(transport.confirmed_successor_pin())
                 return result
@@ -203,16 +218,15 @@ def produce_recurring_page(scope, *, journal_client, installation_token, provide
         if clock()>=deadline:
             raise IndexJournalHeld('recurring source held')
         params=_request_parameters(brief,clock())
-        plan=SlotQuotaPlan(run.original_hour,(PlannedQuotaAttempt('headcountlabs',MAX_RECORDS),))
         charge_writer=writer(pin,'charge')
         charge,floor=IndexQuotaJournal(charge_writer).charge_recurring_headcount(pin,plan,key=checkpoint_key,now=clock(),
-            standing_account_scope_verified=True)
+            standing_account_scope_verified=True,v3_admission=v3_admission)
         if charge.denial is not None or len(charge.reservations)!=1:
             raise IndexJournalHeld('recurring source held')
         charged=charge_writer.confirmed_successor_pin()
         def settle_confirmed(*,permit,actual_records,floor):
             transport=writer(charged,'settle')
-            return IndexQuotaJournal(transport).settle(charged,((permit,actual_records),),key=checkpoint_key,now=clock(),floor=floor)
+            return IndexQuotaJournal(transport).settle(charged,((permit,actual_records),),key=checkpoint_key,now=clock(),floor=floor,v3_admission=v3_admission)
         evidence=HeadcountHourlyListEvidence(plan,charge,httpx.URL('https://api.headcountlabs.com/v1/jobs',params=params),
             hashlib.sha256(account_key.encode()).hexdigest(),floor,run.verified_at,True,True,True)
         with TemporaryDirectory(prefix='jobsift-recurring-source-') as tmp:
@@ -230,7 +244,12 @@ def produce_recurring_page(scope, *, journal_client, installation_token, provide
                     and isinstance(unwrap_field(record['locations']),list) and isinstance(record['postings'],list)
                     and all(isinstance(posting,dict) for posting in record['postings']) for record in page):
                 raise IndexJournalHeld('recurring source held')
-            leads=tuple(extract_headcountlabs_lead(record,region='us',allowed_countries={'US'},brief=brief) for record in page)
+            admitted=set(snapshot.approved_companies())
+            leads=tuple(_prefer_admitted_sibling(
+                record, extract_headcountlabs_lead(record,region='us',allowed_countries={'US'},brief=brief),
+                region='us',allowed_countries={'US'},brief=brief,
+                candidate_extractor=_default_candidate_extractor,admitted=admitted,
+            ) for record in page)
             present, selected, native = _coverage(page,leads)
             return RecurringDiscoveryPage(run.original_hour,leads,present,selected,native_candidates=native,_scope=scope)
     except Exception:  # noqa: BLE001 -- money and private provider data remain held on unknown outcomes.

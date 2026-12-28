@@ -39,7 +39,8 @@ from job_scout.storage.shared_index_quota import ProviderFloor
 
 @pytest.mark.parametrize("ready",[True,False])
 @pytest.mark.parametrize("self_service",[True,False])
-def test_manual_continuation_existing_pipeline_positive_and_no_replay(ready,self_service):
+@pytest.mark.parametrize("v3",[True,False])
+def test_manual_continuation_existing_pipeline_positive_and_no_replay(ready,self_service,v3):
     now=datetime.now(UTC)
     hour=now.replace(minute=0,second=0,microsecond=0)
     key=os.urandom(32)
@@ -47,7 +48,13 @@ def test_manual_continuation_existing_pipeline_positive_and_no_replay(ready,self
     with patch('test_shared_index_slot_checkpoint.NOW',seed_at), patch('test_shared_index_slot_checkpoint._floor',
                 return_value=ProviderFloor(seed_at.date().isoformat(),seed_at.strftime('%Y-%m'),0,0)):
         fixture=Fixture(key)
-        fixture.record=IndexCheckpointRecord('a'*40,'b'*40,seal_counter_checkpoint(decode_counter_checkpoint(_seed()),
+        rows=decode_counter_checkpoint(_seed())
+        if v3:
+            # Synthetic codec image for the current wall clock only; the actual
+            # January receipt and migration are tested separately.
+            from test_shared_counter_v3_codec import _v2
+            rows=_v2(rows)
+        fixture.record=IndexCheckpointRecord('a'*40,'b'*40,seal_counter_checkpoint(rows,
             key=key,repository_id=REPOSITORY_ID,ref=JOURNAL_REF,parent='b'*40))
     run=scope.VerifiedManualContinuationRun(12345,'c'*40,hour,now,fixture.pin())
     brief=SearchBrief.model_validate({'client_id':'synthetic-continuation','target_roles':['Software Engineer'],
@@ -132,7 +139,8 @@ def test_manual_continuation_existing_pipeline_positive_and_no_replay(ready,self
                 'recipient_sha256':hashlib.sha256(public.encode()).hexdigest(),'region':'us','max_records':50,
                 'max_list_requests':1,'max_employer_requests':5,'other_sources_held':True,'no_paid_usage':True,
                 'sole_account_consumer':True,'no_unjournaled_activity':True,
-                'no_unresolved_external_requests':True,'no_credential_shadow':True,'source_only':True,'issued_at':(now-timedelta(minutes=1)).isoformat(),
+                'no_unresolved_external_requests':True,'no_credential_shadow':True,'source_only':True,
+                'january_migration_mode':'owner_explicit_reset_only_2027-01-01','issued_at':(now-timedelta(minutes=1)).isoformat(),
                 'expires_at':(now+timedelta(hours=1)).isoformat()}
             raw_self=self_scope.seal_policy_record(self_policy,checkpoint_key=key,source_head=run.head)
             env.update({'GITHUB_EVENT_PATH':str(event),'JOBSIFT_INDEX_HCL_SELF_SERVICE_MODE':'true','JOBSIFT_INDEX_HCL_SELF_SERVICE_HEAD':run.head,

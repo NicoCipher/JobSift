@@ -10,6 +10,7 @@ from datetime import timedelta
 from unittest.mock import patch
 
 import httpx
+import pytest
 from test_shared_index_journal import NOW, JournalFixture
 
 from job_scout import headcount_recurring_source as source
@@ -94,8 +95,28 @@ class RecurringSourceTests(unittest.TestCase):
             self.assertTrue(_core_held(positive,_core_negative_holds((positive,negative))))
 
     def test_daily_refresh_then_one_common_list_and_same_hour_replay(self):
+        self._daily_refresh()
+
+    def test_daily_refresh_then_one_common_list_after_v3_migration(self):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            from test_shared_index_v3_slots import _setup
+            checkpoint,_ = _setup(monkeypatch)
+        self._daily_refresh(checkpoint=checkpoint)
+
+    def _daily_refresh(self, *, checkpoint=None):
         key=os.urandom(32)
         fixture=Fixture(key)
+        if checkpoint is not None:
+            from job_scout.storage.shared_index_checkpoint_encryption import seal_counter_checkpoint
+            from job_scout.storage.shared_index_counter_snapshot import decode_counter_checkpoint
+            from job_scout.storage.shared_index_journal import (
+                JOURNAL_REF,
+                REPOSITORY_ID,
+                IndexCheckpointRecord,
+            )
+            fixture.record=IndexCheckpointRecord("a"*40,"b"*40,seal_counter_checkpoint(
+                decode_counter_checkpoint(checkpoint),key=key,repository_id=REPOSITORY_ID,
+                ref=JOURNAL_REF,parent="b"*40))
         account='synthetic-key'
         tomorrow=NOW+timedelta(days=1)
         run=VerifiedRecurringRun(123,'a'*40,tomorrow,'primary',tomorrow)
@@ -107,16 +128,18 @@ class RecurringSourceTests(unittest.TestCase):
         snapshot=source.RecurringRegistrySnapshot((('greenhouse:fixture','Synthetic'),),'b'*64,None,registry,'core',False,tomorrow)
         scope=source.VerifiedStandingHeadcountScope(run,hmac.new(key,account.encode(),hashlib.sha256).hexdigest(),
             tomorrow+timedelta(minutes=30),provisioning_payload_sha256(brief.model_dump(mode='json')),
-            _stable_brief_fingerprint(brief),'c'*64,1,'us',50,True,True,True,True,True,registry,snapshot,tomorrow)
+            _stable_brief_fingerprint(brief),'c'*64,1,'us',50,True,True,True,True,True,registry,snapshot,tomorrow,
+            'e'*64 if checkpoint is not None else None)
         calls=[]
+        prior_records=3 if checkpoint is not None else 0
         def handler(_transport,request):
             calls.append(request.url.path)
             analytics=request.url.path=='/v1/usage/analytics'
             self.assertEqual(fixture.creations,1 if analytics else 3)
             fields={'content-type':'application/json','X-Data-Requests-Window':'day',
                 'X-Data-Requests-Used':'1' if analytics else '2','X-Data-Requests-Limit':'1000',
-                'X-Data-Requests-Remaining':'999' if analytics else '998','X-Data-Records-Used':'0' if analytics else '1',
-                'X-Data-Records-Limit':'100000','X-Data-Records-Remaining':'100000' if analytics else '99999',
+                'X-Data-Requests-Remaining':'999' if analytics else '998','X-Data-Records-Used':str(prior_records if analytics else prior_records+1),
+                'X-Data-Records-Limit':'100000','X-Data-Records-Remaining':str(100000-prior_records-int(not analytics)),
                 'X-Data-Records-Charged':'0' if analytics else '1',
                 'X-Data-Records-Reset':_month_reset(tomorrow).strftime('%Y-%m-%dT%H:%M:%SZ')}
             if analytics:
@@ -124,7 +147,12 @@ class RecurringSourceTests(unittest.TestCase):
             else:
                 self.assertEqual(request.url.path,'/v1/jobs')
                 self.assertEqual(request.url.params['limit'],'50')
-                postings=[{'source':p,'posting_status':'listed'} for p in source.ATS_PROVIDERS]
+                def posting(board, ident):
+                    url=f'https://job-boards.greenhouse.io/{board}/jobs/{ident}'
+                    return {'source':'greenhouse','posting_status':'listed',
+                        'source_posting_id':ident,'application_url':url,'posting_url':url}
+                postings=[posting('other','456'),posting('fixture','123')]+[
+                    {'source':p,'posting_status':'listed'} for p in source.ATS_PROVIDERS if p!='greenhouse']
                 body={'data':[{'job_id':'fixture','currentness':'current','stale':False,
                     'employer_name':{'state':'known','value':'Fictional'},
                     'title':{'state':'known','value':'Software Engineer'},
@@ -154,6 +182,10 @@ class RecurringSourceTests(unittest.TestCase):
             self.assertEqual(fixture.creations,0)
             page=call()
             self.assertEqual(dict(page.present),dict.fromkeys(source.ATS_PROVIDERS,1))
+            self.assertEqual(len(page.leads),1)
+            self.assertEqual(page.leads[0].ats_candidate['target_identity'],'greenhouse:fixture')
+            self.assertEqual(page.leads[0].provider_posting_id,'123')
+            self.assertEqual(dict(page.selected)['greenhouse'],1)
             self.assertEqual(calls,['/v1/usage/analytics','/v1/jobs'])
             self.assertEqual(fixture.creations,4)
             with self.assertRaises(IndexJournalHeld):

@@ -61,7 +61,8 @@ def _policy_fields(*, source_head, stored, stable, profile, revision, recipient,
              'recipient_sha256': hashlib.sha256(recipient.encode()).hexdigest(), 'region': 'us', 'max_records': 50,
              'max_list_requests': 1, 'max_employer_requests': 5, 'other_sources_held': True,
              'no_paid_usage': True, 'sole_account_consumer': True, 'no_unjournaled_activity': True,
-             'no_unresolved_external_requests': True, 'no_credential_shadow': True, 'source_only': True}
+             'no_unresolved_external_requests': True, 'no_credential_shadow': True, 'source_only': True,
+             'january_migration_mode': 'owner_explicit_reset_only_2027-01-01'}
 
 
 def _envelope_material(checkpoint_key, source_head):
@@ -152,6 +153,9 @@ def check_workflow_attestation(env):
     inputs = event['inputs']
     _require(inputs.get('headcount_self_service') == 'true'
              and inputs.get('owner_attests_current_continuity') == 'true'
+             and inputs.get('headcount_january_reset_migration') in (None,'false','true')
+             and ((inputs.get('headcount_january_reset_migration') == 'true')
+                  == (env.get('JOBSIFT_INDEX_HCL_JANUARY_MIGRATION') == 'true'))
              and all(inputs.get(field) in (None,'false') for field in (
                  'headcount_self_service_setup','headcount_journal_first','headcount_journal_continuation',
                  'known_board_review','headcountlabs_usage_diagnostic','headcountlabs_check','headcountlabs_form_check',

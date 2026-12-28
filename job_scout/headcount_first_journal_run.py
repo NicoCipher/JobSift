@@ -102,12 +102,18 @@ def _private_brief(env, *, prefix="JOBSIFT_INDEX_HCL_FIRST"):
     return brief,stored,stable,profile
 
 
-def _writer(client,token,run,pin,operation,now,deadline=None):
+def _writer(client,token,run,pin,operation,now,deadline=None,*,reset_witness=None):
     expiry=min(now+timedelta(minutes=5),run.original_hour+timedelta(hours=1),
                deadline if deadline is not None else run.original_hour+timedelta(hours=1))
     _require(now<expiry)
-    proof=VerifiedIndexHostedWriter(pin,operation,run.run_id,run.head,hashlib.sha256(token.encode()).hexdigest(),
+    arguments=(pin,operation,run.run_id,run.head,hashlib.sha256(token.encode()).hexdigest(),
         client._transport,now,expiry,True,True,True)
+    if reset_witness is not None:
+        from job_scout.storage.shared_index_github_hosted import VerifiedIndexResetMigrationWriter
+        _require(operation=="migrate_v2_after_reset")
+        proof=VerifiedIndexResetMigrationWriter(*arguments,reset_witness=reset_witness)
+    else:
+        proof=VerifiedIndexHostedWriter(*arguments)
     return IndexGitHubHostedTransport(proof=proof,token=token,client=client,clock=lambda:datetime.now(UTC))
 
 
@@ -276,8 +282,14 @@ def _select_private_receipt(routing, candidates, negatives):
     return None
 
 
-def _source(env, *, summary_out=None):
+def _source(env, *, summary_out=None, clock=None):
+    if clock is None:
+        clock=lambda:datetime.now(UTC)
     self_service=env.get("JOBSIFT_INDEX_HCL_SELF_SERVICE_MODE")=="true"
+    migration_flag=env.get("JOBSIFT_INDEX_HCL_JANUARY_MIGRATION")
+    _require(migration_flag in (None,"false","true"))
+    migration_only=migration_flag=="true"
+    _require(not migration_only or self_service and clock().date().isoformat()=="2027-01-01")
     continuation=env.get("JOBSIFT_INDEX_HCL_CONTINUATION_MODE")=="true" or self_service
     _require(not continuation or env.get("JOBSIFT_INDEX_HCL_FIRST_MODE")!="true")
     _require(not self_service or env.get("JOBSIFT_INDEX_HCL_CONTINUATION_MODE")!="true")
@@ -287,7 +299,7 @@ def _source(env, *, summary_out=None):
     recipient=env.get("JOBSIFT_INDEX_HCL_SELF_SERVICE_RECIPIENT", "") if self_service else env.get(prefix+"_RECIPIENT", "")
     validate_private_report_recipient(recipient,run_id=run_id,attempt=attempt)
     brief,stored,stable,profile=_private_brief(env,prefix=prefix)
-    now=datetime.now(UTC)
+    now=clock()
     key=base64.b64decode(env.get("JOBSIFT_INDEX_JOURNAL_AEAD_KEY", ""),validate=True)
     _require(len(key)==32)
     api_key=resolve_api_key(env.get("HEADCOUNTLABS_API_KEY"))
@@ -311,79 +323,114 @@ def _source(env, *, summary_out=None):
             managed=None
             if self_service:
                 predecessor=resolve_recurring_predecessor(github,token,key,standing_writer_scope_verified=True,
-                    protected_history_continuity_verified=True,clock=lambda:datetime.now(UTC))
-                run,created=verify_self_service_run(github,env,now=datetime.now(UTC),predecessor=predecessor)
+                    protected_history_continuity_verified=True,clock=lambda:clock())
+                run,created=verify_self_service_run(github,env,now=clock(),predecessor=predecessor)
                 _require(run.run_id==run_id)
                 managed=verify_self_service_policy(env,run,created=created,stored=stored,stable=stable,profile=profile,
-                    recipient=recipient,account_key=api_key,checkpoint_key=key,source_head=source_head,now=datetime.now(UTC))
+                    recipient=recipient,account_key=api_key,checkpoint_key=key,source_head=source_head,now=clock())
                 deadline=managed.deadline
             elif continuation:
-                managed=verify_manual_continuity(env,run,stored=stored,stable=stable,profile=profile,now=datetime.now(UTC))
+                managed=verify_manual_continuity(env,run,stored=stored,stable=stable,profile=profile,now=clock())
                 deadline=managed.deadline
             else:
-                deadline=verify_first_headcount_continuity(env,run,now=datetime.now(UTC))
+                deadline=verify_first_headcount_continuity(env,run,now=clock())
             def current_continuity():
                 if self_service:
                     _require(verify_self_service_policy(env,run,created=created,stored=stored,stable=stable,profile=profile,
-                        recipient=recipient,account_key=api_key,checkpoint_key=key,source_head=source_head,now=datetime.now(UTC))==managed)
+                        recipient=recipient,account_key=api_key,checkpoint_key=key,source_head=source_head,now=clock())==managed)
                 elif continuation:
                     _require(verify_manual_continuity(env,run,stored=stored,stable=stable,profile=profile,
-                                                      now=datetime.now(UTC))==managed)
+                                                      now=clock())==managed)
                 else:
-                    _require(verify_first_headcount_continuity(env,run,now=datetime.now(UTC))==deadline)
+                    _require(verify_first_headcount_continuity(env,run,now=clock())==deadline)
             def staged_writer(pin,operation):
                 current_continuity()
                 _verify_rules(github,token)
-                return _writer(github,token,run,pin,operation,datetime.now(UTC),deadline if continuation else None)
-            params=_request_parameters(brief,now,continuation=continuation)
+                return _writer(github,token,run,pin,operation,clock(),deadline if continuation else None)
+            params=None if migration_only else _request_parameters(brief,now,continuation=continuation)
             plan=SlotQuotaPlan(run.original_hour,(PlannedQuotaAttempt("headcountlabs",MAX_RECORDS),))
+            v3_admission = None
+            if continuation:
+                from job_scout.storage.shared_index_v3_slot_checkpoint import (
+                    V3SlotAdmission,
+                    v3_plan_digest,
+                )
+                from job_scout.storage.shared_quota_v2_preview import ProposedSource
+                v3_admission = V3SlotAdmission(run.original_hour,v3_plan_digest(plan),
+                    ((ProposedSource.HEADCOUNT,managed.attestation_sha256),),run.verified_at,deadline)
             if continuation:
                 current_continuity()
                 # Exact independently pinned descendant; never reuse the first
                 # genesis or infer owner approval from the mutable journal ref.
                 pin=resolve_recurring_predecessor(github,token,key,standing_writer_scope_verified=True,
-                    protected_history_continuity_verified=True,clock=lambda:datetime.now(UTC))
+                    protected_history_continuity_verified=True,clock=lambda:clock())
                 _require(pin==run.predecessor)
                 bootstrap_writer=staged_writer(pin,'bootstrap_charge')
                 bootstrap=IndexQuotaJournal(bootstrap_writer).continuity_bootstrap_charge(pin,key=key,
-                    now=datetime.now(UTC),standing_account_scope_verified=True)
+                    now=clock(),standing_account_scope_verified=True,v3_admission=v3_admission,
+                    migration_only=migration_only)
                 if bootstrap.reservations:
                     bootstrap_pin=bootstrap_writer.confirmed_successor_pin()
                     settled=[]
                     def bootstrap_settle(*,permit,actual_records,floor):
                         transport=staged_writer(bootstrap_pin,'bootstrap_settle')
                         result=IndexQuotaJournal(transport).bootstrap_settle(bootstrap_pin,permit,key=key,
-                            actual_records=actual_records,now=datetime.now(UTC),floor=floor)
+                            actual_records=actual_records,now=clock(),floor=floor,v3_admission=v3_admission)
                         if result.settled_count==1 and result.held_count==0:
                             settled.append(transport.confirmed_successor_pin())
                         return result
                     current_continuity()
                     with httpx.Client(transport=httpx.HTTPTransport(retries=0,verify=True),trust_env=False,
                                       follow_redirects=False) as usage_client:
-                        DailyHeadcountBootstrapSession(charge=bootstrap,
+                        bootstrap_session=DailyHeadcountBootstrapSession(charge=bootstrap,
                             account_key_sha256=hashlib.sha256(api_key.encode()).hexdigest(),
                             original_hour=run.original_hour,verified_at=run.verified_at,deadline=deadline,
-                            standing_account_scope_verified=True,client=usage_client,clock=lambda:datetime.now(UTC),
-                            settle_confirmed=bootstrap_settle).observe_and_settle(api_key)
+                            standing_account_scope_verified=True,client=usage_client,clock=lambda:clock(),
+                            settle_confirmed=bootstrap_settle)
+                        bootstrap_session.observe_and_settle(api_key)
                     _require(len(settled)==1)
                     pin=settled[0]
+                    if migration_only:
+                        from job_scout.storage.shared_index_reset_migration import (
+                            VerifiedResetMigrationWitness,
+                        )
+                        current_continuity()
+                        _verify_rules(github,token)
+                        observed=bootstrap_session.confirmed_reset
+                        reset_now=clock()
+                        _require(observed is not None and reset_now.date().isoformat()=="2027-01-01")
+                        reset_deadline=min(deadline,reset_now+timedelta(minutes=5))
+                        _require(reset_now<reset_deadline)
+                        witness=VerifiedResetMigrationWitness(pin,observed,reset_now,reset_deadline,
+                            managed.attestation_sha256,hashlib.sha256(api_key.encode()).hexdigest(),True,True,True)
+                        transport=_writer(github,token,run,pin,"migrate_v2_after_reset",reset_now,reset_deadline,
+                            reset_witness=witness)
+                        result=IndexQuotaJournal(transport).migrate_after_reset(pin,key=key,now=reset_now,witness=witness)
+                        _require(result.admission_authority is False and
+                            transport.confirmed_successor_pin().head==result.checkpoint_head)
+                        if summary_out is not None:
+                            summary_out["january_migration_confirmed"]=1
+                        # Never continue into a job list or employer/Sheet work.
+                        return False
                 else:
-                    _require(bootstrap.denial is QuotaDenial.REPLAY_OR_ORDER and bootstrap.checkpoint_head==pin.head)
+                    _require(not migration_only and bootstrap.denial is QuotaDenial.REPLAY_OR_ORDER
+                             and bootstrap.checkpoint_head==pin.head)
                 writer=staged_writer(pin,'charge')
                 charge,floor=IndexQuotaJournal(writer).charge_recurring_headcount(pin,plan,key=key,
-                    now=datetime.now(UTC),standing_account_scope_verified=True)
+                    now=clock(),standing_account_scope_verified=True,v3_admission=v3_admission)
             else:
-                writer=_writer(github,token,run,run.predecessor,"charge",datetime.now(UTC))
-                charge,floor=IndexQuotaJournal(writer).charge_first_headcount(run.predecessor,plan,key=key,now=datetime.now(UTC))
+                writer=_writer(github,token,run,run.predecessor,"charge",clock())
+                charge,floor=IndexQuotaJournal(writer).charge_first_headcount(run.predecessor,plan,key=key,now=clock())
             _require(charge.denial is None and len(charge.reservations)==1 and charge.admission_authority is False)
             charged_pin=writer.confirmed_successor_pin()
             _require(charged_pin.head==charge.checkpoint_head)
             def settle_confirmed(*,permit,actual_records,floor):
                 _verify_rules(github,token)
                 settle_writer=(staged_writer(charged_pin,"settle") if continuation
-                               else _writer(github,token,run,charged_pin,"settle",datetime.now(UTC)))
+                               else _writer(github,token,run,charged_pin,"settle",clock()))
                 return IndexQuotaJournal(settle_writer).settle(charged_pin,((permit,actual_records),),
-                    key=key,now=datetime.now(UTC),floor=floor)
+                    key=key,now=clock(),floor=floor,v3_admission=v3_admission)
+            _require(params is not None)
             ev=HeadcountHourlyListEvidence(plan,charge,httpx.URL("https://api.headcountlabs.com/v1/jobs",params=params),
                 hashlib.sha256(api_key.encode()).hexdigest(),floor,run.verified_at,True,True,True)
             with TemporaryDirectory(prefix="jobsift-first-hcl-") as tmp, httpx.Client(
@@ -391,12 +438,12 @@ def _source(env, *, summary_out=None):
                 repo=SQLiteRepository(Path(tmp)/"local.sqlite3")
                 store=SourceDiscoveryStore(repo)
                 session=JournalBoundHeadcountListSession(evidence=ev,store=store,client=provider,
-                    clock=lambda:datetime.now(UTC),settle_confirmed=settle_confirmed,send_deadline=deadline)
+                    clock=lambda:clock(),settle_confirmed=settle_confirmed,send_deadline=deadline)
                 discovery=HeadcountLabsDiscovery(provider,store,api_key=api_key,enabled=True,us_brief=brief,
                     max_records_per_run=MAX_RECORDS,max_requests_per_run=1,delay_seconds=0,shared_index_session=session)
-                _require(datetime.now(UTC)<deadline)
+                _require(clock()<deadline)
                 current_continuity()
-                body,_=discovery._request_json("/v1/jobs",params=params,now=datetime.now(UTC),expect_records=True,known_used=floor.records)
+                body,_=discovery._request_json("/v1/jobs",params=params,now=clock(),expect_records=True,known_used=floor.records)
                 page=body["data"]
                 _require(session._phase=="complete" and len(page)<=MAX_RECORDS and all(
                     type(record) is dict and set(LEAD_LIST_FIELDS)<=record.keys()
@@ -408,7 +455,7 @@ def _source(env, *, summary_out=None):
                        extract_headcountlabs_lead(record,region="us",allowed_countries={"US"},brief=brief)
                        for record in body["data"]]
                 if continuation:
-                    leads, eligible = _rank_continuation_leads(leads, datetime.now(UTC))
+                    leads, eligible = _rank_continuation_leads(leads, clock())
                 physical={"index":1,"employer":0}
                 steps={"detail":0,"form":0}
                 counter=_PrivateEmployerRequestCounter(physical,steps,deadline if continuation else run.original_hour+timedelta(hours=1))
@@ -420,7 +467,7 @@ def _source(env, *, summary_out=None):
                     current_continuity()
                 with httpx.Client(transport=httpx.HTTPTransport(retries=0,verify=True),trust_env=False,follow_redirects=False,
                                   event_hooks={"request":[counter]}) as employer:
-                    routing=verify_and_route_leads(leads,repository=repo,brief=brief,now=datetime.now(UTC),client=employer,
+                    routing=verify_and_route_leads(leads,repository=repo,brief=brief,now=clock(),client=employer,
                         max_employer_requests=5,destination=Path(tmp)/"review.csv",idempotency_key="continuation-hcl-journal" if continuation else "first-hcl-journal",
                         check_application_forms=True,_capture_private_selected=lambda candidate:selected.__setitem__(candidate.job_id,candidate),
                         _capture_private_negative=negatives.append,_capture_private_stale=negatives.append,_hourly_managed_scope=managed)
@@ -446,6 +493,9 @@ def main():
         selected=_source(os.environ, summary_out=summary)
     except Exception:  # noqa: BLE001 -- unknown charge or publication never retries; no private logs.
         raise SystemExit("protected Headcount source held; reconcile journal before retry") from None
+    if summary.get("january_migration_confirmed")==1:
+        print("protected January quota migration confirmed; no job list requested")
+        return
     if summary:
         print("protected Headcount source counts: " + json.dumps(summary, sort_keys=True, separators=(",", ":")))
     print("protected Headcount source settled; encrypted verified candidate " + ("present" if selected else "absent"))

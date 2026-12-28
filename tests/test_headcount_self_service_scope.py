@@ -27,6 +27,7 @@ def policy_fixture(now, *, head='c'*40, recipient='synthetic-recipient'):
         'region':'us','max_records':50,'max_list_requests':1,'max_employer_requests':5,'other_sources_held':True,
         'no_paid_usage':True,'sole_account_consumer':True,'no_unjournaled_activity':True,
                 'no_unresolved_external_requests':True,'no_credential_shadow':True,'source_only':True,
+                'january_migration_mode':'owner_explicit_reset_only_2027-01-01',
         'issued_at':(now-timedelta(minutes=1)).isoformat(),'expires_at':(now+timedelta(hours=1)).isoformat()}
     env={'JOBSIFT_INDEX_HCL_SELF_SERVICE_MODE':'true','JOBSIFT_INDEX_HCL_SELF_SERVICE_OWNER_ATTESTS':'true',
          'JOBSIFT_INDEX_HCL_CONTINUATION_MANAGED_REVISION':'1','JOBSIFT_INDEX_HCL_SELF_SERVICE_HEAD':head}
