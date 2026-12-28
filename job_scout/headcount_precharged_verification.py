@@ -253,6 +253,10 @@ def _route_native(page, scope, *, preparation, approved_companies, brief, client
         # Writing these to inventory now would make a later compact grant
         # reject its own candidate as an existing full-body observation.
         eligible = tuple(lead for lead in eligible if lead.source_platform not in COMPACT_SOURCES)
+        # Spend the existing indexed budget on candidates capable of preparing
+        # a receipt before ordinary inventory-only detail checks. Preserve the
+        # scope/negative filters and the original order within both groups.
+        eligible = tuple(sorted(eligible, key=lambda lead: lead.source_platform not in preparation.providers))
     page._claim.take()
     if not SourceDiscoveryStore(preparation.repository).claim_publication_grant(
             grant_id=grant.reservation_id, policy_sha256=grant.reservation_sha256,
