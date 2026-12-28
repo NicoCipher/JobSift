@@ -207,7 +207,7 @@ for (const path of ["operations", "clients"] as const) {
     await page.goto("/" + path);
     const summary = path === "operations" ? "#manual-controls > summary" : ".client-extra-tools > summary";
     await page.locator(summary).click();
-    const button = page.getByRole("button", { name: path === "operations" ? "Run sourcing now" : "Find jobs now" });
+    const button = page.getByRole("button", { name: path === "operations" ? "Run inventory refresh" : "Find jobs now" });
     await expect.poll(() => reads).toBeGreaterThan(0);
     await expect(button).toBeDisabled();
     await expect(page.getByRole("link", { name: "Run #83 (attempt 2)" }).first()).toHaveAttribute("href", root + "123/attempts/2");

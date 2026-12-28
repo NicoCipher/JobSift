@@ -1378,15 +1378,26 @@ export function OperationsControl({
           <div>
             <h2>Find Jobs</h2>
             <p>
-              This is an exceptional manual action, not the normal daily workflow.
-              It can use Neon and GitHub Actions capacity. JobSift still enforces
-              freshness, matching and deduplication.
+              Choose the protected US search or the separate inventory refresh. The refresh can use Neon and GitHub Actions capacity. JobSift still enforces freshness, matching and deduplication.
             </p>
           </div>
           <span className="operations-state">
             Automatic sourcing: {surface === "full" ? !status ? "Unknown" : status.inventory.state === "active" ? "Enabled" : "Not active" : scheduleState === null ? "Unknown" : scheduleState ? "On" : "Off"}
           </span>
         </div>
+
+        <section className="js-protected-search-action" aria-labelledby="protected-us-search-heading">
+          <div>
+            <h3 id="protected-us-search-heading">Protected US search</h3>
+            <p>Use the saved Headcount policy to check up to 50 returned US records and five employer requests within the existing quota. This opens the protected workflow; it does not start a search or deliver links.</p>
+            <ExternalLink className="js-protected-search-link" href="https://github.com/NicoCipher/JobSift/actions/workflows/review-source-search.yml">Open protected search</ExternalLink>
+            <details className="operations-advanced">
+              <summary>One-time setup and search instructions</summary>
+              <p>First select the setup and continuity options on main, supply the approved public recipient key, and leave the other modes off. Save the resulting protected configuration once, after owner approval. It expires after at most 30 days and may need renewal if the account, profile or approved code changes.</p>
+              <p>For each later manual US search, select the self-service search and continuity confirmation only (leave the recipient field blank), then approve the protected GitHub job. Verify continuity before confirming. The current console cannot confirm that your saved policy is ready. Scheduled sourcing and Sheet delivery are separate.</p>
+            </details>
+          </div>
+        </section>
 
         <form className="operations-primary-action" onSubmit={submitInventory}>
           <input type="hidden" name="workday_targets" value="1" />
@@ -1400,7 +1411,7 @@ export function OperationsControl({
               ? "Equivalent search already active"
               : busy
                 ? "Starting…"
-                : "Run sourcing now"}
+                : "Run inventory refresh"}
           </button>
           <p className="metadata">
             {activeInventoryRun

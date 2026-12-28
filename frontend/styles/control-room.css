@@ -35,8 +35,11 @@ html[data-jobsift-operator="true"] .js-control-workspace { display: grid; gap: 1
 html[data-jobsift-operator="true"] .js-control-workspace > section { margin: 0; min-width: 0; border-radius: 15px; padding: clamp(18px,2.5vw,28px); }
 html[data-jobsift-operator="true"] .js-control-workspace h2, html[data-jobsift-operator="true"] .js-settings-preferences h2 { font-size: 1.25rem; letter-spacing: -.02em; font-weight: 650; }
 html[data-jobsift-operator="true"] .js-search-start { background: var(--base); border: 1px solid var(--border-strong); }
-html[data-jobsift-operator="true"] .js-search-start .operations-primary-action { margin-top: 18px; padding-top: 18px; border-top: 1px solid var(--border); }
+html[data-jobsift-operator="true"] .js-search-start .operations-primary-action,
+html[data-jobsift-operator="true"] .js-protected-search-action { margin-top: 18px; padding-top: 18px; border-top: 1px solid var(--border); }
 html[data-jobsift-operator="true"] .js-search-start .operations-primary-action > button { min-height: 48px; padding-inline: 22px; width: fit-content; }
+.js-protected-search-action { margin: 16px 0; }
+html[data-jobsift-operator="true"] .js-protected-search-link { display: inline-flex; align-items: center; min-height: 44px; margin-top: 10px; padding: 8px 12px; }
 html[data-jobsift-operator="true"] .js-settings-nav { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 18px; padding: 0 0 10px; border-bottom: 1px solid var(--border); }
 html[data-jobsift-operator="true"] .js-settings-nav a { display: inline-flex; align-items: center; padding: 8px 12px; min-height: 44px; border-radius: 8px; color: var(--secondary); text-decoration: none; font-size: .88rem; font-weight: 550; }
 html[data-jobsift-operator="true"] .js-settings-nav a:hover, html[data-jobsift-operator="true"] .js-settings-nav a:focus-visible { background: var(--selected); color: var(--text); }
@@ -54,6 +57,7 @@ html[data-jobsift-operator="true"] .js-settings-preferences { margin-top: 16px; 
   html[data-jobsift-operator="true"] .js-workspace-status > button { grid-column: 1/-1; width: 100%; }
   html[data-jobsift-operator="true"] .js-control-page-head { padding-bottom: 12px; }
   html[data-jobsift-operator="true"] .js-search-start .operations-primary-action > button { width: 100%; }
+  html[data-jobsift-operator="true"] .js-protected-search-link { width: 100%; justify-content: space-between; box-sizing: border-box; }
   html[data-jobsift-operator="true"] .mobile-dock a { min-width: 0; padding-inline: 4px; }
 }
 @media (prefers-reduced-motion: reduce) { html[data-jobsift-operator="true"] .js-workspace-shortcut { transition: none; } }
