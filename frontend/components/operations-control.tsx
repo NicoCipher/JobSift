@@ -282,10 +282,16 @@ function WorkflowRuns({
 export function OperationsControl({
   profiles,
   catalogueIncomplete = false,
+  surface = "full",
 }: {
   profiles: ManagedProfile[];
   catalogueIncomplete?: boolean;
+  surface?: "full" | "overview" | "search" | "settings";
 }) {
+  const overview = surface === "overview" || surface === "full";
+  const search = surface === "search" || surface === "full";
+  const settings = surface === "settings" || surface === "full";
+  const ManualContainer = surface === "full" ? "details" : "div";
   const [status, setStatus] = useState<ControlStatus | null>(null);
   const { ask, confirmationDialog } = useOperatorConfirmation();
   const [statusError, setStatusError] = useState("");
@@ -308,6 +314,7 @@ export function OperationsControl({
   const uncorrelatedHold = useRef(false);
   const statePollTimer = useRef<number | null>(null);
 
+  const scheduleState = !status || statusError ? null : status.inventory.state === "active" ? true : ["disabled_manually", "disabled_inactivity", "disabled_fork"].includes(status.inventory.state) ? false : null;
   const latestSnapshot = status?.operator_snapshot;
   const stateVerified =
     status !== null &&
@@ -448,10 +455,14 @@ export function OperationsControl({
       return { tone: "caution", title: "JobSift status is unavailable", detail: "Cannot confirm recent deliveries right now. Check again; no jobs will be sent.", action: "refresh", label: "Check again" };
     }
     if (!status?.control_ready) {
-      return { tone: "caution", title: "Operator controls need attention", detail: "Commands are paused until connection details are verified.", action: "controls", label: "View connection details" };
+      return surface === "full"
+        ? { tone: "caution", title: "Operator controls need attention", detail: "Commands are paused until connection details are verified.", action: "controls", label: "View connection details" }
+        : { tone: "neutral", title: "Controls are not connected yet", detail: "JobSift cannot verify the connection. Starting searches and changing delivery are unavailable for now.", action: "controls", label: "Check connection" };
     }
     if (!verifiedSnapshot) {
-      return { tone: "caution", title: "Waiting for a verified update", detail: "Sheet state is incomplete or a command is still confirming. Delivery controls stay locked.", action: "refresh", label: "Check status" };
+      return surface === "full"
+        ? { tone: "caution", title: "Waiting for a verified update", detail: "Sheet state is incomplete or a command is still confirming. Delivery controls stay locked.", action: "refresh", label: "Check status" }
+        : { tone: "neutral", title: "Waiting for a confirmed update", detail: "The latest client state is not confirmed. New delivery actions are unavailable until it is verified.", action: "refresh", label: "Check status" };
     }
     if (pendingBatches.some((profile) => profile.recovery_required)) {
       return { tone: "caution", title: "A delivery needs safe recovery", detail: "An unfinished Sheet write was reported. Inspect it before retrying so links are not sent twice.", action: "review", label: "Inspect delivery" };
@@ -893,7 +904,8 @@ export function OperationsControl({
   return (
     <>
       {confirmationDialog}
-      <div className="js-ops-grid">
+      {overview ? (
+      <div className={surface === "full" ? "js-ops-grid" : "js-ops-grid js-control-overview"}>
       <div className="js-ops-primary">
       <section
         className="section-block operator-driving-home"
@@ -955,8 +967,9 @@ export function OperationsControl({
           ) : nextStep.action === "controls" ? (
             <a
               className="operator-main-link"
-              href="#system-status"
+              href={surface === "full" ? "#system-status" : "/settings#system-status"}
               onClick={() => {
+                if (surface !== "full") return;
                 setShowManualControls(true);
                 window.requestAnimationFrame(() => {
                   const details = document.getElementById("system-status");
@@ -1012,13 +1025,14 @@ export function OperationsControl({
 
         {latestSnapshot?.complete === false ? (
           <div className="operator-state-recovery">
-            <OperatorNotice tone="error" title="Client state could not be verified">
+            {surface === "overview" ? <div className="js-empty-state"><UiIcon name="info" size={20} /><div><strong>Client list is not confirmed yet</strong><p>Existing configurations may be stored, but JobSift cannot confirm the full list. Do not add a duplicate client.</p><Link href="/settings#client-state-recovery">Check connection settings</Link></div></div> : <OperatorNotice tone="error" title="Client state could not be verified">
             <div>
               <strong>Client state could not be verified.</strong>{" "}
               {latestSnapshot.state_error ??
                 "JobSift has locked state-dependent controls until a fresh authoritative snapshot is available."}
             </div>
-            </OperatorNotice>
+            </OperatorNotice>}
+            {surface === "overview" ? null : (
             <details className="operations-advanced">
               <summary>Advanced recovery (may use Neon)</summary>
               <p>Only try this when database usage is available. It requests a new authoritative client snapshot.</p>
@@ -1043,6 +1057,7 @@ export function OperationsControl({
                 {awaitingFreshState ? "Syncing…" : "Request client snapshot"}
               </button>
             </details>
+            )}
           </div>
         ) : latestSnapshot?.truncated ? (
           <div className="notice" role="status">
@@ -1214,7 +1229,7 @@ export function OperationsControl({
           </div>
         ) : null}
 
-        {latestSnapshot?.profiles.length ? (
+        {surface === "full" && latestSnapshot?.profiles.length ? (
           <details className="operator-optional">
             <summary>Manage clients ({latestSnapshot.profiles.length})</summary>
             <div className="operator-client-list" aria-label="Client delivery controls">
@@ -1296,7 +1311,7 @@ export function OperationsControl({
           </details>
         ) : null}
 
-        {latestProfile?.client_funnel ? (
+        {surface === "full" && latestProfile?.client_funnel ? (
           <details className="operator-optional">
             <summary>Why fewer jobs matched</summary>
             <div className="operator-diagnostics">
@@ -1328,19 +1343,36 @@ export function OperationsControl({
           observedAt={verifiedSnapshot ? latestSnapshot?.observed_at ?? null : null}
           scopeLabel={dailyCapScopeLabel}
         />
-        <SourceCoveragePanel inventoryState={status?.inventory.state ?? null} />
+        {surface === "full" ? <SourceCoveragePanel inventoryState={status?.inventory.state ?? null} /> : <Link className="js-readiness-link" href="/settings#source-readiness">View source and resource settings <UiIcon name="arrow-right" size={16}/></Link>}
       </aside>
       </div>
+      ) : (
+        <section className="js-workspace-status" aria-label="Current operator status" data-tone={nextStep.tone}>
+          <span className="js-workspace-status-icon"><UiIcon name={nextStep.tone === "caution" ? "alert" : "activity"} size={20} /></span>
+          <div><strong>{nextStep.title}</strong><p>{nextStep.detail}</p></div>
+          <button type="button" className="secondary-action" disabled={busy} onClick={() => void loadStatus()}><UiIcon name="refresh" size={16} /> Refresh status</button>
+          <OperatorFeedback error={statusError} message={message} messageTone={messageTone} onRetry={() => void loadStatus()} />
+          <OperatorTraceNotice trace={latestSnapshot?.control_trace} existingMessage={message} />
+        </section>
+      )}
 
-      <details
-        className="operator-manual-tools"
+      {surface === "overview" ? (
+        <section className="js-workspace-shortcuts" aria-label="Your workspace">
+          {[{title:"Find jobs",detail:"Start an explicit sourcing run and see source activity.",href:"/operations",icon:"radar" as const},{title:"Review jobs",detail:"Inspect evidence and decide what can be delivered.",href:"/review",icon:"review" as const},{title:"Manage Sheets",detail:"Connect and manage registered client destinations.",href:"/clients",icon:"database" as const},{title:"Settings",detail:"Check automation, limits, source readiness, and preferences.",href:"/settings",icon:"settings" as const}].map(item => (
+            <Link key={item.href} className="js-workspace-shortcut" href={item.href}><span className="js-shortcut-icon"><UiIcon name={item.icon} size={23} /></span><span><strong>{item.title}</strong><small>{item.detail}</small></span><UiIcon name="arrow-right" size={20} /></Link>
+          ))}
+        </section>
+      ) : null}
+
+      {surface === "overview" ? null : (
+      <ManualContainer
+        className={surface === "full" ? "operator-manual-tools" : "js-control-workspace"}
         id="manual-controls"
-        open={showManualControls}
-        onToggle={(event) => setShowManualControls(event.currentTarget.open)}
+        {...(surface === "full" ? {open: showManualControls, onToggle: (event: React.SyntheticEvent<HTMLElement>) => { if (event.currentTarget instanceof HTMLDetailsElement) setShowManualControls(event.currentTarget.open); }} : {})}
       >
-        <summary>Manual controls and technical details</summary>
-        <p className="metadata">Use these only when something needs attention. Manual sourcing can use your database and GitHub Actions limits.</p>
-      <section className="section-block operations-section" id="find-jobs">
+        {surface === "full" ? <><summary>Manual controls and technical details</summary><p className="metadata">Use these only when something needs attention. Manual sourcing can use your database and GitHub Actions limits.</p></> : null}
+      {search ? (
+      <section className="section-block operations-section js-search-start" id="find-jobs">
         <div className="control-heading">
           <div>
             <h2>Find Jobs</h2>
@@ -1351,7 +1383,7 @@ export function OperationsControl({
             </p>
           </div>
           <span className="operations-state">
-            Automatic sourcing: {!status ? "Unknown" : status.inventory.state === "active" ? "Enabled" : "Not active"}
+            Automatic sourcing: {surface === "full" ? !status ? "Unknown" : status.inventory.state === "active" ? "Enabled" : "Not active" : scheduleState === null ? "Unknown" : scheduleState ? "On" : "Off"}
           </span>
         </div>
 
@@ -1376,17 +1408,25 @@ export function OperationsControl({
           </p>
         </form>
 
-        <details className="operations-advanced">
-          <summary>Advanced sourcing controls</summary>
+      </section>
+      ) : null}
+        {search || settings ? (
+        <section className="section-block operations-section js-sourcing-configuration" id="automation">
+          <h2>{surface === "settings" ? "Automation" : "Search options"}</h2>
+          {surface === "search" ? <p>Choose the default search first. Custom capacity controls are for occasional use.</p> : null}
+        <details className="operations-advanced" open={surface === "settings" ? true : undefined}>
+          <summary>{surface === "settings" ? "Sourcing schedule" : "Advanced sourcing controls"}</summary>
           <p className="metadata">
             Use these only when testing crawl capacity or changing the automatic schedule.
           </p>
 
+          {settings ? <>
           <h3>Automatic sourcing schedule</h3>
+          {surface === "settings" ? <div className="js-setting-state"><span className="js-state-dot" data-on={scheduleState === true} /><strong>{scheduleState === null ? "Unknown" : scheduleState ? "On" : "Off"}</strong><span>{scheduleState === null ? "No confirmed workflow state." : scheduleState ? "The schedule is enabled; successful runs are not implied." : "Automatic sourcing is not active."}</span></div> : null}
           <div className="control-actions">
             <button
               type="button"
-              disabled={busy || !status?.control_ready || status?.inventory.state !== "active"}
+              disabled={busy || !status?.control_ready || (surface === "full" ? status?.inventory.state !== "active" : scheduleState !== true)}
               onClick={() => {
                 void ask({
                   title: "Pause automatic sourcing?",
@@ -1402,13 +1442,15 @@ export function OperationsControl({
             </button>
             <button
               type="button"
-              disabled={busy || !status?.control_ready || status?.inventory.state === "active"}
+              disabled={busy || !status?.control_ready || (surface === "full" ? status?.inventory.state === "active" : scheduleState !== false)}
               onClick={() => void send({ command: "inventory-schedule-resume" })}
             >
               Resume automatic sourcing
             </button>
           </div>
 
+          </> : null}
+          {search ? <>
           <h3>Custom sourcing run</h3>
           <form className="control-form" onSubmit={submitInventory}>
             <label>
@@ -1453,11 +1495,24 @@ export function OperationsControl({
               {busy ? "Starting…" : "Run custom sourcing"}
             </button>
           </form>
+          </> : null}
         </details>
       </section>
+      ) : null}
 
+      {surface === "settings" ? (
+        <section className="section-block operations-section" id="client-state-recovery">
+          <h2>Connection & recovery</h2>
+          <p>Check the latest registered client snapshot before taking any action. This does not add or recreate a Sheet.</p>
+          <div className="operations-help">{stateVerified ? "Client state confirmed." : "Client state is not confirmed. Client commands stay locked."}</div>
+          <button type="button" className="secondary-action" disabled={busy || awaitingFreshState || !status?.control_ready} onClick={() => void send({command:"client-control", operation:"list", profile_id:"", daily_quota:"100", delivery_mode:"review", timezone:"Africa/Lagos", batch_id:""},{waitForState:true})}>{awaitingFreshState ? "Syncing…" : "Request client snapshot"}</button>
+          <p className="metadata">A manual snapshot can use database capacity. Only request it when needed.</p>
+        </section>
+      ) : null}
+      {settings ? (
       <section className="section-block operations-section" id="clients-sheets">
-        <h2>Clients &amp; Sheets</h2>
+        <h2>{surface === "settings" ? "Advanced client & Sheet controls" : "Clients & Sheets"}</h2>
+        {surface === "settings" ? <p>Use <Link href="/clients">Sheets</Link> for everyday management. These are fallback controls for authorized recovery and maintenance.</p> : null}
         <p>
           Choose a client by name, then check their Sheet or control delivery. You normally
           do not need a profile ID.
@@ -1741,6 +1796,8 @@ export function OperationsControl({
         </div>
       </section>
 
+      ) : null}
+      {settings ? (
       <section className="section-block operations-section" id="system-status" tabIndex={-1}>
         <h2>System Status</h2>
         <p>
@@ -1751,7 +1808,7 @@ export function OperationsControl({
           <dt>Production commands</dt>
           <dd>{!status || statusError ? "Unknown" : status.control_ready ? "Ready" : "Unavailable"}</dd>
           <dt>Automatic sourcing</dt>
-          <dd>{!status || statusError ? "Unknown" : status.inventory.state === "active" ? "Enabled" : "Not active"}</dd>
+          <dd>{surface === "full" ? !status || statusError ? "Unknown" : status.inventory.state === "active" ? "Enabled" : "Not active" : scheduleState === null ? "Unknown" : scheduleState ? "On" : "Off"}</dd>
           <dt>Yield-aware scheduling</dt>
           <dd>Configured: 72-hour evidence window and 100 bonus targets; runtime not verified here</dd>
           <dt>Freshness protection</dt>
@@ -1768,9 +1825,15 @@ export function OperationsControl({
         </details>
       </section>
 
-      <WorkflowRuns title="Sourcing activity" workflow={status?.inventory} />
-      <WorkflowRuns title="Client delivery activity" workflow={status?.delivery} />
-      </details>
+      ) : null}
+      {surface === "settings" ? <section className="js-readiness-section" id="source-readiness"><SourceCoveragePanel inventoryState={status?.inventory.state ?? null} /><div className="section-block"><h2>Resource protection</h2><p>Neon transfer and the shared index quota are not reported by this console yet. Protected backend admission is required; this view cannot verify current usage or readiness. No unverified amount or switch is shown here.</p></div></section> : null}
+      {surface === "search" && verifiedSnapshot && latestProfile?.client_funnel ? (
+        <section className="section-block operations-section"><h2>Matching results</h2><p>Latest measured counts from the reported client. No estimate is shown.</p><FunnelSummary funnel={latestProfile.client_funnel} /><div className="operator-age-grid"><span>0–24h matches <strong>{countLabel(latestProfile.client_funnel.age_buckets.age_0_24h)}</strong></span><span>24–48h matches <strong>{countLabel(latestProfile.client_funnel.age_buckets.age_24_48h)}</strong></span><span>48–72h matches <strong>{countLabel(latestProfile.client_funnel.age_buckets.age_48_72h)}</strong></span></div></section>
+      ) : null}
+      {search ? <WorkflowRuns title="Sourcing activity" workflow={status?.inventory} /> : null}
+      {settings ? <WorkflowRuns title="Client delivery activity" workflow={status?.delivery} /> : null}
+      </ManualContainer>
+      )}
     </>
   );
 }

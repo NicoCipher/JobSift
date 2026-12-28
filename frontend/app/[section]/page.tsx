@@ -21,7 +21,7 @@ function deliveryProfileControlId(clientId: string, destinationId: string) {
 }
 
 const titles: Record<string, string> = {
-  dashboard: "Dashboard",
+  dashboard: "Home",
   clients: "Sheets",
   operations: "Search",
   review: "Review",
@@ -49,12 +49,12 @@ export default async function SectionPage({
 }) {
   const { section } = await params;
   if (!titles[section]) notFound();
-  const focusedSections = ["operations", "clients", "review", "settings"];
+  const focusedSections = ["dashboard", "operations", "clients", "review", "settings"];
   // Old demonstration sections must never appear in production operator mode.
   if (operatorMode && !focusedSections.includes(section)) {
-    redirect("/operations");
+    redirect("/dashboard");
   }
-  if (liveMode && !focusedSections.includes(section)) {
+  if (liveMode && !operatorMode && !["operations", "clients", "review", "settings"].includes(section)) {
     return (
       <div className="section-content">
         <h1>{titles[section]}</h1>
@@ -63,7 +63,8 @@ export default async function SectionPage({
       </div>
     );
   }
-  const operatorSurface = ["operations", "clients", "review"].includes(section);
+  const operatorTools = operatorMode && ["dashboard", "operations", "settings"].includes(section);
+  const operatorSurface = operatorTools || ["operations", "clients", "review"].includes(section);
   const needsEvidenceSession = !operatorSurface && section !== "settings";
   const session = needsEvidenceSession ? await api.getSession() : null;
   const clientId = session?.data.client_scopes[0]?.client_id ?? "";
@@ -100,11 +101,22 @@ export default async function SectionPage({
       );
     }
     content =
-      section === "operations" ? (
-        <OperationsControl
-          profiles={profiles}
-          catalogueIncomplete={catalogueIncomplete}
-        />
+      section === "operations" || operatorTools ? (
+        <>
+          {section === "settings" ? <nav className="js-settings-nav" aria-label="Settings sections"><a href="#automation">Automation</a><a href="#client-state-recovery">Connection</a><a href="#clients-sheets">Client controls</a><a href="#system-status">System</a><a href="#source-readiness">Sources &amp; resources</a><a href="#appearance">Appearance</a></nav> : null}
+          <OperationsControl
+            profiles={profiles}
+            catalogueIncomplete={catalogueIncomplete}
+            surface={operatorMode ? section === "dashboard" ? "overview" : section === "settings" ? "settings" : "search" : "full"}
+          />
+          {section === "settings" ? (
+            <section className="section-block reading js-settings-preferences" id="appearance">
+              <h2>Appearance & accessibility</h2>
+              <p>Personalize how JobSift looks and feels.</p>
+              <PresentationSettings />
+            </section>
+          ) : null}
+        </>
       ) : (
         <ClientWorkspace
           profiles={profiles}
@@ -404,7 +416,7 @@ export default async function SectionPage({
     );
   return (
     <div className="section-content">
-      <header className={operatorMode && section === "operations" ? "page-head js-page-head-compact" : "page-head js-page-head-editorial"}>
+      <header className={operatorMode ? "page-head js-control-page-head" : "page-head js-page-head-editorial"}>
         <div className="page-title-wrap">
           {operatorMode ? null : (
             <span className="page-title-symbol">
@@ -417,18 +429,22 @@ export default async function SectionPage({
           <div>
             {!operatorMode ? (
               <p className="page-eyebrow">JOBSIFT</p>
-            ) : section === "operations" ? (
-              <p className="page-eyebrow">Discover → Verify → Deliver</p>
-            ) : null}
-            <h1>{operatorMode && section === "operations" ? "Search" : titles[section]}</h1>
-            {operatorMode && section === "operations" ? null : (
+            ) : (
+              <p className="page-eyebrow">{section === "settings" ? "WORKSPACE CONFIGURATION" : "YOUR WORKSPACE"}</p>
+            )}
+            <h1>{section === "dashboard" && !operatorMode ? "Dashboard" : titles[section]}</h1>
+            {(
               <p className="scope-line">
                 {operatorMode
                   ? section === "clients"
                     ? "Authorized Google Sheets, daily caps, and delivery modes."
                     : section === "review"
                       ? "Inspect evidence before releasing. Held roles never bypass checks."
-                      : "Theme, density, and session preferences."
+                      : section === "dashboard"
+                        ? "Your daily brief, confirmed results, and what needs attention."
+                        : section === "operations"
+                          ? "Discover and verify jobs through the existing guarded workflow."
+                          : "Automation, source readiness, recovery, and personal preferences."
                   : section === "operations"
                     ? "Production workflows · explicit operator commands"
                     : liveMode

@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { operatorMode } from "@/lib/api/client";
 import type { ManagedProfile } from "@/components/operations-control";
 import { UiIcon } from "@/components/ui-icon";
 import { ControlDispatchUnconfirmed, noEffectControlResult, readOperatorJson, sendWorkflowCommand } from "@/lib/operator-response";
@@ -84,6 +85,7 @@ type ControlStatus = {
   };
   targeted_paused_registration?: {
     kind: "targeted_paused_registration";
+    observed_at?: string;
     catalogue_complete: false;
     controls_available: false;
     profile: { profile_id: string; client_name: string; destination_name: string;
@@ -476,7 +478,8 @@ export function ClientWorkspace({
   async function clientAction(
     config: ManagedProfile,
     state: ProfileSnapshot,
-    operation: "pause" | "resume" | "sheet-check" | "sheet-enable" | "run-now",
+    operation: "pause" | "resume" | "sheet-check" | "sheet-enable" | "sheet-disable" | "run-now" | "set-quota" | "set-mode" | "set-timezone",
+    value?: string,
   ) {
     if (
       operation === "pause" &&
@@ -490,14 +493,19 @@ export function ClientWorkspace({
     ) {
       return;
     }
+    if (operation === "sheet-disable" && !(await ask({ title: "Disable this Google Sheet?", description: `New deliveries to ${config.client_name} will stop. Existing rows remain in the Sheet.`, confirmLabel: "Disable Sheet", tone: "danger" }))) return;
+    if (operation === "set-quota" && (!value || !/^\d+$/.test(value) || Number(value) < 1 || Number(value) > 2000)) return;
+    if (operation === "set-mode" && value !== "review" && value !== "auto") return;
+    if (operation === "set-timezone" && !value?.trim()) return;
+    if (operation === "set-mode" && value === "auto" && !(await ask({title:"Enable automatic delivery?",description:`Eligible verified jobs may be sent to ${config.client_name} without another manual review, within the existing delivery guards.`,confirmLabel:"Enable automatic delivery"}))) return;
     await mutate({
       command: "client-control",
       operation,
       profile_id: state.profile_id,
       profile_capability: state.control_capability ?? "",
-      daily_quota: String(state.daily_quota ?? 100),
-      delivery_mode: state.delivery_mode ?? "review",
-      timezone: "Africa/Lagos",
+      daily_quota: operation === "set-quota" ? value! : String(state.daily_quota ?? 100),
+      delivery_mode: operation === "set-mode" ? value! : state.delivery_mode ?? "review",
+      timezone: operation === "set-timezone" ? value!.trim() : "Africa/Lagos",
       batch_id: "",
     });
   }
@@ -754,7 +762,7 @@ export function ClientWorkspace({
 
         {status && !status.control_ready ? (
           <div className="notice" role="status">
-            Client controls are unavailable. Return to Search to check what&apos;s happening before making changes.
+            Client controls are unavailable. {operatorMode ? <Link href="/settings#client-state-recovery">Check connection settings</Link> : <Link href="/operations">Check Search</Link>} before making changes.
           </div>
         ) : null}
         <OperatorFeedback error={statusError} message={message} messageTone={messageTone} onRetry={() => void loadStatus()} />
@@ -796,10 +804,11 @@ export function ClientWorkspace({
                     <p>{targeted.profile.destination_name}</p>
                   </div>
                 </div>
-                <span className="client-state paused">Paused</span>
+                <span className="client-state paused">{canonicalOnly ? "Read-only" : "Paused"}</span>
               </div>
-              <p className="js-sheet-meta-line">Registration confirmed · Sheet ready · Review first · 1 daily cap</p>
-              <p className="metadata">Only this registration is confirmed. No jobs were sent. Full client state and controls remain unverified.</p>
+              {canonicalOnly ? <p className="metadata">Separate historical registration, not the canonical client catalogue.</p> : null}
+              <p className="js-sheet-meta-line">Registration confirmed · Paused at registration · Review first · 1 daily cap</p>
+              <p className="metadata">{targeted.observed_at && !Number.isNaN(Date.parse(targeted.observed_at)) ? `Last verified registration: ${new Date(targeted.observed_at).toLocaleString()}. ` : ""}This proves the saved registration, not current delivery activity. The full client list and controls are still unverified.</p>
             </article>
           </section>
         ) : null}
@@ -892,7 +901,7 @@ export function ClientWorkspace({
 
                   <div className="client-actions js-sheet-actions">
                     {stateVerified && state?.recovery_required ? (
-                      <Link className="client-primary-action" href="/operations#review-queue">
+                      <Link className="client-primary-action" href={operatorMode ? "/dashboard#review-queue" : "/operations#review-queue"}>
                         <UiIcon name="shield" size={16} /> Check safe delivery recovery
                       </Link>
                     ) : stateVerified && state && state.sheet_status !== "ready" ? (
@@ -933,6 +942,22 @@ export function ClientWorkspace({
                         <div><span>Last matching result</span><strong>{!stateVerified || lastResult === undefined ? "Not verified" : `${lastResult.toLocaleString()} jobs`}</strong></div>
                       </div>
                     </details>
+                    {operatorMode && state ? <details className="client-card-details js-client-settings js-quiet-disclosure">
+                      <summary>Client settings</summary>
+                      <form className="js-client-setting-form" onSubmit={event => { event.preventDefault(); void clientAction(config, state, "set-quota", String(new FormData(event.currentTarget).get("quota") ?? "")); }}>
+                        <label>Daily job limit <input name="quota" type="number" min="1" max="2000" required key={`quota-${state.daily_quota}-${stateVerified}`} defaultValue={stateVerified && state.daily_quota !== null ? state.daily_quota : undefined} disabled={busy || !stateVerified || !status?.control_ready} /></label>
+                        <button type="submit" className="secondary-action" disabled={busy || !stateVerified || !status?.control_ready}>Save limit</button>
+                      </form>
+                      <form className="js-client-setting-form" onSubmit={event => { event.preventDefault(); void clientAction(config, state, "set-mode", String(new FormData(event.currentTarget).get("mode") ?? "")); }}>
+                        <label>Delivery mode <select name="mode" key={`mode-${state.delivery_mode}-${stateVerified}`} defaultValue={stateVerified && state.delivery_mode ? state.delivery_mode : ""} required disabled={busy || !stateVerified || !status?.control_ready}><option value="" disabled>Choose a mode</option><option value="review">Review first</option><option value="auto">Automatic</option></select></label>
+                        <button type="submit" className="secondary-action" disabled={busy || !stateVerified || !status?.control_ready}>Save mode</button>
+                      </form>
+                      <form className="js-client-setting-form" onSubmit={event => { event.preventDefault(); void clientAction(config, state, "set-timezone", String(new FormData(event.currentTarget).get("timezone") ?? "")); }}>
+                        <label>Set delivery timezone <input name="timezone" placeholder="Africa/Lagos" required disabled={busy || !stateVerified || !status?.control_ready} /></label>
+                        <button type="submit" className="secondary-action" disabled={busy || !stateVerified || !status?.control_ready}>Save timezone</button>
+                      </form>
+                      <p className="metadata">Changes apply only to this client and need a confirmed update.</p>
+                    </details> : null}
                     <details className="client-card-details client-more-actions js-quiet-disclosure">
                       <summary>More actions</summary>
                       <div className="client-extra-actions">
@@ -945,6 +970,7 @@ export function ClientWorkspace({
                             Pause deliveries
                           </button>
                         ) : null}
+                        {operatorMode && state?.sheet_status === "ready" ? <button type="button" disabled={busy || !stateVerified || !status?.control_ready} onClick={() => void clientAction(config,state,"sheet-disable")}>Disable Sheet</button> : null}
                         {state?.sheet_status === "ready" ? (
                           <button
                             type="button"
@@ -978,9 +1004,9 @@ export function ClientWorkspace({
             })
           ) : (
             <div className="empty">
-              <h3>{stateVerified ? "No clients added yet" : "Client details are not verified"}</h3>
+              <h3>{stateVerified ? "No clients added yet" : canonical || targeted ? "Other client records are not confirmed" : "Client details are not verified"}</h3>
               <p>{stateVerified ? "Add your first client to set up job delivery." : "Check your connection before assuming no clients exist."}</p>
-              {stateVerified ? <Link href="/clients/new">Add your first client</Link> : null}
+              {stateVerified ? <Link href="/clients/new">Add your first client</Link> : operatorMode ? <Link href="/settings#client-state-recovery">Check client connection</Link> : null}
             </div>
           )}
         </section>
@@ -1070,7 +1096,7 @@ export function ClientWorkspace({
                 {state.recovery_required ? (
                   <OperatorNotice tone="error" title="Delivery needs safe recovery">
                     <p>The last Sheet write is uncertain. Sending again is locked to prevent duplicates.</p>
-                    <Link href="/operations#review-queue">Open safe recovery</Link>
+                    <Link href={operatorMode ? "/dashboard#review-queue" : "/operations#review-queue"}>Open safe recovery</Link>
                   </OperatorNotice>
                 ) : load.state === "idle" ? (
                   <button

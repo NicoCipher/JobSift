@@ -137,8 +137,8 @@ jobs:
             exit 1
           fi
           location="$(curl -sS -b "$cookie_file" -o /dev/null -D - http://127.0.0.1:3100/jobs | awk 'tolower($1)=="location:" && !found {location=$2; sub(/\r$/, "", location); found=1} END {if (found) print location}')"
-          if [[ "$location" != "/operations" ]]; then
-            echo "Owner-auth smoke failed: signed-in jobs redirect was ${location:-<none>}, expected /operations"
+          if [[ "$location" != "/dashboard" ]]; then
+            echo "Owner-auth smoke failed: signed-in jobs redirect was ${location:-<none>}, expected /dashboard"
             exit 1
           fi
       - name: Install browser

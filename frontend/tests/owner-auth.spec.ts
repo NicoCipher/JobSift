@@ -27,7 +27,7 @@ test("owner-only API rejects unauthenticated commands and accepts a signed sessi
   await expect(page).toHaveURL(/\/owner-login/);
   await page.getByLabel("Owner access key").fill(key);
   await page.getByRole("button", { name: "Unlock JobSift" }).click();
-  await expect(page).toHaveURL(/\/operations/);
+  await expect(page).toHaveURL(process.env.NEXT_PUBLIC_JOBSIFT_OPERATOR === "1" ? /\/dashboard/ : /\/operations/);
   const response = await page.request.post("/api/control/dispatch", {
     headers: { Origin: new URL(page.url()).origin },
     data: { command: "invalid-command" },
@@ -81,7 +81,7 @@ test("owner login redirects use the validated browser origin, not the normalized
     // NextRequest's internal URL can be localhost even for a 127.0.0.1 browser.
     const allowed = await signIn("http://127.0.0.1:3100", "127.0.0.1:3100", key);
     expect(allowed.status).toBe(303);
-    expect(allowed.headers.get("location")).toBe("http://127.0.0.1:3100/operations");
+    expect(allowed.headers.get("location")).toBe(`http://127.0.0.1:3100/${process.env.NEXT_PUBLIC_JOBSIFT_OPERATOR === "1" ? "dashboard" : "operations"}`);
     expect(allowed.cookies.get(OWNER_COOKIE)?.value).toBeTruthy();
     expect(allowed.cookies.get(OWNER_COOKIE)?.secure).toBe(false);
 
@@ -93,7 +93,7 @@ test("owner login redirects use the validated browser origin, not the normalized
     // A validated HTTPS origin must also produce a Secure session cookie.
     const https = await signIn("https://jobsift.example", "jobsift.example", key);
     expect(https.status).toBe(303);
-    expect(https.headers.get("location")).toBe("https://jobsift.example/operations");
+    expect(https.headers.get("location")).toBe(`https://jobsift.example/${process.env.NEXT_PUBLIC_JOBSIFT_OPERATOR === "1" ? "dashboard" : "operations"}`);
     expect(https.cookies.get(OWNER_COOKIE)?.secure).toBe(true);
   } finally {
     if (oldDigest === undefined) delete process.env.JOBSIFT_OWNER_ACCESS_KEY_SHA256;

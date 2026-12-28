@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createCipheriv } from "node:crypto";
 import { test } from "@playwright/test";
 import { NextRequest } from "next/server";
 import { GET } from "../app/api/control/status/route";
@@ -13,7 +14,7 @@ test("owner-only targeted registration adds a paused card proof without unlockin
     JOBSIFT_REQUIRE_OWNER_AUTH: "1", JOBSIFT_OWNER_SESSION_SECRET: ownerSecret.toString("base64url"),
     JOBSIFT_OWNER_ACCESS_KEY_SHA256: "0".repeat(64), JOBSIFT_OPERATOR_CAPABILITY_SECRET: Buffer.alloc(32, 15).toString("base64url"),
   };
-  const names = [...Object.keys(vars), "JOBSIFT_TARGETED_PAUSED_REGISTRATION_PIN"];
+  const names = [...Object.keys(vars), "JOBSIFT_TARGETED_PAUSED_REGISTRATION_PIN", "JOBSIFT_CANONICAL_PROFILE_DISPLAY_PIN"];
   const old = names.map(name => process.env[name]);
   Object.assign(process.env, vars);
   const pin = { runId: "52001234567", headSha: "a".repeat(40), ref: "refs/heads/diagnostic/manual-direct-registration-dec26",
@@ -38,6 +39,15 @@ test("owner-only targeted registration adds a paused card proof without unlockin
       spreadsheet_id: pin.spreadsheetId, sheet_id: pin.sheetId, tab_name: pin.tabName, header_sha256: pin.headerSha256 },
   }));
   const marker = "JOBSIFT_PAUSED_REGISTRATION_RECEIPT_CIPHERTEXT=" + sealed + "\nMANUAL_REGISTRATION=REGISTERED_PAUSED_REVIEW_ONLY";
+  const canonical = { runId: "52001234568", headSha: "d".repeat(40), profileId: "bbbbbbbbbbbbbbbb", clientName: "Synthetic original client", destinationName: "Original synthetic sheet", pinSha256: "e".repeat(64) };
+  const canonicalBranch = "diagnostic/canonical-profile-once-dec27";
+  const canonicalWorkflow = ".github/workflows/client-delivery-control.yml";
+  const canonicalObserved = "2026-12-26T22:00:00Z";
+  const iv = Buffer.alloc(12, 7), cipher = createCipheriv("aes-256-gcm", Buffer.from(key,"base64url"), iv);
+  cipher.setAAD(Buffer.from(`jobsift-canonical-profile-display-v1:${canonical.runId}:1:${canonical.headSha}:${canonical.profileId}`));
+  const encrypted = Buffer.concat([cipher.update(JSON.stringify({schema_version:"operator-state-v1", display_only:true, catalogue_complete:false, controls_available:false, database:"jobsift", role:"neondb_owner", workflow:canonicalWorkflow,run_id:canonical.runId,run_attempt:1,head_sha:canonical.headSha,pin_sha256:canonical.pinSha256,observed_at:canonicalObserved,truncated:true,profiles:[{profile_id:canonical.profileId,client_name:canonical.clientName,destination_name:canonical.destinationName,profile_status:"active",delivery_mode:"review",daily_quota:1,sheet_status:"ready",operator_managed:false,delivered_today:null,pending_batch:null}]})),cipher.final()]);
+  const canonicalMarker = "JOBSIFT_CANONICAL_PROFILE_DISPLAY_CIPHERTEXT=v1." + [iv,encrypted,cipher.getAuthTag()].map(x=>x.toString("base64url")).join(".");
+
   let inventoryRun = 9001, observed = "2026-12-26T19:00:00Z", targetedCalls = 0, totalCalls = 0;
   let denied: "metadata" | "logs" | null = null;
   const targetProfile = (sheetUrl: string, privateLabels = true) => ({
@@ -56,6 +66,12 @@ test("owner-only targeted registration adds a paused card proof without unlockin
   globalThis.fetch = async input => {
     totalCalls++;
     const url = String(input);
+    if (url.endsWith("/actions/runs/" + canonical.runId)) return Response.json({id:Number(canonical.runId),run_attempt:1,head_sha:canonical.headSha,head_branch:canonicalBranch,path:canonicalWorkflow,event:"workflow_dispatch",status:"completed",conclusion:"success",repository:repo,head_repository:repo,actor,triggering_actor:actor});
+    if (url.endsWith("/actions/runs/" + canonical.runId + "/attempts/1/jobs?per_page=100")) {
+      const canonicalJob = (id:number,name:string,conclusion:string)=>({id,name,conclusion,status:"completed",run_id:Number(canonical.runId),run_attempt:1,head_sha:canonical.headSha,steps:[{name:"Read one canonical profile",status:"completed",conclusion:"success"}]});
+      return Response.json({total_count:3,jobs:[canonicalJob(7771,"canonical-display-once","success"),canonicalJob(7772,"control","skipped"),canonicalJob(7773,"canonical-display-held","skipped")]});
+    }
+    if (url.endsWith("/actions/jobs/7771/logs")) return new Response(canonicalMarker);
     if (url.endsWith("/actions/runs/" + pin.runId)) { targetedCalls++; return denied === "metadata" ? new Response(null, { status: 403 }) : Response.json(targetRun); }
     if (url.endsWith("/actions/runs/" + pin.runId + "/attempts/1/jobs?per_page=100")) {
       targetedCalls++; return Response.json({ total_count: 2, jobs: [job(11, "native-rehearsal"), job(12, "register-once")] });
@@ -158,6 +174,32 @@ test("owner-only targeted registration adds a paused card proof without unlockin
     assert.equal(Object.hasOwn(superseded, "targeted_paused_registration"), false);
     assert.ok(superseded.operator_snapshot.profiles[1].control_capability);
     assert.ok(superseded.operator_snapshot.profiles[1].sheet_handle);
+    // The separate protected registration stays read-only in canonical mode.
+    // An invalid/unavailable canonical receipt must not force ordinary catalogue reads.
+    process.env.JOBSIFT_CANONICAL_PROFILE_DISPLAY_PIN = "invalid fixture pin";
+    const priorOrdinary = totalCalls - targetedCalls;
+    const separate = await read();
+    assert.equal(separate.canonical_display_only, true);
+    assert.equal(separate.control_ready, false);
+    assert.equal(separate.operator_snapshot.complete, false);
+    assert.equal(separate.operator_snapshot.truncated, true);
+    assert.deepEqual(separate.operator_snapshot.profiles, []);
+    assert.equal(separate.targeted_paused_registration.profile.client_name, pin.clientName);
+    assert.equal(separate.targeted_paused_registration.observed_at, targetRun.updated_at);
+    assert.equal(JSON.stringify(separate).includes(pin.spreadsheetId), false);
+    assert.equal(totalCalls - targetedCalls, priorOrdinary);
+    process.env.JOBSIFT_CANONICAL_PROFILE_DISPLAY_PIN = JSON.stringify(canonical);
+    const beforeDual = totalCalls;
+    const both = await read();
+    assert.equal(totalCalls - beforeDual, 6);
+    assert.equal(both.canonical_profile_display.profile.client_name, canonical.clientName);
+    assert.equal(both.targeted_paused_registration.profile.client_name, pin.clientName);
+    assert.equal(both.control_ready, false);
+    assert.deepEqual(both.operator_snapshot.profiles, []);
+    assert.equal(both.operator_snapshot.complete, false);
+    assert.equal(Object.hasOwn(both.canonical_profile_display.profile,"control_capability"), false);
+    assert.equal(Object.hasOwn(both.targeted_paused_registration.profile,"control_capability"), false);
+    delete process.env.JOBSIFT_CANONICAL_PROFILE_DISPLAY_PIN;
     process.env.JOBSIFT_TARGETED_PAUSED_REGISTRATION_PIN = " ";
     snapshotProfiles = [ordinaryProfile];
     const blank = await read();
