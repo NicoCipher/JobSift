@@ -33,7 +33,7 @@ from job_scout.neon_provider_backed_preparation import (
 )
 from job_scout.neon_provider_pilot_launcher import _CA_FILE, _literal_dial, _now, _record
 from job_scout.private_link_report import _unb64
-from job_scout.storage.postgres_connect import connect_counted_provider_relay
+from job_scout.storage.postgres_connect import connect_counted_preparation_relay
 
 
 def _source_archive(raw):
@@ -129,7 +129,7 @@ def run_protected_preparation(env, *, clock=_now):
                     meter_api_key=env.get("JOBSIFT_NEON_PREP_METER_KEY"),
                     load_binding=load_binding,
                     dial=dial,
-                    driver=connect_counted_provider_relay,
+                    driver=connect_counted_preparation_relay,
                     clock=clock,
                 )
     except Exception:  # noqa: BLE001 -- private receipt/input details never logged.
