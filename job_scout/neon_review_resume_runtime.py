@@ -1,0 +1,535 @@
+"""Distinct counted activation of one existing paused test review profile.
+
+No new client, source, Sheet operation or release authority. Shared physical
+preparation environment/stable credentials, but exact resume-only workflow,
+owner approval, scope, recipient and immutable one-use marker.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import os
+import threading
+import time
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime, timedelta
+
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+from job_scout.headcount_hourly_session import _direct_client
+from job_scout.managed_review_resume import (
+    ResumeReviewApproval,
+    ResumeReviewReceipt,
+    _valid,
+    resume_review_one,
+)
+from job_scout.neon_counted_connector import _CountedNativeTransport
+from job_scout.neon_preparation_owner_gate import _verify_same_environment_run
+from job_scout.neon_preparation_tag_claim import (
+    RESUME_TAG,
+    _consume_fixed_marker,
+    _reviewed_rule,
+    _time,
+)
+from job_scout.neon_project_meter import (
+    ProjectTransferObservation,
+    read_free_plan_observation,
+    read_project_transfer_observation,
+)
+from job_scout.neon_provider_backed_pilot import (
+    _PILOT_END,
+    _PROVIDER_CAP,
+    PILOT_MARGIN_BYTES,
+    _binding_digest,
+    _digest,
+    _free_plan_valid,
+    _hold,
+    _observation_digest,
+    _utc,
+)
+from job_scout.neon_transfer_budget import _hex
+from job_scout.private_link_report import (
+    _b64,
+    _canonical_x25519_public,
+    _derive,
+    _json,
+    _parse,
+    _unb64,
+    recipient_public_key,
+    validate_private_report_recipient,
+)
+from job_scout.storage.countable_repository_session import SequentialCountedRepositorySession
+
+WORKFLOW = ".github/workflows/neon-provider-backed-resume.yml"
+PREFIX = "JOBSIFT_NEON_RESUME"
+_MAX_RESUME_BYTES = 1_000_000
+
+
+@dataclass(frozen=True, repr=False)
+class ReviewResumeProviderScope:
+    org_id: str
+    project_id: str
+    stage_run_id: str
+    stage_head_sha: str
+    approval_sha256: str
+    host_pin_sha256: str
+    marker_pin_sha256: str
+    recipient_sha256: str
+    binding_sha256: str
+    upstream_ip_sha256: str
+    approved_at: datetime
+    deadline: datetime
+    max_bytes: int
+
+
+@dataclass(frozen=True, repr=False)
+class ResumeMarkerPin:
+    creation_rule_id: int
+    creation_updated_at: str
+    immutable_rule_id: int
+    immutable_updated_at: str
+    owner_verified_exact_bypass: bool
+    captured_at: str
+    creation_review_sha256: str
+    immutable_review_sha256: str
+
+
+@dataclass(frozen=True, repr=False)
+class ConsumedResume:
+    scope: ReviewResumeProviderScope
+    observation_sha256: str
+    consumed_at: datetime
+    reservation_id: str
+
+
+def _scope_valid(scope, now):
+    return (
+        type(scope) is ReviewResumeProviderScope
+        and _utc(now)
+        and _utc(scope.approved_at)
+        and _utc(scope.deadline)
+        and datetime(2026, 12, 27, 19, 47, 27, tzinfo=UTC)
+        <= scope.approved_at
+        <= now
+        < scope.deadline
+        < _PILOT_END
+        and scope.deadline <= scope.approved_at + timedelta(minutes=5)
+        and type(scope.org_id) is str
+        and bool(scope.org_id)
+        and scope.org_id == scope.org_id.strip()
+        and scope.project_id == "withered-sound-28731894"
+        and type(scope.stage_run_id) is str
+        and scope.stage_run_id.isascii()
+        and scope.stage_run_id.isdecimal()
+        and not scope.stage_run_id.startswith("0")
+        and 1 <= len(scope.stage_run_id) <= 19
+        and _hex(scope.stage_head_sha, 40)
+        and all(
+            _hex(value, 64)
+            for value in (
+                scope.approval_sha256,
+                scope.host_pin_sha256,
+                scope.marker_pin_sha256,
+                scope.recipient_sha256,
+                scope.binding_sha256,
+                scope.upstream_ip_sha256,
+            )
+        )
+        and type(scope.max_bytes) is int
+        and 0 < scope.max_bytes <= _MAX_RESUME_BYTES
+    )
+
+
+def _approval_valid(scope, approval, now):
+    return (
+        _scope_valid(scope, now)
+        and _valid(approval, now)
+        and approval.stage_run_id == scope.stage_run_id
+        and approval.stage_head_sha == scope.stage_head_sha
+        and scope.deadline <= approval.expires_at
+        and _digest(asdict(approval)) == scope.approval_sha256
+    )
+
+
+def _meter_valid(scope, observation, now):
+    return (
+        _scope_valid(scope, now)
+        and type(observation) is ProjectTransferObservation
+        and (observation.org_id, observation.project_id) == (scope.org_id, scope.project_id)
+        and observation.period_start == datetime(2026, 12, 1, tzinfo=UTC)
+        and observation.period_end == _PILOT_END
+        and _utc(observation.metadata_updated_at)
+        and _utc(observation.captured_at)
+        and observation.period_start
+        <= observation.metadata_updated_at
+        <= observation.captured_at
+        <= now
+        and timedelta(0) <= now - observation.captured_at <= timedelta(minutes=1)
+        and type(observation.provider_cap_bytes) is int
+        and observation.provider_cap_bytes == _PROVIDER_CAP
+        and type(observation.used_bytes) is int
+        and observation.used_bytes >= 0
+        and observation.used_bytes + scope.max_bytes + PILOT_MARGIN_BYTES <= _PROVIDER_CAP
+    )
+
+
+def verify_resume_owner_run(client, env, *, scope, approval, host, clock):
+    try:
+        if not _approval_valid(scope, approval, clock()):
+            _hold()
+        latest, witness_expires = _verify_same_environment_run(
+            client,
+            env,
+            scope=scope,
+            host=host,
+            clock=clock,
+            workflow=WORKFLOW,
+            prefix=PREFIX,
+            scope_valid=_scope_valid,
+        )
+
+        def authorize(actual, actual_approval):
+            try:
+                now = clock()
+                return (
+                    actual == scope
+                    and type(actual) is ReviewResumeProviderScope
+                    and actual_approval == approval
+                    and type(actual_approval) is ResumeReviewApproval
+                    and latest <= now < witness_expires
+                    and _approval_valid(actual, actual_approval, now)
+                )
+            except Exception:  # noqa: BLE001
+                return False
+
+        return authorize
+    except Exception:  # noqa: BLE001
+        _hold()
+
+
+class OneUseResumeTagClaim:
+    def __init__(self, *, client, env, pin, approval, authorize, clock):
+        self.client = client
+        self.transport = client._transport
+        self.env = env
+        self.pin = pin
+        self.approval = approval
+        self.authorize = authorize
+        self.clock = clock
+        self.lock = threading.Lock()
+        self.attempted = False
+
+    def __call__(self, scope, observation, free_plan, observed):
+        with self.lock:
+            if self.attempted:
+                _hold()
+            self.attempted = True
+        try:
+            p = self.pin
+            if (
+                type(p) is not ResumeMarkerPin
+                or not _approval_valid(scope, self.approval, observed)
+                or _digest(asdict(p)) != scope.marker_pin_sha256
+                or self.env.get(PREFIX + "_MARKER_PIN_SHA256") != scope.marker_pin_sha256
+                or p.owner_verified_exact_bypass is not True
+                or type(p.creation_rule_id) is not int
+                or type(p.immutable_rule_id) is not int
+                or min(p.creation_rule_id, p.immutable_rule_id) <= 0
+                or p.creation_rule_id == p.immutable_rule_id
+                or p.creation_review_sha256
+                != _reviewed_rule(p.creation_rule_id, p.creation_updated_at, True, tag=RESUME_TAG)
+                or p.immutable_review_sha256
+                != _reviewed_rule(
+                    p.immutable_rule_id, p.immutable_updated_at, False, tag=RESUME_TAG
+                )
+                or not _time(p.creation_updated_at) <= _time(p.captured_at) <= scope.approved_at
+                or not _time(p.immutable_updated_at) <= _time(p.captured_at) <= scope.approved_at
+                or scope.deadline > _time(p.captured_at) + timedelta(minutes=5)
+                or not free_plan.captured_at <= observation.captured_at <= observed
+            ):
+                _hold()
+            latest = observed
+
+            def current():
+                nonlocal latest
+                now = self.clock()
+                if (
+                    not latest <= now < _time(p.captured_at) + timedelta(minutes=5)
+                    or not _meter_valid(scope, observation, now)
+                    or not _free_plan_valid(scope, free_plan, now)
+                    or self.authorize(scope, self.approval) is not True
+                    or not _direct_client(self.client, self.transport)
+                ):
+                    _hold()
+                latest = now
+                return now
+
+            at = _consume_fixed_marker(
+                client=self.client, env=self.env, pin=p, current=current, tag=RESUME_TAG
+            )
+            return ConsumedResume(
+                scope, _observation_digest(observation, free_plan), at, self.approval.reservation_id
+            )
+        except Exception:  # noqa: BLE001
+            _hold()
+
+
+def _receipt_context(scope, approval, recipient):
+    if (
+        type(scope) is not ReviewResumeProviderScope
+        or type(approval) is not ResumeReviewApproval
+        or approval.action != "resume_review_one"
+        or _digest(asdict(approval)) != scope.approval_sha256
+        or hashlib.sha256(recipient.encode()).hexdigest() != scope.recipient_sha256
+    ):
+        _hold()
+    validate_private_report_recipient(recipient, run_id=int(scope.stage_run_id), attempt=1)
+    return {
+        "version": "review-resume-receipt-v1",
+        "purpose": "active-control-digest-not-admission",
+        "run_id": scope.stage_run_id,
+        "head_sha": scope.stage_head_sha,
+        "scope_sha256": _digest(asdict(scope)),
+        "approval_sha256": scope.approval_sha256,
+        "recipient": recipient,
+    }
+
+
+def _receipt_payload(scope, approval, receipt, seal_time):
+    if (
+        not _approval_valid(scope, approval, seal_time)
+        or type(receipt) is not ResumeReviewReceipt
+        or receipt.approval_sha256 != scope.approval_sha256
+        or receipt.grant_id != approval.grant_id
+        or receipt.prior_control_sha256 != approval.paused_control_sha256
+        or not _hex(receipt.active_control_sha256, 64)
+        or receipt.active_control_sha256 == receipt.prior_control_sha256
+        or not _utc(receipt.committed_at)
+        or not scope.approved_at <= receipt.committed_at <= seal_time
+    ):
+        _hold()
+    data = asdict(receipt)
+    data["committed_at"] = receipt.committed_at.isoformat()
+    return _json({"sealed_at": seal_time.isoformat(), "receipt": data})
+
+
+def seal_resume_receipt(scope, approval, receipt, recipient, seal_time):
+    raw = _receipt_payload(scope, approval, receipt, seal_time)
+    header = _receipt_context(scope, approval, recipient)
+    ephemeral = X25519PrivateKey.generate()
+    nonce = os.urandom(12)
+    public = _canonical_x25519_public(_unb64(recipient, minimum=32, maximum=32))
+    header.update(ephemeral=recipient_public_key(ephemeral), nonce=_b64(nonce))
+    aad = _json(header)
+    return _json(
+        {
+            **header,
+            "ciphertext": _b64(AESGCM(_derive(ephemeral, public, aad)).encrypt(nonce, raw, aad)),
+        }
+    )
+
+
+def open_resume_receipt(scope, approval, recipient_key, envelope, now):
+    try:
+        recipient = recipient_public_key(recipient_key)
+        expected = _receipt_context(scope, approval, recipient)
+        body = _parse(envelope, 8192)
+        if set(body) != set(expected) | {"ephemeral", "nonce", "ciphertext"} or any(
+            type(body[k]) is not type(v) or body[k] != v for k, v in expected.items()
+        ):
+            _hold()
+        peer = _canonical_x25519_public(_unb64(body["ephemeral"], minimum=32, maximum=32))
+        nonce = _unb64(body["nonce"], minimum=12, maximum=12)
+        ciphertext = _unb64(body["ciphertext"], minimum=16, maximum=4096)
+        aad = _json({k: v for k, v in body.items() if k != "ciphertext"})
+        raw = AESGCM(_derive(recipient_key, peer, aad)).decrypt(nonce, ciphertext, aad)
+        data = _parse(raw, 4096)
+        if set(data) != {"sealed_at", "receipt"}:
+            _hold()
+        sealed_at = datetime.fromisoformat(data["sealed_at"])
+        fields = data["receipt"]
+        fields["committed_at"] = datetime.fromisoformat(fields["committed_at"])
+        receipt = ResumeReviewReceipt(**fields)
+        if (
+            _receipt_payload(scope, approval, receipt, sealed_at) != raw
+            or not _utc(now)
+            or not sealed_at <= now < receipt.committed_at + timedelta(hours=1)
+        ):
+            _hold()
+        return receipt
+    except Exception:  # noqa: BLE001
+        _hold()
+
+
+class _ResumeTransport(_CountedNativeTransport):
+    def __init__(self, *, binding, scope, receipt, deadline, dial, driver, clock):
+        if type(receipt) is not ConsumedResume or receipt.scope != scope:
+            _hold()
+        super().__init__(
+            binding=binding,
+            ceiling=scope.max_bytes,
+            deadline=deadline,
+            dial=dial,
+            driver=driver,
+            clock=clock,
+        )
+        self._bound = True
+        self._opened = False
+        self._one_open = threading.Lock()
+
+    def __call__(self, *, site, database_url, **kwargs):
+        with self._one_open:
+            if self._opened:
+                _hold()
+            self._opened = True
+        return super().__call__(site=site, database_url=database_url, **kwargs)
+
+
+def resume_provider_backed_review(
+    *,
+    scope,
+    approval,
+    recipient,
+    authorize,
+    consume_once,
+    meter_client,
+    meter_api_key,
+    load_binding,
+    dial,
+    driver,
+    clock,
+    monotonic=time.monotonic,
+):
+    try:
+        from psycopg.rows import dict_row
+
+        from job_scout.storage.postgres import PostgresRepository
+
+        before = clock()
+        if (
+            not _approval_valid(scope, approval, before)
+            or os.getenv("JOBSIFT_NEON_TRANSFER_GUARD") != "true"
+            or authorize(scope, approval) is not True
+        ):
+            _hold()
+        _receipt_context(scope, approval, recipient)
+        free_plan = read_free_plan_observation(
+            meter_client, api_key=meter_api_key, expected_org_id=scope.org_id, clock=clock
+        )
+        if not _free_plan_valid(scope, free_plan, clock()):
+            _hold()
+        observation = read_project_transfer_observation(
+            meter_client,
+            api_key=meter_api_key,
+            expected_org_id=scope.org_id,
+            expected_project_id=scope.project_id,
+            expected_provider_cap_bytes=_PROVIDER_CAP,
+            clock=clock,
+        )
+        observed = clock()
+        if (
+            not _meter_valid(scope, observation, observed)
+            or not _free_plan_valid(scope, free_plan, observed)
+            or not before <= free_plan.captured_at <= observation.captured_at <= observed
+            or authorize(scope, approval) is not True
+        ):
+            _hold()
+        receipt = consume_once(scope, observation, free_plan, observed)
+        at = clock()
+        if (
+            type(receipt) is not ConsumedResume
+            or receipt.scope != scope
+            or receipt.reservation_id != approval.reservation_id
+            or receipt.observation_sha256 != _observation_digest(observation, free_plan)
+            or not _utc(receipt.consumed_at)
+            or not observed <= receipt.consumed_at <= at
+            or not _meter_valid(scope, observation, at)
+            or not _free_plan_valid(scope, free_plan, at)
+            or authorize(scope, approval) is not True
+        ):
+            _hold()
+        binding = load_binding()
+        if _binding_digest(binding) != scope.binding_sha256:
+            _hold()
+        latest = at
+        clock_lock = threading.Lock()
+
+        def checked_clock():
+            nonlocal latest
+            with clock_lock:
+                now = clock()
+                if (
+                    not _approval_valid(scope, approval, now)
+                    or now < latest
+                    or authorize(scope, approval) is not True
+                ):
+                    _hold()
+                latest = now
+                return now
+
+        start = checked_clock()
+        if not _meter_valid(scope, observation, start) or not _free_plan_valid(
+            scope, free_plan, start
+        ):
+            _hold()
+
+        def checked_dial(target, timeout):
+            now = checked_clock()
+            if (
+                target != binding.target
+                or not _meter_valid(scope, observation, now)
+                or not _free_plan_valid(scope, free_plan, now)
+            ):
+                _hold()
+            bound = min(
+                timeout,
+                (scope.deadline - now).total_seconds(),
+                (observation.captured_at + timedelta(minutes=1) - now).total_seconds(),
+                (free_plan.captured_at + timedelta(minutes=1) - now).total_seconds(),
+            )
+            if not math.isfinite(bound) or bound <= 0:
+                _hold()
+            return dial(target, bound)
+
+        deadline = monotonic() + (scope.deadline - start).total_seconds()
+        if not math.isfinite(deadline):
+            _hold()
+        transport = _ResumeTransport(
+            binding=binding,
+            scope=scope,
+            receipt=receipt,
+            deadline=deadline,
+            dial=checked_dial,
+            driver=driver,
+            clock=monotonic,
+        )
+        with (
+            transport,
+            SequentialCountedRepositorySession(
+                controlled_connector=transport,
+                database_url=binding.database_url,
+                row_factory=dict_row,
+                clock=checked_clock,
+                deadline=scope.deadline,
+                max_leases=2,
+            ) as session,
+        ):
+            repository = PostgresRepository(binding.database_url, initialized_only=True)
+            result = resume_review_one(
+                repository=repository,
+                approval=approval,
+                authorize=lambda actual, actual_session: (
+                    actual == approval
+                    and actual_session is session
+                    and authorize(scope, actual) is True
+                ),
+            )
+        if transport.counters[0] != 1 or sum(transport.counters[1:]) > scope.max_bytes:
+            _hold()
+        return seal_resume_receipt(scope, approval, result, recipient, checked_clock()), sum(
+            transport.counters[1:]
+        )
+    except Exception:  # noqa: BLE001
+        _hold()

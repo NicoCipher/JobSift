@@ -113,12 +113,20 @@ def connect_counted_preparation_relay(**params):
     return _connect_exact_counted_relay(_PreparationTransport, params)
 
 
+def connect_counted_resume_relay(**params):
+    """Native driver for the independently admitted REVIEW RESUME only."""
+    from job_scout.neon_review_resume_runtime import _ResumeTransport
+
+    return _connect_exact_counted_relay(_ResumeTransport, params)
+
+
 def _connect_exact_counted_relay(expected_transport, params):
     """Exact type-bound native seam; no generic connector or fallback."""
     try:
         from job_scout.neon_counted_relay import loopback_tls_parameters
         from job_scout.neon_provider_backed_pilot import _ProviderPilotTransport
         from job_scout.neon_provider_backed_preparation import _PreparationTransport
+        from job_scout.neon_review_resume_runtime import _ResumeTransport
         from job_scout.storage.countable_repository_session import (
             SequentialCountedRepositorySession,
         )
@@ -129,7 +137,7 @@ def _connect_exact_counted_relay(expected_transport, params):
                 or session._raw is not None or session._leases != 1 or session._expired()):
             _held()
         transport = session._controlled
-        if (expected_transport not in {_ProviderPilotTransport,_PreparationTransport}
+        if (expected_transport not in {_ProviderPilotTransport,_PreparationTransport,_ResumeTransport}
                 or type(transport) is not expected_transport or not transport._active
                 or not transport._opened or not transport._bound or transport._closed
                 or transport._failed or getattr(transport, "_native_driver_consumed", False)

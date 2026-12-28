@@ -80,15 +80,17 @@ class _PreparationOwnerGate:
             return False
 
 
-def verify_preparation_owner_run(client, env, *, scope, approval, host, clock):
+def _verify_same_environment_run(client, env, *, scope, host, clock, workflow, prefix, scope_valid):
     try:
         before = clock()
         transport = client._transport
         if (
-            not _scope_valid(scope, before)
-            or type(approval) is not ManagedCandidateApproval
-            or approval.action != "prepare_one"
-            or _digest(asdict(approval)) != scope.approval_sha256
+            not scope_valid(scope, before)
+            or (workflow, prefix)
+            not in {
+                (_WORKFLOW, "JOBSIFT_NEON_PREP"),
+                (".github/workflows/neon-provider-backed-resume.yml", "JOBSIFT_NEON_RESUME"),
+            }
             or type(host) is not PreparationHostPin
             or type(host.workflow_id) is not int
             or not 0 < host.workflow_id < 10**19
@@ -132,10 +134,10 @@ def verify_preparation_owner_run(client, env, *, scope, approval, host, clock):
             "GITHUB_RUN_ID": scope.stage_run_id,
             "GITHUB_SHA": scope.stage_head_sha,
             "GITHUB_WORKFLOW_SHA": scope.stage_head_sha,
-            "GITHUB_WORKFLOW_REF": f"{_REPO}/{_WORKFLOW}@refs/heads/main",
-            "JOBSIFT_NEON_PREP_HOST_PIN_SHA256": scope.host_pin_sha256,
-            "JOBSIFT_NEON_PREP_SCOPE_SHA256": _digest(asdict(scope)),
-            "JOBSIFT_NEON_PREP_APPROVAL_SHA256": scope.approval_sha256,
+            "GITHUB_WORKFLOW_REF": f"{_REPO}/{workflow}@refs/heads/main",
+            prefix + "_HOST_PIN_SHA256": scope.host_pin_sha256,
+            prefix + "_SCOPE_SHA256": _digest(asdict(scope)),
+            prefix + "_APPROVAL_SHA256": scope.approval_sha256,
         }
         if any(env.get(name) != value for name, value in fixed.items()):
             _hold()
@@ -146,7 +148,7 @@ def verify_preparation_owner_run(client, env, *, scope, approval, host, clock):
             nonlocal latest
             now = clock()
             if (
-                not _scope_valid(scope, now)
+                not scope_valid(scope, now)
                 or now < latest
                 or now >= witness_expires
                 or not _direct_client(client, transport)
@@ -154,7 +156,7 @@ def verify_preparation_owner_run(client, env, *, scope, approval, host, clock):
                 _hold()
             result = _api(client, token, "GET", _PREFIX + path, array=array, require_uncached=True)
             ended = clock()
-            if not _scope_valid(scope, ended) or ended < now or ended >= witness_expires:
+            if not scope_valid(scope, ended) or ended < now or ended >= witness_expires:
                 _hold()
             latest = ended
             return result
@@ -170,7 +172,7 @@ def verify_preparation_owner_run(client, env, *, scope, approval, host, clock):
             or info.get("event") != "workflow_dispatch"
             or info.get("head_branch") != "main"
             or info.get("head_sha") != scope.stage_head_sha
-            or info.get("path") not in {_WORKFLOW, _WORKFLOW + "@main"}
+            or info.get("path") not in {workflow, workflow + "@main"}
             or info.get("status") != "in_progress"
             or "conclusion" not in info
             or info["conclusion"] is not None
@@ -247,6 +249,30 @@ def verify_preparation_owner_run(client, env, *, scope, approval, host, clock):
             or targets[0].get("updated_at") != host.environment_updated_at
         ):
             _hold()
+        return latest, witness_expires
+    except Exception:  # noqa: BLE001 -- no protected record or token in logs.
+        _hold()
+
+
+def verify_preparation_owner_run(client, env, *, scope, approval, host, clock):
+    try:
+        if (
+            not _scope_valid(scope, clock())
+            or type(approval) is not ManagedCandidateApproval
+            or approval.action != "prepare_one"
+            or _digest(asdict(approval)) != scope.approval_sha256
+        ):
+            _hold()
+        latest, witness_expires = _verify_same_environment_run(
+            client,
+            env,
+            scope=scope,
+            host=host,
+            clock=clock,
+            workflow=_WORKFLOW,
+            prefix="JOBSIFT_NEON_PREP",
+            scope_valid=_scope_valid,
+        )
         return _PreparationOwnerGate(scope, approval, latest, witness_expires, clock)
     except Exception:  # noqa: BLE001 -- no protected record or token in logs.
         _hold()

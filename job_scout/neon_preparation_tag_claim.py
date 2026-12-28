@@ -29,6 +29,7 @@ from job_scout.storage.shared_index_journal import (
 )
 
 STAGE_TAG = "refs/tags/jobsift-neon-stage-dec27"
+RESUME_TAG = "refs/tags/jobsift-neon-resume-dec28"
 _REPO = "/repos/" + REPOSITORY_NAME
 _SUFFIX = STAGE_TAG.removeprefix("refs/")
 _ROOT = INITIAL_README_HEAD
@@ -55,10 +56,11 @@ def _time(value):
     return result
 
 
-def _marker(result):
+def _marker(result, *, tag=STAGE_TAG):
     if (
         type(result) is not dict
-        or result.get("ref") != STAGE_TAG
+        or tag not in {STAGE_TAG, RESUME_TAG}
+        or result.get("ref") != tag
         or type(result.get("object")) is not dict
         or result["object"].get("type") != "commit"
         or result["object"].get("sha") != _ROOT
@@ -66,7 +68,7 @@ def _marker(result):
         _hold()
 
 
-def _reviewed_rule(rule_id, updated, create):
+def _reviewed_rule(rule_id, updated, create, *, tag=STAGE_TAG):
     return _digest(
         {
             "id": rule_id,
@@ -75,7 +77,7 @@ def _reviewed_rule(rule_id, updated, create):
             "target": "tag",
             "enforcement": "active",
             "updated_at": updated,
-            "conditions": {"ref_name": {"include": [STAGE_TAG], "exclude": []}},
+            "conditions": {"ref_name": {"include": [tag], "exclude": []}},
             "rules": [{"type": t} for t in (["creation"] if create else ["deletion", "update"])],
             "bypass_actors": [
                 {"actor_id": int(APP_ID), "actor_type": "Integration", "bypass_mode": "always"}
@@ -86,9 +88,10 @@ def _reviewed_rule(rule_id, updated, create):
     )
 
 
-def _rule(rule, *, rule_id, updated, create, owner_verified):
+def _rule(rule, *, rule_id, updated, create, owner_verified, tag=STAGE_TAG):
     if (
-        type(rule) is not dict
+        tag not in {STAGE_TAG, RESUME_TAG}
+        or type(rule) is not dict
         or type(rule.get("id")) is not int
         or rule["id"] != rule_id
         or rule.get("source_type") != "Repository"
@@ -96,7 +99,7 @@ def _rule(rule, *, rule_id, updated, create, owner_verified):
         or rule.get("target") != "tag"
         or rule.get("enforcement") != "active"
         or rule.get("updated_at") != updated
-        or rule.get("conditions") != {"ref_name": {"include": [STAGE_TAG], "exclude": []}}
+        or rule.get("conditions") != {"ref_name": {"include": [tag], "exclude": []}}
     ):
         _hold()
     rules = rule.get("rules")
@@ -119,6 +122,87 @@ def _rule(rule, *, rule_id, updated, create, owner_verified):
             _hold()
     elif owner_verified is not True:
         _hold()
+
+
+def _consume_fixed_marker(*, client, env, pin, current, tag):
+    """Private mechanical transition; typed caller checks owner, meter and pin."""
+    if tag not in {STAGE_TAG, RESUME_TAG} or tag == PILOT_TAG:
+        _hold()
+    suffix = tag.removeprefix("refs/")
+    token = _install_token(client, env, current())
+    try:
+        current()
+        repo = _api(client, token, "GET", _REPO, require_uncached=True)
+        if (
+            type(repo.get("id")) is not int
+            or repo["id"] != int(REPOSITORY_ID)
+            or repo.get("full_name") != REPOSITORY_NAME
+            or repo.get("private") is not False
+            or type(repo.get("owner")) is not dict
+            or repo["owner"].get("id") != OWNER_ID
+        ):
+            _hold()
+        current()
+        root = _api(client, token, "GET", _REPO + "/git/commits/" + _ROOT, require_uncached=True)
+        if root.get("sha") != _ROOT or root.get("parents") != []:
+            _hold()
+
+        def verify_rules():
+            for rule_id, updated, create in (
+                (pin.creation_rule_id, pin.creation_updated_at, True),
+                (pin.immutable_rule_id, pin.immutable_updated_at, False),
+            ):
+                current()
+                rule = _api(
+                    client,
+                    token,
+                    "GET",
+                    _REPO + "/rulesets/" + str(rule_id),
+                    require_uncached=True,
+                )
+                _rule(
+                    rule,
+                    rule_id=rule_id,
+                    updated=updated,
+                    create=create,
+                    owner_verified=pin.owner_verified_exact_bypass,
+                    tag=tag,
+                )
+
+        verify_rules()
+        current()
+        if (
+            _api(
+                client,
+                token,
+                "GET",
+                _REPO + "/git/matching-refs/" + suffix,
+                array=True,
+                require_uncached=True,
+            )
+            != []
+        ):
+            _hold()
+        current()
+        _marker(
+            _api(
+                client,
+                token,
+                "POST",
+                _REPO + "/git/refs",
+                expected=201,
+                body={"ref": tag, "sha": _ROOT},
+            ),
+            tag=tag,
+        )
+        current()
+        _marker(
+            _api(client, token, "GET", _REPO + "/git/ref/" + suffix, require_uncached=True), tag=tag
+        )
+        verify_rules()
+    finally:
+        _api(client, token, "DELETE", "/installation/token", expected=204)
+    return current()
 
 
 class OneUsePreparationTagClaim:
@@ -188,80 +272,9 @@ class OneUsePreparationTagClaim:
                 latest = now
                 return now
 
-            token = _install_token(client, self._env, current())
-            try:
-                current()
-                repo = _api(client, token, "GET", _REPO, require_uncached=True)
-                if (
-                    type(repo.get("id")) is not int
-                    or repo["id"] != int(REPOSITORY_ID)
-                    or repo.get("full_name") != REPOSITORY_NAME
-                    or repo.get("private") is not False
-                    or type(repo.get("owner")) is not dict
-                    or repo["owner"].get("id") != OWNER_ID
-                ):
-                    _hold()
-                current()
-                root = _api(
-                    client, token, "GET", _REPO + "/git/commits/" + _ROOT, require_uncached=True
-                )
-                if root.get("sha") != _ROOT or root.get("parents") != []:
-                    _hold()
-
-                def verify_rules():
-                    for rule_id, updated, create in (
-                        (p.creation_rule_id, p.creation_updated_at, True),
-                        (p.immutable_rule_id, p.immutable_updated_at, False),
-                    ):
-                        current()
-                        rule = _api(
-                            client,
-                            token,
-                            "GET",
-                            _REPO + "/rulesets/" + str(rule_id),
-                            require_uncached=True,
-                        )
-                        _rule(
-                            rule,
-                            rule_id=rule_id,
-                            updated=updated,
-                            create=create,
-                            owner_verified=p.owner_verified_exact_bypass,
-                        )
-
-                verify_rules()
-                current()
-                if (
-                    _api(
-                        client,
-                        token,
-                        "GET",
-                        _REPO + "/git/matching-refs/" + _SUFFIX,
-                        array=True,
-                        require_uncached=True,
-                    )
-                    != []
-                ):
-                    _hold()
-                current()
-                _marker(
-                    _api(
-                        client,
-                        token,
-                        "POST",
-                        _REPO + "/git/refs",
-                        expected=201,
-                        body={"ref": STAGE_TAG, "sha": _ROOT},
-                    )
-                )
-                current()
-                _marker(
-                    _api(client, token, "GET", _REPO + "/git/ref/" + _SUFFIX, require_uncached=True)
-                )
-                verify_rules()
-            finally:
-                _api(client, token, "DELETE", "/installation/token", expected=204)
-            at = current()
+            at = _consume_fixed_marker(
+                client=client, env=self._env, pin=p, current=current, tag=STAGE_TAG
+            )
             return ConsumedProviderPreparation(
                 scope,
                 _observation_digest(observation, free_plan),
