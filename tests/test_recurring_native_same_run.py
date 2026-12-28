@@ -35,7 +35,7 @@ from job_scout.teamtailor_discovery_preparation import (
 )
 
 
-@pytest.mark.parametrize("case", ["success", "expiry", "changed_profile", "priority", "priority_reverse"])
+@pytest.mark.parametrize("case", ["success", "expiry", "changed_profile", "priority", "priority_reverse", "freshness", "freshness_reverse"])
 def test_same_run_native_proof_prepared_once_without_second_fetch(repo, monkeypatch, tmp_path, case):  # noqa: F811
     brief, sheet, dest, prior = setup(repo, monkeypatch, tmp_path)
     grant=PublicationPreparationGrant(prior.config,prior.client_id,prior.profile_id,prior.brief_sha256,
@@ -70,12 +70,28 @@ def test_same_run_native_proof_prepared_once_without_second_fetch(repo, monkeypa
             for post_id in ("1234567", "7654321"))
         assert all(item.ats_candidate["target_identity"] == "greenhouse:fixture" for item in core_leads)
         leads = core_leads + leads if case == "priority" else leads + core_leads
+    budget = 3
+    if case in ("freshness", "freshness_reverse"):
+        budget = 2
+        old_post = "987654"
+        old_url = f"https://{BOARD}.teamtailor.com/jobs/{old_post}-software-engineer"
+        stale_record = _hcl_record('tt-stale', old_url, 'teamtailor', country='US',
+            source_posting_id=old_post, source_posted_at=(NOW-timedelta(hours=80)).isoformat())
+        stale_record['postings'][0]['application_url']['value'] = old_url + '/applications/new'
+        stale_record['postings'][0]['first_seen_at'] = (NOW-timedelta(hours=80)).isoformat()
+        old_lead=extract_headcountlabs_lead(stale_record,region='us',allowed_countries={'US'},brief=brief)
+        assert old_lead.private_review_url and old_lead.rejection_reason in (None,'unsupported_source')
+        leads = (old_lead, lead) if case == "freshness" else (lead, old_lead)
     settled=RecurringDiscoveryPage(NOW,leads,(),(),_scope=scope)
     detail={**DETAIL,'applicantLocationRequirements':{'@type':'Country','name':'United States'}}
     calls=[]
     def respond(request):
         calls.append(str(request.url))
         assert request.method=='GET'
+        if case in ("freshness", "freshness_reverse") and str(request.url)==old_url:
+            old_date=(NOW-timedelta(hours=80)).isoformat()
+            old_detail={**detail,'identifier':{**detail['identifier'],'value':old_post},'datePosted':old_date}
+            return page(old_detail,published=old_date,extra=f'<a href="{old_url}/applications/new">Apply</a>')
         if str(request.url)==URL:
             if case=='expiry':
                 current[0]=grant.expires_at
@@ -91,24 +107,24 @@ def test_same_run_native_proof_prepared_once_without_second_fetch(repo, monkeypa
         # A changed map cannot consume the page or make an employer request.
         with pytest.raises(IndexJournalHeld):
             route_precharged_page(settled,scope,preparation=prep,approved_companies={'greenhouse:other':'Synthetic'},
-                                  brief=brief,client=client,now=NOW,max_employer_requests=3,prepare_native=True)
+                                  brief=brief,client=client,now=NOW,max_employer_requests=budget,prepare_native=True)
         assert calls==[]
         prep.page['old']=(None,None)
         with pytest.raises(IndexJournalHeld):
             route_precharged_page(settled,scope,preparation=prep,approved_companies=approved,
-                                  brief=brief,client=client,now=NOW,max_employer_requests=3,prepare_native=True)
+                                  brief=brief,client=client,now=NOW,max_employer_requests=budget,prepare_native=True)
         prep.page.clear()
         assert calls==[]
         if case in ("expiry", "changed_profile"):
             with pytest.raises(IndexJournalHeld):
                 route_precharged_page(settled,scope,preparation=prep,approved_companies=approved,
-                    brief=brief,client=client,now=NOW,max_employer_requests=3,prepare_native=True)
+                    brief=brief,client=client,now=NOW,max_employer_requests=budget,prepare_native=True)
             assert calls==([URL] if case=='expiry' else [URL,APPLY])
             assert DailyBatchStore(repo).recover_unresolved(brief.client_id,dest.logical_uri) is None
             assert sheet.append_calls==0
             return
         result=route_precharged_page(settled,scope,preparation=prep,approved_companies=approved,
-                                     brief=brief,client=client,now=NOW,max_employer_requests=3,prepare_native=True)
+                                     brief=brief,client=client,now=NOW,max_employer_requests=budget,prepare_native=True)
         expected = [URL, APPLY]
         if case in ("priority", "priority_reverse"):
             assert calls[:2] == expected
@@ -119,7 +135,7 @@ def test_same_run_native_proof_prepared_once_without_second_fetch(repo, monkeypa
         assert result['native_prepared']==result['teamtailor_publication_prepared']==1
         with pytest.raises(IndexJournalHeld):
             route_precharged_page(settled,scope,preparation=prep,approved_companies=approved,
-                                  brief=brief,client=client,now=NOW,max_employer_requests=3,prepare_native=True)
+                                  brief=brief,client=client,now=NOW,max_employer_requests=budget,prepare_native=True)
         assert calls == expected
     receipt=DailyBatchStore(repo).recover_unresolved(brief.client_id,dest.logical_uri)
     assert receipt.selected_count==1
