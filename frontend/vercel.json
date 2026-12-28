@@ -24,7 +24,8 @@
       "cipher/headcount-fresh-priority-dec27": false,
       "cipher/headcount-admitted-sibling-dec27": false,
       "cipher/scheduled-completion-atomic-dec27": false,
-      "cipher/recurring-p1-delivery-dec27": false
+      "cipher/recurring-p1-delivery-dec27": false,
+      "cipher/protected-headcount-yield-dec28": false
     }
   }
 }

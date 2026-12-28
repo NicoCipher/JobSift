@@ -11,6 +11,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -33,6 +34,7 @@ from job_scout.headcount_manual_continuation_scope import (
 from job_scout.headcountlabs import (
     LEAD_LIST_FIELDS,
     LEAD_LIST_PROJECTION,
+    MAX_TITLE_ADVANCED_LENGTH,
     HeadcountLabsDiscovery,
     build_title_advanced,
     extract_headcountlabs_lead,
@@ -40,6 +42,8 @@ from job_scout.headcountlabs import (
     unwrap_field,
 )
 from job_scout.headcountlabs_verify import (
+    _headcount_freshness_hint_key,
+    _private_form_capable_leads,
     _PrivateEmployerRequestCounter,
     _PrivateNegativeScope,
     verify_and_route_leads,
@@ -95,11 +99,74 @@ def _writer(client,token,run,pin,operation,now,deadline=None):
     return IndexGitHubHostedTransport(proof=proof,token=token,client=client,clock=lambda:datetime.now(UTC))
 
 
-def _request_parameters(brief, now):
+def _continuation_title_query(brief):
+    """Find word-order variants of the same configured software-role phrases.
+
+    Headcount's documented quoted phrases require adjacent words in order;
+    Boolean AND terms need not be adjacent. Broaden only the index lead query,
+    not the exact managed brief, native eligibility, freshness or request cap.
+    Unfamiliar role syntax falls back to the existing validated query.
+    """
+    fallback = build_title_advanced(brief)
+    roles = tuple(dict.fromkeys(tuple(role.casefold().split()) for role in brief.target_roles))
+    if not roles or not all(len(role) >= 2 and role[-1] in {"engineer", "developer"}
+                            and all(re.fullmatch(r"[a-z]+", word) and word not in {"and", "or", "not"}
+                                    for word in role) for role in roles):
+        return fallback
+    endings = {role[-1] for role in roles}
+    if len(endings) != 1:
+        return fallback
+    stems = tuple(dict.fromkeys(" AND ".join(role[:-1]) for role in roles))
+    grouped = " OR ".join(f"({stem})" if " AND " in stem else stem for stem in stems)
+    query = f"({grouped}) AND {roles[0][-1]}"
+    if len(query) > MAX_TITLE_ADVANCED_LENGTH or len(re.findall(r"[a-z]+|[()]", query.casefold())) > 64:
+        return fallback
+    return query
+
+
+def _request_parameters(brief, now, *, continuation=False):
     return {"country":"US","work_arrangement":"remote","currentness":"current","stale":"false",
-            "fields":LEAD_LIST_PROJECTION,"title_advanced":build_title_advanced(brief),
+            "fields":LEAD_LIST_PROJECTION,"title_advanced":(_continuation_title_query(brief) if continuation
+                                                           else build_title_advanced(brief)),
             "posted_since":(now-timedelta(hours=84)).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "sort":"updated","limit":MAX_RECORDS}
+
+
+def _rank_continuation_leads(leads, now):
+    """Use existing discovery hints only for unique, already-admitted slots.
+
+    Do not discard rows, reorder duplicate observations or infer freshness from
+    index dates. The same protected verifier still authorizes every request.
+    """
+    selected = {id(lead) for lead in _private_form_capable_leads(leads)}
+    slots = [i for i, lead in enumerate(leads) if id(lead) in selected]
+    ranked = sorted((leads[i] for i in slots), key=lambda lead: _headcount_freshness_hint_key(lead, now))
+    result = list(leads)
+    for i, lead in zip(slots, ranked, strict=True):
+        result[i] = lead
+    return result, len(slots)
+
+
+def _continuation_counts(raw, eligible, steps, physical, routing, selected):
+    """Return only static aggregate counts; never publish report rows or IDs."""
+    if any(type(value) is not dict for value in (steps, physical, routing)):
+        return {}
+    detail, form = steps.get("detail"), steps.get("form")
+    actual = physical.get("employer")
+    jobs = routing.get("jobs")
+    if not (all(type(value) is int and value >= 0 for value in (raw, eligible, detail, form, actual))
+            and type(selected) is bool and eligible <= raw <= MAX_RECORDS and detail <= 3 and form <= 2
+            and actual == detail + form and type(jobs) is list and len(jobs) <= eligible):
+        return {}
+    if any(type(job) is not dict or type(job.get("employer_requests")) is not int
+           or not 0 <= job["employer_requests"] <= 3 or "freshness_status" not in job
+           or (job["freshness_status"] is not None and type(job["freshness_status"]) is not str) for job in jobs):
+        return {}
+    stale = sum(job["employer_requests"] == 1 and job["freshness_status"] == "stale_over_72h" for job in jobs)
+    if stale > detail:
+        return {}  # A diagnostic disagreement must not block a valid receipt.
+    return {"records": raw, "form_capable": eligible, "detail_checks": detail,
+            "native_stale": stale, "form_checks": form, "verified_candidate": int(selected)}
 
 
 def _select_private_receipt(routing, candidates, negatives):
@@ -120,7 +187,7 @@ def _select_private_receipt(routing, candidates, negatives):
     return None
 
 
-def _source(env):
+def _source(env, *, summary_out=None):
     continuation=env.get("JOBSIFT_INDEX_HCL_CONTINUATION_MODE")=="true"
     _require(not continuation or env.get("JOBSIFT_INDEX_HCL_FIRST_MODE")!="true")
     prefix="JOBSIFT_INDEX_HCL_CONTINUATION" if continuation else "JOBSIFT_INDEX_HCL_FIRST"
@@ -159,7 +226,7 @@ def _source(env):
                 current_continuity()
                 _verify_rules(github,token)
                 return _writer(github,token,run,pin,operation,datetime.now(UTC),deadline if continuation else None)
-            params=_request_parameters(brief,now)
+            params=_request_parameters(brief,now,continuation=continuation)
             plan=SlotQuotaPlan(run.original_hour,(PlannedQuotaAttempt("headcountlabs",MAX_RECORDS),))
             if continuation:
                 current_continuity()
@@ -229,6 +296,8 @@ def _source(env):
                     and isinstance(unwrap_field(record["locations"]),list) and isinstance(record["postings"],list)
                     and all(isinstance(posting,dict) for posting in record["postings"]) for record in page))
                 leads=[extract_headcountlabs_lead(record,region="us",allowed_countries={"US"},brief=brief) for record in body["data"]]
+                if continuation:
+                    leads, eligible = _rank_continuation_leads(leads, datetime.now(UTC))
                 physical={"index":1,"employer":0}
                 steps={"detail":0,"form":0}
                 counter=_PrivateEmployerRequestCounter(physical,steps,deadline if continuation else run.original_hour+timedelta(hours=1))
@@ -252,16 +321,22 @@ def _source(env):
                     fd=os.open(output,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
                     with os.fdopen(fd,"wb") as stream:
                         stream.write(ciphertext)
+                if continuation and summary_out is not None:
+                    summary_out.update(_continuation_counts(len(page), eligible, steps, physical, routing,
+                                                            evidence is not None))
                 return evidence is not None
         finally:
             _api(github,token,"DELETE","/installation/token",expected=204)
 
 
 def main():
+    summary = {}
     try:
-        selected=_source(os.environ)
+        selected=_source(os.environ, summary_out=summary)
     except Exception:  # noqa: BLE001 -- unknown charge or publication never retries; no private logs.
         raise SystemExit("protected Headcount source held; reconcile journal before retry") from None
+    if summary:
+        print("protected Headcount source counts: " + json.dumps(summary, sort_keys=True, separators=(",", ":")))
     print("protected Headcount source settled; encrypted verified candidate " + ("present" if selected else "absent"))
 
 
