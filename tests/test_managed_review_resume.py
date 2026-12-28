@@ -236,3 +236,166 @@ def test_native_resume_exact_review_profile(migration_database, monkeypatch, cas
         ).fetchone()
         assert remaining["n"] == int(case == "pending")
     assert not gateway.appends
+
+
+@pytest.mark.parametrize("case", ["valid", "wrong_request", "changed_timestamp", "revoked"])
+def test_native_registration_anchor_uses_same_counted_writer(migration_database, monkeypatch, case):  # noqa: F811
+    import psycopg
+    from psycopg.rows import dict_row
+
+    from job_scout.managed_review_resume import (
+        RegisteredReviewResumeApproval,
+        resume_registered_review_one,
+    )
+    from job_scout.neon_provider_backed_pilot import _digest
+    from job_scout.operator_clients import provisioning_payload_sha256
+    from job_scout.operator_provisioning import _client_id, register_prepared_paused_client
+
+    assert migration_database == _LOCAL_DB
+
+    def deny(*args, **kwargs):
+        pytest.fail("external network forbidden")
+
+    monkeypatch.setattr(socket.socket, "connect", deny)
+    monkeypatch.setattr(socket, "getaddrinfo", deny)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", deny)
+    monkeypatch.delenv("JOBSIFT_NEON_TRANSFER_GUARD", raising=False)
+    repository = PostgresRepository(_LOCAL_DB, initialized_only=True)
+    gateway = Gateway()
+    gateway.rows = [list(DELIVERY_FIELDS)]
+    request_id = str(uuid4())
+    name = "Fictional original client"
+    client = _client_id(name, request_id)
+    prepared = ClientSheetDestinationStore(repository).prepare_google_sheet(
+        client_id=client,
+        destination_id="jobs",
+        display_name=f"{name} Jobs",
+        spreadsheet="fictional-sheet",
+        tab_name="Jobs",
+        column_mapping={field: field for field in DELIVERY_FIELDS},
+        gateway=gateway,
+    )
+    request = {
+        "request_id": request_id,
+        "operation": "create_client",
+        "profile_status": "paused",
+        "sheet_id": prepared.sheet_id,
+        "header_sha256": prepared.header_sha256,
+        "payload": {
+            "client_name": name,
+            "criteria": {
+                "role_titles": ["Software Engineer"],
+                "country": "US",
+                "work_modes": ["remote"],
+            },
+            "daily_limit": 1,
+            "delivery_mode": "review",
+            "timezone": "Africa/Lagos",
+            "sheet": {
+                "url": prepared.spreadsheet_id,
+                "tab": prepared.tab_name,
+                "column_mapping": prepared.column_mapping,
+            },
+        },
+    }
+    digest = provisioning_payload_sha256(request)
+    result = register_prepared_paused_client(
+        repository, private_request=request, expected_request_sha256=digest, prepared=prepared
+    )
+    store = ClientDeliveryProfileStore(repository)
+    profile = store.get(client, "jobs")
+    managed = OperatorClientStore(repository).get_for_profile(client, "jobs")
+    a = RegisteredReviewResumeApproval(
+        action="resume_registered_review_one",
+        stage_run_id="123",
+        stage_head_sha="a" * 40,
+        attempt=1,
+        grant_id=str(uuid4()),
+        reservation_id=str(uuid4()),
+        expires_at=datetime.now(UTC) + timedelta(minutes=4),
+        client_id=client,
+        profile_id=result["profile_id"],
+        destination_id="jobs",
+        destination_sha256=prepared.config_sha256,
+        spreadsheet_id=prepared.spreadsheet_id,
+        sheet_id=prepared.sheet_id,
+        sourcing_plan_id=profile.sourcing_plan_id,
+        managed_revision=1,
+        managed_brief_sha256=managed.brief_sha256,
+        stable_brief_sha256=_stable_brief_fingerprint(managed.brief),
+        registration_request_id=request_id,
+        registration_request_sha256=digest,
+        registration_result_sha256=_digest(result),
+        client_name=name,
+        destination_name=prepared.display_name,
+        tab_name=prepared.tab_name,
+        header_sha256=prepared.header_sha256,
+    )
+    if case == "wrong_request":
+        a = replace(a, registration_request_sha256="f" * 64)
+    elif case == "changed_timestamp":
+        with repository.connect() as c:
+            c.execute(
+                "UPDATE client_delivery_profiles SET updated_at=? WHERE client_id=?",
+                (datetime.now(UTC).isoformat(), client),
+            )
+    baseline = store.get(client, "jobs")
+    physical = []
+
+    def connect(*, site, database_url, **kwargs):
+        assert site == "repository" and database_url == _LOCAL_DB
+        physical.append(1)
+        return psycopg.connect(database_url, **kwargs)
+
+    session = SequentialCountedRepositorySession(
+        controlled_connector=connect,
+        database_url=_LOCAL_DB,
+        row_factory=dict_row,
+        clock=time.monotonic,
+        deadline=time.monotonic() + 60,
+        max_leases=2,
+    )
+    revoked = False
+    if case == "revoked":
+        writer = ClientDeliveryProfileStore.write_prepared
+
+        def revoke(connection, value):
+            nonlocal revoked
+            writer(connection, value)
+            revoked = True
+
+        monkeypatch.setattr(ClientDeliveryProfileStore, "write_prepared", staticmethod(revoke))
+
+    def authorize(pin, actual):
+        return pin is a and actual is session and not revoked
+
+    monkeypatch.setenv("JOBSIFT_NEON_TRANSFER_GUARD", "true")
+    with session:
+        if case == "valid":
+            receipt = resume_registered_review_one(
+                repository=repository, approval=a, authorize=authorize
+            )
+            assert session._leases == 2
+            assert receipt.prior_control_sha256 == recurring_profile_control_sha256(
+                profile, prepared.config_sha256
+            )
+        else:
+            with pytest.raises(ManagedReviewResumeHeld):
+                resume_registered_review_one(repository=repository, approval=a, authorize=authorize)
+    monkeypatch.delenv("JOBSIFT_NEON_TRANSFER_GUARD", raising=False)
+    after = store.get(client, "jobs")
+    if case == "valid":
+        assert after.model_dump(exclude={"status", "updated_at"}) == baseline.model_dump(
+            exclude={"status", "updated_at"}
+        )
+        assert after.status == "active"
+        assert (
+            recurring_profile_control_sha256(after, prepared.config_sha256)
+            == receipt.active_control_sha256
+        )
+        assert physical == [1]
+    else:
+        assert after == baseline
+    assert OperatorClientStore(repository).get_for_profile(client, "jobs") == managed
+    assert ClientSheetDestinationStore(repository).get(client, "jobs") == prepared
+    assert not gateway.appends

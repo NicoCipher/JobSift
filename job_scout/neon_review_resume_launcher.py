@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
 import httpx
 
-from job_scout.managed_review_resume import ResumeReviewApproval
+from job_scout.managed_review_resume import RegisteredReviewResumeApproval, ResumeReviewApproval
 from job_scout.neon_counted_connector import CountedDatabaseBinding
 from job_scout.neon_counted_relay import RelayTarget
 from job_scout.neon_preparation_owner_gate import PreparationHostPin
@@ -35,9 +36,19 @@ def run_protected_resume(env, *, clock=_now):
             ReviewResumeProviderScope,
             ("approved_at", "deadline"),
         )
-        approval = _record(
-            env.get("JOBSIFT_NEON_RESUME_APPROVAL"), ResumeReviewApproval, ("expires_at",)
-        )
+        raw_approval = env.get("JOBSIFT_NEON_RESUME_APPROVAL")
+        if type(raw_approval) is not str or not 0 < len(raw_approval.encode()) <= 16_384:
+            _hold()
+        action = json.loads(raw_approval)["action"]
+        if action == "resume_review_one":
+            approval_model = ResumeReviewApproval
+        elif action == "resume_registered_review_one":
+            approval_model = RegisteredReviewResumeApproval
+        else:
+            _hold()
+        # The existing exact schema and canonical JSON parser rejects unknown,
+        # duplicate, malformed and mixed legacy/registered action records.
+        approval = _record(raw_approval, approval_model, ("expires_at",))
         host_pin = _record(env.get("JOBSIFT_NEON_RESUME_HOST_PIN"), PreparationHostPin, ())
         marker_pin = _record(env.get("JOBSIFT_NEON_RESUME_MARKER_PIN"), ResumeMarkerPin, ())
         with httpx.Client(

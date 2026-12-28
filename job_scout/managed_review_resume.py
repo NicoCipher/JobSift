@@ -7,6 +7,7 @@ cannot create a client, change mode/quota, source, publish, or access Sheets.
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
@@ -14,7 +15,10 @@ from typing import Literal
 from uuid import UUID
 
 from job_scout.delivery_destinations import (
+    DELIVERY_FIELDS,
+    DELIVERY_FIELDS_V2,
     ClientSheetDestinationStore,
+    destination_config_sha,
     paired_legacy_destination,
     require_no_unresolved_legacy_append,
 )
@@ -32,6 +36,7 @@ from job_scout.mandatory_only_match import blank_optional_preferences
 from job_scout.neon_provider_backed_pilot import _digest, _utc
 from job_scout.neon_transfer_budget import _hex
 from job_scout.operator_clients import OperatorClientStore, provisioning_payload_sha256
+from job_scout.operator_provisioning import _client_id
 from job_scout.review_evidence import _stable_brief_fingerprint
 from job_scout.storage.postgres_connect import _adapter
 from job_scout.teamtailor_discovery_preparation import _RegistrationReads
@@ -60,6 +65,36 @@ class ResumeReviewApproval:
 
 
 @dataclass(frozen=True, repr=False)
+class RegisteredReviewResumeApproval:
+    """Owner-pinned original paused registration, not a guessed control hash."""
+
+    action: Literal["resume_registered_review_one"]
+    stage_run_id: str
+    stage_head_sha: str
+    attempt: int
+    grant_id: str
+    reservation_id: str
+    expires_at: datetime
+    client_id: str
+    profile_id: str
+    destination_id: str
+    destination_sha256: str
+    spreadsheet_id: str
+    sheet_id: int
+    sourcing_plan_id: str
+    managed_revision: int
+    managed_brief_sha256: str
+    stable_brief_sha256: str
+    registration_request_id: str
+    registration_request_sha256: str
+    registration_result_sha256: str
+    client_name: str
+    destination_name: str
+    tab_name: str
+    header_sha256: str
+
+
+@dataclass(frozen=True, repr=False)
 class ResumeReviewReceipt:
     approval_sha256: str
     grant_id: str
@@ -81,9 +116,11 @@ def _uuid4(value):
 
 
 def _valid(approval, now):
+    registered = type(approval) is RegisteredReviewResumeApproval
+    if not registered and type(approval) is not ResumeReviewApproval:
+        return False
     return (
-        type(approval) is ResumeReviewApproval
-        and approval.action == "resume_review_one"
+        approval.action == ("resume_registered_review_one" if registered else "resume_review_one")
         and type(approval.stage_run_id) is str
         and approval.stage_run_id.isascii()
         and approval.stage_run_id.isdecimal()
@@ -119,10 +156,117 @@ def _valid(approval, now):
                 approval.destination_sha256,
                 approval.managed_brief_sha256,
                 approval.stable_brief_sha256,
-                approval.paused_control_sha256,
             )
         )
+        and (
+            _valid_registration_anchor(approval)
+            if registered
+            else _hex(approval.paused_control_sha256, 64)
+        )
     )
+
+
+def _valid_registration_anchor(approval):
+    return (
+        _uuid4(approval.registration_request_id)
+        and approval.registration_request_id not in {approval.grant_id, approval.reservation_id}
+        and all(
+            _hex(value, 64)
+            for value in (
+                approval.registration_request_sha256,
+                approval.registration_result_sha256,
+                approval.header_sha256,
+            )
+        )
+        and all(
+            type(value) is str and value and value == value.strip()
+            for value in (
+                approval.client_name,
+                approval.destination_name,
+                approval.tab_name,
+            )
+        )
+        and approval.client_id == _client_id(approval.client_name, approval.registration_request_id)
+        and approval.destination_id == "jobs"
+        and approval.destination_name == f"{approval.client_name} Jobs"
+        and approval.sourcing_plan_id == f"operator-{approval.client_id}"
+        and approval.managed_revision == 1
+    )
+
+
+def _registered_prior(c, approval, paused, dest, managed, now):
+    """Reconstruct the exact originally registered paused controls under the writer lock."""
+    row = c.execute(
+        "SELECT operation,state,request_sha256,payload_json,result_json,error_code,error_message,"
+        "created_at,updated_at FROM operator_provisioning_requests WHERE request_id=?",
+        (approval.registration_request_id,),
+    ).fetchone()
+    expected_result = {
+        "client_name": approval.client_name,
+        "destination_name": approval.destination_name,
+        "profile_id": approval.profile_id,
+        "delivery_mode": "review",
+        "daily_limit": 1,
+        "sheet_status": "ready",
+        "brief_revision": 1,
+        "profile_status": "paused",
+    }
+    raw_expected = json.dumps(
+        expected_result, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+    if (
+        row is None
+        or row["operation"] != "create_client"
+        or row["state"] != "completed"
+        or row["request_sha256"] != approval.registration_request_sha256
+        or row["payload_json"] != "{}"
+        or row["result_json"] != raw_expected
+        or _digest(expected_result) != approval.registration_result_sha256
+        or row["error_code"] is not None
+        or row["error_message"] is not None
+        or row["created_at"] != row["updated_at"]
+    ):
+        _hold()
+    registered_at = datetime.fromisoformat(row["created_at"])
+    if (
+        not _utc(registered_at)
+        or registered_at.isoformat() != row["created_at"]
+        or registered_at > now
+        or managed.created_at != registered_at
+        or managed.updated_at != registered_at
+        or managed.display_name != approval.client_name
+        or managed.destination_name != approval.destination_name
+        or dest.display_name != approval.destination_name
+        or dest.tab_name != approval.tab_name
+        or dest.header_sha256 != approval.header_sha256
+        or dest.header not in (DELIVERY_FIELDS, DELIVERY_FIELDS_V2)
+        or dest.column_mapping != {field: field for field in dest.header}
+        or not dest.created_at <= dest.updated_at <= registered_at
+    ):
+        _hold()
+    expected_destination = destination_config_sha(
+        client_id=approval.client_id,
+        destination_id=approval.destination_id,
+        spreadsheet_id=approval.spreadsheet_id,
+        sheet_id=approval.sheet_id,
+        tab_name=approval.tab_name,
+        header=dest.header,
+        column_mapping={field: field for field in dest.header},
+    )
+    expected = ClientDeliveryProfile(
+        client_id=approval.client_id,
+        destination_id=approval.destination_id,
+        sourcing_plan_id=approval.sourcing_plan_id,
+        daily_quota=1,
+        status="paused",
+        delivery_mode="review",
+        timezone="Africa/Lagos",
+        created_at=registered_at,
+        updated_at=registered_at,
+    )
+    if expected != paused or expected_destination != approval.destination_sha256:
+        _hold()
+    return recurring_profile_control_sha256(expected, expected_destination)
 
 
 def _read_exact(c, approval):
@@ -164,7 +308,20 @@ def _read_exact(c, approval):
 
 
 def resume_review_one(*, repository, approval, authorize):
-    """Existing writer only, authenticated exact counted session, one row."""
+    """Existing strict digest action: do not infer a historic registration."""
+    if type(approval) is not ResumeReviewApproval:
+        _hold()
+    return _resume(repository=repository, approval=approval, authorize=authorize)
+
+
+def resume_registered_review_one(*, repository, approval, authorize):
+    """Distinct original-registration action, same counted writer and checks."""
+    if type(approval) is not RegisteredReviewResumeApproval:
+        _hold()
+    return _resume(repository=repository, approval=approval, authorize=authorize)
+
+
+def _resume(*, repository, approval, authorize):
     try:
         now = datetime.now(UTC)
         if not _valid(approval, now) or not callable(authorize):
@@ -198,10 +355,14 @@ def resume_review_one(*, repository, approval, authorize):
             c.execute("BEGIN IMMEDIATE")
             permission()
             paused, dest, managed = _read_exact(c, approval)
+            prior = (
+                _registered_prior(c, approval, paused, dest, managed, now)
+                if type(approval) is RegisteredReviewResumeApproval
+                else approval.paused_control_sha256
+            )
             if (
                 paused.status != "paused"
-                or recurring_profile_control_sha256(paused, dest.config_sha256)
-                != approval.paused_control_sha256
+                or recurring_profile_control_sha256(paused, dest.config_sha256) != prior
                 or not paused.created_at <= paused.updated_at <= now
             ):
                 _hold()
@@ -228,7 +389,7 @@ def resume_review_one(*, repository, approval, authorize):
         return ResumeReviewReceipt(
             _digest(asdict(approval)),
             approval.grant_id,
-            approval.paused_control_sha256,
+            prior,
             recurring_profile_control_sha256(active, dest.config_sha256),
             datetime.now(UTC),
         )

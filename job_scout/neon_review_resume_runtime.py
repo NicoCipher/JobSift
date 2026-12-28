@@ -20,9 +20,11 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from job_scout.headcount_hourly_session import _direct_client
 from job_scout.managed_review_resume import (
+    RegisteredReviewResumeApproval,
     ResumeReviewApproval,
     ResumeReviewReceipt,
     _valid,
+    resume_registered_review_one,
     resume_review_one,
 )
 from job_scout.neon_counted_connector import _CountedNativeTransport
@@ -197,7 +199,7 @@ def verify_resume_owner_run(client, env, *, scope, approval, host, clock):
                     actual == scope
                     and type(actual) is ReviewResumeProviderScope
                     and actual_approval == approval
-                    and type(actual_approval) is ResumeReviewApproval
+                    and type(actual_approval) is type(approval)
                     and latest <= now < witness_expires
                     and _approval_valid(actual, actual_approval, now)
                 )
@@ -279,15 +281,22 @@ class OneUseResumeTagClaim:
 def _receipt_context(scope, approval, recipient):
     if (
         type(scope) is not ReviewResumeProviderScope
-        or type(approval) is not ResumeReviewApproval
-        or approval.action != "resume_review_one"
+        or (type(approval), approval.action)
+        not in (
+            (ResumeReviewApproval, "resume_review_one"),
+            (RegisteredReviewResumeApproval, "resume_registered_review_one"),
+        )
         or _digest(asdict(approval)) != scope.approval_sha256
         or hashlib.sha256(recipient.encode()).hexdigest() != scope.recipient_sha256
     ):
         _hold()
     validate_private_report_recipient(recipient, run_id=int(scope.stage_run_id), attempt=1)
     return {
-        "version": "review-resume-receipt-v1",
+        "version": (
+            "review-registered-resume-receipt-v2"
+            if type(approval) is RegisteredReviewResumeApproval
+            else "review-resume-receipt-v1"
+        ),
         "purpose": "active-control-digest-not-admission",
         "run_id": scope.stage_run_id,
         "head_sha": scope.stage_head_sha,
@@ -303,7 +312,11 @@ def _receipt_payload(scope, approval, receipt, seal_time):
         or type(receipt) is not ResumeReviewReceipt
         or receipt.approval_sha256 != scope.approval_sha256
         or receipt.grant_id != approval.grant_id
-        or receipt.prior_control_sha256 != approval.paused_control_sha256
+        or not _hex(receipt.prior_control_sha256, 64)
+        or (
+            type(approval) is ResumeReviewApproval
+            and receipt.prior_control_sha256 != approval.paused_control_sha256
+        )
         or not _hex(receipt.active_control_sha256, 64)
         or receipt.active_control_sha256 == receipt.prior_control_sha256
         or not _utc(receipt.committed_at)
@@ -517,7 +530,12 @@ def resume_provider_backed_review(
             ) as session,
         ):
             repository = PostgresRepository(binding.database_url, initialized_only=True)
-            result = resume_review_one(
+            activate = (
+                resume_registered_review_one
+                if type(approval) is RegisteredReviewResumeApproval
+                else resume_review_one
+            )
+            result = activate(
                 repository=repository,
                 approval=approval,
                 authorize=lambda actual, actual_session: (
