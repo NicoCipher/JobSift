@@ -224,3 +224,53 @@ def test_continuation_title_query_preserves_all_role_terms_in_any_order():
     assert before==after
     unusual=SearchBrief.model_validate({'client_id':'synthetic-continuation','target_roles':['Research Scientist']})
     assert runner._continuation_title_query(unusual)==runner.build_title_advanced(unusual)
+
+
+def _mixed_record():
+    url='https://jobs.smartrecruiters.com/Example0/7000000000-role'
+    return {'job_id':'fictional-mixed','employer_name':{'state':'known','value':'Example 0'},
+            'title':{'state':'known','value':'Senior Software Engineer'},'work_arrangement':{'state':'known','value':'remote'},
+            'locations':[{'state':'known','value':{'country':'US'}}],'currentness':'current','stale':False,
+            'postings':[{'source':'greenhouse','posting_status':'listed','source_posting_id':'123',
+                         'application_url':{'state':'known','value':'https://job-boards.greenhouse.io/example/jobs/123'}},
+                        {'source':'smartrecruiters','posting_status':'listed','source_posting_id':'7000000000',
+                         'posting_url':{'state':'known','value':url},'application_url':{'state':'known','value':url+'/apply'},
+                         'latest_application_check':{'result':'available'}}]}
+
+
+@pytest.mark.parametrize('reverse',[False,True])
+def test_mixed_index_postings_no_longer_shadow_one_exact_private_candidate(reverse):
+    brief=SearchBrief.model_validate({'client_id':'fictional','target_roles':['Software Engineer']})
+    record=_mixed_record()
+    if reverse:record['postings'].reverse()
+    before=runner.extract_headcountlabs_lead(record,region='us',allowed_countries={'US'},brief=brief)
+    if not reverse:assert before.source_platform=='greenhouse' and not runner._private_form_capable_leads([before])
+    lead=runner._private_continuation_lead(record,brief)
+    assert lead.source_platform=='smartrecruiters' and lead.provider_posting_id=='7000000000'
+    assert runner._private_form_capable_leads([lead])==[lead]
+    assert len(record['postings'])==2
+
+
+@pytest.mark.parametrize('failure',['closed_alias','closed_tracking_alias','closed_whitespace_alias','duplicate','missing_url_negative','wrong_raw_id','mixed_urls',
+                                   'two_candidates','wrong_region','role_miss','not_remote','stale','malformed_check'])
+def test_mixed_index_postings_hold_contradictory_or_ineligible_siblings(failure):
+    brief=SearchBrief.model_validate({'client_id':'fictional','target_roles':['Software Engineer']})
+    record=_mixed_record();private=record['postings'][1]
+    if failure in {'closed_alias','closed_tracking_alias','closed_whitespace_alias'}:
+        suffix={'closed_alias':'','closed_tracking_alias':'?utm_source=example','closed_whitespace_alias':' '}[failure]
+        record['postings'].append({'source':'greenhouse','posting_status':'closed',
+             'application_url':{'state':'known','value':'https://jobs.smartrecruiters.com/example0/7000000000-role/apply'+suffix}})
+    if failure=='duplicate':record['postings'].append(dict(private))
+    if failure=='missing_url_negative':record['postings'].append({'source':'smartrecruiters','source_posting_id':'7000000000','posting_status':'closed'})
+    if failure=='wrong_raw_id':private['source_posting_id']='7000000001'
+    if failure=='mixed_urls':private['application_url']={'state':'known','value':'https://jobs.smartrecruiters.com/Example0/7000000001-role/apply'}
+    if failure=='two_candidates':record['postings'].append({'source':'lever','posting_status':'listed','source_posting_id':'12345678-1234-1234-1234-123456789abc',
+                           'application_url':{'state':'known','value':'https://jobs.lever.co/Example0/12345678-1234-1234-1234-123456789abc/apply'}})
+    if failure=='wrong_region':record['locations']=[{'state':'known','value':{'country':'DE'}}]
+    if failure=='role_miss':record['title']={'state':'known','value':'Marketing Manager'}
+    if failure=='not_remote':record['work_arrangement']={'state':'known','value':'hybrid'}
+    if failure=='stale':record['stale']=True
+    if failure=='malformed_check':private['latest_application_check']='unknown'
+    for order in (record['postings'],list(reversed(record['postings']))):
+        lead=runner._private_continuation_lead({**record,'postings':order},brief)
+        assert not runner._private_form_capable_leads([lead])
