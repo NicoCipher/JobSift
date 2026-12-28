@@ -284,24 +284,29 @@ def test_optional_private_mode_exclusive_first_owner_preflight(changes,expected)
     assert env["PRIVATE_RECIPIENT"] not in result.stdout+result.stderr
 
 
-@pytest.mark.parametrize("state",["sealed","no_verified_rows","bad_cipher"])
+@pytest.mark.parametrize("state",["sealed","review_only","no_verified_rows","bad_cipher","bad_counts"])
 def test_optional_workflow_summary_readies_only_exact_ciphertext(tmp_path,monkeypatch,capsys,state):
     key=crypto.generate_recipient_key()
     _,outputs=setup_summary(tmp_path,monkeypatch,key)
     path=tmp_path/"jobsift-optional-private-link-report.enc"
-    count=0 if state=="no_verified_rows" else 1
-    report={"verified_candidates":count,"external_requests":3,"request_cap":3,"private_report_rows":count,
+    count=0 if state in {"no_verified_rows","review_only"} else 1
+    review=1 if state in {"review_only","bad_counts"} else 0
+    report={"verified_candidates":count,"external_requests":3,"request_cap":3,"private_report_rows":count+review,
+        "private_report_verified_rows":count,"private_report_review_rows":review,
         "private_report_status":"no_verified_rows" if state=="no_verified_rows" else "sealed","boards":[]}
-    if state=="sealed":path.write_bytes(ciphertext(key))
+    if state=="bad_counts": report["private_report_rows"]=1
+    if state in {"sealed","bad_counts"}:path.write_bytes(ciphertext(key))
+    elif state=="review_only":path.write_bytes(crypto.seal_private_link_report(crypto.recipient_public_key(key),(
+        crypto.PrivateLinkRow("smartrecruiters","us",SYNTHETIC_LINK,"review",False),),run_id=RUN,attempt=1))
     elif state=="bad_cipher":path.write_text(SYNTHETIC_LINK)
     report_file=tmp_path/"aggregate.json";report_file.write_text(json.dumps(report))
     step=WORKFLOW.split("- name: Check exact optional employer publication",1)[1].split("- name: Search public sources",1)[0]
     script=step.split('python - "$report" <<\'PY\' >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || { rc=$?; echo "Isolated summary incomplete." >&2; exit "$rc"; }\n',1)[1].split("\n          PY",1)[0]
     summary=tmp_path/"optional_summary.py";summary.write_text("\n".join(line[10:] for line in script.splitlines()))
     monkeypatch.setattr(sys,"argv",["summary",str(report_file)])
-    if state=="bad_cipher":
+    if state in {"bad_cipher","bad_counts"}:
         with pytest.raises(ValueError):runpy.run_path(str(summary))
     else:runpy.run_path(str(summary))
-    if state=="sealed":assert outputs.read_text()=="optional_private_ready=true\n"
+    if state in {"sealed","review_only"}:assert outputs.read_text()=="optional_private_ready=true\n"
     else:assert not outputs.exists()
     assert SYNTHETIC_LINK not in capsys.readouterr().out

@@ -275,3 +275,39 @@ def test_hosted_ca_requires_fixed_root_owned_regular_trust_store(tmp_path, monke
     else:
         with pytest.raises(ProviderPilotHeld):
             _REAL_CA_DIGEST(binding)
+
+
+def test_queue_window_version_only_extends_exact_registered_scope(tmp_path, monkeypatch):
+    from datetime import timedelta
+
+    scope, approval, _, _ = resolved_fixture(tmp_path, monkeypatch)
+    expiry = NOW + timedelta(minutes=9)
+    approval = replace(approval, expires_at=expiry)
+    extended = replace(scope, deadline=expiry, approval_sha256=_digest(asdict(approval)))
+    queued = replace(extended, resolution_policy_sha256=runtime._resolution_policy_sha256(
+        scope.binding_identity_sha256, queue_window=True))
+    # An original five-minute digest cannot be reinterpreted after expiry.
+    assert not runtime._approval_valid(extended, approval, NOW)
+    assert runtime._approval_valid(queued, approval, NOW + timedelta(minutes=6))
+    assert not runtime._approval_valid(queued, approval, expiry)
+    assert not runtime._scope_valid(replace(queued, deadline=NOW + timedelta(minutes=11)), NOW)
+    assert runtime._review_window(scope) == timedelta(minutes=5)
+    assert runtime._review_window(queued) == timedelta(minutes=10)
+    assert runtime._review_window(replace(queued, resolution_policy_sha256="0"*64)) is None
+
+    # The real owner gate must still run; prove the wrapper gives the new
+    # version only the bounded witness window and never changes the scope.
+    calls = []
+    moment = [NOW + timedelta(minutes=6)]
+    def exact_gate(client, env, **kwargs):
+        assert kwargs["scope"] == queued and kwargs["scope_valid"](queued, moment[0])
+        assert kwargs["workflow"] == runtime.WORKFLOW and kwargs["prefix"] == runtime.PREFIX
+        calls.append(kwargs["witness_window"])
+        return moment[0], NOW + timedelta(minutes=10)
+    monkeypatch.setattr(runtime, "_verify_same_environment_run", exact_gate)
+    gate = runtime.verify_resume_owner_run(object(), {}, scope=queued, approval=approval, host=object(), clock=lambda:moment[0])
+    assert calls == [timedelta(minutes=10)] and gate(queued, approval)
+    moment[0] = expiry
+    assert not gate(queued, approval)
+    with pytest.raises(ProviderPilotHeld):
+        runtime.verify_resume_owner_run(object(), {}, scope=extended, approval=approval, host=object(), clock=lambda:NOW)

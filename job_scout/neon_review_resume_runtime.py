@@ -125,14 +125,28 @@ class ConsumedResume:
     reservation_id: str
 
 
-def _resolution_policy_sha256(binding_identity_sha256):
-    return _digest(
-        {
-            "version": "resume-direct-neon-hosted-system-ca-v1",
-            "binding_identity_sha256": binding_identity_sha256,
-            "policy": "system-dns-once-global-tcp-exact-tls-host",
-        }
-    )
+def _resolution_policy_sha256(binding_identity_sha256, *, queue_window=False):
+    data = {
+        "version": "resume-direct-neon-hosted-system-ca-v1",
+        "binding_identity_sha256": binding_identity_sha256,
+        "policy": "system-dns-once-global-tcp-exact-tls-host",
+    }
+    if queue_window is True:
+        # New explicit digest version. Previously issued five-minute scopes
+        # cannot acquire a longer window by being replayed or reinterpreted.
+        data.update(version="resume-direct-neon-hosted-system-ca-v2", owner_queue_window_minutes=10)
+    return _digest(data)
+
+
+def _review_window(scope):
+    if type(scope) is ReviewResumeProviderScope:
+        return timedelta(minutes=5)
+    if type(scope) is ResolvedReviewResumeProviderScope:
+        if scope.resolution_policy_sha256 == _resolution_policy_sha256(scope.binding_identity_sha256):
+            return timedelta(minutes=5)
+        if scope.resolution_policy_sha256 == _resolution_policy_sha256(scope.binding_identity_sha256, queue_window=True):
+            return timedelta(minutes=10)
+    return None
 
 
 _HOSTED_CA_FILE = "/etc/ssl/certs/ca-certificates.crt"
@@ -174,6 +188,9 @@ def _scope_valid(scope, now):
     resolved = type(scope) is ResolvedReviewResumeProviderScope
     if not resolved and type(scope) is not ReviewResumeProviderScope:
         return False
+    window = _review_window(scope)
+    if window is None:
+        return False
     return (
         _utc(now)
         and _utc(scope.approved_at)
@@ -183,7 +200,7 @@ def _scope_valid(scope, now):
         <= now
         < scope.deadline
         < _PILOT_END
-        and scope.deadline <= scope.approved_at + timedelta(minutes=5)
+        and scope.deadline <= scope.approved_at + window
         and type(scope.org_id) is str
         and bool(scope.org_id)
         and scope.org_id == scope.org_id.strip()
@@ -204,11 +221,6 @@ def _scope_valid(scope, now):
                 scope.binding_identity_sha256 if resolved else scope.binding_sha256,
                 scope.resolution_policy_sha256 if resolved else scope.upstream_ip_sha256,
             )
-        )
-        and (
-            not resolved
-            or scope.resolution_policy_sha256
-            == _resolution_policy_sha256(scope.binding_identity_sha256)
         )
         and type(scope.max_bytes) is int
         and 0 < scope.max_bytes <= _MAX_RESUME_BYTES
@@ -265,6 +277,7 @@ def verify_resume_owner_run(client, env, *, scope, approval, host, clock):
             workflow=WORKFLOW,
             prefix=PREFIX,
             scope_valid=_scope_valid,
+            witness_window=_review_window(scope),
         )
 
         def authorize(actual, actual_approval):
@@ -323,7 +336,7 @@ class OneUseResumeTagClaim:
                 )
                 or not _time(p.creation_updated_at) <= _time(p.captured_at) <= scope.approved_at
                 or not _time(p.immutable_updated_at) <= _time(p.captured_at) <= scope.approved_at
-                or scope.deadline > _time(p.captured_at) + timedelta(minutes=5)
+                or scope.deadline > _time(p.captured_at) + _review_window(scope)
                 or not free_plan.captured_at <= observation.captured_at <= observed
             ):
                 _hold()
@@ -333,7 +346,7 @@ class OneUseResumeTagClaim:
                 nonlocal latest
                 now = self.clock()
                 if (
-                    not latest <= now < _time(p.captured_at) + timedelta(minutes=5)
+                    not latest <= now < _time(p.captured_at) + _review_window(scope)
                     or not _meter_valid(scope, observation, now)
                     or not _free_plan_valid(scope, free_plan, now)
                     or self.authorize(scope, self.approval) is not True

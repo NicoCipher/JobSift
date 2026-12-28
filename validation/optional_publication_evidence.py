@@ -6,7 +6,7 @@ import json
 import os
 import tempfile
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -49,6 +49,15 @@ from job_scout.recruitee_board_publication import collect_recruitee_board
 from job_scout.recruitee_identity import _BOARD as RECRUITEE_BOARD
 from job_scout.recruitee_identity import exact_recruitee_coordinates
 from job_scout.recruitee_publication import verify_recruitee_publication
+from job_scout.review_evidence import (
+    BreezyReviewEvidence,
+    GemReviewEvidence,
+    PersonioReviewEvidence,
+    PinpointReviewEvidence,
+    TeamtailorReviewEvidence,
+    WorkableReviewEvidence,
+    _stable_brief_fingerprint,
+)
 from job_scout.scoped_provider_requests import public_cookie_jar, scoped_job_get_urls
 from job_scout.storage.daily_batches import DailyBatchStore
 from job_scout.storage.sqlite import SQLiteRepository
@@ -121,7 +130,7 @@ def parse_scopes(raw):
 _OBSERVER_REASONS = frozenset({
     "scope_unproven", "structured_posting_unproven", "posting_identity_unproven",
     "ssr_identity_unproven", "exact_application_route_unproven", "role_content_unproven",
-    "publication_time_unproven", "stale_publication", "deadline_time_unproven",
+    "publication_time_unproven", "reviewable_publication_time_unproven", "stale_publication", "deadline_time_unproven",
     "expired_deadline", "explicit_nonremote", "remote_authority_unproven",
     "country_scope_unproven", "explicit_wrong_country", "explicit_match_rejected",
     "match_unproven", "edit_time_unproven", "remote_country_unproven", "remote_office_unproven",
@@ -188,6 +197,48 @@ def _private_verified_row(scope, status, job, proof):
         return None
     return PrivateLinkRow(scope.provider, "us" if scope.country == "US" else "eu", url,
                           "employer_verified", True)
+
+
+# These are missing-proof outcomes, not permission to deliver. A row is
+# only an official board coordinate for a human to inspect; known negative,
+# throttled, contradictory, or failed observations never become Review rows.
+_REVIEW_MISSING_PROOF = frozenset({"exact_form_route_unproven", "form_controls_unproven"})
+_NATIVE_REVIEW_TYPES = {"breezy": BreezyReviewEvidence, "gem": GemReviewEvidence,
+    "personio": PersonioReviewEvidence, "pinpoint": PinpointReviewEvidence,
+    "teamtailor": TeamtailorReviewEvidence, "workable": WorkableReviewEvidence}
+
+
+def _review_provenance(scope, lead, parser, brief, current, status, reason, diagnostics, captures):
+    if (scope.provider == "breezy" and status == "unavailable"
+            and reason == "reviewable_publication_time_unproven" and diagnostics == [reason]):
+        return True  # Native observer reached all remaining negative and match checks.
+    expected = _NATIVE_REVIEW_TYPES.get(scope.provider)
+    if (expected is None or status != reason or reason not in _REVIEW_MISSING_PROOF
+            or diagnostics or len(captures) != 1 or type(captures[0]) is not expected):
+        return False
+    item = captures[0]
+    return (item.provider == scope.provider and item.board == scope.board
+            and item.region == lead.region and str(item.provider_posting_id) == lead.provider_posting_id
+            and parser(item.canonical_url) == (scope.board, lead.provider_posting_id)
+            and item.client_id == brief.client_id and item.brief_sha256 == _stable_brief_fingerprint(brief)
+            and scope.country in item.countries_matching_scope and item.observed_at <= current < item.expires_at)
+
+
+
+def _private_review_row(scope, lead, parser, now):
+    url = lead.private_review_url
+    region = "us" if scope.country == "US" else "eu"
+    if (lead.source_platform != scope.provider or lead.board != scope.board
+            or lead.region != region or not private_report_url_allowed(scope.provider, url)
+            or parser(url) != (scope.board, lead.provider_posting_id)):
+        return None
+    # A list timestamp is not positive original-publication proof. An old
+    # or future known timestamp is still a reason not to surface this hint.
+    for stamp in (getattr(lead, "advertised_at", None), getattr(lead, "feed_added_at", None)):
+        if stamp is not None and (not isinstance(stamp, datetime) or stamp.utcoffset() is None
+                or not now - timedelta(hours=72) <= stamp <= now):
+            return None
+    return PrivateLinkRow(scope.provider, region, url, "review", False)
 
 
 def run_evidence(raw_scopes,*,now=None,client_factory=None,kreative_four=False,
@@ -294,8 +345,13 @@ def run_evidence(raw_scopes,*,now=None,client_factory=None,kreative_four=False,
                         extra={"observation_clock":observed} if scope.provider=="recruitee" else (
                             {"cache":cache,"observation_clock":observed} if scope.provider=="workable" else {})
                         diagnostics=[]
+                        captures=[]
+                        if private is not None and scope.provider in _NATIVE_REVIEW_TYPES:
+                            extra["capture_review"]=captures.append
                         if scope.provider in {"personio","breezy"}:
                             extra["capture_diagnostic"]=diagnostics.append
+                        if private is not None and scope.provider == "breezy":
+                            extra["allow_undated_review_hint"]=True
                         before_attempt=state["used"]
                         if kreative_four:
                             state["attempt_limit"]=before_attempt+2
@@ -350,9 +406,30 @@ def run_evidence(raw_scopes,*,now=None,client_factory=None,kreative_four=False,
                                     result["definitely_ineligible"]+=1
                                 else:
                                     result["evidence_held"]+=1
+                            if (private is not None and attempted and not threw
+                                    and not state["blocked"] and not state["request_holds"]
+                                    and job is None and proof is None
+                                    and _review_provenance(scope, lead, parser, brief, observed(), status, reason, diagnostics, captures)
+                                    and state["http_statuses"][first_http_status:]
+                                    and all(code == 200 for code in state["http_statuses"][first_http_status:])):
+                                review = _private_review_row(scope, lead, parser, observed())
+                                if review is not None and not any(old.url == review.url for old in private_rows):
+                                    private_rows.append(review)
                         stopped=state["blocked"] or threw or status in {"retry","form_rate_limited","form_request_held"}
                         if stopped or not kreative_four:
                             break
+                    # Only Gem's native board collector independently checks
+                    # the exact US remote label and bounded publication time
+                    # for every list hint. Other leads carry the requested
+                    # region rather than observed geography; do not promote
+                    # their unattempted hints to the private report.
+                    if (private is not None and scope.provider == "gem" and not stopped
+                            and not state["blocked"] and not state["request_holds"]):
+                        for lead in ordered[1:2]:
+                            review = _private_review_row(scope, lead, parser, current)
+                            if (review is not None and parser(review.url) not in seen
+                                    and not any(old.url == review.url for old in private_rows)):
+                                private_rows.append(review)
             result["unattempted_hints"]=result["matching_hints"]-result["attempted_candidates"]
             if kreative_four:
                 if result["board_status"]=="observed":
@@ -374,16 +451,21 @@ def run_evidence(raw_scopes,*,now=None,client_factory=None,kreative_four=False,
     private_summary = {}
     if private is not None:
         run, attempt, path = private
-        if private_held or len(private_rows) != sum(int(row["verified"]) for row in results):
-            private_summary = {"private_report_status":"held", "private_report_rows":0}
+        verified_rows = sum(row.disposition == "employer_verified" for row in private_rows)
+        review_rows = sum(row.disposition == "review" for row in private_rows)
+        if private_held or verified_rows != sum(int(row["verified"]) for row in results):
+            private_summary = {"private_report_status":"held", "private_report_rows":0,
+                               "private_report_verified_rows":0,"private_report_review_rows":0}
         elif not private_rows:
-            private_summary = {"private_report_status":"no_verified_rows", "private_report_rows":0}
+            private_summary = {"private_report_status":"no_verified_rows", "private_report_rows":0,
+                               "private_report_verified_rows":0,"private_report_review_rows":0}
         else:
             envelope = seal_private_link_report(private_recipient, tuple(private_rows), run_id=run, attempt=attempt)
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "wb") as handle:
                 handle.write(envelope)
-            private_summary = {"private_report_status":"sealed", "private_report_rows":len(private_rows)}
+            private_summary = {"private_report_status":"sealed", "private_report_rows":len(private_rows),
+                               "private_report_verified_rows":verified_rows,"private_report_review_rows":review_rows}
     return {"mode":"optional_board_publication_evidence","production_writes":False,
             **private_summary,
             "confirmed_deliveries":0,"external_requests":total,"request_cap":request_cap,

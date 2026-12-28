@@ -50,7 +50,7 @@ def optional_page_history_hold(c, job, *, batch_id=None):
     return any(row["batch_id"]!=batch_id for row in c.execute(q,(job.source_board_id,company,job.source_job_id,content)))
 
 
-def _verify(lead, brief, *, now, client, repository, authorized_boards, remaining_requests, provider, capture_review=None, capture_diagnostic=None):
+def _verify(lead, brief, *, now, client, repository, authorized_boards, remaining_requests, provider, capture_review=None, capture_diagnostic=None, allow_undated_review_hint=False):
     parser, observe, proof_type = {
         "personio":(exact_personio_coordinates,observe_exact_personio_review,PersonioPublicationProof),
         "breezy":(exact_breezy_coordinates,observe_exact_breezy_review,BreezyPublicationProof),
@@ -79,9 +79,11 @@ def _verify(lead, brief, *, now, client, repository, authorized_boards, remainin
             or index.get("observed_work_arrangement")!="remote"):
             return "identity_unproven",0,None,None
     captures=[]
+    extra = {"allow_undated_review_hint": True, "undated_review_title": lead.title} if (provider == "breezy" and board_lead
+        and allow_undated_review_hint is True and capture_diagnostic is not None) else {}
     status,evidence,requests=observe(posting_url=url,brief=brief,now=now,client=client,
                                     capture_publication=captures.append,publication_boards=authorized_boards,
-                                    diagnostic=capture_diagnostic)
+                                    diagnostic=capture_diagnostic, **extra)
     if status!="review":
         return status,requests,None,None
     if capture_review is not None and evidence is not None:

@@ -26,7 +26,7 @@ from job_scout.neon_review_resume_runtime import (
     ResumeMarkerPin,
     ReviewResumeProviderScope,
     _binding_identity_digest,
-    _resolution_policy_sha256,
+    _review_window,
     resume_provider_backed_review,
     verify_resume_owner_run,
 )
@@ -56,8 +56,7 @@ def _resolved_dial(scope, binding):
     if (
         type(scope) is not ResolvedReviewResumeProviderScope
         or _binding_identity_digest(binding) != scope.binding_identity_sha256
-        or scope.resolution_policy_sha256
-        != _resolution_policy_sha256(scope.binding_identity_sha256)
+        or _review_window(scope) is None
     ):
         _hold()
     host = binding.target.host

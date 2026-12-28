@@ -40,7 +40,8 @@
       "cipher/review-original-registration-dec28": false,
       "cipher/native-freshness-priority": false,
       "cipher/review-resume-connection-preflight": false,
-      "cipher/direct-verified-private-report": false
+      "cipher/direct-verified-private-report": false,
+      "cipher/review-links-and-activation-window": false
     }
   }
 }

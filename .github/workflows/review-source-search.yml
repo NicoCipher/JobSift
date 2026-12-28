@@ -341,16 +341,19 @@ jobs:
               from job_scout.private_link_report import MAX_ENVELOPE_BYTES, private_report_workflow_context, validate_private_report_envelope
               run, attempt = private_report_workflow_context(os.environ)
               state, rows = report.get("private_report_status"), report.get("private_report_rows")
+              verified, review = report.get("private_report_verified_rows"), report.get("private_report_review_rows")
               path = Path(os.environ["RUNNER_TEMP"]) / "jobsift-optional-private-link-report.enc"
+              if any(type(n) is not int or not 0 <= n <= 14 for n in (rows, verified, review)) or verified > 7 or rows != verified + review:
+                  raise ValueError("private report held")
               if state == "sealed":
-                  if type(rows) is not int or not 1 <= rows <= 7 or rows != report["verified_candidates"] or path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_ENVELOPE_BYTES:
+                  if not 1 <= rows <= 14 or verified != report["verified_candidates"] or path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_ENVELOPE_BYTES:
                       raise ValueError("private report held")
                   validate_private_report_envelope(path.read_bytes(), os.environ["PRIVATE_RECIPIENT"], run_id=run, attempt=attempt)
                   with open(os.environ["GITHUB_OUTPUT"], "a", encoding="ascii") as handle:
                       handle.write("optional_private_ready=true\n")
               elif state not in {"held", "no_verified_rows"} or rows != 0 or path.exists() or path.is_symlink():
                   raise ValueError("private report held")
-              print(f"Private encrypted source report: {state}; rows {rows}")
+              print(f"Private encrypted source report: {state}; rows {rows} ({verified} verified, {review} unverified Review)")
           print("No production admission, real history checks, database/Sheets writes, application submissions, or delivery. Valid candidates are not confirmed new Sheet links.")
           PY
       - name: Search public sources and show only aggregate evidence
