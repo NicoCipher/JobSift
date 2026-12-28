@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start --hostname 127.0.0.1",
     "lint": "eslint . && tsc --noEmit",
-    "test": "node --experimental-transform-types --test tests/api/google-sheet-owner-access.test.mjs tests/api/google-sheet-owner-server.test.mjs tests/api/targeted-paused-registration-receipt.test.mjs tests/api/targeted-paused-registration-server.test.mjs tests/api/canonical-profile-display.test.mjs && playwright test && playwright test --config=playwright.google-sheet-https.config.ts"
+    "test": "node --experimental-transform-types --test tests/api/google-sheet-owner-access.test.mjs tests/api/google-sheet-owner-server.test.mjs tests/api/targeted-paused-registration-receipt.test.mjs tests/api/targeted-paused-registration-server.test.mjs tests/api/canonical-profile-display.test.mjs tests/api/workflow-definition-status.test.mjs && playwright test && playwright test --config=playwright.google-sheet-https.config.ts"
   },
   "dependencies": {
     "libsodium-wrappers": "0.8.4",

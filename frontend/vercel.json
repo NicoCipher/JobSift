@@ -30,7 +30,8 @@
       "cipher/protected-headcount-yield-dec28": false,
       "cipher/yubhub-fixture-clock-dec28": false,
       "cipher/job-control-room-redesign-dec28": false,
-      "cipher/protected-private-sibling-dec28": false
+      "cipher/protected-private-sibling-dec28": false,
+      "cipher/owner-self-service-runner-dec28": false
     }
   }
 }
