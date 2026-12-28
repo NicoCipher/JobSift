@@ -14,20 +14,30 @@ from types import SimpleNamespace
 
 import httpx
 
-from job_scout.managed_review_resume import RegisteredReviewResumeApproval, ResumeReviewApproval
+from job_scout.managed_review_resume import (
+    ActivateVerifiedAutomaticApproval,
+    RegisteredReviewResumeApproval,
+    ResumeReviewApproval,
+)
 from job_scout.neon_counted_connector import CountedDatabaseBinding
 from job_scout.neon_counted_relay import RelayTarget
 from job_scout.neon_preparation_owner_gate import PreparationHostPin
 from job_scout.neon_provider_backed_pilot import _hold
 from job_scout.neon_provider_pilot_launcher import _CA_FILE, _literal_dial, _now, _record
 from job_scout.neon_review_resume_runtime import (
+    AUTOMATIC_PREFIX,
+    AutomaticActivationProviderScope,
+    OneUseAutomaticActivationTagClaim,
     OneUseResumeTagClaim,
     ResolvedReviewResumeProviderScope,
     ResumeMarkerPin,
     ReviewResumeProviderScope,
+    _automatic_window,
     _binding_identity_digest,
     _review_window,
+    activate_provider_backed_automatic,
     resume_provider_backed_review,
+    verify_automatic_owner_run,
     verify_resume_owner_run,
 )
 from job_scout.storage.postgres_connect import connect_counted_resume_relay
@@ -59,6 +69,18 @@ def _resolved_dial(scope, binding):
         or _review_window(scope) is None
     ):
         _hold()
+    return _resolved_target_dial(binding)
+
+
+def _automatic_resolved_dial(scope,binding):
+    if (type(scope) is not AutomaticActivationProviderScope
+            or _binding_identity_digest(binding)!=scope.binding_identity_sha256
+            or _automatic_window(scope) is None):
+        _hold()
+    return _resolved_target_dial(binding)
+
+
+def _resolved_target_dial(binding):
     host = binding.target.host
     if host != host.lower() or not host.endswith(".neon.tech") or "-pooler" in host:
         _hold()
@@ -103,6 +125,7 @@ def run_protected_resume(env, *, clock=_now):
     try:
         if (
             env.get("JOBSIFT_NEON_RESUME_ENABLED") != "true"
+            or env.get(AUTOMATIC_PREFIX+"_ENABLED")=="true"
             or env.get("JOBSIFT_NEON_TRANSFER_GUARD") != "true"
         ):
             _hold()
@@ -190,9 +213,59 @@ def run_protected_resume(env, *, clock=_now):
         _hold()
 
 
+
+def _automatic_event(env):
+    # The two action paths may share the same protected environment, not
+    # dispatch permission. Validate actual first-run event selection before
+    # reading the new action-specific private approval.
+    from job_scout.publication_grant_policy import _unique
+    path=Path(env.get("GITHUB_EVENT_PATH",""))
+    if not path.is_absolute() or not path.is_file() or path.stat().st_size>64*1024:
+        _hold()
+    event=json.loads(path.read_text(),object_pairs_hook=_unique)
+    if (type(event) is not dict or type(event.get("inputs")) is not dict
+            or event["inputs"].get("owner_automatic")!="true"
+            or event["inputs"].get("owner_resume") not in (None,"false")):
+        _hold()
+
+
+def run_protected_automatic_activation(env,*,clock=_now):
+    try:
+        if (env.get(AUTOMATIC_PREFIX+"_ENABLED")!="true"
+                or env.get("JOBSIFT_NEON_RESUME_ENABLED")=="true"
+                or env.get("JOBSIFT_NEON_TRANSFER_GUARD")!="true"):
+            _hold()
+        _automatic_event(env)
+        scope=_record(env.get(AUTOMATIC_PREFIX+"_SCOPE"),AutomaticActivationProviderScope,("approved_at","deadline","resource_observed_at","resource_metadata_updated_at"))
+        approval=_record(env.get(AUTOMATIC_PREFIX+"_APPROVAL"),ActivateVerifiedAutomaticApproval,("expires_at",))
+        host_pin=_record(env.get(AUTOMATIC_PREFIX+"_HOST_PIN"),PreparationHostPin,())
+        marker_pin=_record(env.get(AUTOMATIC_PREFIX+"_MARKER_PIN"),ResumeMarkerPin,())
+        with httpx.Client(transport=httpx.HTTPTransport(retries=0,verify=True),trust_env=False) as github:
+            authorize=verify_automatic_owner_run(github,env,scope=scope,approval=approval,host=host_pin,clock=clock)
+            if authorize(scope,approval) is not True:
+                _hold()
+            host=env.get("JOBSIFT_NEON_PREP_DB_HOST")
+            if type(host) is not str or env.get("JOBSIFT_NEON_PREP_UPSTREAM_IP"):
+                _hold()
+            claim=OneUseAutomaticActivationTagClaim(client=github,env=env,pin=marker_pin,
+                approval=approval,authorize=authorize,clock=clock)
+            def load_binding():
+                return CountedDatabaseBinding(RelayTarget(host,5432),env.get("JOBSIFT_NEON_PREP_DB_NAME"),
+                    env.get("JOBSIFT_NEON_PREP_DB_ROLE"),env.get("JOBSIFT_NEON_PREP_DATABASE_DSN"),_CA_FILE)
+            with httpx.Client(transport=httpx.HTTPTransport(retries=0,verify=True),trust_env=False) as meter:
+                return activate_provider_backed_automatic(scope=scope,approval=approval,
+                    recipient=env.get(AUTOMATIC_PREFIX+"_RECEIPT_RECIPIENT"),authorize=authorize,consume_once=claim,
+                    meter_client=meter,meter_api_key=env.get("JOBSIFT_NEON_PREP_METER_KEY"),load_binding=load_binding,
+                    dial=None,driver=connect_counted_resume_relay,clock=clock,
+                    prepare_resolved_dial=lambda binding:_automatic_resolved_dial(scope,binding))
+    except Exception:  # noqa: BLE001 -- no private configuration or result.
+        _hold()
+
+
 def main():
     try:
-        encrypted, counted = run_protected_resume(os.environ)
+        automatic=os.environ.get(AUTOMATIC_PREFIX+"_ENABLED")=="true"
+        encrypted,counted=(run_protected_automatic_activation(os.environ) if automatic else run_protected_resume(os.environ))
         if (
             type(encrypted) is not bytes
             or not encrypted
@@ -200,14 +273,18 @@ def main():
             or counted <= 0
         ):
             _hold()
-        output = Path(os.environ["RUNNER_TEMP"]) / "jobsift-review-active-control.enc"
+        output=Path(os.environ["RUNNER_TEMP"])/(
+            "jobsift-automatic-active-control.enc" if automatic else "jobsift-review-active-control.enc")
         fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb") as handle:
             handle.write(encrypted)
-        print("One counted review profile activated; encrypted active control retained.")
+        print("One counted automatic profile activated; encrypted active control retained."
+            if automatic else "One counted review profile activated; encrypted active control retained.")
         print("Counted transport bytes:", counted)
     except Exception:  # noqa: BLE001 -- no retry even after uncertain commit or receipt.
-        print("Protected review activation held; no retry authorized.")
+        print("Protected automatic activation held; no retry authorized."
+            if os.environ.get(AUTOMATIC_PREFIX+"_ENABLED")=="true"
+            else "Protected review activation held; no retry authorized.")
         return 1
     return 0
 

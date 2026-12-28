@@ -304,6 +304,7 @@ def finalize_daily_batch(
     expected_generation_id: str | None = None,
     reconcile_only: bool = False,
     confirmed_existing_only: bool = False,
+    expected_profile_control_sha256: str | None = None,
 ) -> DailyBatchResult:
     if confirmed_existing_only and (not reconcile_only or expected_generation_id is None):
         raise ValueError("confirmed-only recovery requires an exact generation and reconcile-only mode")
@@ -323,6 +324,11 @@ def finalize_daily_batch(
         return result
     require_paired_registered_sheet(result.request.client_id, result.request.destination)
     require_original_proof = result.request.uses_bound_publication_proof
+    if expected_profile_control_sha256 is not None and (
+        reconcile_only or not result.request.destination.startswith("client-sheet:")
+        or result.request.managed_proof_delivery_mode != "auto"
+    ):
+        raise ValueError("automatic control commitment requires an automatic registered fresh append")
     if reconcile_only and not result.request.destination.startswith("client-sheet:"):
         raise ValueError("reconcile-only is supported for registered client Sheets")
     if result.request.destination.startswith("gsheet:"):
@@ -372,6 +378,8 @@ def finalize_daily_batch(
                 reconcile_only=reconcile_only,
                 publish_checked=publisher.publish,
                 **({"confirmed_existing_only": True} if confirmed_existing_only else {}),
+                **({"expected_profile_control_sha256": expected_profile_control_sha256}
+                   if expected_profile_control_sha256 is not None else {}),
                 **({"after_commit": publisher.project_confirmed_dates}
                    if not reconcile_only and publisher.project_date else {}),
             )

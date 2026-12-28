@@ -103,7 +103,22 @@ class RecurringSourceTests(unittest.TestCase):
             checkpoint,_ = _setup(monkeypatch)
         self._daily_refresh(checkpoint=checkpoint)
 
-    def _daily_refresh(self, *, checkpoint=None):
+    def test_source_only_uses_same_hour_accounting_and_v3_cap(self):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            from test_shared_index_v3_slots import _setup
+            checkpoint,_ = _setup(monkeypatch)
+        self._daily_refresh(checkpoint=checkpoint,source_only=True)
+
+    def test_source_only_uses_legacy_period_without_double_charge(self):
+        self._daily_refresh(source_only=True)
+
+    def test_standing_free_only_cost_uses_exact_ready_predecessor_without_bootstrap(self):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            from test_shared_index_v3_slots import _setup
+            checkpoint,floor = _setup(monkeypatch)
+        self._daily_refresh(checkpoint=checkpoint,source_only=True,standing_cost=True,ready_floor=floor)
+
+    def _daily_refresh(self, *, checkpoint=None, source_only=False, standing_cost=False, ready_floor=None):
         key=os.urandom(32)
         fixture=Fixture(key)
         if checkpoint is not None:
@@ -119,7 +134,11 @@ class RecurringSourceTests(unittest.TestCase):
                 ref=JOURNAL_REF,parent="b"*40))
         account='synthetic-key'
         tomorrow=NOW+timedelta(days=1)
-        run=VerifiedRecurringRun(123,'a'*40,tomorrow,'primary',tomorrow)
+        if standing_cost:
+            from test_shared_index_reset_migration import JAN
+
+            tomorrow=JAN
+        run=VerifiedRecurringRun(123,'a'*40,tomorrow.replace(minute=0,second=0,microsecond=0),'primary',tomorrow)
         brief=SearchBrief.model_validate({'client_id':'synthetic','target_roles':['Software Engineer'],
             'target_market':{'countries':['United States'],'intent':'must','unknown_policy':'review'},
             'work_mode':{'modes':['remote'],'intent':'must','unknown_policy':'review'},
@@ -130,15 +149,36 @@ class RecurringSourceTests(unittest.TestCase):
             tomorrow+timedelta(minutes=30),provisioning_payload_sha256(brief.model_dump(mode='json')),
             _stable_brief_fingerprint(brief),'c'*64,1,'us',50,True,True,True,True,True,registry,snapshot,tomorrow,
             'e'*64 if checkpoint is not None else None)
+        if source_only:
+            scope=source.VerifiedStandingSourceOnlyScope(run,scope.account_binding,scope.expires_at,
+                scope.stored_brief_sha256,scope.stable_brief_sha256,'c'*64,1,'d'*64,'us',50,
+                True,True,True,True,True,registry,snapshot,tomorrow,'e'*64)
+        if standing_cost:
+            from job_scout.headcount_standing_free_only_policy import (
+                CurrentFreeOnlyContinuity,
+                VerifiedFreeOnlySetup,
+                prepare_standing_free_only_policy,
+                verify_standing_free_only_policy,
+            )
+
+            previous=tomorrow-timedelta(days=1)
+            setup=VerifiedFreeOnlySetup(scope.account_binding,previous-timedelta(days=1),'c'*64,previous,288,100000,True,True,True)
+            raw=prepare_standing_free_only_policy(setup,issued_at=previous,expires_at=previous+timedelta(days=30),authorize=lambda *_:True)
+            current=CurrentFreeOnlyContinuity(scope.account_binding,setup.key_updated_at,'c'*64,tomorrow,fixture.pin().head,
+                ready_floor,ready_floor.records,True,True,True,True,True,True,True)
+            cost=verify_standing_free_only_policy(raw,expected_sha256=hashlib.sha256(raw).hexdigest(),current=current,
+                now=tomorrow,account_key=account,checkpoint_key=key,planned_records=50)
+            scope=replace(scope,paid_usage_off_verified=False,free_only_cost_policy=cost,expires_at=min(scope.expires_at,cost.expires_at))
         calls=[]
-        prior_records=3 if checkpoint is not None else 0
+        prior_records=ready_floor.records if standing_cost else 3 if checkpoint is not None else 0
         def handler(_transport,request):
             calls.append(request.url.path)
             analytics=request.url.path=='/v1/usage/analytics'
-            self.assertEqual(fixture.creations,1 if analytics else 3)
+            self.assertEqual(fixture.creations,1 if analytics or standing_cost else 3)
+            reqs=ready_floor.requests+1 if standing_cost else 1 if analytics else 2
             fields={'content-type':'application/json','X-Data-Requests-Window':'day',
-                'X-Data-Requests-Used':'1' if analytics else '2','X-Data-Requests-Limit':'1000',
-                'X-Data-Requests-Remaining':'999' if analytics else '998','X-Data-Records-Used':str(prior_records if analytics else prior_records+1),
+                'X-Data-Requests-Used':str(reqs),'X-Data-Requests-Limit':'1000',
+                'X-Data-Requests-Remaining':str(1000-reqs),'X-Data-Records-Used':str(prior_records if analytics else prior_records+1),
                 'X-Data-Records-Limit':'100000','X-Data-Records-Remaining':str(100000-prior_records-int(not analytics)),
                 'X-Data-Records-Charged':'0' if analytics else '1',
                 'X-Data-Records-Reset':_month_reset(tomorrow).strftime('%Y-%m-%dT%H:%M:%SZ')}
@@ -188,13 +228,18 @@ class RecurringSourceTests(unittest.TestCase):
             self.assertEqual(calls,[])
             self.assertEqual(fixture.creations,0)
             page=call()
+            if source_only:
+                self.assertIs(type(page._scope),source.VerifiedStandingSourceOnlyScope)
+                self.assertFalse(hasattr(page._scope,'profile_control_sha256'))
             self.assertEqual(dict(page.present),dict.fromkeys(source.ATS_PROVIDERS,1))
             self.assertEqual(len(page.leads),1)
             self.assertEqual(page.leads[0].ats_candidate['target_identity'],'greenhouse:fixture')
             self.assertEqual(page.leads[0].provider_posting_id,'123')
             self.assertEqual(dict(page.selected)['greenhouse'],1)
-            self.assertEqual(calls,['/v1/usage/analytics','/v1/jobs'])
-            self.assertEqual(fixture.creations,4)
+            expected=['/v1/jobs'] if standing_cost else ['/v1/usage/analytics','/v1/jobs']
+            self.assertEqual(calls,expected)
+            self.assertEqual(fixture.creations,2 if standing_cost else 4)
             with self.assertRaises(IndexJournalHeld):
                 call()
-            self.assertEqual(calls,['/v1/usage/analytics','/v1/jobs'])
+            self.assertEqual(calls,expected)
+

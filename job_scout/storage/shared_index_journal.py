@@ -94,6 +94,16 @@ class ConfirmedQuotaCooldown:
     admission_authority: bool = False
 
 
+@dataclass(frozen=True,repr=False)
+class VerifiedFreeOnlyLedgerObservation:
+    """Read-only authenticated current-day quota facts; no source authority."""
+    checkpoint_head: str
+    floor: ProviderFloor
+    conservative_records: int
+    observed_at: datetime
+    admission_authority: bool = False
+
+
 @dataclass(frozen=True)
 class ConfirmedCounterMigration:
     checkpoint_head: str
@@ -130,6 +140,34 @@ def _checkpoint_aggregate(checkpoint):
     state = _decode(next(row.crawl_id for row in rows if row.query_id == "__state__"), 1024)
     marker = next((_decode(row.crawl_id, 1024) for row in rows if row.query_id == "__bootstrap__"), None)
     return state, marker
+
+
+def _ready_free_only_floor(before, *, head, now):
+    """Decode already authenticated bytes; no authority or remote operation."""
+    from job_scout.headcountlabs import MONTHLY_RECORD_CAP
+    from job_scout.storage.shared_index_quota import _records, _validate_state
+    from job_scout.storage.shared_quota_v2_preview import validate_proposed_v2_aggregate
+
+    state,marker=_checkpoint_aggregate(before)
+    if state["version"]==1:
+        _validate_state(state)
+        prefixes=("hcl","pegel")
+    elif state["version"]==2:
+        validate_proposed_v2_aggregate(state)
+        prefixes=("hcl","pegel","yub")
+    else:
+        raise IndexJournalHeld("index quota checkpoint held")
+    if (type(now) is not datetime or now.tzinfo is not UTC or state["day"]!=now.date().isoformat()
+            or state["month"]!=now.strftime("%Y-%m")
+            or datetime.fromisoformat(state["last_at"])>now or not marker
+            or marker["day"]!=state["day"] or marker["ready"] is not True
+            or state["halted"] or state["pending_attempts"] or state["day_pending_attempts"]):
+        raise IndexJournalHeld("index quota checkpoint held")
+    total=_records(state,prefixes)
+    if type(total) is not int or not 0<=total<=MONTHLY_RECORD_CAP:
+        raise IndexJournalHeld("index quota checkpoint held")
+    floor=ProviderFloor(state["day"],state["month"],state["provider_records"],state["provider_requests"])
+    return VerifiedFreeOnlyLedgerObservation(head,floor,total,now)
 
 
 class IndexQuotaJournal:
@@ -221,8 +259,22 @@ class IndexQuotaJournal:
         except Exception:  # noqa: BLE001 -- ambiguous or stale genesis holds without egress.
             raise IndexJournalHeld("index quota checkpoint held") from None
 
+    def observe_current_free_only_floor(self, pin: IndexCheckpointPin, *, key: bytes, now: datetime) -> VerifiedFreeOnlyLedgerObservation:
+        """Use the existing authenticated charge-read boundary, without a write.
+
+        This does not prove external account continuity or paid-off settings.
+        A future trusted host must separately establish those facts and still
+        charge the exact same authenticated predecessor through the writer.
+        """
+        try:
+            record,before=self._begin(pin,key,"charge")
+            return _ready_free_only_floor(before,head=record.head,now=now)
+        except Exception:  # noqa: BLE001 -- no private quota or checkpoint bytes exposed.
+            raise IndexJournalHeld("index quota checkpoint held") from None
+
     def charge_recurring_headcount(self, pin: IndexCheckpointPin, plan: SlotQuotaPlan, *, key: bytes,
-                                   now: datetime, standing_account_scope_verified: bool, v3_admission=None):
+                                   now: datetime, standing_account_scope_verified: bool, v3_admission=None,
+                                   standing_free_only_policy=None):
         """Read a same-day authenticated stored floor; no separate analytics GET hourly."""
         try:
             record, before = self._begin(pin, key, "charge")
@@ -230,11 +282,33 @@ class IndexQuotaJournal:
                     or type(plan) is not SlotQuotaPlan or len(plan.attempts) != 1
                     or plan.attempts[0].source != "headcountlabs"):
                 raise IndexJournalHeld("index quota checkpoint held")
+            if standing_free_only_policy is not None:
+                from job_scout.headcount_standing_free_only_policy import (
+                    VerifiedStandingFreeOnlyPolicy,
+                )
+                from job_scout.headcountlabs import MONTHLY_RECORD_CAP
+
+                cost=standing_free_only_policy
+                if (type(cost) is not VerifiedStandingFreeOnlyPolicy or not _sha(cost.policy_sha256,64)
+                        or cost.current_checkpoint_head!=pin.head or cost.current_checkpoint_head!=record.head
+                        or type(cost.expires_at) is not datetime or cost.expires_at.tzinfo is not UTC
+                        or not now<cost.expires_at or cost.monthly_record_ceiling!=MONTHLY_RECORD_CAP
+                        or type(cost.planned_records) is not int or cost.planned_records!=plan.attempts[0].maximum_records):
+                    raise IndexJournalHeld("index quota checkpoint held")
             state, marker = _checkpoint_aggregate(before)
             if (state["day"] != now.date().isoformat() or state["month"] != now.strftime("%Y-%m")
                     or not marker or marker["day"] != state["day"] or marker["ready"] is not True):
                 raise IndexJournalHeld("index quota checkpoint held")
             floor = ProviderFloor(state["day"], state["month"], state["provider_records"], state["provider_requests"])
+            if standing_free_only_policy is not None:
+                from job_scout.storage.shared_index_quota import _records
+
+                prefixes = ("hcl","pegel","yub") if state["version"]==2 else ("hcl","pegel")
+                if (standing_free_only_policy.floor!=floor
+                        or type(standing_free_only_policy.conservative_records) is not int
+                        or standing_free_only_policy.conservative_records!=_records(state,prefixes)
+                        or state["pending_attempts"] or state["day_pending_attempts"]):
+                    raise IndexJournalHeld("index quota checkpoint held")
             if state["version"] == 2:
                 from job_scout.storage.shared_index_v3_slot_checkpoint import propose_v3_slot_charge
                 if plan != _headcount_v3_plan(v3_admission, now):
@@ -401,6 +475,32 @@ class IndexQuotaJournal:
             head=self._commit(record,before,proposal.checkpoint,key)
             return ConfirmedQuotaCharge(head,proposal.reservations,proposal.denial)
         except Exception:  # noqa: BLE001 -- no ambiguous charge or retry.
+            raise IndexJournalHeld("index quota checkpoint held") from None
+
+    def charge_recurring_v3_plan(self, pin: IndexCheckpointPin, plan: SlotQuotaPlan, *, key: bytes,
+                                 now: datetime, admission) -> tuple[ConfirmedQuotaCharge, ProviderFloor]:
+        """Use the authenticated current daily floor for one precharged V3 plan.
+
+        All admitted sources share the original-hour plan and CAS. This method
+        does not issue source grants or expand the hosted writer allowlist.
+        """
+        try:
+            from job_scout.storage.shared_index_v3_slot_checkpoint import propose_v3_slot_charge
+
+            record, before = self._begin(pin, key, "v3_charge")
+            state, marker = _checkpoint_aggregate(before)
+            if (type(now) is not datetime or now.tzinfo is not UTC or type(plan) is not SlotQuotaPlan
+                    or state["version"] != 2 or state["day"] != now.date().isoformat()
+                    or state["month"] != now.strftime("%Y-%m") or not marker
+                    or marker["day"] != state["day"] or marker["ready"] is not True):
+                raise IndexJournalHeld("index quota checkpoint held")
+            floor = ProviderFloor(state["day"], state["month"], state["provider_records"], state["provider_requests"])
+            proposal = propose_v3_slot_charge(before, plan, now=now, floor=floor, admission=admission)
+            if proposal.reservations and proposal.checkpoint == before:
+                raise IndexJournalHeld("index quota checkpoint held")
+            head = self._commit(record, before, proposal.checkpoint, key)
+            return ConfirmedQuotaCharge(head, proposal.reservations, proposal.denial), floor
+        except Exception:  # noqa: BLE001 -- no source authority or retry from an unknown checkpoint.
             raise IndexJournalHeld("index quota checkpoint held") from None
 
     def settle_v3(self, pin: IndexCheckpointPin, receipts, *, key: bytes,

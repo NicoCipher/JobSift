@@ -89,12 +89,14 @@ def _verify_same_environment_run(client, env, *, scope, host, clock, workflow, p
             not scope_valid(scope, before)
             or (witness_window != timedelta(minutes=5) and not (
                 witness_window == timedelta(minutes=10)
-                and (workflow, prefix) == (".github/workflows/neon-provider-backed-resume.yml", "JOBSIFT_NEON_RESUME")
+                and (workflow,prefix) in {(".github/workflows/neon-provider-backed-resume.yml","JOBSIFT_NEON_RESUME"),
+                    (".github/workflows/neon-provider-backed-resume.yml","JOBSIFT_NEON_AUTO_ACTIVATE")}
             ))
             or (workflow, prefix)
             not in {
                 (_WORKFLOW, "JOBSIFT_NEON_PREP"),
                 (".github/workflows/neon-provider-backed-resume.yml", "JOBSIFT_NEON_RESUME"),
+                (".github/workflows/neon-provider-backed-resume.yml", "JOBSIFT_NEON_AUTO_ACTIVATE"),
             }
             or type(host) is not PreparationHostPin
             or type(host.workflow_id) is not int

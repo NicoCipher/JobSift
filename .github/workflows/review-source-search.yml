@@ -13,6 +13,16 @@ on:
         required: false
         type: boolean
         default: false
+      headcount_standing_free_only_setup:
+        description: Prepare one standing free-only source configuration (read-only quota journal, no source or delivery)
+        required: false
+        type: boolean
+        default: false
+      owner_attests_standing_free_only:
+        description: Confirm the separate private standing setup attestation and current account continuity, no activation
+        required: false
+        type: boolean
+        default: false
       headcount_self_service_setup:
         description: Prepare the encrypted 30-day owner configuration only; no source or delivery
         required: false
@@ -98,7 +108,7 @@ concurrency:
 
 jobs:
   review:
-    if: ${{ inputs.headcount_journal_first != true && inputs.headcount_journal_continuation != true && inputs.headcount_self_service != true && inputs.headcount_self_service_setup != true && inputs.owner_attests_current_continuity != true && inputs.headcount_january_reset_migration != true }}
+    if: ${{ inputs.headcount_journal_first != true && inputs.headcount_journal_continuation != true && inputs.headcount_self_service != true && inputs.headcount_self_service_setup != true && inputs.headcount_standing_free_only_setup != true && inputs.owner_attests_standing_free_only != true && inputs.owner_attests_current_continuity != true && inputs.headcount_january_reset_migration != true }}
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
@@ -519,7 +529,7 @@ jobs:
           compression-level: 0
 
   first_journal_preflight:
-    if: ${{ ((inputs.headcount_journal_first == true && inputs.headcount_journal_continuation != true && inputs.headcount_self_service != true && inputs.owner_attests_current_continuity != true && inputs.headcount_january_reset_migration != true) || (inputs.headcount_journal_continuation == true && inputs.headcount_journal_first != true && inputs.headcount_self_service != true && inputs.owner_attests_current_continuity != true && inputs.headcount_january_reset_migration != true) || (inputs.headcount_self_service == true && inputs.owner_attests_current_continuity == true && inputs.headcount_journal_first != true && inputs.headcount_journal_continuation != true)) && inputs.headcount_self_service_setup != true && github.repository_id == '1356268330' && github.actor_id == '155632225' && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
+    if: ${{ ((inputs.headcount_journal_first == true && inputs.headcount_journal_continuation != true && inputs.headcount_self_service != true && inputs.owner_attests_current_continuity != true && inputs.headcount_january_reset_migration != true) || (inputs.headcount_journal_continuation == true && inputs.headcount_journal_first != true && inputs.headcount_self_service != true && inputs.owner_attests_current_continuity != true && inputs.headcount_january_reset_migration != true) || (inputs.headcount_self_service == true && inputs.owner_attests_current_continuity == true && inputs.headcount_journal_first != true && inputs.headcount_journal_continuation != true)) && inputs.headcount_self_service_setup != true && inputs.headcount_standing_free_only_setup != true && inputs.owner_attests_standing_free_only != true && github.repository_id == '1356268330' && github.actor_id == '155632225' && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
     runs-on: ubuntu-latest
     timeout-minutes: 4
     steps:
@@ -553,7 +563,7 @@ jobs:
           fi
   first_journal_source:
     needs: first_journal_preflight
-    if: ${{ needs.first_journal_preflight.result == 'success' && ((inputs.headcount_journal_first == true && inputs.headcount_journal_continuation != true && inputs.headcount_self_service != true && inputs.owner_attests_current_continuity != true && inputs.headcount_january_reset_migration != true) || (inputs.headcount_journal_continuation == true && inputs.headcount_journal_first != true && inputs.headcount_self_service != true && inputs.owner_attests_current_continuity != true && inputs.headcount_january_reset_migration != true) || (inputs.headcount_self_service == true && inputs.owner_attests_current_continuity == true && inputs.headcount_journal_first != true && inputs.headcount_journal_continuation != true)) && inputs.headcount_self_service_setup != true && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
+    if: ${{ needs.first_journal_preflight.result == 'success' && ((inputs.headcount_journal_first == true && inputs.headcount_journal_continuation != true && inputs.headcount_self_service != true && inputs.owner_attests_current_continuity != true && inputs.headcount_january_reset_migration != true) || (inputs.headcount_journal_continuation == true && inputs.headcount_journal_first != true && inputs.headcount_self_service != true && inputs.owner_attests_current_continuity != true && inputs.headcount_january_reset_migration != true) || (inputs.headcount_self_service == true && inputs.owner_attests_current_continuity == true && inputs.headcount_journal_first != true && inputs.headcount_journal_continuation != true)) && inputs.headcount_self_service_setup != true && inputs.headcount_standing_free_only_setup != true && inputs.owner_attests_standing_free_only != true && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
     environment: jobsift-index-journal-genesis-dec27
     permissions:
       contents: read
@@ -683,7 +693,7 @@ jobs:
           retention-days: 1
 
   self_service_setup:
-    if: ${{ inputs.headcount_self_service_setup == true && inputs.owner_attests_current_continuity == true && inputs.headcount_january_reset_migration != true && inputs.headcount_self_service != true && inputs.headcount_journal_first != true && inputs.headcount_journal_continuation != true && github.repository_id == '1356268330' && github.actor_id == '155632225' && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
+    if: ${{ ((inputs.headcount_self_service_setup == true && inputs.owner_attests_current_continuity == true && inputs.headcount_standing_free_only_setup != true && inputs.owner_attests_standing_free_only != true) || (inputs.headcount_standing_free_only_setup == true && inputs.owner_attests_standing_free_only == true && inputs.headcount_self_service_setup != true && inputs.owner_attests_current_continuity != true)) && inputs.headcount_january_reset_migration != true && inputs.headcount_self_service != true && inputs.headcount_journal_first != true && inputs.headcount_journal_continuation != true && github.repository_id == '1356268330' && github.actor_id == '155632225' && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
     environment: jobsift-index-journal-genesis-dec27
     permissions:
       contents: read
@@ -722,6 +732,7 @@ jobs:
           git show "$GITHUB_SHA:job_scout/headcount_source_checkout.py" | python -I -S - --approved-checkout
           python -I -m pip install .
       - name: Generate encrypted configuration only (no source or journal operation)
+        if: ${{ inputs.headcount_self_service_setup == true }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
           JOBSIFT_INDEX_HCL_SELF_SERVICE_SETUP: ${{ inputs.headcount_self_service_setup }}
@@ -737,11 +748,37 @@ jobs:
           HEADCOUNTLABS_API_KEY: ${{ secrets.HEADCOUNTLABS_API_KEY }}
         run: python -I -m job_scout.headcount_self_service_setup
       - name: Upload only opaque policy and digest
+        if: ${{ inputs.headcount_self_service_setup == true }}
         uses: actions/upload-artifact@v4
         with:
           name: jobsift-self-service-policy-setup
           path: |
             ${{ runner.temp }}/jobsift-self-service-policy.enc
             ${{ runner.temp }}/jobsift-self-service-policy.sha256
+          if-no-files-found: error
+          retention-days: 1
+      - name: Prepare standing source and free-only policy (no provider or journal writes)
+        if: ${{ inputs.headcount_standing_free_only_setup == true }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          JOBSIFT_INDEX_HCL_STANDING_SETUP: ${{ inputs.headcount_standing_free_only_setup }}
+          JOBSIFT_INDEX_HCL_STANDING_OWNER_ATTESTS: ${{ inputs.owner_attests_standing_free_only }}
+          JOBSIFT_INDEX_HCL_SELF_SERVICE_HEAD: ${{ github.sha }}
+          JOBSIFT_INDEX_HCL_STANDING_RECIPIENT: ${{ inputs.private_link_report_recipient }}
+          JOBSIFT_INDEX_HCL_STANDING_SETUP_ATTESTATION: ${{ secrets.JOBSIFT_INDEX_HCL_STANDING_SETUP_ATTESTATION }}
+          JOBSIFT_INDEX_HCL_CONTINUATION_BRIEF_SHA: ${{ vars.JOBSIFT_INDEX_HCL_CONTINUATION_BRIEF_SHA }}
+          JOBSIFT_INDEX_HCL_CONTINUATION_STABLE_SHA: ${{ vars.JOBSIFT_INDEX_HCL_CONTINUATION_STABLE_SHA }}
+          JOBSIFT_INDEX_HCL_CONTINUATION_MANAGED_BRIEF: ${{ secrets.JOBSIFT_INDEX_HCL_CONTINUATION_MANAGED_BRIEF }}
+          JOBSIFT_INDEX_JOURNAL_AEAD_KEY: ${{ secrets.JOBSIFT_INDEX_JOURNAL_AEAD_KEY }}
+          HEADCOUNTLABS_API_KEY: ${{ secrets.HEADCOUNTLABS_API_KEY }}
+        run: python -I -m job_scout.headcount_standing_setup
+      - name: Upload only encrypted standing setup bundle and digest
+        if: ${{ inputs.headcount_standing_free_only_setup == true }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: jobsift-standing-free-only-setup
+          path: |
+            ${{ runner.temp }}/jobsift-standing-free-only.enc
+            ${{ runner.temp }}/jobsift-standing-free-only.sha256
           if-no-files-found: error
           retention-days: 1

@@ -483,6 +483,10 @@ class TeamtailorDiscoveryPreparation:
                 self.attempted_coordinates.add((provider, *coordinates))
         if provider=="workable" and blocked and job is None and status not in {"form_rate_limited","form_request_held"}:
             status="retry"
+        if blocked and job is not None and proof is not None:
+            # A parseable response is not permission to accept evidence while
+            # the provider is explicitly holding requests. Preserve retry state.
+            return "retry", None, actual, True
         if job is not None and proof is not None:
             if self.repository.is_historically_surfaced(
                 job, brief.client_id, f"client-sheet://{self.grant.config.destination_id}",

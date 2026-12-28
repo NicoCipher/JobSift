@@ -12,7 +12,11 @@ from job_scout import neon_preparation_owner_gate as common
 from job_scout import neon_preparation_tag_claim as markers
 from job_scout import neon_review_resume_runtime as resume
 from job_scout.delivery_profiles import delivery_profile_control_id
-from job_scout.managed_review_resume import ResumeReviewApproval, ResumeReviewReceipt
+from job_scout.managed_review_resume import (
+    ActivateVerifiedAutomaticApproval,
+    ResumeReviewApproval,
+    ResumeReviewReceipt,
+)
 from job_scout.neon_project_meter import FreePlanObservation, ProjectTransferObservation
 from job_scout.neon_provider_backed_pilot import ProviderPilotHeld, _digest
 from job_scout.private_link_report import generate_recipient_key, recipient_public_key
@@ -74,6 +78,62 @@ def fixture():
     return scope, approval, host, marker, key, recipient
 
 
+def activation_fixture(automatic):
+    old,approval,host,pin,key,recipient=fixture()
+    if not automatic:
+        return old,approval,host,pin,key,recipient
+    raw=asdict(approval)
+    raw["action"]="activate_verified_automatic_one"
+    approval=ActivateVerifiedAutomaticApproval(**raw)
+    tag=markers.AUTOMATIC_ACTIVATION_TAG
+    pin=replace(pin,creation_review_sha256=markers._reviewed_rule(pin.creation_rule_id,pin.creation_updated_at,True,tag=tag),
+        immutable_review_sha256=markers._reviewed_rule(pin.immutable_rule_id,pin.immutable_updated_at,False,tag=tag))
+    raw=asdict(old)
+    raw.pop("upstream_ip_sha256");raw.pop("binding_sha256")
+    binding="f"*64
+    raw.update(action=approval.action,binding_identity_sha256=binding,
+        resolution_policy_sha256=resume._automatic_resolution_policy_sha256(binding),
+        approval_sha256=_digest(asdict(approval)),marker_pin_sha256=_digest(asdict(pin)),
+        resource_observed_at=NOW,resource_metadata_updated_at=NOW,resource_used_bytes=4_000_000_000,outstanding_reserved_bytes=0,
+        resource_reconciliation_sha256="3"*64,outstanding_reconciled=True,sole_project_consumer_confirmed=True,
+        resource_telemetry_confirmed=True,resource_account_scope_confirmed=True)
+    return resume.AutomaticActivationProviderScope(**raw),approval,host,pin,key,recipient
+
+
+def test_distinct_automatic_receipt_cannot_be_opened_as_review():
+    scope,approval,_,_,key,recipient=activation_fixture(True)
+    assert resume._automatic_approval_valid(scope,approval,NOW)
+    assert not resume._approval_valid(scope,approval,NOW)
+    for bad in (replace(scope,outstanding_reconciled=False),replace(scope,sole_project_consumer_confirmed=False),
+            replace(scope,resource_observed_at=NOW-timedelta(minutes=6)),
+            replace(scope,outstanding_reserved_bytes=800_000_000)):
+        assert not resume._automatic_approval_valid(bad,approval,NOW)
+    old,old_approval,*_=fixture()
+    assert not resume._automatic_approval_valid(old,old_approval,NOW)
+    receipt=ResumeReviewReceipt(scope.approval_sha256,approval.grant_id,approval.paused_control_sha256,
+        "2"*64,NOW+timedelta(seconds=2))
+    sealed=resume.seal_automatic_activation_receipt(scope,approval,receipt,recipient,NOW+timedelta(seconds=3))
+    assert resume.open_automatic_activation_receipt(scope,approval,key,sealed,NOW+timedelta(minutes=1))==receipt
+    with pytest.raises(ProviderPilotHeld):
+        resume.open_resume_receipt(scope,approval,key,sealed,NOW+timedelta(minutes=1))
+    with pytest.raises(ProviderPilotHeld):
+        resume.seal_automatic_activation_receipt(scope,approval,replace(receipt,prior_control_sha256="a"*64),
+            recipient,NOW+timedelta(seconds=3))
+
+
+def test_review_host_never_accepts_automatic_intent():
+    from job_scout.managed_review_resume import ActivateVerifiedAutomaticApproval, _valid
+
+    scope, approval, *_ = fixture()
+    assert resume._approval_valid(scope, approval, NOW)
+    fields = asdict(approval)
+    fields["action"] = "activate_verified_automatic_one"
+    automatic = ActivateVerifiedAutomaticApproval(**fields)
+    assert _valid(automatic, NOW)
+    exact_wrong_mode = replace(scope, approval_sha256=_digest(asdict(automatic)))
+    assert not resume._approval_valid(exact_wrong_mode, automatic, NOW)
+
+
 def test_encrypted_active_control_is_not_a_release_or_preparation_scope():
     scope, approval, _, _, key, recipient = fixture()
     receipt = ResumeReviewReceipt(
@@ -109,9 +169,12 @@ def test_encrypted_active_control_is_not_a_release_or_preparation_scope():
         )
 
 
+@pytest.mark.parametrize("automatic",[False,True])
 @pytest.mark.parametrize("wrong", ["none", "stage_workflow", "no_approval", "wrong_scope"])
-def test_distinct_resume_owner_workflow(monkeypatch, wrong):
-    scope, approval, host, _, _, _ = fixture()
+def test_distinct_resume_owner_workflow(monkeypatch, wrong, automatic):
+    scope,approval,host,_,_,_=activation_fixture(automatic)
+    prefix=resume.AUTOMATIC_PREFIX if automatic else resume.PREFIX
+    verify=resume.verify_automatic_owner_run if automatic else resume.verify_resume_owner_run
     owner = {"id": common.OWNER_ID, "login": "NicoCipher"}
     repo = {"id": common._REPO_ID, "full_name": common._REPO, "owner": owner}
     env = {
@@ -129,13 +192,14 @@ def test_distinct_resume_owner_workflow(monkeypatch, wrong):
         "GITHUB_SHA": scope.stage_head_sha,
         "GITHUB_WORKFLOW_SHA": scope.stage_head_sha,
         "GITHUB_WORKFLOW_REF": f"{common._REPO}/{resume.WORKFLOW}@refs/heads/main",
-        "JOBSIFT_NEON_RESUME_HOST_PIN_SHA256": scope.host_pin_sha256,
-        "JOBSIFT_NEON_RESUME_SCOPE_SHA256": _digest(asdict(scope)),
-        "JOBSIFT_NEON_RESUME_APPROVAL_SHA256": scope.approval_sha256,
+        prefix+"_HOST_PIN_SHA256": scope.host_pin_sha256,
+        prefix+"_SCOPE_SHA256": _digest(asdict(scope)),
+        prefix+"_APPROVAL_SHA256": scope.approval_sha256,
         "GITHUB_TOKEN": "fixture",
+        prefix+"_ENABLED":"true",
     }
     if wrong == "wrong_scope":
-        env["JOBSIFT_NEON_RESUME_SCOPE_SHA256"] = "f" * 64
+        env[prefix+"_SCOPE_SHA256"] = "f" * 64
     target = {
         "id": host.environment_id,
         "name": common._ENVIRONMENT,
@@ -196,22 +260,28 @@ def test_distinct_resume_owner_workflow(monkeypatch, wrong):
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", deny)
     with httpx.Client(transport=httpx.HTTPTransport(retries=0), trust_env=False) as client:
         if wrong == "none":
-            gate = resume.verify_resume_owner_run(
+            gate = verify(
                 client, env, scope=scope, approval=approval, host=host, clock=lambda: NOW
             )
             assert gate(scope, approval) and not gate(scope, replace(approval, sheet_id=2))
         else:
             with pytest.raises(ProviderPilotHeld):
-                resume.verify_resume_owner_run(
+                verify(
                     client, env, scope=scope, approval=approval, host=host, clock=lambda: NOW
                 )
 
 
+@pytest.mark.parametrize("automatic",[False,True])
 @pytest.mark.parametrize("wrong", ["none", "wrong_tag", "existing", "wrong_pin"])
-def test_resume_marker_cannot_reuse_stage_tag(monkeypatch, wrong):
-    scope, approval, _, pin, _, _ = fixture()
+def test_resume_marker_cannot_reuse_stage_tag(monkeypatch, wrong,automatic):
+    scope,approval,_,pin,_,_=activation_fixture(automatic)
+    prefix=resume.AUTOMATIC_PREFIX if automatic else resume.PREFIX
+    tag=markers.AUTOMATIC_ACTIVATION_TAG if automatic else markers.RESUME_TAG
+    wrong_tag=markers.RESUME_TAG if automatic else markers.STAGE_TAG
+    claim_type=resume.OneUseAutomaticActivationTagClaim if automatic else resume.OneUseResumeTagClaim
+    receipt_type=resume.ConsumedAutomaticActivation if automatic else resume.ConsumedResume
     env = {
-        "JOBSIFT_NEON_RESUME_MARKER_PIN_SHA256": scope.marker_pin_sha256
+        prefix+"_MARKER_PIN_SHA256": scope.marker_pin_sha256
         if wrong != "wrong_pin"
         else "f" * 64
     }
@@ -259,7 +329,7 @@ def test_resume_marker_cannot_reuse_stage_tag(monkeypatch, wrong):
                 "conditions": {
                     "ref_name": {
                         "include": [
-                            markers.STAGE_TAG if wrong == "wrong_tag" else markers.RESUME_TAG
+                            wrong_tag if wrong == "wrong_tag" else tag
                         ],
                         "exclude": [],
                     }
@@ -277,12 +347,12 @@ def test_resume_marker_cannot_reuse_stage_tag(monkeypatch, wrong):
                 if create
                 else [],
             }
-        marker = {"ref": markers.RESUME_TAG, "object": {"type": "commit", "sha": markers._ROOT}}
+        marker = {"ref": tag, "object": {"type": "commit", "sha": markers._ROOT}}
         if "/git/matching-refs/" in path:
             return [marker] if wrong == "existing" else []
         if path.endswith("/git/refs"):
             assert method == "POST" and kwargs["body"] == {
-                "ref": markers.RESUME_TAG,
+                "ref": tag,
                 "sha": markers._ROOT,
             }
             posts.append(1)
@@ -301,7 +371,7 @@ def test_resume_marker_cannot_reuse_stage_tag(monkeypatch, wrong):
 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", deny)
     with httpx.Client(transport=httpx.HTTPTransport(retries=0), trust_env=False) as client:
-        claim = resume.OneUseResumeTagClaim(
+        claim = claim_type(
             client=client,
             env=env,
             pin=pin,
@@ -312,7 +382,7 @@ def test_resume_marker_cannot_reuse_stage_tag(monkeypatch, wrong):
         if wrong == "none":
             result = claim(scope, observation, plan, NOW)
             assert (
-                type(result) is resume.ConsumedResume
+                type(result) is receipt_type
                 and result.reservation_id == approval.reservation_id
                 and posts == [1]
             )
@@ -322,3 +392,22 @@ def test_resume_marker_cannot_reuse_stage_tag(monkeypatch, wrong):
             assert not posts
         with pytest.raises(ProviderPilotHeld):
             claim(scope, observation, plan, NOW)
+
+
+def test_automatic_queue_window_keeps_fresh_meter_and_old_deadlines():
+    scope,approval,*_=activation_fixture(True)
+    delayed=NOW+timedelta(minutes=6,seconds=11)
+    new_approval=replace(approval,expires_at=NOW+timedelta(minutes=10))
+    queued=replace(scope,deadline=NOW+timedelta(minutes=9),approval_sha256=_digest(asdict(new_approval)),
+        resolution_policy_sha256=resume._automatic_resolution_policy_sha256(scope.binding_identity_sha256,queue_window=True))
+    assert not resume._automatic_approval_valid(scope,approval,delayed)
+    assert resume._automatic_approval_valid(queued,new_approval,delayed)
+    old_window=replace(queued,resolution_policy_sha256=scope.resolution_policy_sha256)
+    assert not resume._automatic_approval_valid(old_window,new_approval,delayed)
+    meter=ProjectTransferObservation(queued.org_id,queued.project_id,
+        datetime(2026,12,1,tzinfo=UTC),datetime(2027,1,1,tzinfo=UTC),
+        delayed,delayed,4_700_000_000,4_500_000_000)
+    assert resume._automatic_meter_valid(queued,meter,delayed)
+    assert not resume._automatic_meter_valid(queued,replace(meter,captured_at=NOW,metadata_updated_at=NOW),delayed)
+    assert not resume._automatic_meter_valid(queued,replace(meter,used_bytes=4_699_999_999),delayed)
+    assert not resume._automatic_approval_valid(queued,new_approval,queued.deadline)

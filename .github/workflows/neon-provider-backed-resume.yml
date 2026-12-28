@@ -4,6 +4,11 @@ name: Protected one-client Review resume
 on:
   workflow_dispatch:
     inputs:
+      owner_automatic:
+        description: Activate only the exact paused test client in verified automatic mode with unchanged quota
+        type: boolean
+        required: false
+        default: false
       owner_resume:
         description: Resume only the exact paused test client in Review mode with unchanged quota 1
         type: boolean
@@ -20,7 +25,7 @@ concurrency:
 
 jobs:
   owner-resume:
-    if: ${{ inputs.owner_resume == true && github.repository_id == '1356268330' && github.actor_id == '155632225' && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
+    if: ${{ inputs.owner_resume == true && inputs.owner_automatic != true && github.repository_id == '1356268330' && github.actor_id == '155632225' && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     environment: jobsift-neon-provider-preparation-dec28
@@ -64,5 +69,52 @@ jobs:
         with:
           name: jobsift-review-active-control
           path: ${{ runner.temp }}/jobsift-review-active-control.enc
+          if-no-files-found: error
+          retention-days: 1
+
+  owner-automatic:
+    if: ${{ inputs.owner_automatic == true && inputs.owner_resume != true && github.repository_id == '1356268330' && github.actor_id == '155632225' && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: jobsift-neon-provider-preparation-dec28
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify exact reviewed checkout and install counted runtime
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          python -I -m pip install '.[postgres]'
+      - name: Activate only the exact owner-approved paused verified automatic profile
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          JOBSIFT_NEON_TRANSFER_GUARD: 'true'
+          JOBSIFT_NEON_AUTO_ACTIVATE_ENABLED: ${{ vars.JOBSIFT_NEON_AUTO_ACTIVATE_ENABLED }}
+          JOBSIFT_NEON_AUTO_ACTIVATE_SCOPE_SHA256: ${{ vars.JOBSIFT_NEON_AUTO_ACTIVATE_SCOPE_SHA256 }}
+          JOBSIFT_NEON_AUTO_ACTIVATE_APPROVAL_SHA256: ${{ vars.JOBSIFT_NEON_AUTO_ACTIVATE_APPROVAL_SHA256 }}
+          JOBSIFT_NEON_AUTO_ACTIVATE_HOST_PIN_SHA256: ${{ vars.JOBSIFT_NEON_AUTO_ACTIVATE_HOST_PIN_SHA256 }}
+          JOBSIFT_NEON_AUTO_ACTIVATE_MARKER_PIN_SHA256: ${{ vars.JOBSIFT_NEON_AUTO_ACTIVATE_MARKER_PIN_SHA256 }}
+          JOBSIFT_NEON_AUTO_ACTIVATE_SCOPE: ${{ secrets.JOBSIFT_NEON_AUTO_ACTIVATE_SCOPE }}
+          JOBSIFT_NEON_AUTO_ACTIVATE_APPROVAL: ${{ secrets.JOBSIFT_NEON_AUTO_ACTIVATE_APPROVAL }}
+          JOBSIFT_NEON_AUTO_ACTIVATE_HOST_PIN: ${{ secrets.JOBSIFT_NEON_AUTO_ACTIVATE_HOST_PIN }}
+          JOBSIFT_NEON_AUTO_ACTIVATE_MARKER_PIN: ${{ secrets.JOBSIFT_NEON_AUTO_ACTIVATE_MARKER_PIN }}
+          JOBSIFT_NEON_AUTO_ACTIVATE_RECEIPT_RECIPIENT: ${{ vars.JOBSIFT_NEON_AUTO_ACTIVATE_RECEIPT_RECIPIENT }}
+          JOBSIFT_NEON_PREP_DB_HOST: ${{ secrets.JOBSIFT_NEON_PREP_DB_HOST }}
+          JOBSIFT_NEON_PREP_DB_NAME: ${{ secrets.JOBSIFT_NEON_PREP_DB_NAME }}
+          JOBSIFT_NEON_PREP_DB_ROLE: ${{ secrets.JOBSIFT_NEON_PREP_DB_ROLE }}
+          JOBSIFT_NEON_PREP_DATABASE_DSN: ${{ secrets.JOBSIFT_NEON_PREP_DATABASE_DSN }}
+          JOBSIFT_NEON_PREP_METER_KEY: ${{ secrets.JOBSIFT_NEON_PREP_METER_KEY }}
+          JOBSIFT_INDEX_WRITER_APP_PEM: ${{ secrets.JOBSIFT_INDEX_WRITER_APP_PEM }}
+        run: timeout --signal=TERM --kill-after=2s 240s python -I -m job_scout.neon_review_resume_launcher
+      - name: Upload only encrypted active-control receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: jobsift-automatic-active-control
+          path: ${{ runner.temp }}/jobsift-automatic-active-control.enc
           if-no-files-found: error
           retention-days: 1
