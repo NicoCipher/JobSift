@@ -3,12 +3,12 @@ import base64
 import hashlib
 import io
 import json
+import re
 import zipfile
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 import pytest
-import yaml
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
@@ -167,14 +167,31 @@ def test_workflow_has_no_credential_transfer_or_source_job():
     from pathlib import Path
     p=Path(__file__).resolve().parents[1]/".github/workflows/credential-preflight.yml"
     raw=p.read_text()
-    workflow=yaml.safe_load(raw)
-    assert set(workflow["jobs"])=={"writer-pem","original-aead"}
-    assert workflow["permissions"]=={"actions":"read","contents":"read"}
+    header,jobs_body=raw.split("\njobs:\n",1)
+    assert re.findall(r"(?m)^  (\S[^:\n]*):[ \t]*$",jobs_body)==["writer-pem","original-aead"]
+    permissions=header.split("\npermissions:\n",1)[1].split("\nconcurrency:\n",1)[0]
+    assert permissions=="  actions: read\n  contents: read"
     assert "schedule" not in raw and "pull_request" not in raw
-    for name,job in workflow["jobs"].items():
-        step=job["steps"][-1]
-        assert step["run"]=="python -I -m job_scout.credential_preflight"
-        assert set(step["env"])=={"GITHUB_TOKEN","JOBSIFT_INDEX_HCL_SELF_SERVICE_HEAD","CHECK_RECURRING_ENABLED","CHECK_TRANSFER_GUARD",
-               "CHECK_PEM" if name=="writer-pem" else "CHECK_AEAD"}
-        assert "persist-credentials" in job["steps"][0]["with"] and job["steps"][0]["with"]["persist-credentials"] is False
-        assert not any(k in str(step) for k in ("HEADCOUNTLABS_API_KEY","NEON_DATABASE_URL","GOOGLE_SERVICE_ACCOUNT_JSON"))
+    assert raw.count("secrets.")==2
+    assert raw.count("environment: ")==2
+    header,writer=raw.split("  writer-pem:\n",1)
+    writer,aead=writer.split("  original-aead:\n",1)
+    assert header.endswith("jobs:\n")
+    for name,job,secret in (
+        ("CHECK_PEM",writer,"JOBSIFT_INDEX_WRITER_APP_PEM"),
+        ("CHECK_AEAD",aead,"JOBSIFT_INDEX_JOURNAL_AEAD_KEY"),
+    ):
+        assert job.count("run: python -I -m job_scout.credential_preflight")==1
+        assert job.count("persist-credentials: false")==1
+        assert ("      - uses: actions/checkout@v4\n"
+                "        with:\n"
+                "          ref: ${{ github.sha }}\n"
+                "          persist-credentials: false\n") in job
+        assert job.count("secrets.")==1
+        terminal=job.rsplit("        env:\n",1)[1]
+        env_block,command=terminal.split("        run:",1)
+        assert command.strip()=="python -I -m job_scout.credential_preflight"
+        assert {line.strip().split(":",1)[0] for line in env_block.splitlines()}=={
+            "GITHUB_TOKEN","JOBSIFT_INDEX_HCL_SELF_SERVICE_HEAD","CHECK_RECURRING_ENABLED","CHECK_TRANSFER_GUARD",name}
+        assert "          "+name+": ${{ secrets."+secret+" }}" in env_block
+        assert not any(k in job for k in ("HEADCOUNTLABS_API_KEY","NEON_DATABASE_URL","GOOGLE_SERVICE_ACCOUNT_JSON"))
