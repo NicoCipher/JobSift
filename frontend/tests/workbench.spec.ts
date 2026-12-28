@@ -922,14 +922,14 @@ test("yield-aware scheduling is visible and dispatches guarded bonus capacity", 
   await expect(statusSection.getByText(/72-hour evidence window/)).toBeVisible();
   await expect(statusSection.getByText(/100 bonus targets/)).toBeVisible();
 
-  const findJobsSection = page
+  const searchOptionsSection = page
     .locator("section")
-    .filter({ has: page.getByRole("heading", { name: "Find Jobs" }) });
-  await findJobsSection.getByText("Advanced sourcing controls", { exact: true }).click();
-  await findJobsSection
+    .filter({ has: page.getByRole("heading", { name: "Search options" }) });
+  await searchOptionsSection.getByText("Advanced sourcing controls", { exact: true }).click();
+  await searchOptionsSection
     .getByRole("combobox", { name: "Yield-aware bonus targets" })
     .selectOption("50");
-  await findJobsSection.getByRole("button", { name: "Run custom sourcing" }).click();
+  await searchOptionsSection.getByRole("button", { name: "Run custom sourcing" }).click();
 
   await expect.poll(() => dispatched.length).toBe(1);
   expect(dispatched[0]).toMatchObject({
