@@ -46,7 +46,8 @@
       "cipher/review-links-and-activation-window": false,
       "cipher/recurring-query-parity-and-client-notice": false,
       "cipher/standing-verified-automatic-pipeline": false,
-      "cipher/standing-source-runtime": false
+      "cipher/standing-source-runtime": false,
+      "cipher/credential-verification-only": false
     }
   }
 }
