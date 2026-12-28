@@ -132,6 +132,7 @@ LABELS = (
             "stale_posting",
             "stale_publication",
             "publication_time_unproven",
+            "reviewable_publication_time_unproven",
             "exact_posting_gone",
             "exact_posting_not_found",
         ]

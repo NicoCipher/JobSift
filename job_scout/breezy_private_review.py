@@ -110,7 +110,7 @@ def known_breezy_withdrawal(lead, brief) -> tuple[str, str] | None:
     return (f"breezy:{coordinates[0]}", coordinates[1]) if negative else None
 
 
-def _typed_observation(page, *, board, post, url, brief, now, capture_publication=None, page_sha256=None, diagnostic=None):
+def _typed_observation(page, *, board, post, url, brief, now, capture_publication=None, page_sha256=None, diagnostic=None, allow_undated_review_hint=False, undated_review_title=None):
     def fail(status, reason):
         if diagnostic is not None:
             diagnostic(reason)
@@ -146,12 +146,20 @@ def _typed_observation(page, *, board, post, url, brief, now, capture_publicatio
         return fail("unavailable", "role_content_unproven")
     advertised = _aware_utc(detail.get("datePosted"))
     max_age = timedelta(hours=min(brief.posting_freshness.max_age_hours or 72, 72))
-    if advertised is None or advertised > now:
+    # A source-only report may retain an undated official vacancy for human
+    # Review, but only after the remaining native negative and match checks.
+    # Other callers keep the existing early hold, and future dates never qualify.
+    missing_publication = detail.get("datePosted") is None
+    if (advertised is not None and advertised > now or advertised is None and not (
+            missing_publication and allow_undated_review_hint is True and diagnostic is not None)):
         return fail("unavailable", "publication_time_unproven")
+    if missing_publication and (not isinstance(undated_review_title, str)
+            or title.strip().casefold() != undated_review_title.strip().casefold()):
+        return fail("unavailable", "posting_identity_unproven")
     # Only a timezone-aware structured page date is accepted. Neither a
     # feed activation date nor a date-only hint proves freshness. The parent
     # vacancy and genuine repost identity remain unbound.
-    if now - advertised > max_age or (now - advertised == max_age and capture_publication is None):
+    if advertised is not None and (now - advertised > max_age or (now - advertised == max_age and capture_publication is None)):
         return fail("held", "stale_publication")
     deadline = None
     if detail.get("validThrough") is not None:
@@ -187,6 +195,11 @@ def _typed_observation(page, *, board, post, url, brief, now, capture_publicatio
     decision = match_job(job, brief).decision
     if decision is not MatchDecision.STRONG_MATCH:
         return fail("held", "explicit_match_rejected" if decision is MatchDecision.REJECT else "match_unproven")
+    if missing_publication:
+        # Never create native evidence, publication or acceptance proof from
+        # this missing date. Only the encrypted disposable Review report may
+        # display the independently matched official board coordinate.
+        return fail("unavailable", "reviewable_publication_time_unproven")
     if capture_publication is not None:
         from job_scout.teamtailor_private_review import _publication_timestamp
 
@@ -222,7 +235,7 @@ def _typed_observation(page, *, board, post, url, brief, now, capture_publicatio
     )
 
 
-def observe_exact_breezy_review(*, posting_url, brief, now, client, capture_publication=None, publication_boards=None, diagnostic=None, capture_structure=None):
+def observe_exact_breezy_review(*, posting_url, brief, now, client, capture_publication=None, publication_boards=None, diagnostic=None, capture_structure=None, allow_undated_review_hint=False, undated_review_title=None):
     """One no-redirect GET to the exact vacancy. No board or form traversal."""
     def fail(status, reason, requests):
         if diagnostic is not None:
@@ -278,7 +291,8 @@ def observe_exact_breezy_review(*, posting_url, brief, now, client, capture_publ
                 capture_structure(page)
                 return "structure_observed", None, 1
             status, evidence = _typed_observation(page, board=board, post=post, url=posting_url, brief=brief, now=now,
-                                                  capture_publication=capture_publication,page_sha256=hashlib.sha256(body).hexdigest(),diagnostic=diagnostic)
+                                                  capture_publication=capture_publication,page_sha256=hashlib.sha256(body).hexdigest(),diagnostic=diagnostic,
+                                                  allow_undated_review_hint=allow_undated_review_hint,undated_review_title=undated_review_title)
             return status, evidence, 1
     except httpx.HTTPError:
         return fail("retry", "transport_retry", 1)
