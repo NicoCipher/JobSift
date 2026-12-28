@@ -2040,8 +2040,8 @@ for (const staleContainsTarget of [false, true]) {
       await expect(page.getByRole("heading", { name: "Synthetic other client", exact: true })).toBeVisible();
     }
     await expect(targeted.getByText("Paused", { exact: true })).toBeVisible();
-    await expect(targeted.getByText(/Registration confirmed · Sheet ready · Review first/)).toBeVisible();
-    await expect(targeted.getByText(/Full client state and controls remain unverified/)).toBeVisible();
+    await expect(targeted.getByText(/Registration confirmed · Paused at registration · Review first/)).toBeVisible();
+    await expect(targeted.getByText(/full client list and controls are still unverified/)).toBeVisible();
     await expect(targeted.getByRole("button")).toHaveCount(0);
     await expect(page.getByRole("heading", { name: "Connected Sheets (total unverified)" })).toBeVisible();
     await page.getByText("Manual sourcing", { exact: true }).click();

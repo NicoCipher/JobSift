@@ -5,6 +5,7 @@ import { api, liveMode, operatorMode } from "@/lib/api/client";
 import { OWNER_COOKIE, ownerAuthConfigured, ownerAuthRequired, validOwnerSessionCookie } from "@/lib/owner-auth";
 import "@/styles/global.css";
 import "@/styles/obsidian-system.css";
+import "@/styles/control-room.css";
 
 export const dynamic = "force-dynamic";
 export const viewport: Viewport = {

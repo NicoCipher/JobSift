@@ -1075,26 +1075,34 @@ export async function GET(request: NextRequest) {
   }
 
   if (canonicalPin.trim()) {
-    const display = ownerAuthConfigured() && isOwner(request)
-      ? await readPinnedCanonicalProfile({
-        rawPin: canonicalPin, githubToken: token,
-        provisioningKey: process.env.JOBSIFT_PROVISIONING_KEY?.trim() ?? "", fetcher: fetch,
-      }) : null;
+    const authenticatedOwner = ownerAuthConfigured() && isOwner(request);
+    const provisioningKey = process.env.JOBSIFT_PROVISIONING_KEY?.trim() ?? "";
+    const targetPin = process.env.JOBSIFT_TARGETED_PAUSED_REGISTRATION_PIN ?? "";
+    const [display, pinnedRegistration] = authenticatedOwner ? await Promise.all([
+      readPinnedCanonicalProfile({ rawPin: canonicalPin, githubToken: token, provisioningKey, fetcher: fetch }),
+      targetPin.trim() ? readPinnedTargetedRegistration({ rawPin: targetPin, githubToken: token, provisioningKey, fetcher: fetch }) : Promise.resolve(null),
+    ]) : [null, null];
+    // A separately pinned historical registration is not the canonical catalogue.
+    // Never show a duplicate or imply current state from either stored proof.
+    const registration = pinnedRegistration && pinnedRegistration.receipt.profile.profile_id !== display?.profile.profile_id
+      ? { ...pinnedRegistration.receipt, observed_at: pinnedRegistration.confirmedRunUpdatedAt }
+      : null;
     const unavailable = (name: string, workflow: string) => ({
       name, state: "unverified", url: `https://github.com/${owner}/${repo}/actions/workflows/${workflow}`, runs: [],
     });
-    // Display-only evidence from one canonical profile is never a catalogue.
-    // Do not read or mix ordinary/diagnostic snapshots in this mode.
+    // Independently pinned display-only evidence is never a catalogue.
+    // Do not read ordinary worker snapshots or grant controls in this mode.
     return NextResponse.json({ data: {
       control_ready: false, canonical_display_only: true,
       inventory: unavailable("Refresh Live Job Inventory", workflows.inventory),
       delivery: unavailable("Client Delivery Control", workflows.delivery),
       ...(display ? { canonical_profile_display: display } : {}),
+      ...(registration ? { targeted_paused_registration: registration } : {}),
       operator_snapshot: {
         run: null, profiles: [], complete: false, truncated: true, observed_at: null,
         control_request_id: null, confirmed_control_request_id: null, confirmed_run: null, control_trace: null,
-        state_error: display ? "One stored client profile is confirmed. Full catalogue and live controls remain unverified."
-          : "Canonical profile evidence is unavailable. Controls stay locked.",
+        state_error: display || registration ? "Stored client evidence is available. The full catalogue and live controls are not confirmed."
+          : "Stored client evidence is unavailable. Controls stay locked.",
       },
     } }, { headers: { "Cache-Control": "no-store" } });
   }

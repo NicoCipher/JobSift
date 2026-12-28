@@ -1,5 +1,6 @@
 import { createLoginLimit } from "../../../../lib/login-limit";
 import { NextRequest, NextResponse } from "next/server";
+import { operatorMode } from "../../../../lib/api/client";
 import {
   OWNER_COOKIE,
   newOwnerSession,
@@ -60,7 +61,7 @@ export async function POST(request: NextRequest) {
   if (!session) {
     return NextResponse.redirect(new URL("/owner-login?error=setup", origin), 303);
   }
-  const response = NextResponse.redirect(new URL("/operations", origin), 303);
+  const response = NextResponse.redirect(new URL(operatorMode ? "/dashboard" : "/operations", origin), 303);
   response.headers.set("Cache-Control", "no-store");
   response.cookies.set(OWNER_COOKIE, session, {
     httpOnly: true,

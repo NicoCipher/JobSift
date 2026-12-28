@@ -1,4 +1,5 @@
 import { redirect } from "next/navigation";
+import { operatorMode } from "@/lib/api/client";
 import { ownerAuthConfigured, ownerAuthRequired } from "../../lib/owner-auth";
 import { OperatorNotice } from "@/components/operator-notice";
 import { UiIcon } from "@/components/ui-icon";
@@ -10,7 +11,7 @@ export const metadata = { title: "JobSift Owner Sign-In" };
 export default async function OwnerLogin({ searchParams }: {
   searchParams: Promise<{ error?: string }>;
 }) {
-  if (!ownerAuthRequired()) redirect("/operations");
+  if (!ownerAuthRequired()) redirect(operatorMode ? "/dashboard" : "/operations");
   const { error } = await searchParams;
   const configured = ownerAuthConfigured();
   return (

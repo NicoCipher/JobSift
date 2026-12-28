@@ -22,6 +22,7 @@ const navigation = [
 
 // Three unmistakable primary destinations for the operator experience.
 const operatorNavigation = [
+  ["Home", "/dashboard"],
   ["Search", "/operations"],
   ["Review", "/review"],
   ["Sheets", "/clients"],
@@ -102,6 +103,7 @@ export function Shell({
     ? "Owner only"
     : `${session?.display_name ?? "Operator"} · ${liveMode ? "trusted local session" : "fixture session"}`;
   const activeOperatorSection =
+    pathname === "/dashboard" ? "Home" :
     pathname === "/review"
       ? "Review"
       : pathname === "/clients" || pathname.startsWith("/clients/")
@@ -128,7 +130,7 @@ export function Shell({
           </button>
         ) : null}
         <div className="js-brand-group">
-          <Link href={operatorMode ? "/operations" : liveMode ? "/clients" : "/jobs"} className="wordmark">
+          <Link href={operatorMode ? "/dashboard" : liveMode ? "/clients" : "/jobs"} className="wordmark">
             <span className="brand-symbol"><UiIcon name="layers" size={18} /></span>
             <span className="brand-name">Job<span>Sift</span></span>
           </Link>
@@ -159,7 +161,7 @@ export function Shell({
       </header>
       <div className="shell">
         <aside className="sidebar">
-          <p className="sidebar-heading">Workspace</p>
+          <p className="sidebar-heading">WORKSPACE</p>
           {links()}
           {operatorMode ? (
             <nav className="workspace-utility-navigation" aria-label="Workspace settings">
@@ -180,7 +182,8 @@ export function Shell({
             </nav>
           ) : null}
           <div className="sidebar-foot">
-            <p>Verified on official employer pages before Sheet delivery.</p>
+            <strong><UiIcon name="shield" size={16} /> Private workspace</strong>
+            <p>Verified employer links. Your delivery rules stay in control.</p>
           </div>
         </aside>
         <main id="main" tabIndex={-1}>

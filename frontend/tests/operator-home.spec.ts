@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { readOperatorJson } from "../lib/operator-response";
 
-test("production operator opens Operations and hides obsolete demo routes", async ({ page }) => {
+test("production operator opens Home and separates daily work from settings", async ({ page }) => {
   test.skip(
     process.env.NEXT_PUBLIC_JOBSIFT_OPERATOR !== "1",
     "Run with NEXT_PUBLIC_JOBSIFT_OPERATOR=1 to verify production operator routing.",
@@ -13,21 +13,22 @@ test("production operator opens Operations and hides obsolete demo routes", asyn
   await expect(page).toHaveURL(/\/owner-login/);
   await page.getByLabel("Owner access key").fill(ownerTestKey!);
   await page.getByRole("button", { name: "Unlock JobSift" }).click();
-  await expect(page).toHaveURL(/\/operations\/?$/);
+  await expect(page).toHaveURL(/\/dashboard\/?$/);
   await expect(page.locator(".operator-driving-home")).toBeVisible();
   await expect(page.locator(".brand-symbol svg")).toHaveCount(1);
-  await expect(page.getByRole("heading", { name: "Search", level: 1 })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Home", level: 1 })).toBeVisible();
   await expect(page.locator(".operator-hero-emblem svg")).toHaveCount(1);
   await expect(page.locator(".operator-driving-metrics svg")).toHaveCount(3);
 
-  await expect(page.locator("#manual-controls")).not.toHaveAttribute("open", "");
+  await expect(page.locator("#manual-controls")).toHaveCount(0);
   await expect(page.locator(".operations-primary-action")).toBeHidden();
   const nav = page.getByRole("navigation", { name: "Primary navigation" });
-  await expect(nav.getByRole("link", { name: "Search" })).toHaveAttribute(
+  await expect(nav.getByRole("link", { name: "Home" })).toHaveAttribute(
     "aria-current",
     "page",
   );
   await expect(nav.locator("a")).toHaveText([
+    "Home",
     "Search",
     "Review",
     "Sheets",
@@ -38,17 +39,28 @@ test("production operator opens Operations and hides obsolete demo routes", asyn
   );
   await expect(page.getByRole("link", { name: "JobSift" })).toHaveAttribute(
     "href",
-    "/operations",
+    "/dashboard",
   );
 
+  await nav.getByRole("link", {name:"Search"}).click();
+  await expect(page).toHaveURL(/\/operations\/?$/);
+  await expect(page.getByRole("heading", {name:"Find Jobs"})).toBeVisible();
+  await expect(page.getByRole("button", {name:"Run sourcing now"})).toBeDisabled();
+  await expect(page.getByRole("heading", {name:"System Status"})).toHaveCount(0);
+  await page.getByRole("link", {name:"Settings"}).first().click();
+  await expect(page).toHaveURL(/\/settings\/?$/);
+  await expect(page.getByRole("heading", {name:"Automation", exact:true})).toBeVisible();
+  await expect(page.getByRole("heading", {name:"Connection & recovery"})).toBeVisible();
+  await expect(page.getByRole("heading", {name:"Appearance & accessibility"})).toBeVisible();
+  await expect(page.getByRole("button", {name:"Resume automatic sourcing"})).toBeDisabled();
   await page.goto("/clients");
   await page.getByRole("link", { name: "JobSift" }).click();
-  await expect(page).toHaveURL(/\/operations\/?$/);
+  await expect(page).toHaveURL(/\/dashboard\/?$/);
 
   await page.goto("/jobs");
-  await expect(page).toHaveURL(/\/operations\/?$/);
+  await expect(page).toHaveURL(/\/dashboard\/?$/);
   await page.goto("/dashboard");
-  await expect(page).toHaveURL(/\/operations\/?$/);
+  await expect(page).toHaveURL(/\/dashboard\/?$/);
 });
 
 
@@ -245,10 +257,10 @@ test("private owner navigation stays usable at 360px", async ({ page }) => {
   await page.goto("/");
   await page.getByLabel("Owner access key").fill(ownerTestKey!);
   await page.getByRole("button", { name: "Unlock JobSift" }).click();
-  await expect(page).toHaveURL(/\/operations\/?$/);
+  await expect(page).toHaveURL(/\/dashboard\/?$/);
   await expect(page.locator(".mobile-dock")).toBeVisible();
-  await expect(page.locator(".mobile-dock a")).toHaveCount(3);
-  await expect(page.locator(".mobile-dock a[aria-current=page]")).toContainText("Search");
+  await expect(page.locator(".mobile-dock a")).toHaveCount(4);
+  await expect(page.locator(".mobile-dock a[aria-current=page]")).toContainText("Home");
   await expect(page.locator(".workspace-navigation")).toBeHidden();
   const width = await page.evaluate(() => document.documentElement.scrollWidth);
   expect(width).toBeLessThanOrEqual(360);
@@ -455,10 +467,59 @@ test("a signed-in owner can reach Review when Home has counts but no private pre
   await expect(page).toHaveURL(/\/owner-login/);
   await page.getByLabel("Owner access key").fill(ownerKey!);
   await page.getByRole("button", { name: "Unlock JobSift" }).click();
-  await expect(page).toHaveURL(/\/operations/);
+  await expect(page).toHaveURL(/\/dashboard/);
   await expect(page.getByRole("heading", { name: "1 job is waiting for approval" })).toBeVisible();
   await expect(page.getByRole("link", { name: "Open job" })).toHaveCount(0);
   await page.getByRole("link", { name: "Open full Review" }).click();
   await expect(page).toHaveURL(/\/review\/?$/);
   await expect(page.getByRole("heading", { name: "Review", level: 1 })).toBeVisible();
+});
+
+test("owner client settings target exactly the chosen verified client and never pretend a write succeeded", async ({ page }) => {
+  const key = process.env.JOBSIFT_OWNER_TEST_KEY;
+  test.skip(process.env.NEXT_PUBLIC_JOBSIFT_OPERATOR !== "1" || !key, "Uses disposable owner credentials.");
+  const payloads: Record<string, string>[] = [];
+  const profile = {
+    profile_id: "0123456789abcdef", profile_status: "active", delivery_mode: "review", daily_quota: 20,
+    operator_managed: true, client_name: "Fictional client", destination_name: "Fictional sheet", sheet_status: "ready",
+    delivered_today: 0, batch_id: null, batch_status: null, selected_count: null, pending_items: [], pending_items_truncated: false,
+    recovery_required: false, control_capability: "fictional-capability", sheet_handle: null,
+  };
+  let canonicalOnly = false;
+  await page.route("**/api/control/status**", route => route.fulfill({json:{data:{
+    control_ready: !canonicalOnly, inventory:{name:"Sourcing",state:"disabled_manually",runs:[]},
+    delivery:{name:"Delivery",state:"active",runs:[]},
+    ...(canonicalOnly ? {canonical_display_only:true, canonical_profile_display:{kind:"canonical_profile_display",catalogue_complete:false,controls_available:false,observed_at:"2026-12-28T07:00:00Z",profile:{...profile}}} : {}),
+    operator_snapshot:{complete:!canonicalOnly,truncated:canonicalOnly,profiles:canonicalOnly?[]:[profile],state_error:null,run:null},
+  }}}));
+  await page.route("**/api/control/dispatch", route => {
+    payloads.push(route.request().postDataJSON());
+    return route.fulfill({status:400,json:{error:{code:"VALIDATION_ERROR",message:"Fictional operation held"}}});
+  });
+  await page.goto("/clients");
+  await page.getByLabel("Owner access key").fill(key!);
+  await page.getByRole("button", {name:"Unlock JobSift"}).click();
+  await expect(page).toHaveURL(/\/dashboard/);
+  await page.getByRole("navigation",{name:"Primary navigation"}).getByRole("link",{name:"Sheets"}).click();
+  const card = page.locator("article.client-card").filter({has:page.getByRole("heading",{name:"Fictional client"})});
+  await expect(card).toBeVisible();
+  await card.getByText("Client settings",{exact:true}).click();
+  const limit = card.getByLabel("Daily job limit");
+  await expect(limit).toHaveValue("20");
+  await limit.fill("30");
+  await card.getByRole("button",{name:"Save limit"}).click();
+  await expect.poll(()=>payloads.length).toBe(1);
+  expect(payloads[0]).toMatchObject({command:"client-control",operation:"set-quota",profile_id:profile.profile_id,profile_capability:profile.control_capability,daily_quota:"30"});
+  await expect(page.getByText("Fictional operation held")).toBeVisible();
+  await card.getByLabel("Delivery mode").selectOption("auto");
+  await card.getByRole("button",{name:"Save mode"}).click();
+  await expect(page.getByRole("dialog").getByText("Enable automatic delivery?",{exact:true})).toBeVisible();
+  expect(payloads.length).toBe(1);
+  await page.getByRole("dialog").getByRole("button",{name:"Cancel"}).click();
+  expect(payloads.length).toBe(1);
+  canonicalOnly = true;
+  await page.reload();
+  await expect(page.getByText("Read-only",{exact:true})).toBeVisible();
+  await expect(page.getByText("Client settings",{exact:true})).toHaveCount(0);
+  expect(payloads.length).toBe(1);
 });
