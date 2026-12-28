@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import socket
 import time
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -16,8 +17,13 @@ from test_postgres_integration import migration_database  # noqa: F401
 from test_private_delivery_receiver import BOARD, CANONICAL, FORM, POST, Gateway
 
 from job_scout import managed_candidate_preparation as preparation
+from job_scout import neon_provider_backed_pilot as pilot
 from job_scout.application_proof import probe_application
-from job_scout.delivery_destinations import DELIVERY_FIELDS, ClientSheetDestinationStore
+from job_scout.delivery_destinations import (
+    DELIVERY_FIELDS,
+    DELIVERY_FIELDS_V2,
+    ClientSheetDestinationStore,
+)
 from job_scout.delivery_profiles import ClientDeliveryProfileStore, delivery_profile_control_id
 from job_scout.domain.models import SearchBrief
 from job_scout.headcount_precharged_verification import recurring_profile_control_sha256
@@ -27,7 +33,9 @@ from job_scout.headcountlabs_verify import (
     _PrivateObservedForm,
     verify_single_posting,
 )
+from job_scout.managed_receipt_release import ManagedReleaseApproval
 from job_scout.matching.matcher import match_job
+from job_scout.neon_provider_pilot_launcher import _record
 from job_scout.operator_clients import OperatorClientStore
 from job_scout.private_delivery_evidence import seal_private_delivery_evidence, utc_text
 from job_scout.private_delivery_receiver import PrivateDeliveryHeld
@@ -66,7 +74,7 @@ def _seal_candidate(brief, employer, recipient, provider, post, canonical):
 
 
 @pytest.mark.parametrize("case", [
-    "lost", "digest", "wrong_run", "wrong_tab", "profile_changed", "paused",
+    "lost", "date_scope", "digest", "wrong_run", "wrong_tab", "profile_changed", "paused",
     "denied", "revoked", "closed", "duplicate", "alias", "lever", "depleted",
     "revoked_precommit", "wrong_action", "expired", "cookie", "changed_after_detail", "revoked_after_form",
 ])
@@ -133,11 +141,12 @@ def test_one_counted_preparation_from_encrypted_observation(
     # Set up the disposable registration before starting the staging operation.
     repository = PostgresRepository(_LOCAL_DB, initialized_only=True)
     gateway = Gateway()
-    gateway.rows = [list(DELIVERY_FIELDS)]
+    fields = DELIVERY_FIELDS_V2 if case == "date_scope" else DELIVERY_FIELDS
+    gateway.rows = [list(fields)]
     destination = ClientSheetDestinationStore(repository).register_google_sheet(
         client_id=brief.client_id, destination_id="fixture-dest", display_name="Fixture",
         spreadsheet="fixture-sheet", tab_name="Jobs",
-        column_mapping={name: name for name in DELIVERY_FIELDS}, gateway=gateway,
+        column_mapping={name: name for name in fields}, gateway=gateway,
     )
     profiles = ClientDeliveryProfileStore(repository)
     profile = profiles.upsert(
@@ -230,7 +239,7 @@ def test_one_counted_preparation_from_encrypted_observation(
         invoke()
     assert not physical and len(calls) == 2
     with staging:
-        if case not in {"lost", "lever"}:
+        if case not in {"lost", "lever", "date_scope"}:
             with pytest.raises(PrivateDeliveryHeld):
                 invoke()
             if case in {"revoked", "cookie", "changed_after_detail"}:
@@ -250,15 +259,51 @@ def test_one_counted_preparation_from_encrypted_observation(
                 assert connection.execute("SELECT 1 FROM daily_batches").fetchone() is None
                 assert connection.execute("SELECT count(*) AS n FROM jobs").fetchone()["n"] == int(case in {"duplicate", "alias"})
             return
+        repository = PostgresRepository(_LOCAL_DB, initialized_only=True)
         receipt = invoke()
-        assert staging._leases == 6
+        assert staging._leases == 7
         assert receipt.prepared == 1 and receipt.employer_requests == 2
         assert not gateway.appends and len(gateway.rows) == 1
+        # Only a separate, exact release proposal can bind the committed proof.
+        release = ManagedReleaseApproval(
+            approval.client_id, approval.profile_id, approval.destination_id, approval.destination_sha256,
+            approval.spreadsheet_id, approval.sheet_id, receipt.batch_id, receipt.generation_id,
+            receipt.evaluation_id, expiry, "append_one_with_date" if case == "date_scope" else "append_one",
+        )
+        evidence = receipt.pilot_evidence(release)
+        assert evidence.receipt_sha256 == pilot._digest(asdict(release))
+        assert evidence.client_age_hours == brief.posting_freshness.max_age_hours
+        assert all(value not in repr(receipt) for value in (
+            receipt.generation_id, receipt.batch_id, approval.spreadsheet_id, approval.client_id, canonical,
+        ))
+        for changed in (
+            {"batch_id": "wrong"}, {"generation_id": "wrong"}, {"evaluation_id": "wrong"},
+            {"client_id": "other"}, {"destination_id": "other"}, {"destination_sha256": "b"*64},
+            {"profile_id": "other"}, {"spreadsheet_id": "other"}, {"sheet_id": 18}, {"sheet_id": True},
+            {"action": "reconcile_only"}, {"expires_at": now},
+            {"action": "append_one" if case == "date_scope" else "append_one_with_date"},
+            {"expires_at": expiry.replace(tzinfo=None)},
+        ):
+            with pytest.raises(PrivateDeliveryHeld):
+                receipt.pilot_evidence(replace(release, **changed))
+        times = ("published_at", "verified_at", "proof_expires_at", "observation_expires_at")
+        assert all(getattr(evidence, name).tzinfo is UTC for name in times)
+        encoded = json.dumps(asdict(evidence), default=datetime.isoformat, sort_keys=True, separators=(",", ":"))
+        assert _record(encoded, pilot.PreparedPilotEvidence, times) == evidence
+        assert staging._leases == 7 and not gateway.appends
         batch = DailyBatchStore(repository, initialize=False).get(receipt.batch_id)
+        assert pilot._candidate_digest(batch, release) == evidence.candidate_sha256
         assert batch.status == "prepared" and batch.selected_count == 1
         assert batch.generation_id and batch.generation_id == receipt.generation_id
         assert batch.request.evaluation_id == receipt.evaluation_id == approval.grant_id
         proof, = batch.request.employer_publication_proofs
+        assert (proof.source, proof.published_at, proof.verified_at, proof.expires_at) == (
+            evidence.source, evidence.published_at, evidence.verified_at, evidence.proof_expires_at,
+        )
+        assert evidence.observation_expires_at == batch.request.observation_expires_at
+        assert evidence.brief_revision_id == batch.request.brief_revision_id
+        assert evidence.brief_sha256 == batch.request.brief_sha256
+        assert evidence.request_age_hours == batch.request.max_posting_age_hours
         assert proof.artifact_sha256 == approval.artifact_sha256
         assert proof.source_record_id == "fictional-observation" and proof.application_url == apply
         with pytest.raises(PrivateDeliveryHeld):
@@ -269,5 +314,6 @@ def test_one_counted_preparation_from_encrypted_observation(
         if case == "lever":
             import test_countable_delivery_native
             monkeypatch.setattr(test_countable_delivery_native, "CANONICAL", canonical)
-        _exercise_approved_release("lost", repository, batch, approval, expiry, gateway, monkeypatch, receipt)
+        _exercise_approved_release("date_scope" if case == "date_scope" else "lost", repository, batch,
+                                   approval, expiry, gateway, monkeypatch, receipt)
     assert physical == [1, 1]
