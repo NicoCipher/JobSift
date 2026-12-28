@@ -98,7 +98,9 @@ def test_real_private_source_only_verification(monkeypatch, case):
         producer_calls=[]
         def produce(*_a,**_k):
             producer_calls.append(True)
-            return RecurringDiscoveryPage(run.original_hour,leads,(),(),_scope=scope)
+            from job_scout.storage.shared_index_journal import ConfirmedQuotaSettlement
+            return RecurringDiscoveryPage(run.original_hour,leads,(),(),_scope=scope,
+                _settlement=ConfirmedQuotaSettlement('e'*40,1,0))
         monkeypatch.setattr(source_only,'produce_recurring_page',produce)
         with httpx.Client(transport=httpx.HTTPTransport(retries=0,verify=True),trust_env=False) as journal, \
                 httpx.Client(transport=httpx.HTTPTransport(retries=0,verify=True),trust_env=False) as provider:
@@ -120,6 +122,10 @@ def test_real_private_source_only_verification(monkeypatch, case):
             if case=='success':
                 composed=source_only.run_recurring_source_only(**(host_args|{'authorize':lambda _scope:True}))
                 assert composed.verified==1 and composed.employer_requests==2 and producer_calls==[True]
+                assert composed.receipt.state=='settled' and composed.receipt.checkpoint_sha=='e'*40
+                assert composed.receipt.slot.original_hour==run.original_hour
+                assert composed.receipt.slot.source_scope_sha256==scope.source_config_sha256
+                assert len(composed.receipt.terminal_evidence_sha256)==64
                 calls.clear()
         if case=='denied':
             with pytest.raises(IndexJournalHeld): verify_settled_source_only_page(**args)

@@ -111,6 +111,7 @@ type OperatorSnapshot = {
 
 type ControlStatus = {
   control_ready: boolean;
+  source_runtime?: { ready: boolean; request: { request_id: string; state: "pending" | "held" | "settled" | "unknown"; run_id: number | null } | null };
   inventory: WorkflowStatus;
   delivery: WorkflowStatus;
   operator_snapshot: OperatorSnapshot;
@@ -555,7 +556,17 @@ export function OperationsControl({
       const confirmedRequestId = pendingControlRequestId.current;
       const noEffect = requestId === confirmedRequestId
         ? noEffectControlResult(body.data.operator_snapshot.control_trace, confirmedRequestId) : null;
-      if (noEffect && confirmedRequestId) {
+      const sourceTrace=body.data.source_runtime?.request;
+      if (confirmedRequestId && requestId===confirmedRequestId && sourceTrace?.request_id===confirmedRequestId &&
+          (sourceTrace.state==="settled" || sourceTrace.state==="held") && Number.isSafeInteger(sourceTrace.run_id)) {
+        clearUnconfirmedDispatch(confirmedRequestId);
+        pendingControlRequestId.current=readUnconfirmedDispatch();
+        uncertainRequestId.current=pendingControlRequestId.current;
+        setAwaitingFreshState(uncorrelatedHold.current || Boolean(pendingControlRequestId.current));
+        setMessageTone(sourceTrace.state==="settled"?"success":"warning");
+        setMessage(sourceTrace.state==="settled"?"JobSift confirmed the source run finished. This is not a Sheet delivery.":
+          "The source run was held. Check the recorded run before trying again.");
+      } else if (noEffect && confirmedRequestId) {
         clearUnconfirmedDispatch(confirmedRequestId);
         pendingControlRequestId.current = readUnconfirmedDispatch();
         uncertainRequestId.current = pendingControlRequestId.current;
@@ -685,7 +696,7 @@ export function OperationsControl({
     // Even a list/snapshot command launches a worker. Give it the same
     // correlation before dispatch, without requiring an already-complete
     // snapshot for the explicit recovery operation.
-    const waitForState = payload.command === "client-control" || needsVerifiedState || options.waitForState === true;
+    const waitForState = payload.command === "source-now" || payload.command === "client-control" || needsVerifiedState || options.waitForState === true;
     if (needsVerifiedState && !stateVerified) {
       setMessageTone("error");
       setMessage(
@@ -1382,20 +1393,18 @@ export function OperationsControl({
             </p>
           </div>
           <span className="operations-state">
-            Automatic sourcing: {surface === "full" ? !status ? "Unknown" : status.inventory.state === "active" ? "Enabled" : "Not active" : scheduleState === null ? "Unknown" : scheduleState ? "On" : "Off"}
+            Automatic sourcing: {!status ? "Unknown" : status.source_runtime?.ready ? "Ready to request" : "Not active"}
           </span>
         </div>
 
         <section className="js-protected-search-action" aria-labelledby="protected-us-search-heading">
           <div>
             <h3 id="protected-us-search-heading">Protected US search</h3>
-            <p>Use the saved Headcount policy to check up to 50 returned US records and five employer requests within the existing quota. This opens the protected workflow; it does not start a search or deliver links.</p>
-            <ExternalLink className="js-protected-search-link" href="https://github.com/NicoCipher/JobSift/actions/workflows/review-source-search.yml">Open protected search</ExternalLink>
-            <details className="operations-advanced">
-              <summary>One-time setup and search instructions</summary>
-              <p>First select the setup and continuity options on main, supply the approved public recipient key, and leave the other modes off. Save the resulting protected configuration once, after owner approval. It expires after at most 30 days and may need renewal if the account, profile or approved code changes.</p>
-              <p>For each later manual US search, select the self-service search and continuity confirmation only (leave the recipient field blank), then approve the protected GitHub job. Verify continuity before confirming. The current console cannot confirm that your saved policy is ready. Scheduled sourcing and Sheet delivery are separate.</p>
-            </details>
+            <p>Manual and scheduled sourcing use the same protected free-only run. Verified links are sourced without opening Neon; Sheet delivery is separate.</p>
+            {status?.source_runtime?.ready && !statusError ? <button type="button" disabled={busy || awaitingFreshState}
+              onClick={() => void send({command:"source-now"},{waitForState:true})}>Source now</button> :
+              <p>Standing sourcing is not ready to request yet. No search is started while the protected setup is held.</p>}
+            <ExternalLink className="js-protected-search-link" href="https://github.com/NicoCipher/JobSift/actions/workflows/refresh-live-inventory.yml">View source workflow</ExternalLink>
           </div>
         </section>
 
@@ -1405,7 +1414,7 @@ export function OperationsControl({
           <input type="hidden" name="yield_extra_budget" value="100" />
           <button
             type="submit"
-            disabled={busy || !status?.control_ready || !stateVerified || Boolean(activeInventoryRun)}
+            disabled={busy || !status?.control_ready || !stateVerified || Boolean(activeInventoryRun) || status?.source_runtime?.ready === true}
           >
             {activeInventoryRun
               ? "Equivalent search already active"

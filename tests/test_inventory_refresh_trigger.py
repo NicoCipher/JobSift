@@ -95,16 +95,22 @@ def test_workflow_trigger_mode(tmp_path, override, offset, mode):
 
 def test_workflow_keeps_mode_in_data_not_executable_inputs():
     workflow = (ROOT / ".github/workflows/refresh-live-inventory.yml").read_text()
+    legacy, standing = workflow.split("  standing_source:\n", 1)
     slot = "BACKUP_SLOT: ${{ inputs.timer_slot }}"
-    assert workflow.count("inputs.timer_slot") == 2  # title and environment only
-    assert f"          {slot}" in workflow
+    assert legacy.count("inputs.timer_slot") == 2  # title and environment only
+    assert f"          {slot}" in legacy
+    # The protected source-only job receives the same timer slot as data.
+    # Any second reference or executable interpolation must fail this test.
+    assert standing.count("inputs.timer_slot") == 1
+    assert "          JOBSIFT_INDEX_BACKUP_SLOT: ${{ inputs.timer_slot || '' }}" in standing
+    assert "run: python -I -m job_scout.headcount_standing_runtime_runner" in standing
     assert 'run: bash scripts/resolve-inventory-refresh-trigger.sh >> "$GITHUB_OUTPUT"' in workflow
     assert workflow.index("id: trigger") < workflow.index("actions/setup-python@v5")
     assert workflow.count("group: jobsift-live-inventory-refresh") == 1
     assert "REFRESH_MODE: ${{ needs.plan.outputs.mode }}" in workflow
     assert "backup_slot: ${{ steps.trigger.outputs.backup_slot }}" in workflow
     assert "BACKUP_SLOT: ${{ needs.plan.outputs.backup_slot }}" in workflow
-    assert "${{ inputs.timer_slot }}" not in workflow.split("      - name: Persist shared inventory", 1)[1]
+    assert "${{ inputs.timer_slot }}" not in legacy.split("      - name: Persist shared inventory", 1)[1]
 
 
 @pytest.mark.parametrize(("mode", "pin", "cypher", "expected"), [

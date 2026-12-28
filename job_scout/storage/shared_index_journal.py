@@ -170,6 +170,38 @@ def _ready_free_only_floor(before, *, head, now):
     return VerifiedFreeOnlyLedgerObservation(head,floor,total,now)
 
 
+@dataclass(frozen=True,repr=False)
+class VerifiedPriorDayLedgerObservation:
+    """Authenticated reconciled same-month prior day, not bootstrap authority."""
+    checkpoint_head: str
+    day: str
+    month: str
+    observed_at: datetime
+    admission_authority: bool = False
+
+
+def _ready_or_prior_day_floor(before, *, head, now):
+    """Distinguish exact prior-day readiness from all other holds, never rollover months."""
+    from job_scout.storage.shared_index_quota import _validate_state
+    from job_scout.storage.shared_quota_v2_preview import validate_proposed_v2_aggregate
+    state,marker=_checkpoint_aggregate(before)
+    if state['day']==now.date().isoformat():
+        return _ready_free_only_floor(before,head=head,now=now)
+    if state['version']==1:
+        _validate_state(state)
+    elif state['version']==2:
+        validate_proposed_v2_aggregate(state)
+    else:
+        raise IndexJournalHeld('index quota checkpoint held')
+    if (type(now) is not datetime or now.tzinfo is not UTC or state['day']>=now.date().isoformat()
+            or state['month']!=now.strftime('%Y-%m') or datetime.fromisoformat(state['last_at'])>now
+            or not marker or marker['day']!=state['day'] or marker['ready'] is not True
+            or state['halted'] or state['pending_attempts'] or state['day_pending_attempts']
+            or any(value for name,value in state.items() if name.endswith('_pending'))):
+        raise IndexJournalHeld('index quota checkpoint held')
+    return VerifiedPriorDayLedgerObservation(head,state['day'],state['month'],now)
+
+
 class IndexQuotaJournal:
     """One immutable predecessor transition; no replay or automatic retries."""
 

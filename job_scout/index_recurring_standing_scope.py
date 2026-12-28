@@ -29,6 +29,7 @@ from job_scout.headcount_recurring_source import (
     VerifiedStandingSourceOnlyScope,
 )
 from job_scout.headcount_standing_free_only_policy import VerifiedStandingFreeOnlyPolicy
+from job_scout.headcount_standing_runtime_binding import VerifiedStandingRuntimeBinding
 from job_scout.index_recurring_run_scope import (
     OWNER_ID,
     REPOSITORY_ID,
@@ -138,15 +139,15 @@ def parse_standing_headcount_policy(raw, *, expected_sha256, run, now, account_k
 
 
 def parse_standing_source_only_policy(raw, *, expected_sha256, run, now, account_key, checkpoint_key, brief,
-                                      account_witness, source_witness, registry_snapshot, free_only_cost_policy=None):
+                                      account_witness, source_witness, registry_snapshot, free_only_cost_policy=None, runtime_binding=None):
     """Separate owner-pinned policy, neither a managed profile nor delivery permission."""
     return _parse_policy(raw, expected_sha256=expected_sha256, run=run, now=now, account_key=account_key,
         checkpoint_key=checkpoint_key, brief=brief, account_witness=account_witness,
-        witness=source_witness, registry_snapshot=registry_snapshot, source_only=True, free_only_cost_policy=free_only_cost_policy)
+        witness=source_witness, registry_snapshot=registry_snapshot, source_only=True, free_only_cost_policy=free_only_cost_policy, runtime_binding=runtime_binding)
 
 
 def _parse_policy(raw, *, expected_sha256, run, now, account_key, checkpoint_key, brief,
-                  account_witness, witness, registry_snapshot, source_only, free_only_cost_policy=None):
+                  account_witness, witness, registry_snapshot, source_only, free_only_cost_policy=None, runtime_binding=None):
     """Validate the independently approved, revocable current standing policy.
 
     The pinned hash is supplied by protected owner configuration. Witnesses
@@ -155,6 +156,16 @@ def _parse_policy(raw, *, expected_sha256, run, now, account_key, checkpoint_key
     no services and cannot enable a schedule or admit a database connection.
     """
     try:
+        from job_scout.headcount_standing_runtime_custody import (
+            RUNTIME_ID,
+            VerifiedStandingRuntimeCustody,
+        )
+        is_custody=type(account_witness) is VerifiedStandingRuntimeCustody
+        if (is_custody and (runtime_binding is not account_witness.binding or account_witness.run is not run
+                           or not account_witness.observed_at<=now<account_witness.expires_at)):
+            raise ValueError('standing runtime custody held')
+        if (runtime_binding is not None and runtime_binding.runtime_environment_id==RUNTIME_ID and not is_custody):
+            raise ValueError('standing runtime custody held')
         standing_cost = free_only_cost_policy is not None
         if standing_cost and (not source_only or type(free_only_cost_policy) is not VerifiedStandingFreeOnlyPolicy):
             raise ValueError('standing cost scope held')
@@ -162,7 +173,8 @@ def _parse_policy(raw, *, expected_sha256, run, now, account_key, checkpoint_key
                 or not hmac.compare_digest(hashlib.sha256(raw).hexdigest(),expected_sha256)
                 or type(run) is not VerifiedRecurringRun or not _utc(now)
                 or not run.original_hour<=run.verified_at<=now<run.original_hour+timedelta(hours=1)
-                or type(account_witness) is not (CurrentRecurringStandingAccountWitness if standing_cost else CurrentRecurringAccountWitness)
+                or (not is_custody and type(account_witness) is not (CurrentRecurringStandingAccountWitness if standing_cost else CurrentRecurringAccountWitness))
+                or (is_custody and not standing_cost)
                 or type(witness) is not (CurrentRecurringSourceWitness if source_only else CurrentRecurringProfileWitness)
                 or type(brief) is not SearchBrief
                 or type(account_key) is not str or not account_key or type(checkpoint_key) is not bytes
@@ -171,8 +183,20 @@ def _parse_policy(raw, *, expected_sha256, run, now, account_key, checkpoint_key
         p=json.loads(raw,object_pairs_hook=_unique)
         if type(p) is not dict or set(p)!=(_SOURCE_FREE_FIELDS if standing_cost else _SOURCE_FIELDS if source_only else _FIELDS) or _canonical(p)!=raw:
             raise ValueError('standing scope held')
+        approved_head = run.head
+        policy_environment_id = account_witness.environment_id
+        if runtime_binding is not None:
+            if (not standing_cost or type(runtime_binding) is not VerifiedStandingRuntimeBinding
+                    or runtime_binding.runtime_head != run.head
+                    or runtime_binding.runtime_environment_id != account_witness.environment_id
+                    or runtime_binding.source_policy_sha256 != expected_sha256
+                    or runtime_binding.cost_policy_sha256 != free_only_cost_policy.policy_sha256
+                    or not runtime_binding.issued_at <= now < runtime_binding.expires_at):
+                raise ValueError('standing runtime binding held')
+            approved_head = runtime_binding.setup_head
+            policy_environment_id = runtime_binding.setup_environment_id
         fixed={'version':('jobsift-recurring-source-only-standing-free-v1' if standing_cost else 'jobsift-recurring-source-only-v1' if source_only else 'jobsift-recurring-headcount-v1'),'source_repository_id':REPOSITORY_ID,'owner_id':OWNER_ID,
-            'workflow':WORKFLOW,'approved_head':run.head,'environment_id':account_witness.environment_id,
+            'workflow':WORKFLOW,'approved_head':approved_head,'environment_id':policy_environment_id,
             'baseline_run_id':BASELINE_RUN_ID,'baseline_head':BASELINE_HEAD,'baseline_at':BASELINE_AT.isoformat(),
             'secret_name':'HEADCOUNTLABS_API_KEY','key_updated_at':account_witness.key_updated_at.isoformat(),
             'app_id':int(APP_ID),'installation_id':int(INSTALLATION_ID),'journal_repository_id':int(JOURNAL_REPO_ID),
@@ -198,6 +222,8 @@ def _parse_policy(raw, *, expected_sha256, run, now, account_key, checkpoint_key
         if any(type(p[k]) is not type(v) or p[k]!=v for k,v in fixed.items()):
             raise ValueError('standing scope held')
         issued,expires=_time(p['issued_at']),_time(p['expires_at'])
+        if runtime_binding is not None and not issued <= runtime_binding.issued_at < runtime_binding.expires_at <= expires:
+            raise ValueError('standing runtime binding held')
         snapshot=validate_recurring_registry_snapshot(registry_snapshot,
             expected_registry_sha256=p['approved_registry_sha256'],now=now,issued_at=issued)
         if standing_cost:
@@ -225,9 +251,13 @@ def _parse_policy(raw, *, expected_sha256, run, now, account_key, checkpoint_key
                 or account_witness.environment_id<=0 or not issued<=account_witness.observed_at<=now
                 or not issued<=witness.observed_at<=now
                 or any(now-at>timedelta(minutes=30) for at in (account_witness.observed_at,*paid_times,witness.observed_at))
-                or any(v is not True for v in (account_witness.no_credential_shadow,account_witness.sole_account_consumer,
+                or any(v is not True for v in admitted)
+                or (not is_custody and any(v is not True for v in (account_witness.no_credential_shadow,account_witness.sole_account_consumer,
                     *paid_flags,account_witness.other_sources_held,account_witness.exact_writer_and_rules,
-                    account_witness.protected_history,*admitted))
+                    account_witness.protected_history)))
+                or (is_custody and (account_witness.account_binding!=p['account_binding']
+                    or account_witness.source_config_sha256!=p['source_config_sha256']
+                    or account_witness.checkpoint_head!=free_only_cost_policy.current_checkpoint_head))
                 or not all(_sha(p[k],64) for k in ('stored_brief_sha256','stable_brief_sha256',
                                                  'approved_registry_sha256','account_binding',*binding_fields))
                 or type(revision) is not int or revision<1
@@ -239,14 +269,16 @@ def _parse_policy(raw, *, expected_sha256, run, now, account_key, checkpoint_key
                      account_witness.observed_at+timedelta(minutes=30),
                      *(at+timedelta(minutes=30) for at in paid_times),
                      witness.observed_at+timedelta(minutes=30),snapshot.observed_at+timedelta(minutes=30),
-                     *([free_only_cost_policy.expires_at] if standing_cost else []))
+                     *([free_only_cost_policy.expires_at] if standing_cost else []),
+                     *([runtime_binding.expires_at] if runtime_binding is not None else []))
         if not now<deadline:
             raise ValueError('standing scope held')
         if source_only:
             return VerifiedStandingSourceOnlyScope(
                 run,p['account_binding'],deadline,p['stored_brief_sha256'],p['stable_brief_sha256'],
-                p['source_config_sha256'],revision,p['recipient_sha256'],'us',MAX_RECORDS,True,True,True,not standing_cost,True,
+                p['source_config_sha256'],revision,p['recipient_sha256'],'us',MAX_RECORDS,True,True,not is_custody,not standing_cost,True,
                 p['approved_registry_sha256'],snapshot,issued,expected_sha256,free_only_cost_policy,
+                account_witness if is_custody else None,
             )
         return VerifiedStandingHeadcountScope(run,p['account_binding'],deadline,p['stored_brief_sha256'],
             p['stable_brief_sha256'],p['profile_control_sha256'],p['managed_revision'],'us',MAX_RECORDS,True,True,True,True,True,

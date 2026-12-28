@@ -29,6 +29,7 @@ from job_scout.storage.shared_index_journal import (
     IndexCheckpointPin,
     IndexJournalHeld,
     _ready_free_only_floor,
+    _ready_or_prior_day_floor,
     _sha,
 )
 
@@ -48,7 +49,7 @@ def _read_tip(client, token, *, require_uncached=False):
 
 
 def resolve_recurring_predecessor(client, token, key, *, standing_writer_scope_verified: bool,
-                                  protected_history_continuity_verified: bool, clock, read_ready_floor=False):
+                                  protected_history_continuity_verified: bool, clock, read_ready_floor=False, read_ready_or_prior_day=False):
     """Derive a pin only after independent protected ancestry and AEAD verification.
 
     GitHub's exact comparison is an authenticated server-side merge-base
@@ -58,15 +59,16 @@ def resolve_recurring_predecessor(client, token, key, *, standing_writer_scope_v
     """
     try:
         _require(standing_writer_scope_verified is True and protected_history_continuity_verified is True
-                 and type(key) is bytes and len(key) == 32 and type(read_ready_floor) is bool
+                 and type(key) is bytes and len(key) == 32 and type(read_ready_floor) is bool and type(read_ready_or_prior_day) is bool
+                 and not (read_ready_floor and read_ready_or_prior_day)
                  and _direct_client(client, client._transport))
         started = clock()
         _require(type(started) is datetime and started.tzinfo is UTC)
         repo = _api(client, token, 'GET', _PATH)
         _require(repo.get('id') == int(REPOSITORY_ID) and repo.get('full_name') == REPOSITORY_NAME
                  and repo.get('private') is False and _object(repo.get('owner')).get('id') == OWNER_ID)
-        _verify_rules(client, token, require_uncached=read_ready_floor)
-        head = _read_tip(client, token, require_uncached=read_ready_floor)
+        _verify_rules(client, token, require_uncached=read_ready_floor or read_ready_or_prior_day)
+        head = _read_tip(client, token, require_uncached=read_ready_floor or read_ready_or_prior_day)
         if head != FIRST_PIN.head:
             comparison = _api(client, token, 'GET', f'{_PATH}/compare/{FIRST_PIN.head}...{head}?per_page=1',
                               cap=_META_CAP)
@@ -105,11 +107,13 @@ def resolve_recurring_predecessor(client, token, key, *, standing_writer_scope_v
         # AEAD binds the exact repository, protected ref, and actual parent.
         checkpoint=encode_counter_checkpoint(open_counter_checkpoint(ciphertext, key=key, repository_id=REPOSITORY_ID,
                                                            ref=JOURNAL_REF, parent=parent))
-        _verify_rules(client, token, require_uncached=read_ready_floor)
-        _require(_read_tip(client, token, require_uncached=read_ready_floor) == head)
+        _verify_rules(client, token, require_uncached=read_ready_floor or read_ready_or_prior_day)
+        _require(_read_tip(client, token, require_uncached=read_ready_floor or read_ready_or_prior_day) == head)
         finished = clock()
         _require(type(finished) is datetime and finished.tzinfo is UTC and finished >= started
                  and finished.replace(minute=0, second=0, microsecond=0) == started.replace(minute=0, second=0, microsecond=0))
+        if read_ready_or_prior_day:
+            return pin,_ready_or_prior_day_floor(checkpoint,head=head,now=finished)
         if read_ready_floor:
             return pin,_ready_free_only_floor(checkpoint,head=head,now=finished)
         return pin
