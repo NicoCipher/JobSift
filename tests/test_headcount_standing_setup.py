@@ -185,23 +185,31 @@ def test_protected_standing_setup_prepares_only_exact_encrypted_bundle(tmp_path,
             # protected setup event, with no fake recurring source run identity.
             from job_scout import headcount_standing_runtime_custody as custody_module
             from job_scout import headcount_standing_runtime_setup as issuer
-            config={'version':'jobsift-standing-runtime-binding-setup-v1','setup_run_id':run,
+            config={'version':'jobsift-standing-runtime-binding-setup-v2','setup_run_id':run,
                 'setup_artifact_id':123,'setup_head':head,'setup_archive_sha256':setup_zip_sha,
                 'runtime_head':new_run.head,'runtime_environment_id':32448480455,
-                'source_config_sha256':source['source_config_sha256'],'owner_covenant':'exclusive-free-only-maintain-protection-pause-on-change-v1','daily_usage_check':'one-zero-record-per-utc-day-same-month','expires_at':(now+timedelta(days=1)).isoformat()}
+                'owner_covenant':'exclusive-free-only-maintain-protection-pause-on-change-v1','daily_usage_check':'one-zero-record-per-utc-day-same-month','expires_at':(now+timedelta(days=1)).isoformat()}
             config_raw=binding._canonical(config).decode()
             event.write_text(json.dumps({'inputs':{'headcount_standing_runtime_binding_setup':'true'}}))
             env2={k:v for k,v in env.items() if k!='HEADCOUNTLABS_API_KEY'}
             env2.update({'GITHUB_SHA':new_run.head,issuer.PREFIX+'_MODE':'true',issuer.PREFIX:config_raw,
                          issuer.PREFIX+'_SHA':hashlib.sha256(config_raw.encode()).hexdigest()})
+            # A legacy or mixed record must not silently regain caller-supplied config authority.
+            for invalid_config in (config|{'version':'jobsift-standing-runtime-binding-setup-v1'},
+                                   config|{'source_config_sha256':source['source_config_sha256']}):
+                invalid_raw=binding._canonical(invalid_config).decode()
+                with pytest.raises(GenesisHeld):
+                    issuer._setup_inputs(env2|{issuer.PREFIX:invalid_raw,
+                        issuer.PREFIX+'_SHA':hashlib.sha256(invalid_raw.encode()).hexdigest()})
             with patch.object(issuer,'verify_source_checkout',return_value=new_run.head), \
                  patch.object(issuer,'verify_manual_owner_run',return_value=(run+1,new_run.head,new_run.original_hour,now)), \
                  patch.object(binding,'_api',side_effect=[metadata,artifact_metadata]), \
                  patch.object(custody_module,'read_runtime_environment_metadata',return_value='1'*64), \
                  patch.object(custody_module,'_exact_writer_rules',return_value='2'*64):
-                (issued_receipt,issued_digest),(original,original_digest)=issuer.prepare_from_owner_run(
+                (issued_receipt,issued_digest),(original,original_digest),derived_source_config_sha=issuer.prepare_from_owner_run(
                     env2,clock=lambda:now,download=lambda *_:setup_zip)
                 assert original==envelope and original_digest==digest
+                assert derived_source_config_sha==source['source_config_sha256']
                 assert binding.open_runtime_binding_receipt(envelope=issued_receipt,expected_sha256=issued_digest,
                     bundle_sha256=original_digest,run=new_run,now=now,checkpoint_key=key,
                     authorize=lambda *_:True).runtime_environment_id==32448480455

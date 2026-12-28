@@ -47,8 +47,8 @@ test("production operator opens Home and separates daily work from settings", as
   await expect(page.getByRole("heading", {name:"Find Jobs"})).toBeVisible();
   await expect(page.getByRole("button", {name:"Run inventory refresh"})).toBeDisabled();
   const protectedSearch = page.getByRole("region", { name: "Protected US search" });
-  const protectedLink = protectedSearch.getByRole("link", { name: "Open protected search" });
-  await expect(protectedLink).toHaveAttribute("href", "https://github.com/NicoCipher/JobSift/actions/workflows/review-source-search.yml");
+  const protectedLink = protectedSearch.getByRole("link", { name: "View source workflow" });
+  await expect(protectedLink).toHaveAttribute("href", "https://github.com/NicoCipher/JobSift/actions/workflows/refresh-live-inventory.yml");
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(protectedLink).toBeVisible();
   expect((await protectedLink.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(44);

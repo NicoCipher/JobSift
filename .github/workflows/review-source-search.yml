@@ -829,5 +829,6 @@ jobs:
             ${{ runner.temp }}/jobsift-standing-runtime-binding.sha256
             ${{ runner.temp }}/jobsift-standing-original-setup.enc
             ${{ runner.temp }}/jobsift-standing-original-setup.sha256
+            ${{ runner.temp }}/jobsift-standing-source-config.sha256
           if-no-files-found: error
           retention-days: 1

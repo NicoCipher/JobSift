@@ -35,7 +35,7 @@ from job_scout.publication_grant_policy import _unique
 
 PREFIX='JOBSIFT_INDEX_HCL_RUNTIME_BINDING_SETUP'
 _SETUP_FIELDS={'version','setup_run_id','setup_artifact_id','setup_head','setup_archive_sha256',
-               'runtime_head','runtime_environment_id','source_config_sha256','owner_covenant','daily_usage_check','expires_at'}
+               'runtime_head','runtime_environment_id','owner_covenant','daily_usage_check','expires_at'}
 
 
 def _setup_inputs(env):
@@ -52,12 +52,12 @@ def _setup_inputs(env):
     _require(0<len(raw)<=4096 and _sha(digest,64) and hashlib.sha256(raw).hexdigest()==digest)
     config=json.loads(raw,object_pairs_hook=_unique)
     _require(type(config) is dict and set(config)==_SETUP_FIELDS and _canonical(config)==raw
-             and config['version']=='jobsift-standing-runtime-binding-setup-v1'
+             and config['version']=='jobsift-standing-runtime-binding-setup-v2'
              and config['owner_covenant']=='exclusive-free-only-maintain-protection-pause-on-change-v1'
              and config['daily_usage_check']=='one-zero-record-per-utc-day-same-month'
              and all(type(config[k]) is int and config[k]>0 for k in ('setup_run_id','setup_artifact_id','runtime_environment_id'))
              and _sha(config['setup_head'],40) and _sha(config['runtime_head'],40)
-             and _sha(config['setup_archive_sha256'],64) and _sha(config['source_config_sha256'],64))
+             and _sha(config['setup_archive_sha256'],64))
     return config,raw,digest
 
 
@@ -130,8 +130,12 @@ def prepare_from_owner_run(env,*,clock=lambda:datetime.now(UTC),download=_downlo
         raw_source,source_sha,raw_cost,cost_sha=open_standing_setup_bundle(envelope,expected_sha256=digest,
             checkpoint_key=key,source_head=config['setup_head'])
         source,cost=json.loads(raw_source),json.loads(raw_cost)
+        # The owner pins the exact original archive. Its authenticated policies
+        # supply the config digest; asking the owner to reconstruct it adds no
+        # independent authority and risks a false mismatch on genuine setup.
         current=clock(); expires=_utc_time(config['expires_at'])
-        _require(source['source_config_sha256']==config['source_config_sha256']==cost['source_config_sha256']
+        _require(_sha(source['source_config_sha256'],64) and source['source_config_sha256']!='0'*64
+                 and source['source_config_sha256']==cost['source_config_sha256']
                  and now<=current<min(hour+timedelta(hours=1),created+timedelta(minutes=30))
                  and _utc_time(source['issued_at'])<=current<expires<=_utc_time(source['expires_at']))
         run=VerifiedRuntimeBindingSetupRun(run_id,head,hour,current)
@@ -155,16 +159,17 @@ def prepare_from_owner_run(env,*,clock=lambda:datetime.now(UTC),download=_downlo
                     and env.get(PREFIX,'').encode()==raw_config and env.get(PREFIX+'_SHA','')==config_sha)
 
         return prepare_runtime_binding_receipt(raw=raw,expected_sha256=pin,bundle_sha256=digest,run=run,now=current,
-            client=github,token=token,authorize=authorize,checkpoint_key=key,setup_archive=archive), (envelope,digest)
+            client=github,token=token,authorize=authorize,checkpoint_key=key,setup_archive=archive), (envelope,digest), source['source_config_sha256']
 
 
 def main():
     try:
-        (receipt,receipt_sha),(bundle,bundle_sha)=prepare_from_owner_run(os.environ)
+        (receipt,receipt_sha),(bundle,bundle_sha),source_config_sha=prepare_from_owner_run(os.environ)
         path=Path(os.environ['RUNNER_TEMP'])
         _require(path.is_absolute() and path.is_dir())
         for name,value in (('jobsift-standing-runtime-binding.enc',receipt),('jobsift-standing-runtime-binding.sha256',receipt_sha),
-                           ('jobsift-standing-original-setup.enc',bundle),('jobsift-standing-original-setup.sha256',bundle_sha)):
+                           ('jobsift-standing-original-setup.enc',bundle),('jobsift-standing-original-setup.sha256',bundle_sha),
+                           ('jobsift-standing-source-config.sha256',source_config_sha)):
             fd=os.open(path/name,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
             with os.fdopen(fd,'w',encoding='ascii') as handle:
                 handle.write(value)
