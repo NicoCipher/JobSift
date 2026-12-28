@@ -46,11 +46,9 @@ class VerifiedManagedContinuationScope:
     attestation_sha256: str = field(repr=False)
 
 
-def verify_manual_continuation_run(client, env, *, now):
-    """Only the new protected manual mode and exact independently pinned successor."""
+def verify_manual_owner_run(client, env, *, now):
+    """Check the actual main-branch run and personal protected approval."""
     head, run = env.get('GITHUB_SHA',''), env.get('GITHUB_RUN_ID','')
-    pin = IndexCheckpointPin(env.get(_PREFIX+'_PIN_HEAD',''), env.get(_PREFIX+'_PIN_PARENT',''),
-                             env.get(_PREFIX+'_PIN_DIGEST',''))
     _require(type(now) is datetime and now.tzinfo is UTC
              and env.get('GITHUB_ACTIONS')=='true' and env.get('GITHUB_EVENT_NAME')=='workflow_dispatch'
              and env.get('GITHUB_REPOSITORY')==REPOSITORY and env.get('GITHUB_REPOSITORY_ID')==REPOSITORY_ID
@@ -58,11 +56,8 @@ def verify_manual_continuation_run(client, env, *, now):
              and env.get('GITHUB_ACTOR')==env.get('GITHUB_TRIGGERING_ACTOR')=='NicoCipher'
              and env.get('GITHUB_REF')=='refs/heads/main' and env.get('GITHUB_RUN_ATTEMPT')=='1'
              and env.get('GITHUB_WORKFLOW_REF')==f'{REPOSITORY}/{WORKFLOW}@refs/heads/main'
-             and env.get(_PREFIX+'_MODE')=='true' and env.get('JOBSIFT_INDEX_HCL_FIRST_MODE')!='true'
-             and _sha(head,40) and head==env.get(_PREFIX+'_HEAD')==env.get('GITHUB_WORKFLOW_SHA')
-             and run.isascii() and run.isdecimal() and 1<=len(run)<=19 and not run.startswith('0')
-             and run==env.get(_PREFIX+'_RUN_ID') and _sha(pin.head,40) and _sha(pin.parent,40)
-             and _sha(pin.ciphertext_sha256,64) and pin.head not in (FIRST_PIN.head,FIRST_PIN.parent,pin.parent))
+             and _sha(head,40) and head==env.get('GITHUB_WORKFLOW_SHA')
+             and run.isascii() and run.isdecimal() and 1<=len(run)<=19 and not run.startswith('0'))
     token=env.get('GITHUB_TOKEN','')
     record=_api(client,token,'GET',f'/repos/{REPOSITORY}/actions/runs/{run}')
     _require(type(record.get('id')) is int and str(record['id'])==run and record.get('run_attempt')==1
@@ -87,7 +82,21 @@ def verify_manual_continuation_run(client, env, *, now):
              and type(environments) is list and len(environments)==1
              and _object(environments[0]).get('id')==RUNTIME_ENVIRONMENT_ID
              and _object(environments[0]).get('name')=='jobsift-index-journal-genesis-dec27')
-    return VerifiedManualContinuationRun(int(run),head,original,now,pin)
+    return int(run),head,original,created
+
+
+def verify_manual_continuation_run(client, env, *, now):
+    """Only the original protected manual mode and exact independently pinned successor."""
+    head, run = env.get('GITHUB_SHA',''), env.get('GITHUB_RUN_ID','')
+    pin = IndexCheckpointPin(env.get(_PREFIX+'_PIN_HEAD',''), env.get(_PREFIX+'_PIN_PARENT',''),
+                             env.get(_PREFIX+'_PIN_DIGEST',''))
+    _require(env.get(_PREFIX+'_MODE')=='true' and env.get('JOBSIFT_INDEX_HCL_FIRST_MODE')!='true'
+             and env.get('JOBSIFT_INDEX_HCL_SELF_SERVICE_MODE')!='true'
+             and head==env.get(_PREFIX+'_HEAD') and run==env.get(_PREFIX+'_RUN_ID')
+             and _sha(pin.head,40) and _sha(pin.parent,40) and _sha(pin.ciphertext_sha256,64)
+             and pin.head not in (FIRST_PIN.head,FIRST_PIN.parent,pin.parent))
+    run_id,head,original,_created=verify_manual_owner_run(client,env,now=now)
+    return VerifiedManualContinuationRun(run_id,head,original,now,pin)
 
 
 def verify_manual_continuity(env, run, *, stored, stable, profile, now):

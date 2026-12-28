@@ -32,7 +32,14 @@ from job_scout.headcount_hourly_session import JournalBoundHeadcountListSession
 from job_scout.headcount_manual_continuation_scope import (
     verify_manual_continuation_run,
     verify_manual_continuity,
+    verify_manual_owner_run,
 )
+from job_scout.headcount_self_service_scope import (
+    check_workflow_attestation,
+    verify_self_service_policy,
+    verify_self_service_run,
+)
+from job_scout.headcount_source_checkout import verify_source_checkout
 from job_scout.headcountlabs import (
     LEAD_LIST_FIELDS,
     LEAD_LIST_PROJECTION,
@@ -270,11 +277,14 @@ def _select_private_receipt(routing, candidates, negatives):
 
 
 def _source(env, *, summary_out=None):
-    continuation=env.get("JOBSIFT_INDEX_HCL_CONTINUATION_MODE")=="true"
+    self_service=env.get("JOBSIFT_INDEX_HCL_SELF_SERVICE_MODE")=="true"
+    continuation=env.get("JOBSIFT_INDEX_HCL_CONTINUATION_MODE")=="true" or self_service
     _require(not continuation or env.get("JOBSIFT_INDEX_HCL_FIRST_MODE")!="true")
+    _require(not self_service or env.get("JOBSIFT_INDEX_HCL_CONTINUATION_MODE")!="true")
+    source_head=verify_source_checkout(env,at_approved_checkout=True,before_install=False) if self_service else None
     prefix="JOBSIFT_INDEX_HCL_CONTINUATION" if continuation else "JOBSIFT_INDEX_HCL_FIRST"
     run_id,attempt=private_report_workflow_context(env)
-    recipient=env.get(prefix+"_RECIPIENT", "")
+    recipient=env.get("JOBSIFT_INDEX_HCL_SELF_SERVICE_RECIPIENT", "") if self_service else env.get(prefix+"_RECIPIENT", "")
     validate_private_report_recipient(recipient,run_id=run_id,attempt=attempt)
     brief,stored,stable,profile=_private_brief(env,prefix=prefix)
     now=datetime.now(UTC)
@@ -286,20 +296,37 @@ def _source(env, *, summary_out=None):
                                     else "jobsift-first-managed-delivery.enc")
     _require(output.is_absolute() and not output.exists())
     with httpx.Client(transport=httpx.HTTPTransport(retries=0,verify=True),trust_env=False,follow_redirects=False) as github:
-        run=(verify_manual_continuation_run(github,env,now=now) if continuation
-             else verify_first_headcount_run(github,env,now=now))
-        _require(run.run_id==run_id)
+        if self_service:
+            check_workflow_attestation(env)
+            _require(env.get("JOBSIFT_INDEX_HCL_SELF_SERVICE_OWNER_ATTESTS")=="true")
+            observed_id,_,_,_=verify_manual_owner_run(github,env,now=now)
+            _require(observed_id==run_id)
+        else:
+            run=(verify_manual_continuation_run(github,env,now=now) if continuation
+                 else verify_first_headcount_run(github,env,now=now))
+            _require(run.run_id==run_id)
         token=_install_token(github,env,now)
         try:
             _verify_rules(github,token)
             managed=None
-            if continuation:
+            if self_service:
+                predecessor=resolve_recurring_predecessor(github,token,key,standing_writer_scope_verified=True,
+                    protected_history_continuity_verified=True,clock=lambda:datetime.now(UTC))
+                run,created=verify_self_service_run(github,env,now=datetime.now(UTC),predecessor=predecessor)
+                _require(run.run_id==run_id)
+                managed=verify_self_service_policy(env,run,created=created,stored=stored,stable=stable,profile=profile,
+                    recipient=recipient,account_key=api_key,checkpoint_key=key,source_head=source_head,now=datetime.now(UTC))
+                deadline=managed.deadline
+            elif continuation:
                 managed=verify_manual_continuity(env,run,stored=stored,stable=stable,profile=profile,now=datetime.now(UTC))
                 deadline=managed.deadline
             else:
                 deadline=verify_first_headcount_continuity(env,run,now=datetime.now(UTC))
             def current_continuity():
-                if continuation:
+                if self_service:
+                    _require(verify_self_service_policy(env,run,created=created,stored=stored,stable=stable,profile=profile,
+                        recipient=recipient,account_key=api_key,checkpoint_key=key,source_head=source_head,now=datetime.now(UTC))==managed)
+                elif continuation:
                     _require(verify_manual_continuity(env,run,stored=stored,stable=stable,profile=profile,
                                                       now=datetime.now(UTC))==managed)
                 else:

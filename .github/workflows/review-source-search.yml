@@ -13,6 +13,21 @@ on:
         required: false
         type: boolean
         default: false
+      headcount_self_service_setup:
+        description: Prepare the encrypted 30-day owner configuration only; no source or delivery
+        required: false
+        type: boolean
+        default: false
+      headcount_self_service:
+        description: One owner-approved protected US Headcount search using the saved policy (no delivery)
+        required: false
+        type: boolean
+        default: false
+      owner_attests_current_continuity:
+        description: Confirm paid usage off, JobSift-only account, other sources held, unchanged credential and client profile, no key shadow, no unjournaled requests or unresolved external activity
+        required: false
+        type: boolean
+        default: false
       known_board_review:
         description: Run ranked known-board checks only (ten ATSs, no delivery)
         required: false
@@ -78,7 +93,7 @@ concurrency:
 
 jobs:
   review:
-    if: ${{ inputs.headcount_journal_first != true && inputs.headcount_journal_continuation != true }}
+    if: ${{ inputs.headcount_journal_first != true && inputs.headcount_journal_continuation != true && inputs.headcount_self_service != true && inputs.headcount_self_service_setup != true && inputs.owner_attests_current_continuity != true }}
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
@@ -455,13 +470,14 @@ jobs:
           python -m validation.breezy_identity_structure --fixed-kreative-identity >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || { rc=$?; echo "Isolated identity diagnostic incomplete." >&2; exit "$rc"; }
 
   first_journal_preflight:
-    if: ${{ ((inputs.headcount_journal_first == true && inputs.headcount_journal_continuation != true) || (inputs.headcount_journal_continuation == true && inputs.headcount_journal_first != true)) && github.repository_id == '1356268330' && github.actor_id == '155632225' && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
+    if: ${{ ((inputs.headcount_journal_first == true && inputs.headcount_journal_continuation != true && inputs.headcount_self_service != true && inputs.owner_attests_current_continuity != true) || (inputs.headcount_journal_continuation == true && inputs.headcount_journal_first != true && inputs.headcount_self_service != true && inputs.owner_attests_current_continuity != true) || (inputs.headcount_self_service == true && inputs.owner_attests_current_continuity == true && inputs.headcount_journal_first != true && inputs.headcount_journal_continuation != true)) && inputs.headcount_self_service_setup != true && github.repository_id == '1356268330' && github.actor_id == '155632225' && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
     runs-on: ubuntu-latest
     timeout-minutes: 4
     steps:
       - name: Verify exclusive first source request before credentials
         env:
           PRIVATE_RECIPIENT: ${{ inputs.private_link_report_recipient }}
+          SELF_SERVICE_MODE: ${{ inputs.headcount_self_service }}
           KNOWN_BOARD_REVIEW: ${{ inputs.known_board_review }}
           BOARD_URLS: ${{ inputs.board_urls }}
           USAGE_DIAGNOSTIC: ${{ inputs.headcountlabs_usage_diagnostic }}
@@ -474,12 +490,17 @@ jobs:
           KREATIVE_IDENTITY: ${{ inputs.optional_publication_kreative_identity }}
         run: |
           set -euo pipefail
-          [[ -n "$PRIVATE_RECIPIENT" && "$KNOWN_BOARD_REVIEW" == false && -z "$BOARD_URLS" && "$USAGE_DIAGNOSTIC" == false && "$HEADCOUNT_CHECK" == false && -z "$EUROPE_REHEARSAL" && "$FORM_CHECK" == false && "$INDEX_CHECK" == false && -z "$SCOPES" && "$KREATIVE_FOUR" == false && "$KREATIVE_IDENTITY" == false ]]
-          # Allow the owner to set the one exact immutable run pin; no secrets in preflight.
-          sleep 120
+          [[ "$KNOWN_BOARD_REVIEW" == false && -z "$BOARD_URLS" && "$USAGE_DIAGNOSTIC" == false && "$HEADCOUNT_CHECK" == false && -z "$EUROPE_REHEARSAL" && "$FORM_CHECK" == false && "$INDEX_CHECK" == false && -z "$SCOPES" && "$KREATIVE_FOUR" == false && "$KREATIVE_IDENTITY" == false ]]
+          if [[ "$SELF_SERVICE_MODE" == true ]]; then
+            [[ -z "$PRIVATE_RECIPIENT" ]]
+          else
+            [[ -n "$PRIVATE_RECIPIENT" ]]
+            # Old manually pinned modes retain the existing setup window.
+            sleep 120
+          fi
   first_journal_source:
     needs: first_journal_preflight
-    if: ${{ needs.first_journal_preflight.result == 'success' && ((inputs.headcount_journal_first == true && inputs.headcount_journal_continuation != true) || (inputs.headcount_journal_continuation == true && inputs.headcount_journal_first != true)) && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
+    if: ${{ needs.first_journal_preflight.result == 'success' && ((inputs.headcount_journal_first == true && inputs.headcount_journal_continuation != true && inputs.headcount_self_service != true && inputs.owner_attests_current_continuity != true) || (inputs.headcount_journal_continuation == true && inputs.headcount_journal_first != true && inputs.headcount_self_service != true && inputs.owner_attests_current_continuity != true) || (inputs.headcount_self_service == true && inputs.owner_attests_current_continuity == true && inputs.headcount_journal_first != true && inputs.headcount_journal_continuation != true)) && inputs.headcount_self_service_setup != true && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
     environment: jobsift-index-journal-genesis-dec27
     permissions:
       contents: read
@@ -493,11 +514,15 @@ jobs:
           APPROVED_RUN: ${{ vars.JOBSIFT_INDEX_HCL_FIRST_RUN_ID }}
           CONTINUATION_HEAD: ${{ vars.JOBSIFT_INDEX_HCL_CONTINUATION_HEAD }}
           CONTINUATION_RUN: ${{ vars.JOBSIFT_INDEX_HCL_CONTINUATION_RUN_ID }}
+          SELF_SERVICE_MODE: ${{ inputs.headcount_self_service }}
+          SELF_SERVICE_HEAD: ${{ vars.JOBSIFT_INDEX_HCL_SELF_SERVICE_HEAD }}
           FIRST_MODE: ${{ inputs.headcount_journal_first }}
           CONTINUATION_MODE: ${{ inputs.headcount_journal_continuation }}
         run: |
           set -euo pipefail
-          if [[ "$FIRST_MODE" == true && "$CONTINUATION_MODE" == false ]]; then
+          if [[ "$SELF_SERVICE_MODE" == true && "$FIRST_MODE" == false && "$CONTINUATION_MODE" == false ]]; then
+            [[ "$SELF_SERVICE_HEAD" =~ ^[a-f0-9]{40}$ ]]
+          elif [[ "$SELF_SERVICE_MODE" == false && "$FIRST_MODE" == true && "$CONTINUATION_MODE" == false ]]; then
             [[ "$GITHUB_SHA" == "$APPROVED_HEAD" && "$GITHUB_RUN_ID" == "$APPROVED_RUN" ]]
           elif [[ "$FIRST_MODE" == false && "$CONTINUATION_MODE" == true ]]; then
             [[ "$GITHUB_SHA" == "$CONTINUATION_HEAD" && "$GITHUB_RUN_ID" == "$CONTINUATION_RUN" ]]
@@ -511,12 +536,41 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Verify approved source and checkout exact reviewed commit
+        if: ${{ inputs.headcount_self_service == true }}
+        env:
+          JOBSIFT_INDEX_HCL_SELF_SERVICE_HEAD: ${{ vars.JOBSIFT_INDEX_HCL_SELF_SERVICE_HEAD }}
+        run: |
+          set -euo pipefail
+          [[ "$JOBSIFT_INDEX_HCL_SELF_SERVICE_HEAD" =~ ^[a-f0-9]{40}$ ]]
+          if [[ "$GITHUB_SHA" != "$JOBSIFT_INDEX_HCL_SELF_SERVICE_HEAD" ]]; then
+            git fetch --no-tags --depth=1 origin "$JOBSIFT_INDEX_HCL_SELF_SERVICE_HEAD"
+          fi
+          # Execute the verifier from the owner-approved Git object, not unchecked current code.
+          git show "$JOBSIFT_INDEX_HCL_SELF_SERVICE_HEAD:job_scout/headcount_source_checkout.py" | python -I -S -
+          git -c core.hooksPath=/dev/null checkout --detach "$JOBSIFT_INDEX_HCL_SELF_SERVICE_HEAD"
+          [[ "$(git rev-parse HEAD)" == "$JOBSIFT_INDEX_HCL_SELF_SERVICE_HEAD" ]]
+          git show "$JOBSIFT_INDEX_HCL_SELF_SERVICE_HEAD:job_scout/headcount_source_checkout.py" | python -I -S - --approved-checkout
       - name: Install existing base source package
-        run: python -m pip install -e .
+        env:
+          SELF_SERVICE_MODE: ${{ inputs.headcount_self_service }}
+        run: |
+          set -euo pipefail
+          if [[ "$SELF_SERVICE_MODE" == true ]]; then
+            python -I -m pip install .
+          else
+            python -m pip install -e .
+          fi
       - name: Charge and settle one Headcount list, verify one private managed candidate
         id: first_source
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          JOBSIFT_INDEX_HCL_SELF_SERVICE_MODE: ${{ inputs.headcount_self_service }}
+          JOBSIFT_INDEX_HCL_SELF_SERVICE_HEAD: ${{ vars.JOBSIFT_INDEX_HCL_SELF_SERVICE_HEAD }}
+          JOBSIFT_INDEX_HCL_SELF_SERVICE_OWNER_ATTESTS: ${{ inputs.owner_attests_current_continuity }}
+          JOBSIFT_INDEX_HCL_SELF_SERVICE_RECIPIENT: ${{ vars.JOBSIFT_INDEX_HCL_SELF_SERVICE_RECIPIENT }}
+          JOBSIFT_INDEX_HCL_SELF_SERVICE_POLICY: ${{ secrets.JOBSIFT_INDEX_HCL_SELF_SERVICE_POLICY }}
+          JOBSIFT_INDEX_HCL_SELF_SERVICE_POLICY_SHA: ${{ vars.JOBSIFT_INDEX_HCL_SELF_SERVICE_POLICY_SHA }}
           JOBSIFT_INDEX_HCL_FIRST_MODE: ${{ inputs.headcount_journal_first }}
           JOBSIFT_INDEX_HCL_CONTINUATION_MODE: ${{ inputs.headcount_journal_continuation }}
           JOBSIFT_INDEX_HCL_CONTINUATION_HEAD: ${{ vars.JOBSIFT_INDEX_HCL_CONTINUATION_HEAD }}
@@ -549,9 +603,13 @@ jobs:
           HEADCOUNTLABS_API_KEY: ${{ secrets.HEADCOUNTLABS_API_KEY }}
         run: |
           set -euo pipefail
-          python -m job_scout.headcount_first_journal_run
+          if [[ "$JOBSIFT_INDEX_HCL_SELF_SERVICE_MODE" == true ]]; then
+            python -I -m job_scout.headcount_first_journal_run
+          else
+            python -m job_scout.headcount_first_journal_run
+          fi
           if [[ "$JOBSIFT_INDEX_HCL_FIRST_MODE" == true && -f "$RUNNER_TEMP/jobsift-first-managed-delivery.enc" ]]; then echo "candidate=true" >> "$GITHUB_OUTPUT"; fi
-          if [[ "$JOBSIFT_INDEX_HCL_CONTINUATION_MODE" == true && -f "$RUNNER_TEMP/jobsift-continuation-managed-delivery.enc" ]]; then echo "continuation_candidate=true" >> "$GITHUB_OUTPUT"; fi
+          if [[ ( "$JOBSIFT_INDEX_HCL_CONTINUATION_MODE" == true || "$JOBSIFT_INDEX_HCL_SELF_SERVICE_MODE" == true ) && -f "$RUNNER_TEMP/jobsift-continuation-managed-delivery.enc" ]]; then echo "continuation_candidate=true" >> "$GITHUB_OUTPUT"; fi
       - name: Upload only encrypted private managed candidate
         if: ${{ steps.first_source.outputs.candidate == 'true' }}
         uses: actions/upload-artifact@v4
@@ -567,5 +625,69 @@ jobs:
         with:
           name: jobsift-continuation-managed-delivery
           path: ${{ runner.temp }}/jobsift-continuation-managed-delivery.enc
+          if-no-files-found: error
+          retention-days: 1
+
+  self_service_setup:
+    if: ${{ inputs.headcount_self_service_setup == true && inputs.owner_attests_current_continuity == true && inputs.headcount_self_service != true && inputs.headcount_journal_first != true && inputs.headcount_journal_continuation != true && github.repository_id == '1356268330' && github.actor_id == '155632225' && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
+    environment: jobsift-index-journal-genesis-dec27
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check isolated configuration setup inputs before secrets
+        env:
+          PRIVATE_RECIPIENT: ${{ inputs.private_link_report_recipient }}
+          KNOWN_BOARD_REVIEW: ${{ inputs.known_board_review }}
+          BOARD_URLS: ${{ inputs.board_urls }}
+          USAGE_DIAGNOSTIC: ${{ inputs.headcountlabs_usage_diagnostic }}
+          HEADCOUNT_CHECK: ${{ inputs.headcountlabs_check }}
+          EUROPE_REHEARSAL: ${{ inputs.headcountlabs_europe_rehearsal }}
+          FORM_CHECK: ${{ inputs.headcountlabs_form_check }}
+          INDEX_CHECK: ${{ inputs.headcountlabs_optional_index_check }}
+          SCOPES: ${{ inputs.optional_publication_scopes }}
+          KREATIVE_FOUR: ${{ inputs.optional_publication_kreative_four }}
+          KREATIVE_IDENTITY: ${{ inputs.optional_publication_kreative_identity }}
+        run: |
+          set -euo pipefail
+          [[ -n "$PRIVATE_RECIPIENT" && "$KNOWN_BOARD_REVIEW" == false && -z "$BOARD_URLS" && "$USAGE_DIAGNOSTIC" == false && "$HEADCOUNT_CHECK" == false && -z "$EUROPE_REHEARSAL" && "$FORM_CHECK" == false && "$INDEX_CHECK" == false && -z "$SCOPES" && "$KREATIVE_FOUR" == false && "$KREATIVE_IDENTITY" == false ]]
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify exact owner-approved current setup checkout
+        env:
+          JOBSIFT_INDEX_HCL_SELF_SERVICE_HEAD: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git show "$GITHUB_SHA:job_scout/headcount_source_checkout.py" | python -I -S - --approved-checkout
+          python -I -m pip install .
+      - name: Generate encrypted configuration only (no source or journal operation)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          JOBSIFT_INDEX_HCL_SELF_SERVICE_SETUP: ${{ inputs.headcount_self_service_setup }}
+          JOBSIFT_INDEX_HCL_SELF_SERVICE_OWNER_ATTESTS: ${{ inputs.owner_attests_current_continuity }}
+          JOBSIFT_INDEX_HCL_SELF_SERVICE_HEAD: ${{ github.sha }}
+          JOBSIFT_INDEX_HCL_SELF_SERVICE_RECIPIENT: ${{ inputs.private_link_report_recipient }}
+          JOBSIFT_INDEX_HCL_CONTINUATION_BRIEF_SHA: ${{ vars.JOBSIFT_INDEX_HCL_CONTINUATION_BRIEF_SHA }}
+          JOBSIFT_INDEX_HCL_CONTINUATION_STABLE_SHA: ${{ vars.JOBSIFT_INDEX_HCL_CONTINUATION_STABLE_SHA }}
+          JOBSIFT_INDEX_HCL_CONTINUATION_PROFILE_SHA: ${{ vars.JOBSIFT_INDEX_HCL_CONTINUATION_PROFILE_SHA }}
+          JOBSIFT_INDEX_HCL_CONTINUATION_MANAGED_REVISION: ${{ vars.JOBSIFT_INDEX_HCL_CONTINUATION_MANAGED_REVISION }}
+          JOBSIFT_INDEX_HCL_CONTINUATION_MANAGED_BRIEF: ${{ secrets.JOBSIFT_INDEX_HCL_CONTINUATION_MANAGED_BRIEF }}
+          JOBSIFT_INDEX_JOURNAL_AEAD_KEY: ${{ secrets.JOBSIFT_INDEX_JOURNAL_AEAD_KEY }}
+          HEADCOUNTLABS_API_KEY: ${{ secrets.HEADCOUNTLABS_API_KEY }}
+        run: python -I -m job_scout.headcount_self_service_setup
+      - name: Upload only opaque policy and digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: jobsift-self-service-policy-setup
+          path: |
+            ${{ runner.temp }}/jobsift-self-service-policy.enc
+            ${{ runner.temp }}/jobsift-self-service-policy.sha256
           if-no-files-found: error
           retention-days: 1
