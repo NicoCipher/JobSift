@@ -69,7 +69,7 @@ def source_target(lead: ExactPostingRequest) -> SourceTarget:
 
 
 def _verify_greenhouse(
-    lead: ExactPostingRequest, target: SourceTarget, client: httpx.Client
+    lead: ExactPostingRequest, target: SourceTarget, client: httpx.Client, *, now: datetime | None,
 ) -> tuple[Job | None, str, int, str | None]:
     if not lead.provider_posting_id or not lead.provider_posting_id.isdigit():
         return None, "deferred_missing_posting_id", 0, "Greenhouse URL lacks numeric posting ID"
@@ -102,6 +102,15 @@ def _verify_greenhouse(
             return None, "malformed_response", 1, "Greenhouse detail ID mismatch"
         item = _GreenhouseJob.model_validate(payload)
         job = GreenhouseCollector(client)._normalize(item, target)
+        # A deadline on this exact response can rule out acceptance. A
+        # future or missing deadline proves neither acceptance nor freshness.
+        if payload.get("application_deadline") is not None:
+            deadline = GreenhouseCollector._detail_deadline(response, payload, board, post_id)
+            observed = datetime.now(UTC) if now is None else now
+            if deadline is None or observed.utcoffset() is None:
+                return None, "malformed_response", 1, "Greenhouse application deadline unproven"
+            if observed >= datetime.fromisoformat(deadline["deadline_utc"]):
+                return None, "closed_at_employer", 1, "Greenhouse application deadline elapsed"
     except (ValueError, ValidationError) as exc:
         return None, "malformed_response", 1, str(exc)[:160]
     return job, "verified", 1, None
@@ -218,7 +227,7 @@ def _verify_workday(
 
 
 def fetch_exact_core_posting(
-    lead: ExactPostingRequest, target: SourceTarget, client: httpx.Client,
+    lead: ExactPostingRequest, target: SourceTarget, client: httpx.Client, *, now: datetime | None = None,
 ) -> tuple[Job | None, str, int, str | None]:
     """Reuse the existing single-posting transports without index provenance.
 
@@ -228,7 +237,7 @@ def fetch_exact_core_posting(
     """
     source = str(lead.ats_candidate["source"])
     if source == "greenhouse":
-        return _verify_greenhouse(lead, target, client)
+        return _verify_greenhouse(lead, target, client, now=now)
     if source == "lever":
         return _verify_lever(lead, target, client)
     if source == "smartrecruiters":
@@ -289,7 +298,7 @@ def observe_exact_core_posting(
     coordinates, not supplied by the discovery evidence.
     """
     job, status, attempts, error = fetch_exact_core_posting(
-        request, source_target(request), client,
+        request, source_target(request), client, now=now,
     )
     return ExactCoreObservation(
         origin=origin, job=job, status=status, employer_requests=attempts,
