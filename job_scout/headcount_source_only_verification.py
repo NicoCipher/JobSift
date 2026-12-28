@@ -7,7 +7,8 @@ is private link evidence, not managed preparation or permission to deliver.
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass, field
+import json
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -35,7 +36,8 @@ from job_scout.private_link_report import (
     validate_private_report_recipient,
 )
 from job_scout.review_evidence import _stable_brief_fingerprint
-from job_scout.storage.shared_index_journal import IndexJournalHeld
+from job_scout.source_run_receipt import SourceRunReceipt, SourceSlotIdentity
+from job_scout.storage.shared_index_journal import ConfirmedQuotaSettlement, IndexJournalHeld, _sha
 from job_scout.storage.sqlite import SQLiteRepository
 
 
@@ -45,6 +47,8 @@ class SourceOnlyVerificationReport:
     employer_requests: int
     verified: int
     ciphertext: bytes | None = field(repr=False)
+    outcome: str = 'complete'
+    receipt: SourceRunReceipt | None = field(default=None,repr=False)
 
 
 def _held():
@@ -82,8 +86,29 @@ def run_recurring_source_only(*, scope, brief, journal_client, installation_toke
         page = produce_recurring_page(scope, journal_client=journal_client, installation_token=installation_token,
             provider_client=provider_client, account_key=account_key, checkpoint_key=checkpoint_key,
             brief=brief, clock=clock)
-        return verify_settled_source_only_page(page=page, scope=scope, brief=brief, client=employer_client,
-            recipient=recipient, authorize=authorize, clock=clock)
+        # Only the actual producer's confirmed accounting result can be used
+        # to issue a source receipt. A raw page or a setup artifact is not it.
+        settlement=page._settlement
+        if (type(settlement) is not ConfirmedQuotaSettlement or settlement.admission_authority is not False
+                or settlement.settled_count!=1 or settlement.held_count!=0 or not _sha(settlement.checkpoint_head,40)):
+            _held()
+        result=verify_settled_source_only_page(page=page,scope=scope,brief=brief,client=employer_client,
+            recipient=recipient,authorize=authorize,clock=clock)
+        if type(result) is not SourceOnlyVerificationReport or result.receipt is not None:
+            _held()
+        slot=SourceSlotIdentity(scope.run.original_hour,scope.source_config_sha256)
+        terminal=None
+        if result.outcome=='complete':
+            evidence={'version':'source-run-terminal-v1','run_id':scope.run.run_id,
+                'original_hour':scope.run.original_hour.isoformat(),'source_scope_sha256':scope.source_config_sha256,
+                'standing_policy_sha256':scope.standing_policy_sha256,'settled_checkpoint_sha':settlement.checkpoint_head,
+                'observed':result.observed,'employer_requests':result.employer_requests,'verified':result.verified,
+                'private_ciphertext_sha256':hashlib.sha256(result.ciphertext).hexdigest() if result.ciphertext is not None else None}
+            terminal=hashlib.sha256(json.dumps(evidence,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+        elif result.outcome!='held':
+            _held()
+        receipt=SourceRunReceipt(slot,scope.run.run_id,'settled' if terminal else 'held',settlement.checkpoint_head,terminal)
+        return replace(result,receipt=receipt)
     except Exception:  # noqa: BLE001 -- private source details never leave this boundary.
         _held()
 
@@ -136,7 +161,7 @@ def verify_settled_source_only_page(*, page, scope, brief, client, recipient, au
         unknown = unknown or any(label not in {'visible_application_controls', 'form_closed_signal'}
                                  for label in result['application_proofs'].values())
         if unknown:
-            return SourceOnlyVerificationReport(len(page.leads), physical['accepted'], 0, None)
+            return SourceOnlyVerificationReport(len(page.leads), physical['accepted'], 0, None,outcome='held')
         negatives.extend(_PrivateNegativeScope(candidate.provider, candidate.board, candidate.posting)
                          for candidate in selected if candidate.form_status == 'form_closed_signal')
         unique = {}

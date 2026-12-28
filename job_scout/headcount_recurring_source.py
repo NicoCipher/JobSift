@@ -49,7 +49,12 @@ from job_scout.storage.shared_index_github_hosted import (
     IndexGitHubHostedTransport,
     VerifiedIndexHostedWriter,
 )
-from job_scout.storage.shared_index_journal import IndexJournalHeld, IndexQuotaJournal, _sha
+from job_scout.storage.shared_index_journal import (
+    ConfirmedQuotaSettlement,
+    IndexJournalHeld,
+    IndexQuotaJournal,
+    _sha,
+)
 from job_scout.storage.shared_index_quota import QuotaDenial
 from job_scout.storage.shared_index_slot_checkpoint import PlannedQuotaAttempt, SlotQuotaPlan
 from job_scout.storage.source_discovery import SourceDiscoveryStore
@@ -105,6 +110,7 @@ class VerifiedStandingSourceOnlyScope:
     registry_issued_at: datetime
     standing_policy_sha256: str = field(repr=False)
     free_only_cost_policy: object | None = field(default=None,repr=False)
+    runtime_custody: object | None = field(default=None,repr=False)
 
 
 class _VerificationClaim:
@@ -131,6 +137,7 @@ class RecurringDiscoveryPage:
     native_candidates: tuple[tuple[str,int], ...] = ()
     _scope: VerifiedStandingHeadcountScope | VerifiedStandingSourceOnlyScope | None = field(default=None, repr=False, compare=False)
     _claim: _VerificationClaim = field(default_factory=_VerificationClaim, repr=False, compare=False)
+    _settlement: ConfirmedQuotaSettlement | None = field(default=None,repr=False,compare=False)
 
 
 def _coverage(page, leads):
@@ -197,6 +204,12 @@ def produce_recurring_page(scope, *, journal_client, installation_token, provide
                 and cost.planned_records==MAX_RECORDS and type(cost.expires_at) is datetime
                 and cost.expires_at.tzinfo is UTC and scope.expires_at<=cost.expires_at
                 and _sha(cost.current_checkpoint_head,40) and _sha(cost.policy_sha256,64))
+        from job_scout.headcount_standing_runtime_custody import VerifiedStandingRuntimeCustody
+        custody=scope.runtime_custody if type(scope) is VerifiedStandingSourceOnlyScope else None
+        custody_valid=(type(custody) is VerifiedStandingRuntimeCustody and custody.run is scope.run
+                       and custody.account_binding==scope.account_binding and custody.source_config_sha256==scope.source_config_sha256
+                       and custody.writer_token_sha256==hashlib.sha256(installation_token.encode()).hexdigest()
+                       and custody.observed_at<=now<custody.expires_at and custody.checkpoint_head==cost.current_checkpoint_head)
         if (type(scope) not in (VerifiedStandingHeadcountScope, VerifiedStandingSourceOnlyScope)
                 or type(scope.run) is not VerifiedRecurringRun
                 or type(now) is not datetime or now.tzinfo is not UTC or type(scope.expires_at) is not datetime
@@ -220,7 +233,7 @@ def produce_recurring_page(scope, *, journal_client, installation_token, provide
                 or brief.posting_freshness.max_age_hours!=72
                 or brief.posting_freshness.unknown_policy is not UnknownEligibilityPolicy.REJECT
                 or any(value is not True for value in (scope.exact_installation_verified,scope.protected_history_verified,
-                    scope.sole_account_consumer_verified,scope.other_indexes_held)) or not paid_guard
+                    scope.other_indexes_held)) or (scope.sole_account_consumer_verified is not True and not custody_valid) or not paid_guard
                 or type(checkpoint_key) is not bytes or len(checkpoint_key)!=32 or type(account_key) is not str
                 or not account_key or ',' in account_key or any(ch.isspace() for ch in account_key)
                 or not _sha(scope.account_binding,64) or not hmac.compare_digest(
@@ -290,9 +303,15 @@ def produce_recurring_page(scope, *, journal_client, installation_token, provide
         if charge.denial is not None or len(charge.reservations)!=1:
             raise IndexJournalHeld('recurring source held')
         charged=charge_writer.confirmed_successor_pin()
+        settled_receipts=[]
         def settle_confirmed(*,permit,actual_records,floor):
             transport=writer(charged,'settle')
-            return IndexQuotaJournal(transport).settle(charged,((permit,actual_records),),key=checkpoint_key,now=clock(),floor=floor,v3_admission=v3_admission)
+            result=IndexQuotaJournal(transport).settle(charged,((permit,actual_records),),key=checkpoint_key,now=clock(),floor=floor,v3_admission=v3_admission)
+            if (type(result) is ConfirmedQuotaSettlement and result.settled_count==1 and result.held_count==0
+                    and result.admission_authority is False
+                    and transport.confirmed_successor_pin().head==result.checkpoint_head):
+                settled_receipts.append(result)
+            return result
         evidence_type=HeadcountStandingFreeOnlyListEvidence if cost is not None else HeadcountHourlyListEvidence
         evidence=evidence_type(plan,charge,httpx.URL('https://api.headcountlabs.com/v1/jobs',params=params),
             hashlib.sha256(account_key.encode()).hexdigest(),floor,run.verified_at,True,True,cost is None,
@@ -305,7 +324,7 @@ def produce_recurring_page(scope, *, journal_client, installation_token, provide
                 max_records_per_run=MAX_RECORDS,max_requests_per_run=1,delay_seconds=0,shared_index_session=session)
             body,_=discovery._request_json('/v1/jobs',params=params,now=clock(),expect_records=True,known_used=floor.records)
             page=body['data']
-            if session._phase!='complete' or len(page)>MAX_RECORDS or not all(
+            if session._phase!='complete' or len(settled_receipts)!=1 or len(page)>MAX_RECORDS or not all(
                     type(record) is dict and set(LEAD_LIST_FIELDS)<=record.keys()
                     and isinstance(record['currentness'],str) and type(record['stale']) is bool
                     and isinstance(record['job_id'],str) and bool(record['job_id'])
@@ -319,6 +338,7 @@ def produce_recurring_page(scope, *, journal_client, installation_token, provide
                 candidate_extractor=_default_candidate_extractor,admitted=admitted,
             ) for record in page)
             present, selected, native = _coverage(page,leads)
-            return RecurringDiscoveryPage(run.original_hour,leads,present,selected,native_candidates=native,_scope=scope)
+            return RecurringDiscoveryPage(run.original_hour,leads,present,selected,native_candidates=native,_scope=scope,
+                _settlement=settled_receipts[0])
     except Exception:  # noqa: BLE001 -- money and private provider data remain held on unknown outcomes.
         raise IndexJournalHeld('recurring source held') from None

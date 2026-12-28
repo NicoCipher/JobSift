@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { ownerApiGuard, validOwnerLoginOrigin } from "../../../../lib/owner-auth";
+import { isOwner, ownerApiGuard, ownerAuthConfigured, validOwnerLoginOrigin } from "../../../../lib/owner-auth";
 import { NextRequest, NextResponse } from "next/server";
 import { canonicalTimeZone, validBatchId, validGenerationId, validRemovedOrdinals } from "../../../../lib/control-validation";
 import { verifyOperatorCapability, operatorCapabilityKey } from "../../../../lib/operator-capability";
+import { standingSourceDispatchAdmission } from "../../../../lib/standing-source-server";
 import { configuredOperatorProfilesRaw, isOperatorProfileAllowed } from "../../../../lib/operator-profiles";
 
 export const dynamic = "force-dynamic";
@@ -163,11 +164,6 @@ async function dispatch(workflow: string, inputs: Record<string, string>, reques
 export async function POST(request: NextRequest) {
   const ownerDenied = ownerApiGuard(request);
   if (ownerDenied) return ownerDenied;
-  if (process.env.JOBSIFT_CANONICAL_PROFILE_DISPLAY_PIN?.trim()) {
-    return NextResponse.json({ error: { code: "CONTROL_ADMISSION_HELD",
-      message: "Read-only canonical client display is active. Live controls stay locked." } },
-      { status: 503, headers: { "Cache-Control": "no-store" } });
-  }
   if (!validOwnerLoginOrigin(request)) {
     return NextResponse.json(
       { error: { code: "FORBIDDEN", message: "Cross-origin control requests are not allowed." } },
@@ -186,6 +182,29 @@ export async function POST(request: NextRequest) {
   }
 
   const command = clean(body.command, 40);
+  // Explicit source-only intent may never fall back to an uncounted inventory
+  // job. It is independent of client display/control state and is freshly
+  // admitted via actual GitHub runtime metadata before dispatch.
+  if (command === "source-now") {
+    if (!ownerAuthConfigured() || !isOwner(request)) return NextResponse.json({ error: { code: "FORBIDDEN",
+      message: "A verified owner session is required for standing sourcing." } }, { status: 403, headers: { "Cache-Control": "no-store" } });
+    const admission=await standingSourceDispatchAdmission(githubToken());
+    if (admission==="existing") return NextResponse.json({ error: { code: "SOURCE_HOUR_ALREADY_STARTED",
+      message: "A source run already exists this hour. Check its activity; no new search was requested." } },
+      { status: 409, headers: { "Cache-Control": "no-store" } });
+    if (admission!=="ready") {
+      return NextResponse.json({ error: { code: "SOURCE_ADMISSION_HELD",
+        message: "Standing sourcing is not ready. No search was requested." } },
+        { status: 503, headers: { "Cache-Control": "no-store" } });
+    }
+    return dispatch(inventoryWorkflow, { standing_source_only: "true" }, body.control_request_id);
+  }
+  if (process.env.JOBSIFT_CANONICAL_PROFILE_DISPLAY_PIN?.trim()) {
+    return NextResponse.json({ error: { code: "CONTROL_ADMISSION_HELD",
+      message: "Read-only canonical client display is active. Live controls stay locked." } },
+      { status: 503, headers: { "Cache-Control": "no-store" } });
+  }
+
   if (command === "inventory-schedule-pause") return setWorkflowState(false);
   if (command === "inventory-schedule-resume") return setWorkflowState(true);
 

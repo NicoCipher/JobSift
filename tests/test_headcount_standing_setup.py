@@ -1,8 +1,11 @@
 """One distinct owner standing setup, no provider or journal writes."""
 import base64
 import hashlib
+import io
 import json
 import socket
+import zipfile
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -131,6 +134,103 @@ def test_protected_standing_setup_prepares_only_exact_encrypted_bundle(tmp_path,
                 with pytest.raises(IndexJournalHeld):
                     host.run_protected_source_only(**(args|{'free_only_continuity':None}))
                 execute.assert_called_once()
+                # Historical setup bytes are immutable, and only the separate owner-pinned
+                # verified binding admits the actual new runtime head. No head substitution.
+                from job_scout import headcount_standing_runtime_binding as binding
+                new_run=VerifiedRecurringRun(run+1,'e'*40,scope_run.original_hour,'primary',now)
+                buffer=io.BytesIO()
+                with zipfile.ZipFile(buffer,'w') as archive:
+                    archive.writestr('jobsift-standing-free-only.enc', envelope)
+                    archive.writestr('jobsift-standing-free-only.sha256', digest)
+                setup_zip=buffer.getvalue()
+                setup_zip_sha=hashlib.sha256(setup_zip).hexdigest()
+                binding_record={'version':'jobsift-standing-runtime-binding-v1','repository_id':setup.standing.REPOSITORY_ID,
+                    'owner_id':setup.standing.OWNER_ID,'setup_workflow':binding.SETUP_WORKFLOW,'setup_run_id':run,
+                    'setup_head':head,'setup_artifact_id':123,'setup_archive_sha256':setup_zip_sha,'bundle_sha256':digest,
+                    'source_policy_sha256':sha,'cost_policy_sha256':cost_sha,'runtime_head':new_run.head,
+                    'setup_environment_id':source['environment_id'],'runtime_environment_id':999,
+                    'runtime_environment_sha256':'1'*64,'journal_rules_sha256':'2'*64,
+                    'runtime_workflow':setup.standing.WORKFLOW,'runtime_ref':'refs/heads/main','operation':'source_only',
+                    'owner_covenant':'exclusive-free-only-maintain-protection-pause-on-change-v1','daily_usage_check':'one-zero-record-per-utc-day-same-month',
+                    'issued_at':now.isoformat(),'expires_at':(now+timedelta(days=1)).isoformat()}
+                raw_binding=binding._canonical(binding_record)
+                raw_binding_sha=hashlib.sha256(raw_binding).hexdigest()
+                metadata={'id':run,'run_attempt':1,'event':'workflow_dispatch','path':binding.SETUP_WORKFLOW,
+                    'head_branch':'main','head_sha':head,'status':'completed','conclusion':'success',
+                    'repository':{'id':setup.standing.REPOSITORY_ID},'actor':{'id':setup.standing.OWNER_ID},
+                    'triggering_actor':{'id':setup.standing.OWNER_ID},
+                    'created_at':(now-timedelta(minutes=2)).isoformat(),'updated_at':now.isoformat()}
+                artifact_metadata={'id':123,'name':'jobsift-standing-free-only-setup','digest':'sha256:'+setup_zip_sha,
+                    'created_at':(now-timedelta(minutes=1)).isoformat(),
+                    'workflow_run':{'id':run,'repository_id':setup.standing.REPOSITORY_ID,
+                    'head_repository_id':setup.standing.REPOSITORY_ID,'head_branch':'main','head_sha':head}}
+                with patch.object(binding,'_api',side_effect=[metadata,artifact_metadata]):
+                    receipt,receipt_digest=binding.prepare_runtime_binding_receipt(raw=raw_binding,
+                        expected_sha256=raw_binding_sha,bundle_sha256=digest,
+                        run=binding.VerifiedRuntimeBindingSetupRun(run+1,new_run.head,new_run.original_hour,now),now=now,
+                        client=journal,token='fixture',authorize=lambda *_:True,checkpoint_key=key,setup_archive=setup_zip)
+                with patch.object(host,'verify_recurring_run',return_value=new_run), \
+                     patch.object(binding,'_api',side_effect=AssertionError('no historical fetch')):
+                    with pytest.raises(IndexJournalHeld): host.run_protected_source_only(**args)
+                    bound=args|{'account_witness':replace(account,environment_id=999),
+                                'runtime_binding_receipt':receipt,'runtime_binding_sha256':receipt_digest,
+                                'authorize_runtime_binding':lambda *_:True}
+                    assert host.run_protected_source_only(**bound)=='fixture'
+                    assert execute.call_args.kwargs['scope'].run is new_run
+                    with pytest.raises(IndexJournalHeld): host.run_protected_source_only(**(bound|{'account_witness':account}))
+                    with pytest.raises(IndexJournalHeld):
+                        host.run_protected_source_only(**(bound|{'authorize_runtime_binding':lambda *_:False}))
+                assert execute.call_count==2
+            # Run the actual owner-only one-time issuer from a distinct existing
+            # protected setup event, with no fake recurring source run identity.
+            from job_scout import headcount_standing_runtime_custody as custody_module
+            from job_scout import headcount_standing_runtime_setup as issuer
+            config={'version':'jobsift-standing-runtime-binding-setup-v1','setup_run_id':run,
+                'setup_artifact_id':123,'setup_head':head,'setup_archive_sha256':setup_zip_sha,
+                'runtime_head':new_run.head,'runtime_environment_id':32448480455,
+                'source_config_sha256':source['source_config_sha256'],'owner_covenant':'exclusive-free-only-maintain-protection-pause-on-change-v1','daily_usage_check':'one-zero-record-per-utc-day-same-month','expires_at':(now+timedelta(days=1)).isoformat()}
+            config_raw=binding._canonical(config).decode()
+            event.write_text(json.dumps({'inputs':{'headcount_standing_runtime_binding_setup':'true'}}))
+            env2={k:v for k,v in env.items() if k!='HEADCOUNTLABS_API_KEY'}
+            env2.update({'GITHUB_SHA':new_run.head,issuer.PREFIX+'_MODE':'true',issuer.PREFIX:config_raw,
+                         issuer.PREFIX+'_SHA':hashlib.sha256(config_raw.encode()).hexdigest()})
+            with patch.object(issuer,'verify_source_checkout',return_value=new_run.head), \
+                 patch.object(issuer,'verify_manual_owner_run',return_value=(run+1,new_run.head,new_run.original_hour,now)), \
+                 patch.object(binding,'_api',side_effect=[metadata,artifact_metadata]), \
+                 patch.object(custody_module,'read_runtime_environment_metadata',return_value='1'*64), \
+                 patch.object(custody_module,'_exact_writer_rules',return_value='2'*64):
+                (issued_receipt,issued_digest),(original,original_digest)=issuer.prepare_from_owner_run(
+                    env2,clock=lambda:now,download=lambda *_:setup_zip)
+                assert original==envelope and original_digest==digest
+                assert binding.open_runtime_binding_receipt(envelope=issued_receipt,expected_sha256=issued_digest,
+                    bundle_sha256=original_digest,run=new_run,now=now,checkpoint_key=key,
+                    authorize=lambda *_:True).runtime_environment_id==32448480455
+            # Actual standing host uses the prepared owner receipt, effective key,
+            # current environment identity and actual current ledger witness. It
+            # never mints a fresh no-shadow or provider-billing assertion.
+            from job_scout import headcount_standing_runtime_runner as runtime
+            runtime_env={**env2,'JOBSIFT_RECURRING_INDEX_JOURNAL_ENABLED':'true','JOBSIFT_NEON_TRANSFER_GUARD':'true',
+                'HEADCOUNTLABS_API_KEY':api_key,'JOBSIFT_INDEX_HCL_RUNTIME_BINDING_RECEIPT':issued_receipt,
+                'JOBSIFT_INDEX_HCL_RUNTIME_BINDING_SHA':issued_digest,'JOBSIFT_INDEX_HCL_RUNTIME_ORIGINAL_SETUP':original,
+                'JOBSIFT_INDEX_HCL_RUNTIME_ORIGINAL_SETUP_SHA':original_digest,
+                'JOBSIFT_INDEX_HCL_RUNTIME_RECIPIENT':recipient,'JOBSIFT_INDEX_HCL_RUNTIME_SOURCE_CONFIG_SHA':source['source_config_sha256']}
+            with patch.object(runtime,'verify_source_checkout',return_value=new_run.head), \
+                 patch.object(host,'verify_recurring_run',return_value=new_run), \
+                 patch.object(runtime,'verify_runtime_environment',return_value=custody_module.VerifiedRuntimeEnvironment(
+                     new_run,custody_module.RUNTIME_ID,now,issued_digest,'1'*64)), \
+                 patch.object(runtime,'_install_token',return_value='fixture-writer'), \
+                 patch.object(runtime,'_api') as revoke, \
+                 patch.object(custody_module,'_exact_writer_rules',return_value='2'*64), \
+                 patch.object(custody_module,'resolve_recurring_predecessor',return_value=(pin,floor)), \
+                 patch.object(host,'run_recurring_source_only',return_value='actual-host-fixture') as execution:
+                assert runtime.run_standing_runtime(runtime_env,clock=lambda:now)=='actual-host-fixture'
+                actual_scope=execution.call_args.kwargs['scope']
+                assert actual_scope.run is new_run and actual_scope.runtime_custody.environment_id==custody_module.RUNTIME_ID
+                assert actual_scope.sole_account_consumer_verified is False and actual_scope.paid_usage_off_verified is False
+                revoke.assert_called_once()
+                assert revoke.call_args.args[2:] == ('DELETE','/installation/token')
+            with patch.object(issuer,'verify_manual_owner_run',side_effect=AssertionError('must not read')), pytest.raises(GenesisHeld):
+                issuer.prepare_from_owner_run(env2|{'HEADCOUNTLABS_API_KEY':'fake'},clock=lambda:now)
         else:
             with pytest.raises((GenesisHeld,ValueError)):
                 setup.prepare_standing_setup(env,clock=lambda:now)

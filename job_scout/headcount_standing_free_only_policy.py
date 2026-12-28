@@ -125,7 +125,7 @@ def prepare_standing_free_only_policy(setup, *, issued_at, expires_at, authorize
 
 
 def verify_standing_free_only_policy(raw, *, expected_sha256, current, now, account_key, checkpoint_key,
-                                     planned_records):
+                                     planned_records, runtime_binding=None):
     """Validate only standing cost protection, never a source/egress grant.
 
     The authenticated quota journal still independently reserves the amount
@@ -133,9 +133,19 @@ def verify_standing_free_only_policy(raw, *, expected_sha256, current, now, acco
     current period, bootstrap, replay, unknown-result or pending-charge guards.
     """
     try:
+        from job_scout.headcount_standing_runtime_custody import VerifiedStandingRuntimeCustody
+        is_custody=type(current) is VerifiedStandingRuntimeCustody
+        if is_custody:
+            if (runtime_binding is not current.binding or current.run.head!=runtime_binding.runtime_head
+                    or not current.observed_at<=now<current.expires_at
+                    or current.ledger.admission_authority is not False
+                    or runtime_binding.cost_policy_sha256!=expected_sha256):
+                _held()
+        elif runtime_binding is not None and type(current) is not CurrentFreeOnlyContinuity:
+            _held()
         if (type(raw) is not bytes or not 0<len(raw)<=8192 or not _sha(expected_sha256,64)
                 or not hmac.compare_digest(hashlib.sha256(raw).hexdigest(),expected_sha256)
-                or type(current) is not CurrentFreeOnlyContinuity or not _utc(now)
+                or (not is_custody and type(current) is not CurrentFreeOnlyContinuity) or not _utc(now)
                 or not _utc(current.observed_at) or not _utc(current.key_updated_at)
                 or not current.observed_at<=now<=current.observed_at+timedelta(minutes=30)
                 or current.observed_at.date()!=now.date()
@@ -143,10 +153,10 @@ def verify_standing_free_only_policy(raw, *, expected_sha256, current, now, acco
                 or len(checkpoint_key)!=32 or type(planned_records) is not int or not 1<=planned_records<=MAX_RUN_RECORDS
                 or not _sha(current.checkpoint_head,40) or not _sha(current.account_binding,64)
                 or not _sha(current.source_config_sha256,64)
-                or any(flag is not True for flag in (current.exact_account_and_writer,current.no_credential_shadow,
+                or (not is_custody and any(flag is not True for flag in (current.exact_account_and_writer,current.no_credential_shadow,
                     current.exclusive_use_authority_current,current.current_period_reconciled,
                     current.all_outstanding_usage_accounted,current.no_known_account_configuration_change,
-                    current.owner_policy_current))):
+                    current.owner_policy_current)))):
             _held()
         record=json.loads(raw,object_pairs_hook=_unique)
         if type(record) is not dict or set(record)!=_FIELDS or _canonical(record)!=raw:
@@ -174,6 +184,7 @@ def verify_standing_free_only_policy(raw, *, expected_sha256, current, now, acco
             _held()
         return VerifiedStandingFreeOnlyPolicy(expected_sha256,current.account_binding,current.source_config_sha256,
             setup_at,current.checkpoint_head,min(expires,current.observed_at+timedelta(minutes=30),
-                now.replace(hour=0,minute=0,second=0,microsecond=0)+timedelta(days=1)),MONTHLY_RECORD_CAP,planned_records,floor,current.conservative_records,issued,expires)
+                now.replace(hour=0,minute=0,second=0,microsecond=0)+timedelta(days=1),
+                *([current.expires_at] if is_custody else [])),MONTHLY_RECORD_CAP,planned_records,floor,current.conservative_records,issued,expires)
     except Exception:  # noqa: BLE001 -- fail closed, no private account or policy output.
         _held()

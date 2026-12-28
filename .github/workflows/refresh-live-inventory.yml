@@ -1,9 +1,14 @@
 name: Refresh Live Job Inventory
-run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.timer_backup && format('JobSift backup timer {0}', inputs.timer_slot) || (github.event_name == 'workflow_dispatch' && !inputs.timer_backup && inputs.control_request_id && format('JobSift inventory control · {0}', inputs.control_request_id)) || 'Refresh Live Job Inventory' }}
+run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.timer_backup && format('JobSift backup timer {0}', inputs.timer_slot) || (github.event_name == 'workflow_dispatch' && !inputs.timer_backup && inputs.control_request_id && format(inputs.standing_source_only && 'JobSift source control · {0}' || 'JobSift inventory control · {0}', inputs.control_request_id)) || 'Refresh Live Job Inventory' }}
 
 on:
   workflow_dispatch:
     inputs:
+      standing_source_only:
+        description: "Manual source-only command; never fall back to legacy inventory or delivery"
+        required: false
+        default: false
+        type: boolean
       timer_backup:
         description: "Authorize the dedicated backup timer principal only"
         required: false
@@ -78,6 +83,7 @@ concurrency:
 
 jobs:
   plan:
+    if: ${{ vars.JOBSIFT_RECURRING_INDEX_JOURNAL_ENABLED != 'true' && inputs.standing_source_only != true }}
     concurrency:
       group: jobsift-client-delivery-mutation
       queue: max
@@ -603,3 +609,64 @@ jobs:
           test -n "$NEON_DATABASE_URL" || { echo "Missing NEON_DATABASE_URL secret"; exit 1; }
           python -m job_scout.operator_snapshot
 
+
+  standing_source:
+    if: ${{ vars.JOBSIFT_RECURRING_INDEX_JOURNAL_ENABLED == 'true' && vars.JOBSIFT_NEON_TRANSFER_GUARD == 'true' && github.repository_id == '1356268330' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && !inputs.cypher_ranked && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.standing_source_only == true || inputs.timer_backup == true))) }}
+    environment: jobsift-standing-source-runtime
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify exact approved standing runtime checkout
+        env:
+          JOBSIFT_INDEX_HCL_SELF_SERVICE_HEAD: ${{ vars.JOBSIFT_INDEX_HCL_RUNTIME_HEAD }}
+        run: |
+          set -euo pipefail
+          test "$JOBSIFT_INDEX_HCL_SELF_SERVICE_HEAD" = "$GITHUB_SHA"
+          git show "$GITHUB_SHA:job_scout/headcount_source_checkout.py" | python -I -S - --approved-checkout
+          python -I -m pip install .
+      - name: Run the one counted source-only hour (no Neon or Sheet)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          JOBSIFT_NEON_TRANSFER_GUARD: ${{ vars.JOBSIFT_NEON_TRANSFER_GUARD }}
+          JOBSIFT_RECURRING_INDEX_JOURNAL_ENABLED: ${{ vars.JOBSIFT_RECURRING_INDEX_JOURNAL_ENABLED }}
+          JOBSIFT_INDEX_HCL_SELF_SERVICE_HEAD: ${{ vars.JOBSIFT_INDEX_HCL_RUNTIME_HEAD }}
+          JOBSIFT_INDEX_BACKUP_REQUESTED: ${{ inputs.timer_backup || false }}
+          JOBSIFT_INDEX_BACKUP_SLOT: ${{ inputs.timer_slot || '' }}
+          JOBSIFT_INDEX_MANUAL_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.standing_source_only == true && !inputs.timer_backup }}
+          JOBSIFT_BACKUP_TIMER_ENABLED: ${{ vars.JOBSIFT_BACKUP_TIMER_ENABLED }}
+          JOBSIFT_BACKUP_TIMER_ACTOR_ID: ${{ vars.JOBSIFT_BACKUP_TIMER_ACTOR_ID }}
+          JOBSIFT_INDEX_HCL_RUNTIME_BINDING_RECEIPT: ${{ secrets.JOBSIFT_INDEX_HCL_RUNTIME_BINDING_RECEIPT }}
+          JOBSIFT_INDEX_HCL_RUNTIME_BINDING_SHA: ${{ vars.JOBSIFT_INDEX_HCL_RUNTIME_BINDING_SHA }}
+          JOBSIFT_INDEX_HCL_RUNTIME_ORIGINAL_SETUP: ${{ secrets.JOBSIFT_INDEX_HCL_RUNTIME_ORIGINAL_SETUP }}
+          JOBSIFT_INDEX_HCL_RUNTIME_ORIGINAL_SETUP_SHA: ${{ vars.JOBSIFT_INDEX_HCL_RUNTIME_ORIGINAL_SETUP_SHA }}
+          JOBSIFT_INDEX_HCL_RUNTIME_RECIPIENT: ${{ vars.JOBSIFT_INDEX_HCL_RUNTIME_RECIPIENT }}
+          JOBSIFT_INDEX_HCL_RUNTIME_SOURCE_CONFIG_SHA: ${{ vars.JOBSIFT_INDEX_HCL_RUNTIME_SOURCE_CONFIG_SHA }}
+          JOBSIFT_INDEX_HCL_CONTINUATION_MANAGED_BRIEF: ${{ secrets.JOBSIFT_INDEX_HCL_CONTINUATION_MANAGED_BRIEF }}
+          JOBSIFT_INDEX_JOURNAL_AEAD_KEY: ${{ secrets.JOBSIFT_INDEX_JOURNAL_AEAD_KEY }}
+          JOBSIFT_INDEX_WRITER_APP_PEM: ${{ secrets.JOBSIFT_INDEX_WRITER_APP_PEM }}
+          HEADCOUNTLABS_API_KEY: ${{ secrets.HEADCOUNTLABS_API_KEY }}
+        run: python -I -m job_scout.headcount_standing_runtime_runner
+      - name: Upload aggregate source status only
+        uses: actions/upload-artifact@v4
+        with:
+          name: jobsift-standing-source-receipt-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/jobsift-source-receipt.json
+          if-no-files-found: error
+          retention-days: 2
+      - name: Upload only encrypted verified links if available
+        uses: actions/upload-artifact@v4
+        with:
+          name: jobsift-standing-source-private-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/jobsift-source-verified-private.enc
+          if-no-files-found: ignore
+          retention-days: 1

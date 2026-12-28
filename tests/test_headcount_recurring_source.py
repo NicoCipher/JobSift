@@ -228,6 +228,8 @@ class RecurringSourceTests(unittest.TestCase):
             self.assertEqual(calls,[])
             self.assertEqual(fixture.creations,0)
             page=call()
+            assert page._settlement.checkpoint_head==fixture.pin().head
+            assert page._settlement.settled_count==1 and page._settlement.held_count==0
             if source_only:
                 self.assertIs(type(page._scope),source.VerifiedStandingSourceOnlyScope)
                 self.assertFalse(hasattr(page._scope,'profile_control_sha256'))

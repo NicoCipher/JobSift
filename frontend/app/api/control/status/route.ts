@@ -4,6 +4,7 @@ import { issueOperatorCapability, operatorCapabilityKey } from "../../../../lib/
 import { decryptProvisioningPayload } from "../../../../lib/provisioning-crypto";
 import { issueSheetHandle } from "../../../../lib/sheet-handle";
 import { readPinnedTargetedRegistration } from "../../../../lib/targeted-paused-registration-server";
+import { standingSourceStatus } from "../../../../lib/standing-source-server";
 import { readPinnedCanonicalProfile } from "../../../../lib/canonical-profile-display-server";
 
 export const dynamic = "force-dynamic";
@@ -1052,6 +1053,7 @@ export async function GET(request: NextRequest) {
       {
         data: {
           control_ready: false,
+          source_runtime: { ready: false, request: null },
           ...(canonicalPin.trim() ? { canonical_display_only: true } : {}),
           inventory: unavailable("Refresh Live Job Inventory", workflows.inventory),
           delivery: unavailable("Client Delivery Control", workflows.delivery),
@@ -1074,6 +1076,8 @@ export async function GET(request: NextRequest) {
     );
   }
 
+  const sourceRuntime = ownerAuthConfigured() && isOwner(request)
+    ? await standingSourceStatus(token, requestedControlRequestId) : { ready: false, request: null };
   if (canonicalPin.trim()) {
     const authenticatedOwner = ownerAuthConfigured() && isOwner(request);
     const provisioningKey = process.env.JOBSIFT_PROVISIONING_KEY?.trim() ?? "";
@@ -1093,7 +1097,7 @@ export async function GET(request: NextRequest) {
     // Independently pinned display-only evidence is never a catalogue.
     // Do not read ordinary worker snapshots or grant controls in this mode.
     return NextResponse.json({ data: {
-      control_ready: false, canonical_display_only: true,
+      control_ready: false, canonical_display_only: true, source_runtime: sourceRuntime,
       inventory: unavailable("Refresh Live Job Inventory", workflows.inventory),
       delivery: unavailable("Client Delivery Control", workflows.delivery),
       ...(display ? { canonical_profile_display: display } : {}),
@@ -1224,6 +1228,7 @@ export async function GET(request: NextRequest) {
       {
         data: {
           control_ready: !targetHeld,
+          source_runtime: sourceRuntime,
           inventory,
           delivery,
           ...(target ? { targeted_paused_registration: target } : {}),
