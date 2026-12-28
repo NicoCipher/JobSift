@@ -38,7 +38,8 @@
       "cipher/protected-test-review-resume-dec28": false,
       "cipher/shared-quota-reset-v3-dec28": false,
       "cipher/review-original-registration-dec28": false,
-      "cipher/native-freshness-priority": false
+      "cipher/native-freshness-priority": false,
+      "cipher/direct-verified-private-report": false
     }
   }
 }
