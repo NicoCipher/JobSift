@@ -262,3 +262,109 @@ def test_existing_writer_requires_application_proof(scoped, monkeypatch, tmp_pat
         again = finalize_daily_batch(repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway,
                                      expected_generation_id=batch.generation_id, static_auto_control=control)
         assert again.status == "delivered" and gateway.append_calls == 1
+
+
+def test_existing_native_source_preparation_uses_static_file_profile(scoped, monkeypatch, tmp_path):
+    import json
+
+    import httpx
+    from test_gem_private_review import API, PAYLOAD, URL
+    from test_gem_publication_proof import FORM, lead
+    from test_headcountlabs_verify import US_BRIEF
+    from test_strict_generation_scope_probe import brief
+
+    from job_scout import gem_private_review
+    from job_scout.deferred_review_store import DeferredReviewStore
+    from job_scout.delivery_destinations import ClientSheetDestinationStore
+    from job_scout.delivery_profiles import delivery_profile_control_id
+    from job_scout.live_runner import LiveRunnerConfig
+    from job_scout.operator_clients import OperatorClientStore
+    from job_scout.orchestration.daily_batch import finalize_daily_batch
+    from job_scout.storage.source_discovery import SourceDiscoveryStore
+    from job_scout.strict_generation_scope import FileSnapshot
+    from job_scout.teamtailor_discovery_preparation import (
+        PublicationPreparationGrant,
+        TeamtailorDiscoveryPreparation,
+    )
+
+    repo, _, profile, _, control, now = scoped
+    OperatorClientStore(repo)
+    SourceDiscoveryStore(repo)
+    destination = ClientSheetDestinationStore(repo).get(profile.client_id, profile.destination_id)
+    actual_brief = US_BRIEF.model_copy(update={"client_id": profile.client_id, "work_mode": brief().work_mode})
+    raw = actual_brief.model_dump_json().encode()
+    path = "sample-revision.json"
+    files = FileSnapshot(json.dumps({
+        "plan_id": profile.sourcing_plan_id, "search_brief": path,
+        "database": "unused.db", "csv": "unused.csv",
+        "targets": [{"source": "greenhouse", "company": "Sample", "board": "sample"}],
+    }).encode(), path, raw)
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_bytes(files.plan_json)
+    (tmp_path / path).write_bytes(raw)
+    digest = sha256(raw).hexdigest()
+    binding = Binding(profile.client_id, profile.destination_id, profile.sourcing_plan_id,
+                      "file", "sample-revision", digest)
+    monkeypatch.setattr(strict_release_guard, "active_binding", lambda: binding)
+    monkeypatch.setattr(strict_release_guard, "binding_files", lambda *args: files)
+    monkeypatch.setattr(gem_private_review, "GEM_PRIVATE_REVIEW_ALLOWED_BOARDS", frozenset({"gem-fixture"}))
+    profile_id = delivery_profile_control_id(profile.client_id, profile.destination_id)
+    with monkeypatch.context() as patcher:
+        wrong = replace(binding, client_id="other-fixture-client")
+        patcher.setattr(strict_release_guard, "active_binding", lambda: wrong)
+        with pytest.raises(ValueError, match="static Review scope"):
+            DeferredReviewStore(
+                repo, profile_id=delivery_profile_control_id(wrong.client_id, wrong.destination_id),
+                key=b"q"*32, static_binding=wrong,
+            )
+    private = DeferredReviewStore(repo, profile_id=profile_id, key=b"q"*32, static_binding=binding)
+    config = LiveRunnerConfig(
+        plan_path=plan_path, database_path=tmp_path / "disposable.sqlite",
+        csv_path=tmp_path / "not-published.csv", reports_dir=tmp_path / "reports",
+        spreadsheet_id=None, sheet_tab=None, quota=1, interval_seconds=3600,
+        timezone=profile.timezone, auto_release=False, allow_partial=False, run_once=True,
+        destination_id=profile.destination_id, profile_managed=True, max_profile_batch_size=1,
+        source_before_delivery=False, prepare_for_auto_profile=True, include_delivered_selected_jobs=False,
+    )
+    grant = PublicationPreparationGrant(
+        config, profile.client_id, profile_id, digest, destination.config_sha256,
+        (("gem", frozenset({"gem-fixture"})),), now + timedelta(minutes=5), 2,
+    )
+    prep = TeamtailorDiscoveryPreparation(repo, grant, private,
+                                         database=config.database_path, clock=lambda: now)
+    assert prep.active(actual_brief)
+    payload = dict(PAYLOAD, first_published_at=(now - timedelta(hours=1)).isoformat(),
+                   created_at=(now - timedelta(hours=2)).isoformat(), updated_at=now.isoformat())
+    calls = []
+
+    def handler(request):
+        calls.append(str(request.url))
+        assert request.method == "GET"
+        if str(request.url) == API:
+            return httpx.Response(200, json=payload)
+        assert str(request.url) == URL
+        return httpx.Response(200, text=FORM, headers={"content-type": "text/html"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with monkeypatch.context() as patcher:
+            patcher.setattr(manual_yield, "_US_TAB", "a" * 64)
+            blocked, _, count, _ = prep.verify(lead(), actual_brief, now=now, client=client,
+                                                remaining_requests=2, lead_key="fixture")
+            assert blocked == "deferred_request_budget" and count == 0 and not calls
+            with repo.connect() as connection:
+                assert connection.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
+        status, _, count, _ = prep.verify(lead(), actual_brief, now=now, client=client,
+                                           remaining_requests=2, lead_key="fixture")
+    assert status == "employer_publication_verified" and count == len(calls) == 2
+    keys, selected = prep.prepare_page(actual_brief)
+    assert keys == {"fixture"} and selected == 1
+    batch = prep.prepared_batch
+    assert batch.request.static_auto_prepared == "static-auto-v1"
+    assert not batch.request.include_needs_review
+    gateway = sheet_fixture.FakeClientSheet()
+    control = replace(control, batch_id=batch.batch_id, generation_id=batch.generation_id,
+                      evaluation_id=batch.request.evaluation_id)
+    result = finalize_daily_batch(repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway,
+                                  expected_generation_id=batch.generation_id, static_auto_control=control)
+    assert result.status == "delivered" and gateway.append_calls == 1
+    assert gateway.values[1][3].strip()
