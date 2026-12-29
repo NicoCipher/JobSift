@@ -23,7 +23,10 @@ from job_scout.index_journal_genesis import _api
 from job_scout.managed_receipt_release import ManagedReleaseApproval, StaticAutomaticReleaseApproval
 from job_scout.neon_pilot_tag_claim import PILOT_TAG, OneUsePilotTagClaim
 from job_scout.neon_provider_backed_pilot import (
+    DirectNativePilotApproval,
+    DirectNativePilotScope,
     _digest,
+    _direct_intent_valid,
     _hold,
     _prepared_evidence_valid,
     _scope_valid,
@@ -61,14 +64,14 @@ def _positive_id(value):
 @dataclass(frozen=True, repr=False)
 class _OwnerRunGate:
     scope: object = field(repr=False)
-    approval: ManagedReleaseApproval | StaticAutomaticReleaseApproval = field(repr=False)
+    approval: ManagedReleaseApproval | StaticAutomaticReleaseApproval | DirectNativePilotApproval = field(repr=False)
     verified_at: datetime
     clock: object = field(repr=False, compare=False)
 
     def __call__(self, scope, approval):
         try:
             now = self.clock()
-            return (scope == self.scope and type(approval) is type(self.approval) and type(approval) in (ManagedReleaseApproval, StaticAutomaticReleaseApproval) and approval == self.approval
+            return (scope == self.scope and type(approval) is type(self.approval) and type(approval) in (ManagedReleaseApproval, StaticAutomaticReleaseApproval, DirectNativePilotApproval) and approval == self.approval
                     and hmac.compare_digest(_digest(asdict(approval)), scope.receipt_sha256)
                     and _utc(now) and self.verified_at <= now and _scope_valid(scope, now))
         except Exception:  # noqa: BLE001 -- local authorization fails closed.
@@ -87,7 +90,7 @@ def verify_pilot_owner_run(client, env, *, scope, approval, clock):
     try:
         now = clock()
         transport = client._transport
-        if (not _scope_valid(scope, now) or type(approval) not in (ManagedReleaseApproval, StaticAutomaticReleaseApproval)
+        if (not _scope_valid(scope, now) or type(approval) not in (ManagedReleaseApproval, StaticAutomaticReleaseApproval, DirectNativePilotApproval)
                 or not hmac.compare_digest(_digest(asdict(approval)), scope.receipt_sha256)
                 or not _direct_client(client, transport)):
             _hold()
@@ -192,12 +195,14 @@ def release_owner_approved_provider_pilot(*, scope, approval, prepared_evidence,
         if (create, immutable) != (_CREATION_RULE_ID, _IMMUTABLE_RULE_ID) or env.get('JOBSIFT_NEON_PILOT_RULES_SHA256') != _digest({
                 'tag': PILOT_TAG, 'creation': create, 'immutable': immutable}):
             _hold()
-        if not _prepared_evidence_valid(scope, approval, prepared_evidence, clock()):
+        direct = type(scope) is DirectNativePilotScope
+        if (direct and (prepared_evidence is not None or not _direct_intent_valid(scope, approval, clock()))
+                or not direct and not _prepared_evidence_valid(scope, approval, prepared_evidence, clock())):
             _hold()
         authorize = verify_pilot_owner_run(github_client, env, scope=scope, approval=approval, clock=clock)
         consume_once = OneUsePilotTagClaim(client=github_client, env=env,
             creation_rule_id=create, immutable_rule_id=immutable, approval=approval, authorize=authorize, clock=clock)
-        if type(approval) is StaticAutomaticReleaseApproval:
+        if type(approval) in (StaticAutomaticReleaseApproval, DirectNativePilotApproval):
             # Only the authenticated exact owner-run receipt can bind the
             # original static file scope. Keep any pre-existing different
             # binding held; do not derive authority from workflow inputs.
