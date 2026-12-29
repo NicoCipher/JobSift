@@ -99,6 +99,13 @@ class PreparedPilotEvidence:
 
 
 @dataclass(frozen=True, repr=False)
+class StaticPreparedPilotEvidence(PreparedPilotEvidence):
+    """Separately pinned full native file-profile evidence, never compact Review."""
+
+    delivery_mode: str = "static-auto-v1"
+
+
+@dataclass(frozen=True, repr=False)
 class ConsumedProviderPilot:
     scope: ProviderPilotScope
     observation_sha256: str
@@ -204,13 +211,33 @@ def _prepared_evidence_valid(scope, approval, evidence, now):
     six-hour application proof window and original publication limit.
     """
     try:
-        if (type(evidence) is not PreparedPilotEvidence or not _scope_valid(scope, now)
-                or evidence.source not in ('lever', 'smartrecruiters')
+        from job_scout.managed_receipt_release import (
+            ManagedReleaseApproval,
+            StaticAutomaticReleaseApproval,
+        )
+
+        static = type(approval) is StaticAutomaticReleaseApproval
+        if static:
+            if (type(evidence) is not StaticPreparedPilotEvidence
+                    or evidence.delivery_mode != "static-auto-v1"
+                    or approval.delivery_mode != "static-auto-v1"
+                    or type(scope.max_bytes) is not int or not 0 < scope.max_bytes <= 1_000_000
+                    or (approval.client_id, approval.destination_id) != ("nicocipher", "primary-jobs")
+                    or (approval.brief_revision_id, approval.brief_sha256) !=
+                    (evidence.brief_revision_id, evidence.brief_sha256)
+                    or evidence.brief_revision_id.startswith("operator-r")
+                    or evidence.source not in ("ashby", "gem", "workable", "teamtailor", "pinpoint", "personio", "breezy")
+                    or not _utc(approval.issued_at) or approval.issued_at != scope.approved_at):
+                return False
+        elif type(approval) is not ManagedReleaseApproval or type(evidence) is not PreparedPilotEvidence:
+            return False
+        if (not _scope_valid(scope, now)
+                or (not static and evidence.source not in ('lever', 'smartrecruiters'))
                 or _digest(asdict(evidence)) != scope.prepared_evidence_sha256
                 or evidence.candidate_sha256 != scope.candidate_sha256 or evidence.receipt_sha256 != scope.receipt_sha256
                 or (evidence.batch_id, evidence.generation_id, evidence.evaluation_id) != (
                     approval.batch_id, approval.generation_id, approval.evaluation_id)
-                or not evidence.generation_id or not evidence.brief_revision_id.startswith('operator-r')
+                or not evidence.generation_id or (not static and not evidence.brief_revision_id.startswith('operator-r'))
                 or not _hex(evidence.brief_sha256,64)
                 or not all(_utc(at) for at in (evidence.published_at, evidence.verified_at,
                     evidence.proof_expires_at, evidence.observation_expires_at, approval.expires_at))
@@ -235,8 +262,47 @@ def _matches_prepared_evidence(repository, batch, approval, scope, evidence, now
 
     request = batch.request
     item, = batch.items
-    proof, = (value for value in (request.employer_publication_proofs or ())
+    proof, = (value for value in (*(request.employer_publication_proofs or ()), *(request.ashby_publication_proofs or ()))
               if value.job_id == item.representative_job_id)
+    if type(evidence) is StaticPreparedPilotEvidence:
+        from job_scout.managed_receipt_release import StaticAutomaticReleaseApproval
+        from job_scout.posting_freshness import (
+            EMPLOYER_PUBLICATION_PROOF_TYPES,
+            AshbyPublicationProof,
+        )
+        from job_scout.strict_generation_scope import Binding
+        from job_scout.strict_release_guard import active_binding, binding_files
+
+        if (type(approval) is not StaticAutomaticReleaseApproval
+                or not _prepared_evidence_valid(scope, approval, evidence, now)
+                or request.static_auto_prepared != "static-auto-v1"
+                or not isinstance(proof, (AshbyPublicationProof, *EMPLOYER_PUBLICATION_PROOF_TYPES))
+                or isinstance(proof, CoreCompactPublicationProof) or proof.source != evidence.source
+                or proof.publication_at is None
+                or _candidate_digest(batch, approval) != evidence.candidate_sha256
+                or (request.brief_revision_id, request.brief_sha256, request.max_posting_age_hours,
+                    proof.publication_at, proof.verified_at) !=
+                   (evidence.brief_revision_id, evidence.brief_sha256, evidence.request_age_hours,
+                    evidence.published_at, evidence.verified_at)):
+            _hold()
+        binding = Binding(approval.client_id, approval.destination_id, approval.plan_id,
+                          "file", approval.brief_revision_id, approval.brief_sha256)
+        if active_binding() != binding:
+            _hold()
+        files = binding_files(binding)
+        if files is None or hashlib.sha256(files.brief_json).hexdigest() != binding.digest:
+            _hold()
+        brief = SearchBrief.model_validate_json(files.brief_json)
+        if brief.client_id != approval.client_id or brief.posting_freshness.max_age_hours != evidence.client_age_hours:
+            _hold()
+        proof_deadline = min(proof.verified_at + timedelta(hours=6),
+                             proof.publication_at + timedelta(hours=min(72, evidence.request_age_hours, evidence.client_age_hours)))
+        valid_through = getattr(proof, "valid_through", None)
+        if valid_through is not None:
+            proof_deadline = min(proof_deadline, valid_through)
+        if evidence.proof_expires_at > proof_deadline:
+            _hold()
+        return
     if (not _prepared_evidence_valid(scope, approval, evidence, now)
             or type(proof) is not CoreCompactPublicationProof or proof.source != evidence.source
             or _candidate_digest(batch, approval) != evidence.candidate_sha256
@@ -299,6 +365,7 @@ def release_provider_backed_pilot(
 
         from job_scout.managed_receipt_release import (
             ManagedReleaseApproval,
+            StaticAutomaticReleaseApproval,
             release_managed_receipt,
         )
         from job_scout.storage.daily_batches import DailyBatchStore
@@ -306,7 +373,7 @@ def release_provider_backed_pilot(
 
         before = clock()
         if (
-            not _scope_valid(scope, before) or type(approval) is not ManagedReleaseApproval
+            not _scope_valid(scope, before) or type(approval) not in (ManagedReleaseApproval, StaticAutomaticReleaseApproval)
             or approval.action not in ("append_one", "append_one_with_date")
             or not _utc(approval.expires_at) or scope.deadline > approval.expires_at
             or _digest(asdict(approval)) != scope.receipt_sha256
@@ -345,6 +412,10 @@ def release_provider_backed_pilot(
             _hold()
         binding = load_binding()
         if _binding_digest(binding) != scope.binding_sha256:
+            _hold()
+        if type(approval) is StaticAutomaticReleaseApproval and (
+            binding.database != "jobsift" or binding.role != "jobsift_owner" or scope.max_bytes > 1_000_000
+        ):
             _hold()
         latest = at
         clock_lock = threading.Lock()
