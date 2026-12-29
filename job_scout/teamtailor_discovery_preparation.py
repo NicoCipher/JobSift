@@ -95,7 +95,7 @@ class PublicationPreparationGrant:
 
 class TeamtailorDiscoveryPreparation:
     def __init__(self, repository, grant, private_store, *, database, clock, observation_clock=None,
-                 private_board_fixture=None, employer_access=None):
+                 private_board_fixture=None, employer_access=None, expected_static_profile_sha256=None):
         if type(grant) not in (TeamtailorPreparationGrant, PinpointPreparationGrant, PublicationPreparationGrant):
             raise ValueError("invalid Teamtailor preparation grant")
         config = grant.config
@@ -103,14 +103,19 @@ class TeamtailorDiscoveryPreparation:
         static_binding = getattr(private_store, "static_binding", None)
         from job_scout.strict_release_guard import static_automatic_target_matches
 
+        if static_binding is None and expected_static_profile_sha256 is not None:
+            raise ValueError("static preparation control requires file scope")
         if static_binding is not None and (
-            not static_automatic_target_matches(static_binding) or type(grant) is not PublicationPreparationGrant or not config.prepare_for_auto_profile
+            not isinstance(expected_static_profile_sha256, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", expected_static_profile_sha256)
+            or not static_automatic_target_matches(static_binding) or type(grant) is not PublicationPreparationGrant or not config.prepare_for_auto_profile
             or config.max_profile_batch_size != 1 or private_board_fixture is not None or employer_access is not None
             or grant.client_id != static_binding.client_id or config.destination_id != static_binding.destination_id
             or grant.brief_sha256 != static_binding.digest
         ):
             raise ValueError("static native preparation scope held")
         self.static_binding = static_binding
+        self.expected_static_profile_sha256 = expected_static_profile_sha256
         if (
             type(config) is not LiveRunnerConfig
             or not config.run_once or not config.profile_managed
@@ -313,6 +318,7 @@ class TeamtailorDiscoveryPreparation:
         destination = ClientSheetDestinationStore(repository).get(granted.client_id, granted.config.destination_id)
         registered = store.load_registered_brief(granted.client_id)
         if self.static_binding is not None:
+            from job_scout.headcount_precharged_verification import recurring_profile_control_sha256
             from job_scout.strict_release_guard import static_automatic_target_matches
 
             # Keep the same native verifier and registered writer. The exact
@@ -322,6 +328,7 @@ class TeamtailorDiscoveryPreparation:
                     or destination.config_sha256 != granted.destination_sha256
                     or destination.purpose != "verified" or not destination.column_mapping.get("Job Description")
                     or not static_automatic_target_matches(self.static_binding, destination)
+                    or recurring_profile_control_sha256(profile, destination.config_sha256) != self.expected_static_profile_sha256
                     or profile_store.remaining_today(profile, now=self.clock()) <= 0):
                 return None
             with repository.connect() as connection:
