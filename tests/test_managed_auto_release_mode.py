@@ -58,3 +58,20 @@ def test_prepared_receipt_cannot_be_released_under_other_mode(approval_fields):
                            (ManagedPreparation(*args, delivery_mode="auto"), review)):
         with pytest.raises(ManagedReleaseHeld):
             receipt.release(repository=None, approval=wrong, authorize=lambda *_: False)
+
+
+def test_static_receipt_never_reinterpreted_as_ordinary_or_managed_mode(approval_fields):
+    from job_scout.managed_receipt_release import StaticAutomaticReleaseApproval
+
+    approval = StaticAutomaticReleaseApproval(
+        **approval_fields, profile_control_sha256="e" * 64, plan_id="sample-plan",
+        brief_revision_id="sample-file", brief_sha256="f" * 64, issued_at=datetime.now(UTC),
+    )
+    assert _approval_delivery_mode(approval) == "static-auto"
+    static = SimpleNamespace(static_auto_prepared="static-auto-v1",
+                             managed_proof_delivery_mode=None, include_needs_review=False)
+    assert _matches_prepared_delivery_mode(static, "static-auto")
+    assert not _matches_prepared_delivery_mode(static, "review")
+    assert not _matches_prepared_delivery_mode(static, "auto")
+    static.include_needs_review = True
+    assert not _matches_prepared_delivery_mode(static, "static-auto")
