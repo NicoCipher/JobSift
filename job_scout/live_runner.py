@@ -555,12 +555,16 @@ def run_once(
         and config.destination_id in {None, binding.destination_id}
     )
     if strict_bound:
+        from job_scout.storage.postgres import PostgresRepository
+
         preflight = guard_before_mutation(
             config.database_path,
             binding,
             plan_path=config.plan_path if brief_override is None else None,
             reconciliation_allowed=(not config.discard_prepared and ashby_publication_proofs is None
                                     and employer_publication_proofs is None),
+            **({"bound_repository": repository} if static_auto_preparation
+               and type(repository) is PostgresRepository else {}),
         )
         if preflight is not None:
             return preflight
