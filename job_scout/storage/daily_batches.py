@@ -1182,7 +1182,13 @@ class DailyBatchStore:
             return current_brief
         return None
 
-    def _verify_selected(self, c, result, *, expected_profile_control_sha256=None):
+    def _verify_selected(self, c, result, *, expected_profile_control_sha256=None, static_auto_control=None):
+        if (result.request.static_auto_prepared is not None) != (static_auto_control is not None):
+            raise RetryableDestinationConflict("static automatic prepared commitment held")
+        if static_auto_control is not None:
+            from job_scout.strict_release_guard import check_static_auto_control
+
+            check_static_auto_control(c, result, static_auto_control, now=datetime.now(UTC))
         current_brief = self._verify_managed_publication_scope(c, result.request,
             **({"expected_profile_control_sha256": expected_profile_control_sha256}
                if expected_profile_control_sha256 is not None else {}))
@@ -1213,8 +1219,21 @@ class DailyBatchStore:
                     "prepared posting is no longer fresh at delivery: HPE refresh incomplete"
                 )
         from job_scout.compact_core_proof import CoreCompactPublicationProof, requires_compact_proof
+        from job_scout.posting_freshness import (
+            EMPLOYER_PUBLICATION_PROOF_TYPES,
+            AshbyPublicationProof,
+        )
 
         for v in candidates:
+            if static_auto_control is not None and (
+                v.match.decision is not MatchDecision.STRONG_MATCH
+                or not isinstance(
+                    result.request.publication_proof_for(v.job.id, v.job.source),
+                    (AshbyPublicationProof, *EMPLOYER_PUBLICATION_PROOF_TYPES),
+                )
+                or not (v.job.description_text or "").strip()
+            ):
+                raise RetryableDestinationConflict("static automatic application or description held")
             mandatory_only = False
             if requires_compact_proof(v.job):
                 proof = result.request.publication_proof_for(v.job.id, v.job.source)
@@ -1340,6 +1359,7 @@ class DailyBatchStore:
         preview_gate=None,
         after_commit=None,
         expected_profile_control_sha256=None,
+        static_auto_control=None,
     ):
         """Journal and deliver only the exact generation that was guarded."""
         if confirmed_existing_only and (not reconcile_only or expected_generation_id is None):
@@ -1347,6 +1367,11 @@ class DailyBatchStore:
         from job_scout.strict_release_guard import _scope_errors, check_locked_scope
 
         preview = preview_gate is not None
+        if static_auto_control is not None and (
+            preview or reconcile_only or confirmed_existing_only or publish_checked is None
+            or expected_generation_id is None or expected_profile_control_sha256 is not None
+        ):
+            raise ValueError("static automatic commitment requires a fresh checked registered append")
         if expected_profile_control_sha256 is not None and (preview or reconcile_only or publish_checked is None):
             raise ValueError("automatic control commitment requires a fresh checked append")
         if after_commit is not None and (preview or reconcile_only or not callable(after_commit)):
@@ -1360,7 +1385,8 @@ class DailyBatchStore:
                 return ()
             return self._verify_selected(c, result,
                 **({"expected_profile_control_sha256": expected_profile_control_sha256}
-                   if expected_profile_control_sha256 is not None else {}))
+                   if expected_profile_control_sha256 is not None else {}),
+                **({"static_auto_control": static_auto_control} if static_auto_control is not None else {}))
 
         def check_peer(c, result):
             if not preview:
@@ -1438,6 +1464,8 @@ class DailyBatchStore:
                     check_peer(c, result)
                     verify_selected(c, result)
                     rows = self._frozen_rows(c, result, capture=frozen_rows_witness)
+                    if static_auto_control is not None and (len(rows)!=1 or not str(rows[0].get("Job Description", "")).strip()):
+                        raise RetryableDestinationConflict("static automatic verified description held")
                     if not preview and not self._providers_allowed(result, rows):
                         # There is no external append journal; the existing
                         # stale-unpublished path may safely prepare a new batch.
@@ -1579,7 +1607,7 @@ class DailyBatchStore:
                     and not provider_paused
                     and (current != after or getattr(result.request, "observation_expires_at", None) is None)
                 ):
-                    if strict_binding is None and not require_original_proof and paired is None and not preview and not pair_guard:
+                    if strict_binding is None and not require_original_proof and paired is None and not preview and not pair_guard and static_auto_control is None:
                         publish(rows, before, after)
                     else:
                         if publish_checked is None:
@@ -1588,7 +1616,7 @@ class DailyBatchStore:
                             )
 
                         def verify_before_append():
-                            if paired is not None or preview:
+                            if paired is not None or preview or static_auto_control is not None:
                                 try:
                                     check_peer(c, result)
                                     verify_selected(c, result)
