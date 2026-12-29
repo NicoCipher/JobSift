@@ -305,13 +305,19 @@ def finalize_daily_batch(
     reconcile_only: bool = False,
     confirmed_existing_only: bool = False,
     expected_profile_control_sha256: str | None = None,
+    static_auto_control=None,
 ) -> DailyBatchResult:
     if confirmed_existing_only and (not reconcile_only or expected_generation_id is None):
         raise ValueError("confirmed-only recovery requires an exact generation and reconcile-only mode")
     from job_scout.strict_release_guard import active_binding
 
     binding = active_binding()
-    initialized_only = confirmed_existing_only or binding is not None
+    if static_auto_control is not None and (
+        binding is None or binding.authority != "file" or expected_generation_id is None
+        or reconcile_only or confirmed_existing_only or expected_profile_control_sha256 is not None
+    ):
+        raise ValueError("static automatic commitment requires exact file-authorized fresh append")
+    initialized_only = confirmed_existing_only or binding is not None or static_auto_control is not None
     store = (
         DailyBatchStore(repository, initialize=False)
         if initialized_only else DailyBatchStore(repository)
@@ -320,6 +326,8 @@ def finalize_daily_batch(
     generation_id = DailyBatchStore._require_generation(
         result, expected_generation_id
     )
+    if static_auto_control is not None and not result.request.destination.startswith("client-sheet:"):
+        raise ValueError("static automatic commitment requires registered Sheet")
     if result.status == "delivered":
         return result
     require_paired_registered_sheet(result.request.client_id, result.request.destination)
@@ -380,6 +388,7 @@ def finalize_daily_batch(
                 **({"confirmed_existing_only": True} if confirmed_existing_only else {}),
                 **({"expected_profile_control_sha256": expected_profile_control_sha256}
                    if expected_profile_control_sha256 is not None else {}),
+                **({"static_auto_control": static_auto_control} if static_auto_control is not None else {}),
                 **({"after_commit": publisher.project_confirmed_dates}
                    if not reconcile_only and publisher.project_date else {}),
             )
