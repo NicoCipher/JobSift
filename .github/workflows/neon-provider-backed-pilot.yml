@@ -1,6 +1,6 @@
 name: Protected provider-backed Neon delivery pilot
 
-# Manual, disabled by default. No scheduled trigger or source operation.
+# Manual, disabled by default. No scheduled trigger.
 on:
   workflow_dispatch:
 
@@ -27,7 +27,7 @@ jobs:
           python-version: '3.12'
       - name: Install existing native and Sheets runtime
         run: python -m pip install -e '.[sheets,postgres]'
-      - name: Execute exact owner-approved already-prepared receipt once
+      - name: Run approved delivery operation once
         env:
           GITHUB_TOKEN: ${{ github.token }}
           JOBSIFT_NEON_TRANSFER_GUARD: 'true'

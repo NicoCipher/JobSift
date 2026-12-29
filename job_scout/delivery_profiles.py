@@ -485,55 +485,62 @@ class ClientDeliveryProfileStore:
         destination = ClientSheetDestinationStore(self.repository).get(
             profile.client_id, profile.destination_id, require_ready=False
         )
-        start, end = self._day_window(profile, now)
-        alias = paired_legacy_destination(profile.client_id, destination)
+        # Preserve the original day snapshot before opening the connection.
+        current = now or datetime.now(UTC)
         with self.repository.connect() as connection:
+            return self.delivered_today_under_lock(connection, profile, destination, now=current)
+
+    @staticmethod
+    def delivered_today_under_lock(connection, profile, destination, *, now=None):
+        """Same existing quota accounting, inside a caller's writer transaction."""
+        start, end = ClientDeliveryProfileStore._day_window(profile, now)
+        alias = paired_legacy_destination(profile.client_id, destination)
+        observed_sql = (
+            "SELECT normalized_url FROM destination_observed_links "
+            "WHERE client_id=? AND destination=? "
+            "AND first_observed_at>=? AND first_observed_at<?"
+        )
+        table_exists_sql = (
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_batches'"
+        )
+        dates = (start.isoformat(), end.isoformat())
+        observed_params = (profile.client_id, destination.logical_uri, *dates)
+        if alias is not None:
+            # A prior-day observation of the same canonical link must not
+            # become today's usage merely because it was re-observed after
+            # registration. The bounded current-day rows anti-join exact
+            # earlier membership, not a full history payload.
             observed_sql = (
-                "SELECT normalized_url FROM destination_observed_links "
-                "WHERE client_id=? AND destination=? "
-                "AND first_observed_at>=? AND first_observed_at<?"
+                "SELECT d.normalized_url FROM destination_observed_links d "
+                "WHERE d.client_id=? AND d.destination IN (?,?) "
+                "AND d.first_observed_at>=? AND d.first_observed_at<? "
+                "AND NOT EXISTS (SELECT 1 FROM destination_observed_links p "
+                "WHERE p.client_id=d.client_id AND p.destination IN (?,?) "
+                "AND p.normalized_url=d.normalized_url AND p.first_observed_at<?)"
             )
-            table_exists_sql = (
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_batches'"
-            )
-            dates = (start.isoformat(), end.isoformat())
-            observed_params = (profile.client_id, destination.logical_uri, *dates)
-            if alias is not None:
-                # A prior-day observation of the same canonical link must not
-                # become today's usage merely because it was re-observed after
-                # registration. The bounded current-day rows anti-join exact
-                # earlier membership, not a full history payload.
-                observed_sql = (
-                    "SELECT d.normalized_url FROM destination_observed_links d "
-                    "WHERE d.client_id=? AND d.destination IN (?,?) "
-                    "AND d.first_observed_at>=? AND d.first_observed_at<? "
-                    "AND NOT EXISTS (SELECT 1 FROM destination_observed_links p "
-                    "WHERE p.client_id=d.client_id AND p.destination IN (?,?) "
-                    "AND p.normalized_url=d.normalized_url AND p.first_observed_at<?)"
-                )
-                observed_params = (profile.client_id, destination.logical_uri, alias, *dates,
-                                   destination.logical_uri, alias, dates[0])
-                has_batches = connection.execute(table_exists_sql).fetchone() is not None
-                if has_batches:
-                    require_no_unresolved_legacy_append(connection, profile.client_id, alias)
-            links = {
-                row["normalized_url"]
-                for row in connection.execute(observed_sql, observed_params).fetchall()
-            }
-            if alias is not None:
-                links = {canonicalize_url(value) for value in links}
-                if has_batches:
-                    links.difference_update(confirmed_legacy_candidates(
-                        connection, client_id=profile.client_id, legacy_destination=alias,
-                        candidates=links, before=start,
-                    ))
-            else:
-                has_batches = connection.execute(table_exists_sql).fetchone() is not None
+            observed_params = (profile.client_id, destination.logical_uri, alias, *dates,
+                               destination.logical_uri, alias, dates[0])
+            has_batches = connection.execute(table_exists_sql).fetchone() is not None
             if has_batches:
-                links.update(frozen_delivered_links(
-                    connection, client_id=profile.client_id, destination=destination.logical_uri,
-                    start=start, end=end, legacy_destination=alias,
+                require_no_unresolved_legacy_append(connection, profile.client_id, alias)
+        links = {
+            row["normalized_url"]
+            for row in connection.execute(observed_sql, observed_params).fetchall()
+        }
+        if alias is not None:
+            links = {canonicalize_url(value) for value in links}
+            if has_batches:
+                links.difference_update(confirmed_legacy_candidates(
+                    connection, client_id=profile.client_id, legacy_destination=alias,
+                    candidates=links, before=start,
                 ))
+        else:
+            has_batches = connection.execute(table_exists_sql).fetchone() is not None
+        if has_batches:
+            links.update(frozen_delivered_links(
+                connection, client_id=profile.client_id, destination=destination.logical_uri,
+                start=start, end=end, legacy_destination=alias,
+            ))
 
         return len(links)
 

@@ -471,3 +471,137 @@ def _exercise_recurring_handoff(repo, scope, brief, profile, employer, monkeypat
         invoke(True)
     assert calls == ["list"]
     return batch, expiry, result
+
+
+def test_direct_native_source_and_release_one_counted_session(migration_database, monkeypatch, tmp_path):  # noqa: F811
+    """One existing direct employer-board observation and counted original writer."""
+    import json
+
+    import psycopg
+    from psycopg.rows import dict_row
+    from test_ashby_board_review import _row
+    from test_headcountlabs_verify import US_BRIEF
+
+    from job_scout import headcount_hourly_session, managed_receipt_release, manual_yield
+    from job_scout import neon_provider_backed_pilot as pilot
+    from job_scout.headcount_precharged_verification import recurring_profile_control_sha256
+    from job_scout.production_registry import ProductionSourceRegistry
+    from job_scout.strict_generation_scope import Binding
+
+    assert migration_database == _LOCAL_DB
+    monkeypatch.setenv("JOBSIFT_NEON_TRANSFER_GUARD", "true")
+    monkeypatch.setattr(socket.socket, "connect", lambda *args: pytest.fail("network forbidden"))
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args: pytest.fail("DNS forbidden"))
+    now = datetime.now(UTC)
+    deadline = now + timedelta(minutes=5)
+    monkeypatch.setattr(pilot, "_PILOT_END", now + timedelta(hours=1))
+    brief = SearchBrief.model_validate(US_BRIEF.model_dump(mode="json") | {
+        "client_id": "nicocipher",
+        "work_mode": US_BRIEF.work_mode.model_dump(mode="json") | {"reject_recurring_in_person_attendance": True},
+        "posting_freshness": {"max_age_hours": 72, "unknown_policy": "reject"},
+    })
+    files = tmp_path / "config"
+    (files / "source_registries").mkdir(parents=True)
+    (files / "sourcing_plans").mkdir()
+    raw = brief.model_dump_json().encode()
+    (files / "search_briefs").mkdir()
+    brief_path = files / "search_briefs" / "sample-revision.json"
+    brief_path.write_bytes(raw)
+    (files / "sourcing_plans" / "plan.json").write_text(json.dumps({
+        "plan_id": "fixture-plan", "search_brief": "../search_briefs/sample-revision.json",
+        "database": "unused.db", "csv": "unused.csv",
+        "targets": [{"source": "ashby", "company": "Fixture", "board": "acme"}],
+    }))
+    registry = ProductionSourceRegistry.model_validate({
+        "registry_id": "fixture", "target_universe_git_blob_sha": "a"*40,
+        "health_manifest_sha256": "a"*64, "health_evidence_updated_at": now.isoformat(),
+        "target_counts_by_source": {"ashby": 1},
+        "targets": [{"target_identity": "ashby:acme", "source": "ashby",
+                     "coordinates": {"board": "acme"}, "company_hint": "Fixture"}],
+    })
+    registry_bytes = registry.model_dump_json().encode()
+    (files / "source_registries" / "production_active_v1.json").write_bytes(registry_bytes)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("JOBSIFT_PLAN_DIR", str(files / "sourcing_plans"))
+    binding = Binding(brief.client_id, "primary-jobs", "fixture-plan", "file", brief_path.stem,
+                      hashlib.sha256(raw).hexdigest())
+    from dataclasses import asdict
+    monkeypatch.setenv("JOBSIFT_STRICT_DELIVERY_BINDING", json.dumps(asdict(binding)))
+    monkeypatch.setattr(manual_yield, "_US_TAB", hashlib.sha256(b"fixture-sheet:17").hexdigest())
+    physical = []
+
+    def controlled(*, site, database_url, **kwargs):
+        assert site == "repository" and database_url == _LOCAL_DB
+        physical.append(1)
+        return psycopg.connect(_LOCAL_DB, **kwargs)
+
+    def admitted():
+        return SequentialCountedRepositorySession(controlled_connector=controlled, database_url=_LOCAL_DB,
+                                                   row_factory=dict_row, clock=lambda: datetime.now(UTC),
+                                                   deadline=deadline, max_leases=64)
+
+    gateway = Gateway()
+    gateway.rows = [["Role", "Company", "URL", "Description"]]
+    with admitted():
+        repo = PostgresRepository(_LOCAL_DB, initialized_only=True)
+        destination = ClientSheetDestinationStore(repo).register_google_sheet(
+            client_id=brief.client_id, destination_id=binding.destination_id, display_name="Fixture",
+            spreadsheet="fixture-sheet", tab_name="Jobs",
+            column_mapping={"Job Title": "Role", "Company Name": "Company", "Job Link": "URL",
+                            "Job Description": "Description"}, gateway=gateway,
+        )
+        profiles = ClientDeliveryProfileStore(repo)
+        profile = profiles.upsert(client_id=brief.client_id, destination_id=destination.destination_id,
+                                  sourcing_plan_id=binding.plan_id, daily_quota=1, timezone="UTC",
+                                  status="active", delivery_mode="auto")
+    intent = pilot.DirectNativePilotApproval(
+        brief.client_id, delivery_profile_control_id(brief.client_id, destination.destination_id),
+        destination.destination_id, destination.config_sha256, destination.spreadsheet_id, destination.sheet_id,
+        recurring_profile_control_sha256(profile, destination.config_sha256), binding.plan_id,
+        binding.revision, binding.digest, hashlib.sha256(registry_bytes).hexdigest(), "acme", now, deadline,
+    )
+    scope = pilot.DirectNativePilotScope(
+        "fixture-org", "withered-sound-28731894", "123", "b"*40, "c"*64,
+        pilot._digest(asdict(intent)), "d"*64, now, deadline, 1_000_000, "e"*64, "f"*64,
+    )
+    receipt = pilot.ConsumedProviderPilot(scope, "a"*64, now, str(uuid4()))
+    calls = []
+    row = _row(1, publishedAt=(now-timedelta(hours=1)).isoformat())
+
+    def employer(request):
+        calls.append(str(request.url))
+        assert request.method == "GET"
+        if request.url.host == "api.ashbyhq.com":
+            return httpx.Response(200, json={"jobs": [row]})
+        assert str(request.url) == row["applyUrl"]
+        return httpx.Response(200, text=FORM, headers={"content-type": "text/html"})
+
+    client_type = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: client_type(transport=httpx.MockTransport(employer),
+                                                                    trust_env=False, follow_redirects=False))
+    monkeypatch.setattr(headcount_hourly_session, "_direct_client", lambda *_: True)
+
+    def fake_gateway(*, registration, authorize_write, approved_link):
+        assert registration.config_sha256 == destination.config_sha256
+        assert approved_link == row["applyUrl"]
+        gateway._append_attempted = False
+        append = gateway.append_table_rows
+        def checked_append(spreadsheet, tab, rows):
+            authorize_write()
+            assert not gateway._append_attempted
+            gateway._append_attempted = True
+            return append(spreadsheet, tab, rows)
+        gateway.append_table_rows = checked_append
+        return gateway
+
+    monkeypatch.setattr(managed_receipt_release, "GoogleSheetsGateway", fake_gateway)
+    physical.clear()
+    session = admitted()
+    with session:
+        repo = PostgresRepository(_LOCAL_DB, initialized_only=True)
+        result = pilot._run_direct_native_pilot(repo, scope, intent, receipt, clock=lambda: datetime.now(UTC),
+                                                authorize=lambda s, a: s == scope and a == intent)
+        assert result == {"confirmed_rows": 1, "append_attempts": 1, "replay_appends": 0, "employer_requests": 2}
+        assert session._leases <= 64
+    assert len(physical) == 1 and len(calls) == 2 and gateway.appends == 1
+    assert gateway.rows[-1][3].strip()

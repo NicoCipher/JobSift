@@ -70,6 +70,9 @@ class DailyBatchRequest(BatchModel):
     # Explicit automatic-profile proof preparation authority; omission preserves
     # historical review-only receipt serialization.
     managed_proof_delivery_mode: Literal["auto"] | None = None
+    # Exact static file-profile preparation; old managed/ordinary receipts
+    # cannot be treated as a protected automatic static append.
+    static_auto_prepared: Literal["static-auto-v1"] | None = None
 
     @model_serializer(mode="wrap")
     def preserve_legacy_serialization(self, handler):
@@ -82,6 +85,8 @@ class DailyBatchRequest(BatchModel):
             serialized.pop("employer_publication_proofs", None)
         if self.managed_proof_delivery_mode is None:
             serialized.pop("managed_proof_delivery_mode", None)
+        if self.static_auto_prepared is None:
+            serialized.pop("static_auto_prepared", None)
         return serialized
 
     @field_validator("original_publication_proofs", "ashby_publication_proofs", "employer_publication_proofs")
@@ -204,6 +209,21 @@ class DailyBatchRequest(BatchModel):
             }
         ):
             raise ValueError("automatic managed publication requires exact verified-only proof scope")
+        if self.static_auto_prepared is not None and (
+            (self.client_id, self.destination_id, self.destination) !=
+            ("nicocipher", "primary-jobs", "client-sheet://primary-jobs")
+            or self.include_needs_review or self.requested_quota != 1
+            or self.managed_proof_delivery_mode is not None or compact
+            or self.original_publication_proofs is not None
+            or not self.destination_config_sha256 or not self.brief_revision_id
+            or self.brief_revision_id.startswith("operator-r")
+            or not self.brief_sha256 or self.match_scope_id != self.brief_sha256
+            or len(self.candidate_job_ids) != 1
+            or tuple(proof.job_id for proof in (
+                *(self.ashby_publication_proofs or ()), *(self.employer_publication_proofs or ()),
+            )) != self.candidate_job_ids
+        ):
+            raise ValueError("static automatic preparation requires exact native file scope")
         if self.observation_expires_at is not None and (
             self.observation_expires_at.utcoffset() is None
             or self.completeness != "partial"

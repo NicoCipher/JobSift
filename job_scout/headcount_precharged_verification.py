@@ -430,6 +430,16 @@ def _route_native(page, scope, *, preparation, approved_companies, brief, client
 
 def _ashby_board_fallback(preparation, scope, brief, client, target, authorize):
     """Reuse one Ashby capture and one form under the claimed native grant."""
+    def current():
+        if (not preparation.active(brief) or not _mixed_profile_matches(preparation, scope)
+                or authorize() is not True or preparation.clock() >= preparation.grant.expires_at):
+            raise IndexJournalHeld("recurring verification held")
+
+    return _run_bound_ashby_board(preparation, brief, client, target, current)
+
+
+def _run_bound_ashby_board(preparation, brief, client, target, current):
+    """Shared native operation; only a caller's existing admission may authorize I/O."""
     from job_scout.ashby_board_review import (
         select_board_candidate,
         stage_verified_ashby_publication,
@@ -444,11 +454,6 @@ def _ashby_board_fallback(preparation, scope, brief, client, target, authorize):
     destination = f"client-sheet://{preparation.grant.config.destination_id}"
     preparation.board_attempted = True
     expected = scoped_job_get_urls("ashby", (board, ""), None)[0]
-
-    def current():
-        if (not preparation.active(brief) or not _mixed_profile_matches(preparation, scope)
-                or authorize() is not True or preparation.clock() >= preparation.grant.expires_at):
-            raise IndexJournalHeld("recurring verification held")
 
     def fence(request):
         nonlocal expected

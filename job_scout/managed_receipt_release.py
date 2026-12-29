@@ -52,19 +52,37 @@ class ManagedAutomaticReleaseApproval(ManagedReleaseApproval):
     delivery_mode: Literal["auto"] = "auto"
 
 
+@dataclass(frozen=True, repr=False)
+class StaticAutomaticReleaseApproval(ManagedReleaseApproval):
+    """Distinct exact original file-profile authority; same registered writer."""
+
+    profile_control_sha256: str
+    plan_id: str
+    brief_revision_id: str
+    brief_sha256: str
+    issued_at: datetime
+    delivery_mode: Literal["static-auto-v1"] = "static-auto-v1"
+
+
 def _approval_delivery_mode(approval):
     if type(approval) is ManagedReleaseApproval:
         return "review"
     if type(approval) is ManagedAutomaticReleaseApproval and approval.delivery_mode == "auto":
         return "auto"
+    if type(approval) is StaticAutomaticReleaseApproval and approval.delivery_mode == "static-auto-v1":
+        return "static-auto"
     _hold()
 
 
 def _matches_prepared_delivery_mode(request, expected_mode):
+    static_marker = getattr(request, "static_auto_prepared", None)
     if expected_mode == "review":
-        return request.managed_proof_delivery_mode is None
+        return request.managed_proof_delivery_mode is None and static_marker is None
+    if expected_mode == "static-auto":
+        return (static_marker == "static-auto-v1"
+                and request.managed_proof_delivery_mode is None and request.include_needs_review is False)
     return (expected_mode == "auto" and request.managed_proof_delivery_mode == "auto"
-            and request.include_needs_review is False)
+            and static_marker is None and request.include_needs_review is False)
 
 
 def release_managed_receipt(*, repository, approval, authorize, clock, native_projection=None):
@@ -82,8 +100,30 @@ def release_managed_receipt(*, repository, approval, authorize, clock, native_pr
 
 def _release(repository, approval, authorize, clock, *, native_projection=None):
     expected_mode = _approval_delivery_mode(approval)
-    if expected_mode == "review" and native_projection is not None:
+    if expected_mode != "auto" and native_projection is not None:
         _hold()
+    static_control = None
+    if expected_mode == "static-auto":
+        from datetime import timedelta
+
+        from job_scout.strict_generation_scope import Binding
+        from job_scout.strict_release_guard import StaticAutoReleaseControl, active_binding
+
+        if (
+            type(approval.issued_at) is not datetime or approval.issued_at.tzinfo is not UTC
+            or type(approval.expires_at) is not datetime or approval.expires_at.tzinfo is not UTC
+            or not approval.issued_at <= clock() < approval.expires_at <= approval.issued_at + timedelta(minutes=10)
+            or approval.action not in ("append_one", "append_one_with_date")
+            or (approval.client_id, approval.destination_id) != ("nicocipher", "primary-jobs")
+            or active_binding() != Binding(approval.client_id, approval.destination_id, approval.plan_id,
+                                           "file", approval.brief_revision_id, approval.brief_sha256)
+        ):
+            _hold()
+        static_control = StaticAutoReleaseControl(
+            approval.batch_id, approval.generation_id, approval.evaluation_id,
+            approval.profile_control_sha256, approval.destination_sha256,
+            approval.issued_at, approval.expires_at,
+        )
     if expected_mode == "auto" and approval.action != "reconcile_only":
         from job_scout.native_prepared_release_check import native_approval_matches
 
@@ -136,7 +176,10 @@ def _release(repository, approval, authorize, clock, *, native_projection=None):
             or batch.generation_id != approval.generation_id or request.evaluation_id != approval.evaluation_id
             or batch.selected_count != 1 or len(batch.items) != 1
             or batch.counts.needs_review_postings or not _matches_prepared_delivery_mode(request, expected_mode)
-            or not (request.brief_revision_id or "").startswith("operator-r")
+            or (expected_mode != "static-auto" and not (request.brief_revision_id or "").startswith("operator-r"))
+            or (expected_mode == "static-auto" and
+                (request.brief_revision_id, request.brief_sha256, request.match_scope_id) !=
+                (approval.brief_revision_id, approval.brief_sha256, approval.brief_sha256))
             or request.max_posting_age_hours is None or request.max_posting_age_hours > 72
             or request.unknown_posting_age_policy != "reject"):
         _hold()
@@ -170,7 +213,9 @@ def _release(repository, approval, authorize, clock, *, native_projection=None):
                 _hold()
         else:
             profile = profiles.get(approval.client_id, approval.destination_id)
-        if profile.status != "active" or profile.delivery_mode != expected_mode:
+        if profile.status != "active" or profile.delivery_mode != (
+            "auto" if expected_mode == "static-auto" else expected_mode
+        ):
             _hold()
     elif not all(journal) or journal[0] == journal[1]:
         _hold()
@@ -191,8 +236,12 @@ def _release(repository, approval, authorize, clock, *, native_projection=None):
             _hold()
         check_authority()
         try:
-            result = finalize_daily_batch(**release, **({"expected_profile_control_sha256": native_projection.profile_control_sha256}
-                if expected_mode == "auto" else {}))
+            result = finalize_daily_batch(
+                **release,
+                **({"expected_profile_control_sha256": native_projection.profile_control_sha256}
+                   if expected_mode == "auto" else {}),
+                **({"static_auto_control": static_control} if expected_mode == "static-auto" else {}),
+            )
         except RetryableDestinationConflict:
             if not gateway._append_attempted:
                 _hold()

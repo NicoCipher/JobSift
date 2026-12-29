@@ -319,10 +319,14 @@ def _review_preview_invocation(database_path: Path, control_id: str | None) -> b
             enabled != "true" or not policy_path or not control_id
             or os.getenv("JOBSIFT_FAN_IN_REPORT") is not None
             or os.getenv("JOBSIFT_CYPHER_RANKED") == "true"
-            or active_binding() is not None
         ):
             raise ValueError("incompatible or missing Review preview controls")
         authorization = load_preview_policy(Path(policy_path))
+        binding = active_binding()
+        if authorization.static_file_sha256 != (binding.digest if binding is not None and binding.authority == "file" else None):
+            raise ValueError("incompatible Review preview file scope")
+        if binding is not None and binding.authority != "file":
+            raise ValueError("Review preview requires explicit file scope or managed registration")
         if control_id != delivery_profile_control_id(
             authorization.client_id, authorization.verified_destination_id,
         ):

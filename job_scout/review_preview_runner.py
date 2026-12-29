@@ -43,11 +43,13 @@ def load_preview_policy(path: Path) -> ReviewPreviewAuthorization:
     if len(raw) > 8192:
         raise ValueError("Review preview policy too large")
     policy = json.loads(raw, object_pairs_hook=_unique_object)
+    static = isinstance(policy, dict) and policy.get("version") == "review-preview-v2"
+    expected_fields = _POLICY_FIELDS | ({"static_file_sha256"} if static else set())
     if (
-        not isinstance(policy, dict) or set(policy) != _POLICY_FIELDS
-        or policy["version"] != "review-preview-v1"
+        not isinstance(policy, dict) or set(policy) != expected_fields
+        or policy["version"] not in {"review-preview-v1", "review-preview-v2"}
         or any(not isinstance(policy[name], str) or not policy[name]
-               for name in _POLICY_FIELDS - {"allowlist"})
+               for name in expected_fields - {"allowlist"})
         or not isinstance(policy["allowlist"], list)
         or not policy["allowlist"]
         or any(not isinstance(pair, list) or len(pair) != 2
@@ -61,17 +63,29 @@ def load_preview_policy(path: Path) -> ReviewPreviewAuthorization:
         policy["verified_config_sha256"], policy["preview_destination_id"],
         policy["preview_config_sha256"],
         tuple((provider, tuple(missing)) for provider, missing in policy["allowlist"]),
+        static_file_sha256=policy.get("static_file_sha256"),
     )
 
 
 def run_review_preview(*, repository, authorization, key, gateway_factory):
     """At most one receipt per invocation; unresolved append recovery comes first."""
+    from job_scout.strict_release_guard import active_binding, static_automatic_target_matches
+
+    binding = active_binding()
+    if authorization.static_file_sha256 is not None:
+        if (not static_automatic_target_matches(binding)
+                or binding.digest != authorization.static_file_sha256
+                or (binding.client_id, binding.destination_id) !=
+                (authorization.client_id, authorization.verified_destination_id)):
+            raise ValueError("static Review preview scope held")
+    elif binding is not None:
+        raise ValueError("managed Review preview cannot use a static scope")
     private = DeferredReviewStore(
         repository,
         profile_id=delivery_profile_control_id(
             authorization.client_id, authorization.verified_destination_id,
         ),
-        key=key,
+        key=key, static_binding=binding,
     )
     gate = _PreviewGate(repository, private, authorization)
     # First look for an exact prior journal; a paused profile may only
