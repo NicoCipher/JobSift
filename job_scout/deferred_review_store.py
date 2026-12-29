@@ -538,3 +538,33 @@ class DeferredReviewStore:
             | self._personio_conflicts((), permitted)
         )
         return [item for item in permitted if self._id(item) not in closed]
+
+
+class StaticRegistrationOnly:
+    """Verified-only source registration; no key, uncertain read, or writer.
+
+    Existing private observations are never ignored or replaced; a current
+    encrypted snapshot requires the ordinary authenticated path instead.
+    """
+
+    def __init__(self, repository, *, profile_id, static_binding):
+        from job_scout.strict_release_guard import active_binding, static_automatic_target_matches
+
+        if (not static_automatic_target_matches(static_binding) or active_binding() != static_binding
+                or profile_id != delivery_profile_control_id(static_binding.client_id, static_binding.destination_id)):
+            raise ValueError("invalid static registration scope")
+        self.repository = repository
+        self.profile_id = profile_id
+        self.static_binding = static_binding
+
+    _registered_config = DeferredReviewStore._registered_config
+
+    def load_registered_brief(self, client_id):
+        with self.repository.connect() as connection:
+            registered = self._registered_config(connection, client_id)
+            if connection.execute(
+                "SELECT 1 FROM source_discovery_cursors WHERE discovery_source=? AND query_id=?",
+                (_NS, self.profile_id),
+            ).fetchone() is not None:
+                raise ValueError("existing private evidence requires authenticated scope")
+            return registered.brief
