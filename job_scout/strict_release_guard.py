@@ -7,6 +7,9 @@ import os
 import sqlite3
 from collections.abc import Callable
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 
 from job_scout.delivery_destinations import logical_destination
@@ -215,6 +218,70 @@ def requested_bound(database: Path, binding: Binding, batch_id: str) -> bool:
             "SELECT client_id,destination FROM daily_batches WHERE batch_id=?", (batch_id,)
         ).fetchone()
         return row is not None and _target_matches(c, binding, row["client_id"], row["destination"])
+
+
+@dataclass(frozen=True, repr=False)
+class StaticAutoReleaseControl:
+    """Exact existing static client commitment, not an admission issuer.
+
+    Only a separately authenticated, counted one-use host may construct this
+    after authenticating owner permission, the registered destination and the
+    selected generation. The ordinary CLI/scheduler never constructs it.
+    """
+
+    batch_id: str
+    generation_id: str
+    evaluation_id: str
+    profile_control_sha256: str
+    destination_config_sha256: str
+    issued_at: datetime
+    expires_at: datetime
+
+
+def check_static_auto_control(c, result, control, *, now):
+    """Refuse a new append if the original Cypher profile/authority changed.
+
+    Invoked inside the existing writer transaction, never from a Sheet-only
+    caller. Does not supply owner authority or reserve resource usage.
+    """
+    from job_scout.delivery_destinations import ClientSheetDestinationStore
+    from job_scout.delivery_profiles import ClientDeliveryProfileStore
+    from job_scout.headcount_precharged_verification import recurring_profile_control_sha256
+    from job_scout.manual_yield import _US_TAB
+
+    request = result.request
+    binding = active_binding()
+    if (type(control) is not StaticAutoReleaseControl or type(now) is not datetime or now.tzinfo is not UTC
+            or type(control.issued_at) is not datetime or control.issued_at.tzinfo is not UTC
+            or type(control.expires_at) is not datetime or control.expires_at.tzinfo is not UTC
+            or not control.issued_at <= now < control.expires_at <= control.issued_at + timedelta(minutes=10)
+            or (control.batch_id, control.generation_id, control.evaluation_id) !=
+               (result.batch_id, result.generation_id, request.evaluation_id)
+            or not isinstance(control.profile_control_sha256, str) or not _HEX.fullmatch(control.profile_control_sha256)
+            or not isinstance(control.destination_config_sha256, str) or not _HEX.fullmatch(control.destination_config_sha256)
+            or (request.client_id,request.destination_id,request.destination) !=
+               ("nicocipher","primary-jobs",logical_destination("primary-jobs"))
+            or request.destination_config_sha256 != control.destination_config_sha256
+            or request.requested_quota != 1 or result.selected_count != 1 or request.include_needs_review
+            or not request.uses_bound_publication_proof or request.managed_proof_delivery_mode is not None
+            or request.static_auto_prepared != "static-auto-v1"
+            or binding is None or binding.authority != "file" or not matches(binding,request.client_id,request.destination_id)):
+        raise RetryableDestinationConflict("static automatic control held")
+    profile_row=ClientDeliveryProfileStore._select(c,request.client_id,request.destination_id)
+    destination_row=c.execute("SELECT * FROM client_sheet_destinations WHERE client_id=? AND destination_id=?",
+                              (request.client_id, request.destination_id)).fetchone()
+    if profile_row is None or destination_row is None:
+        raise RetryableDestinationConflict("static automatic control held")
+    profile=ClientDeliveryProfileStore._from_row(profile_row)
+    destination=ClientSheetDestinationStore._from_row(destination_row)
+    if (profile.status!="active" or profile.delivery_mode!="auto" or profile.sourcing_plan_id!=binding.plan_id
+            or destination.status!="ready" or destination.purpose!="verified"
+            or destination.config_sha256!=control.destination_config_sha256
+            or sha256(f"{destination.spreadsheet_id}:{destination.sheet_id}".encode()).hexdigest()!=_US_TAB
+            or not destination.column_mapping.get("Job Description")
+            or recurring_profile_control_sha256(profile,destination.config_sha256)!=control.profile_control_sha256
+            or ClientDeliveryProfileStore.delivered_today_under_lock(c,profile,destination,now=now)>=profile.daily_quota):
+        raise RetryableDestinationConflict("static automatic control held")
 
 
 def _scope_errors(c) -> tuple[type[Exception], ...]:
