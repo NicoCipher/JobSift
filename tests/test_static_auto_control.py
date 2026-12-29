@@ -331,7 +331,8 @@ def test_existing_native_source_preparation_uses_static_file_profile(scoped, mon
         (("gem", frozenset({"gem-fixture"})),), now + timedelta(minutes=5), 2,
     )
     prep = TeamtailorDiscoveryPreparation(repo, grant, private,
-                                         database=config.database_path, clock=lambda: now)
+                                         database=config.database_path, clock=lambda: now,
+                                         expected_static_profile_sha256=control.profile_control_sha256)
     assert prep.active(actual_brief)
     payload = dict(PAYLOAD, first_published_at=(now - timedelta(hours=1)).isoformat(),
                    created_at=(now - timedelta(hours=2)).isoformat(), updated_at=now.isoformat())
@@ -353,6 +354,15 @@ def test_existing_native_source_preparation_uses_static_file_profile(scoped, mon
             assert blocked == "deferred_request_budget" and count == 0 and not calls
             with repo.connect() as connection:
                 assert connection.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
+        with repo.connect() as connection:
+            connection.execute("UPDATE client_delivery_profiles SET daily_quota=2 WHERE client_id=? AND destination_id=?",
+                               (profile.client_id, profile.destination_id))
+        blocked, _, count, _ = prep.verify(lead(), actual_brief, now=now, client=client,
+                                            remaining_requests=2, lead_key="fixture")
+        assert blocked == "deferred_request_budget" and count == 0 and not calls
+        with repo.connect() as connection:
+            connection.execute("UPDATE client_delivery_profiles SET daily_quota=1 WHERE client_id=? AND destination_id=?",
+                               (profile.client_id, profile.destination_id))
         status, _, count, _ = prep.verify(lead(), actual_brief, now=now, client=client,
                                            remaining_requests=2, lead_key="fixture")
     assert status == "employer_publication_verified" and count == len(calls) == 2
