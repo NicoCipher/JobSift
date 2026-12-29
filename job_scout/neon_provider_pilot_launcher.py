@@ -21,12 +21,17 @@ from threading import Lock
 
 import httpx
 
-from job_scout.managed_receipt_release import ManagedReleaseApproval
+from job_scout.managed_receipt_release import ManagedReleaseApproval, StaticAutomaticReleaseApproval
 from job_scout.neon_counted_connector import CountedDatabaseBinding
 from job_scout.neon_counted_relay import RelayTarget
 from job_scout.neon_github_journal_transport import _bad_constant, _unique
 from job_scout.neon_pilot_owner_gate import release_owner_approved_provider_pilot
-from job_scout.neon_provider_backed_pilot import PreparedPilotEvidence, ProviderPilotScope, _hold
+from job_scout.neon_provider_backed_pilot import (
+    PreparedPilotEvidence,
+    ProviderPilotScope,
+    StaticPreparedPilotEvidence,
+    _hold,
+)
 from job_scout.storage.postgres_connect import connect_counted_provider_relay
 
 _CA_FILE = '/etc/ssl/certs/ca-certificates.crt'
@@ -125,10 +130,25 @@ def run_protected_pilot(env, *, clock=_now):
     if env.get('JOBSIFT_NEON_PILOT_ENABLED') != 'true':
         _hold()
     scope = _record(env.get('JOBSIFT_NEON_PILOT_SCOPE'), ProviderPilotScope, ('approved_at', 'deadline'))
-    approval = _record(env.get('JOBSIFT_NEON_PILOT_RECEIPT'), ManagedReleaseApproval, ('expires_at',))
-    evidence = _record(env.get('JOBSIFT_NEON_PILOT_PREPARED_EVIDENCE'), PreparedPilotEvidence,
+    # Both wire records are independently pinned by the same owner gate.
+    # Never interpret a managed Review record as a static automatic approval.
+    raw_approval = env.get('JOBSIFT_NEON_PILOT_RECEIPT')
+    if type(raw_approval) is not str or not 0 < len(raw_approval.encode()) <= 16_384:
+        _hold()
+    shape = json.loads(raw_approval, object_pairs_hook=_unique, parse_constant=_bad_constant)
+    if type(shape) is not dict:
+        _hold()
+    static = shape.get("delivery_mode") == "static-auto-v1"
+    approval = _record(raw_approval, StaticAutomaticReleaseApproval if static else ManagedReleaseApproval,
+                       ('expires_at', 'issued_at') if static else ('expires_at',))
+    evidence = _record(env.get('JOBSIFT_NEON_PILOT_PREPARED_EVIDENCE'),
+                       StaticPreparedPilotEvidence if static else PreparedPilotEvidence,
                        ('published_at', 'verified_at', 'proof_expires_at', 'observation_expires_at'))
     host = env.get('JOBSIFT_NEON_PILOT_DB_HOST')
+    if static and (env.get("JOBSIFT_NEON_PILOT_DB_NAME") != "jobsift"
+                   or env.get("JOBSIFT_NEON_PILOT_DB_ROLE") != "jobsift_owner"
+                   or type(scope.max_bytes) is not int or not 0 < scope.max_bytes <= 1_000_000):
+        _hold()
     if type(host) is not str:
         _hold()
     dial = _literal_dial(scope, host, env.get('JOBSIFT_NEON_PILOT_UPSTREAM_IP'))
