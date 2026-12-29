@@ -61,7 +61,7 @@ class NeonWorkflowMutexTests(unittest.TestCase):
 
     def test_db_jobs_use_common_mutex_without_nested_same_group(self):
         for workflow, names, outer_group in (
-            ("refresh-live-inventory", {"plan", "persist-and-deliver", "consume-prepared-auto-proof", "operator-snapshot"}, INVENTORY),
+            ("refresh-live-inventory", {"plan", "persist-and-deliver", "consume-prepared-auto-proof", "operator-snapshot", "scheduled-delivery"}, INVENTORY),
             ("live-source-discovery", {"discover-and-admit"}, "jobsift-live-source-discovery"),
             ("register-client-sheet", {"register"}, "jobsift-client-sheet-registration"),
         ):

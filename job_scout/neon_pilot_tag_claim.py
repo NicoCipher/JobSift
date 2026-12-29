@@ -22,6 +22,8 @@ from job_scout.index_journal_genesis import _api, _install_token
 from job_scout.neon_github_journal_transport import _bad_constant, _unique
 from job_scout.neon_provider_backed_pilot import (
     ConsumedProviderPilot,
+    HourAlreadyClaimed,
+    ScheduledNativeScope,
     _digest,
     _free_plan_valid,
     _hold,
@@ -41,12 +43,12 @@ _REF_SUFFIX = PILOT_TAG.removeprefix('refs/')
 _ROOT = INITIAL_README_HEAD
 
 
-def _verify_tag_rule(rule, *, rule_id, create, owner_observed=None):
+def _verify_tag_rule(rule, *, rule_id, create, owner_observed=None, pattern=PILOT_TAG):
     """Missing bypass identities hold unless separately approved owner witness."""
     if (type(rule) is not dict or type(rule.get('id')) is not int or rule['id'] != rule_id
             or rule.get('source_type') != 'Repository' or rule.get('source') != REPOSITORY_NAME
             or rule.get('target') != 'tag' or rule.get('enforcement') != 'active'
-            or rule.get('conditions') != {'ref_name': {'include': [PILOT_TAG], 'exclude': []}}):
+            or rule.get('conditions') != {'ref_name': {'include': [pattern], 'exclude': []}}):
         _hold()
     rules = rule.get('rules')
     types = ['creation'] if create else ['deletion', 'update']
@@ -125,11 +127,30 @@ def _owner_rule_witness(env, scope, *, creation_rule, immutable_rule, now):
     return rules
 
 
-def _exact_marker(result):
-    if (type(result) is not dict or result.get('ref') != PILOT_TAG
+def _exact_marker(result, tag=PILOT_TAG):
+    if (type(result) is not dict or result.get('ref') != tag
             or type(result.get('object')) is not dict or result['object'].get('type') != 'commit'
             or result['object'].get('sha') != _ROOT):
         _hold()
+
+
+def _reserved_since_checkpoint(scope, records):
+    prefix = "refs/tags/jobsift-neon-hour-"
+    seen = set()
+    if type(records) is not list:
+        _hold()
+    for record in records:
+        ref = record["ref"]
+        hour = datetime.strptime(ref.removeprefix(prefix), "%Y%m%dT%HZ").replace(tzinfo=UTC)
+        _exact_marker(record, prefix + hour.strftime("%Y%m%dT%HZ"))
+        if (hour < scope.original_hour.replace(day=1, hour=0)
+                or hour > scope.original_hour or hour in seen):
+            _hold()
+        seen.add(hour)
+    if scope.original_hour in seen:
+        raise HourAlreadyClaimed("scheduled hour already claimed")
+    # All revisions have a fixed one MB envelope. Retain ambiguous attempts.
+    return sum(1_000_000 for hour in seen if hour >= scope.reconciled_before)
 
 
 class OneUsePilotTagClaim:
@@ -151,6 +172,11 @@ class OneUsePilotTagClaim:
         self._clock = clock
         self._lock = Lock()
         self._attempted = False
+
+    def _tag_policy(self, scope, now):
+        create, immutable = self._rules
+        return PILOT_TAG, PILOT_TAG, _owner_rule_witness(
+            self._env, scope, creation_rule=create, immutable_rule=immutable, now=now)
 
     def __call__(self, scope, observation, free_plan, observed):
         # A rejected/unknown attempt cannot be replaced by a later retry.
@@ -178,7 +204,8 @@ class OneUsePilotTagClaim:
                     or create == immutable or not callable(self._authorize)
                     or not free_plan.captured_at <= observation.captured_at <= observed):
                 _hold()
-            witness = _owner_rule_witness(self._env, scope, creation_rule=create, immutable_rule=immutable, now=current())
+            tag, pattern, witness = self._tag_policy(scope, current())
+            suffix = tag.removeprefix("refs/")
             token = _install_token(client, self._env, current())
             try:
                 current()
@@ -192,28 +219,35 @@ class OneUsePilotTagClaim:
                 if root.get('sha') != _ROOT or root.get('parents') != []:
                     _hold()
                 def verify_rules():
-                    active_witness = _owner_rule_witness(self._env, scope, creation_rule=create,
-                                                         immutable_rule=immutable, now=current())
-                    if active_witness != witness:
+                    if self._tag_policy(scope, current()) != (tag, pattern, witness):
                         _hold()
                     for index, (rule_id, creation) in enumerate(((create, True), (immutable, False))):
                         current()
                         rule = _api(client, token, 'GET', _REPO + '/rulesets/' + str(rule_id), require_uncached=True)
-                        _verify_tag_rule(rule, rule_id=rule_id, create=creation,
+                        _verify_tag_rule(rule, rule_id=rule_id, create=creation, pattern=pattern,
                                          owner_observed=None if witness is None else witness[index])
                 verify_rules()
                 current()
-                if _api(client, token, 'GET', _REPO + '/git/matching-refs/' + _REF_SUFFIX, array=True,
-                        require_uncached=True) != []:
+                if type(scope) is ScheduledNativeScope:
+                    month = scope.original_hour.strftime("%Y%m")
+                    prefix = pattern.removeprefix("refs/")[:-1] + month
+                    records = _api(client, token, 'GET', _REPO + '/git/matching-refs/' + prefix,
+                                   array=True, require_uncached=True, require_complete=True,
+                                   cap=1024 * 1024)
+                    reserved = _reserved_since_checkpoint(scope, records)
+                    if not _observation_valid(scope, observation, current(), prior_reservations=reserved):
+                        _hold()
+                elif _api(client, token, 'GET', _REPO + '/git/matching-refs/' + suffix,
+                          array=True, require_uncached=True) != []:
                     _hold()
                 current()
                 # Atomic create-if-absent. Never PATCH, force, or retry. A lost
                 # response or another winner's tag is not successful admission.
                 result = _api(client, token, 'POST', _REPO + '/git/refs', expected=201,
-                              body={'ref': PILOT_TAG, 'sha': _ROOT})
-                _exact_marker(result)
+                              body={'ref': tag, 'sha': _ROOT})
+                _exact_marker(result, tag)
                 current()
-                _exact_marker(_api(client, token, 'GET', _REPO + '/git/ref/' + _REF_SUFFIX, require_uncached=True))
+                _exact_marker(_api(client, token, 'GET', _REPO + '/git/ref/' + suffix, require_uncached=True), tag)
                 verify_rules()  # A changed rule consumes the attempt and holds before Neon.
             finally:
                 # Short-lived App token never leaves the protected operation.
@@ -221,5 +255,7 @@ class OneUsePilotTagClaim:
             consumed_at = current()
             return ConsumedProviderPilot(scope, _observation_digest(observation, free_plan),
                                          consumed_at, str(uuid4()))
+        except HourAlreadyClaimed:
+            raise
         except Exception:  # noqa: BLE001 -- never expose private scope/token/response or retry.
             _hold()

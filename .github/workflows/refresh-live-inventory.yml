@@ -83,7 +83,7 @@ concurrency:
 
 jobs:
   plan:
-    if: ${{ vars.JOBSIFT_RECURRING_INDEX_JOURNAL_ENABLED != 'true' && inputs.standing_source_only != true }}
+    if: ${{ vars.JOBSIFT_RECURRING_INDEX_JOURNAL_ENABLED != 'true' && inputs.standing_source_only != true && vars.JOBSIFT_SCHEDULED_DELIVERY != 'true' }}
     concurrency:
       group: jobsift-client-delivery-mutation
       queue: max
@@ -611,7 +611,7 @@ jobs:
 
 
   standing_source:
-    if: ${{ vars.JOBSIFT_RECURRING_INDEX_JOURNAL_ENABLED == 'true' && vars.JOBSIFT_NEON_TRANSFER_GUARD == 'true' && github.repository_id == '1356268330' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && !inputs.cypher_ranked && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.standing_source_only == true || inputs.timer_backup == true))) }}
+    if: ${{ (vars.JOBSIFT_SCHEDULED_DELIVERY != 'true' || inputs.standing_source_only == true) && vars.JOBSIFT_RECURRING_INDEX_JOURNAL_ENABLED == 'true' && vars.JOBSIFT_NEON_TRANSFER_GUARD == 'true' && github.repository_id == '1356268330' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && !inputs.cypher_ranked && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.standing_source_only == true || inputs.timer_backup == true))) }}
     environment: jobsift-standing-source-runtime
     permissions:
       contents: read
@@ -670,3 +670,59 @@ jobs:
           path: ${{ runner.temp }}/jobsift-source-verified-private.enc
           if-no-files-found: ignore
           retention-days: 1
+
+  scheduled-delivery:
+    if: ${{ vars.JOBSIFT_SCHEDULED_DELIVERY == 'true' && vars.JOBSIFT_RECURRING_INDEX_JOURNAL_ENABLED == 'true' && vars.JOBSIFT_NEON_TRANSFER_GUARD == 'true' && github.repository_id == '1356268330' && github.ref == 'refs/heads/main' && github.event_name == 'schedule' && github.run_attempt == 1 && github.sha == vars.JOBSIFT_DELIVERY_HEAD }}
+    environment: jobsift-standing-delivery
+    permissions:
+      contents: read
+      actions: read
+    concurrency:
+      group: jobsift-client-delivery-mutation
+      queue: max
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify pinned checkout before loading delivery credentials
+        env:
+          JOBSIFT_INDEX_HCL_SELF_SERVICE_HEAD: ${{ vars.JOBSIFT_DELIVERY_HEAD }}
+        run: |
+          set -euo pipefail
+          test "$JOBSIFT_INDEX_HCL_SELF_SERVICE_HEAD" = "$GITHUB_SHA"
+          git show "$GITHUB_SHA:job_scout/headcount_source_checkout.py" | python -I -S - --approved-checkout
+          python -I -m pip install '.[postgres,sheets]'
+      - name: Verify standing policy and run one counted registered delivery
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          JOBSIFT_SCHEDULED_DELIVERY: ${{ vars.JOBSIFT_SCHEDULED_DELIVERY }}
+          JOBSIFT_RECURRING_INDEX_JOURNAL_ENABLED: ${{ vars.JOBSIFT_RECURRING_INDEX_JOURNAL_ENABLED }}
+          JOBSIFT_NEON_TRANSFER_GUARD: ${{ vars.JOBSIFT_NEON_TRANSFER_GUARD }}
+          JOBSIFT_DELIVERY_HEAD: ${{ vars.JOBSIFT_DELIVERY_HEAD }}
+          JOBSIFT_DELIVERY_OWNER_PUBLIC_KEY: ${{ vars.JOBSIFT_DELIVERY_OWNER_PUBLIC_KEY }}
+          JOBSIFT_DELIVERY_POLICY: ${{ secrets.JOBSIFT_DELIVERY_POLICY }}
+          JOBSIFT_DELIVERY_SIGNATURE: ${{ secrets.JOBSIFT_DELIVERY_SIGNATURE }}
+          JOBSIFT_STRICT_DELIVERY_BINDING: ${{ secrets.JOBSIFT_STRICT_DELIVERY_BINDING }}
+          JOBSIFT_INDEX_WRITER_APP_PEM: ${{ secrets.JOBSIFT_INDEX_WRITER_APP_PEM }}
+          JOBSIFT_DELIVERY_DB_HOST: ${{ secrets.JOBSIFT_DELIVERY_DB_HOST }}
+          JOBSIFT_DELIVERY_UPSTREAM_IP: ${{ secrets.JOBSIFT_DELIVERY_UPSTREAM_IP }}
+          JOBSIFT_DELIVERY_GOOGLE_JSON: ${{ secrets.JOBSIFT_DELIVERY_GOOGLE_JSON }}
+          JOBSIFT_DELIVERY_DSN: ${{ secrets.JOBSIFT_DELIVERY_DSN }}
+          JOBSIFT_DELIVERY_METER_KEY: ${{ secrets.JOBSIFT_DELIVERY_METER_KEY }}
+        # The native verifier also imports reviewed validation modules outside the wheel.
+        run: |
+          python -I - <<'PYTHON'
+          import os, runpy, sys
+          from job_scout.headcount_source_checkout import verify_source_checkout
+          env = dict(os.environ, JOBSIFT_INDEX_HCL_SELF_SERVICE_HEAD=os.environ["JOBSIFT_DELIVERY_HEAD"])
+          verify_source_checkout(env, at_approved_checkout=True, before_install=False)
+          sys.path.append(os.environ["GITHUB_WORKSPACE"])
+          runpy.run_module("job_scout.scheduled_delivery", run_name="__main__")
+          PYTHON
