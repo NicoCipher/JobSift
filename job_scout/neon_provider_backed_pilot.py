@@ -79,6 +79,45 @@ class ProviderPilotScope:
 
 
 @dataclass(frozen=True, repr=False)
+class DirectNativePilotScope:
+    """One specifically approved source-and-deliver operation, not a prepared receipt."""
+
+    org_id: str
+    project_id: str
+    run_id: str
+    head_sha: str
+    approval_sha256: str
+    receipt_sha256: str
+    binding_sha256: str
+    approved_at: datetime
+    deadline: datetime
+    max_bytes: int
+    upstream_ip_sha256: str
+    google_principal_sha256: str
+
+
+@dataclass(frozen=True, repr=False)
+class DirectNativePilotApproval:
+    """Exact owner intent; no proof or candidate is asserted before observation."""
+
+    client_id: str
+    profile_id: str
+    destination_id: str
+    destination_sha256: str
+    spreadsheet_id: str
+    sheet_id: int
+    profile_control_sha256: str
+    plan_id: str
+    brief_revision_id: str
+    brief_sha256: str
+    registry_sha256: str
+    board: str
+    issued_at: datetime
+    expires_at: datetime
+    action: str = "native-source-deliver-one"
+
+
+@dataclass(frozen=True, repr=False)
 class PreparedPilotEvidence:
     """Private evidence from an already authorized and prepared real generation."""
 
@@ -107,15 +146,16 @@ class StaticPreparedPilotEvidence(PreparedPilotEvidence):
 
 @dataclass(frozen=True, repr=False)
 class ConsumedProviderPilot:
-    scope: ProviderPilotScope
+    scope: ProviderPilotScope | DirectNativePilotScope
     observation_sha256: str
     consumed_at: datetime
     receipt_id: str
 
 
 def _scope_valid(scope, now):
+    direct = type(scope) is DirectNativePilotScope
     return (
-        type(scope) is ProviderPilotScope
+        type(scope) in (ProviderPilotScope, DirectNativePilotScope)
         and _utc(now) and _utc(scope.approved_at) and _utc(scope.deadline)
         and datetime(2026, 12, 27, 19, 47, 27, tzinfo=UTC) <= scope.approved_at <= now
         < scope.deadline < _PILOT_END
@@ -128,11 +168,64 @@ def _scope_valid(scope, now):
         and scope.run_id.isdecimal() and not scope.run_id.startswith("0")
         and _hex(scope.head_sha, 40)
         and all(_hex(value, 64) for value in (
-            scope.approval_sha256, scope.candidate_sha256, scope.receipt_sha256, scope.binding_sha256,
-            scope.prepared_evidence_sha256, scope.upstream_ip_sha256, scope.google_principal_sha256,
+            scope.approval_sha256, scope.receipt_sha256, scope.binding_sha256,
+            scope.upstream_ip_sha256, scope.google_principal_sha256,
         ))
-        and type(scope.max_bytes) is int and 0 < scope.max_bytes <= MAX_PILOT_BYTES
+        and (direct or all(_hex(value, 64) for value in (
+            scope.candidate_sha256, scope.prepared_evidence_sha256,
+        )))
+        and type(scope.max_bytes) is int and 0 < scope.max_bytes <= (1_000_000 if direct else MAX_PILOT_BYTES)
     )
+
+
+def _direct_intent_valid(scope, approval, now):
+    """Validate narrow source intent against the current file and existing registry."""
+    try:
+        from pathlib import PurePosixPath
+
+        from job_scout.delivery_profiles import delivery_profile_control_id
+        from job_scout.domain.models import SearchBrief
+        from job_scout.production_registry import load_production_registry
+        from job_scout.sourcing_plan import SourcingPlan
+        from job_scout.strict_generation_scope import Binding, _validate_policy
+        from job_scout.strict_release_guard import binding_files, static_automatic_target_matches
+
+        if (type(scope) is not DirectNativePilotScope or type(approval) is not DirectNativePilotApproval
+                or not _scope_valid(scope, now) or approval.action != "native-source-deliver-one"
+                or not _utc(approval.issued_at) or not _utc(approval.expires_at)
+                or approval.issued_at != scope.approved_at or not now < scope.deadline <= approval.expires_at
+                or approval.expires_at > approval.issued_at + timedelta(minutes=10)
+                or not all(_hex(v, 64) for v in (approval.destination_sha256, approval.profile_control_sha256,
+                                                approval.brief_sha256, approval.registry_sha256))
+                or _digest(asdict(approval)) != scope.receipt_sha256
+                or type(approval.sheet_id) is not int or approval.sheet_id < 0
+                or not isinstance(approval.spreadsheet_id, str) or not approval.spreadsheet_id
+                or approval.profile_id != delivery_profile_control_id(approval.client_id, approval.destination_id)):
+            return False
+        binding = Binding(approval.client_id, approval.destination_id, approval.plan_id,
+                          "file", approval.brief_revision_id, approval.brief_sha256)
+        if not static_automatic_target_matches(binding):
+            return False
+        files = binding_files(binding)
+        if files is None or hashlib.sha256(files.brief_json).hexdigest() != approval.brief_sha256:
+            return False
+        plan = SourcingPlan.model_validate_json(files.plan_json)
+        brief = SearchBrief.model_validate_json(files.brief_json)
+        if (plan.plan_id != binding.plan_id or plan.search_brief != files.brief_path_as_declared
+                or PurePosixPath(plan.search_brief).stem != binding.revision
+                or not _validate_policy(brief, binding.client_id)
+                or brief.posting_freshness.max_age_hours != 72
+                or brief.posting_freshness.unknown_policy != "reject"):
+            return False
+        registry_path = Path("config/source_registries/production_active_v1.json")
+        if hashlib.sha256(registry_path.read_bytes()).hexdigest() != approval.registry_sha256:
+            return False
+        registry = load_production_registry(registry_path)
+        target = [item for item in registry.targets if item.source == "ashby"
+                  and item.coordinates == {"board": approval.board} and item.company_hint]
+        return len(target) == 1
+    except Exception:  # noqa: BLE001 -- malformed private intent safely holds.
+        return False
 
 
 def _observation_valid(scope, observation, now):
@@ -347,6 +440,135 @@ class _ProviderPilotTransport(_CountedNativeTransport):
         return super().__call__(site=site, database_url=database_url, **kwargs)
 
 
+def _run_direct_native_pilot(repository, scope, approval, receipt, *, clock, authorize):
+    """Use the existing approved native board operation and registered writer."""
+    from tempfile import TemporaryDirectory
+
+    import httpx
+
+    from job_scout.deferred_review_store import StaticRegistrationOnly
+    from job_scout.delivery_destinations import DELIVERED_ON, ClientSheetDestinationStore
+    from job_scout.delivery_profiles import ClientDeliveryProfileStore
+    from job_scout.headcount_hourly_session import _direct_client
+    from job_scout.headcount_precharged_verification import (
+        _run_bound_ashby_board,
+        recurring_profile_control_sha256,
+    )
+    from job_scout.live_runner import LiveRunnerConfig
+    from job_scout.managed_receipt_release import (
+        StaticAutomaticReleaseApproval,
+        release_managed_receipt,
+    )
+    from job_scout.production_registry import load_production_registry
+    from job_scout.profile_delivery_runner import resolve_plan
+    from job_scout.storage.postgres_connect import _adapter
+    from job_scout.strict_generation_scope import Binding
+    from job_scout.strict_release_guard import active_binding, static_automatic_target_matches
+    from job_scout.teamtailor_discovery_preparation import (
+        PublicationPreparationGrant,
+        TeamtailorDiscoveryPreparation,
+        registration_reads,
+    )
+
+    session = _adapter.get()
+    binding = Binding(approval.client_id, approval.destination_id, approval.plan_id,
+                      "file", approval.brief_revision_id, approval.brief_sha256)
+
+    def authority(*, writer_lease=False):
+        if (type(session) is not SequentialCountedRepositorySession or _adapter.get() is not session
+                or not session._active or session._failed or session._expired()
+                or not session._same_thread() or (not writer_lease and session._lease is not None)
+                or repository.database_url != session._database_url
+                or repository.initialized_only is not True or active_binding() != binding
+                or not _direct_intent_valid(scope, approval, clock()) or authorize(scope, approval) is not True):
+            _hold()
+        return True
+
+    authority()
+    with registration_reads(repository) as reader:
+        profile = ClientDeliveryProfileStore(reader).get(approval.client_id, approval.destination_id)
+        destination = ClientSheetDestinationStore(reader).get(approval.client_id, approval.destination_id)
+        if (profile.status != "active" or profile.delivery_mode != "auto" or profile.sourcing_plan_id != approval.plan_id
+                or destination.config_sha256 != approval.destination_sha256 or destination.status != "ready"
+                or destination.purpose != "verified" or not destination.column_mapping.get("Job Description")
+                or (destination.spreadsheet_id, destination.sheet_id) != (approval.spreadsheet_id, approval.sheet_id)
+                or not static_automatic_target_matches(binding, destination)
+                or recurring_profile_control_sha256(profile, destination.config_sha256) != approval.profile_control_sha256):
+            _hold()
+    if session._max_leases - session._leases < 19:
+        _hold()
+    # Same owner-pinned registry file; form URLs are always chosen by the
+    # existing native verifier, never by an arbitrary workflow input.
+    registry = load_production_registry(Path("config/source_registries/production_active_v1.json"))
+    target, = (entry for entry in registry.targets if entry.source == "ashby"
+               and entry.coordinates == {"board": approval.board} and entry.company_hint)
+    plan_path = resolve_plan(Path("config/sourcing_plans"), approval.plan_id)
+    authority()
+    with TemporaryDirectory() as directory:
+        scratch = Path(directory)
+        config = LiveRunnerConfig(
+            plan_path=plan_path, database_path=scratch / "unused.sqlite", csv_path=scratch / "unused.csv",
+            reports_dir=scratch, spreadsheet_id=None, sheet_tab=None, quota=1, interval_seconds=3600,
+            timezone=profile.timezone, auto_release=False, allow_partial=False, run_once=True,
+            destination_id=profile.destination_id, profile_managed=True, max_profile_batch_size=1,
+            source_before_delivery=False, prepare_for_auto_profile=True, include_delivered_selected_jobs=False,
+        )
+        private = StaticRegistrationOnly(repository, profile_id=approval.profile_id, static_binding=binding)
+        grant = PublicationPreparationGrant(
+            config, approval.client_id, approval.profile_id, approval.brief_sha256, approval.destination_sha256,
+            (("ashby", frozenset({approval.board})),), scope.deadline, 2,
+            reservation_id=receipt.receipt_id, reservation_sha256=_digest(asdict(scope)),
+        )
+        preparation = TeamtailorDiscoveryPreparation(
+            repository, grant, private, database=config.database_path, clock=clock, observation_clock=clock,
+            expected_static_profile_sha256=approval.profile_control_sha256,
+        )
+        brief = preparation.registration.brief
+
+        def current():
+            authority()
+            if not preparation.active(brief):
+                _hold()
+
+        with httpx.Client(transport=httpx.HTTPTransport(retries=0, verify=True), trust_env=False,
+                          follow_redirects=False, timeout=10) as client:
+            if not _direct_client(client, client._transport):
+                _hold()
+            current()
+            observed = _run_bound_ashby_board(preparation, brief, client, (approval.board, target.company_hint), current)
+        if observed == 0 and not preparation.page and 0 <= preparation.spent <= 2:
+            authority()
+            return {"confirmed_rows": 0, "append_attempts": 0, "replay_appends": 0,
+                    "employer_requests": preparation.spent}
+        if observed != 1 or preparation.spent != 2:
+            _hold()
+        current()
+        _keys, selected = preparation.prepare_page(brief)
+        batch = preparation.prepared_batch
+        if selected != 1 or batch is None or batch.status != "prepared" or batch.selected_count != 1:
+            _hold()
+        proof, = batch.request.ashby_publication_proofs or ()
+        if proof.board != approval.board or batch.request.static_auto_prepared != "static-auto-v1":
+            _hold()
+        if session._max_leases - session._leases < 19:
+            _hold()
+        derived = StaticAutomaticReleaseApproval(
+            approval.client_id, approval.profile_id, approval.destination_id, approval.destination_sha256,
+            approval.spreadsheet_id, approval.sheet_id, batch.batch_id, batch.generation_id,
+            batch.request.evaluation_id, scope.deadline,
+            "append_one_with_date" if DELIVERED_ON in destination.column_mapping else "append_one",
+            approval.profile_control_sha256, approval.plan_id, approval.brief_revision_id, approval.brief_sha256,
+            approval.issued_at,
+        )
+
+        def release_authority(actual):
+            return type(actual) is StaticAutomaticReleaseApproval and actual == derived and authority(writer_lease=True) is True
+
+        result = release_managed_receipt(repository=repository, approval=derived,
+                                         authorize=release_authority, clock=clock)
+        return {**result, "employer_requests": preparation.spent}
+
+
 def release_provider_backed_pilot(
     *, scope, approval, prepared_evidence, clock, monotonic=time.monotonic, authorize, consume_once,
     meter_client, meter_api_key, load_binding, dial, driver,
@@ -372,12 +594,19 @@ def release_provider_backed_pilot(
         from job_scout.storage.postgres import PostgresRepository
 
         before = clock()
+        direct = type(scope) is DirectNativePilotScope
+        def evidence_valid(now):
+            if direct:
+                return prepared_evidence is None and _direct_intent_valid(scope, approval, now)
+            return _prepared_evidence_valid(scope, approval, prepared_evidence, now)
+
         if (
-            not _scope_valid(scope, before) or type(approval) not in (ManagedReleaseApproval, StaticAutomaticReleaseApproval)
-            or approval.action not in ("append_one", "append_one_with_date")
+            not _scope_valid(scope, before)
+            or (not direct and type(approval) not in (ManagedReleaseApproval, StaticAutomaticReleaseApproval))
+            or (not direct and approval.action not in ("append_one", "append_one_with_date"))
+            or not evidence_valid(before)
             or not _utc(approval.expires_at) or scope.deadline > approval.expires_at
             or _digest(asdict(approval)) != scope.receipt_sha256
-            or not _prepared_evidence_valid(scope, approval, prepared_evidence, before)
             or os.getenv("JOBSIFT_NEON_TRANSFER_GUARD") != "true"
             or not callable(authorize) or not callable(consume_once)
             or authorize(scope, approval) is not True
@@ -396,7 +625,7 @@ def release_provider_backed_pilot(
         if (not _observation_valid(scope, observation, observed)
                 or not before <= free_plan.captured_at <= observation.captured_at <= observed
                 or not _free_plan_valid(scope, free_plan, observed)
-                or not _prepared_evidence_valid(scope, approval, prepared_evidence, observed)):
+                or not evidence_valid(observed)):
             _hold()
         receipt = consume_once(scope, observation, free_plan, observed)
         at = clock()
@@ -413,7 +642,7 @@ def release_provider_backed_pilot(
         binding = load_binding()
         if _binding_digest(binding) != scope.binding_sha256:
             _hold()
-        if type(approval) is StaticAutomaticReleaseApproval and (
+        if (direct or type(approval) is StaticAutomaticReleaseApproval) and (
             binding.database != "jobsift" or binding.role != "jobsift_owner" or scope.max_bytes > 1_000_000
         ):
             _hold()
@@ -459,26 +688,33 @@ def release_provider_backed_pilot(
         with transport, SequentialCountedRepositorySession(
             controlled_connector=transport, database_url=binding.database_url,
             row_factory=dict_row, clock=checked_clock, deadline=scope.deadline,
-            max_leases=32,
+            max_leases=64 if direct else 32,
         ):
             repository = PostgresRepository(binding.database_url, initialized_only=True)
-            store = DailyBatchStore(repository, initialize=False)
-            batch = store.get(approval.batch_id)
-            if (_candidate_digest(batch, approval) != scope.candidate_sha256
-                    or store.export_journal(
-                        approval.batch_id, expected_generation_id=approval.generation_id
-                    ) != (None, None)):
-                _hold()
-            _matches_prepared_evidence(repository, batch, approval, scope, prepared_evidence, checked_clock())
-            # Existing managed release rechecks the same immutable generation;
-            # ordinary batch changes produce a new generation and are held.
-            result = release_managed_receipt(
-                repository=repository, approval=approval,
-                authorize=lambda actual: actual == approval and authorize(scope, actual) is True,
-                clock=checked_clock,
-            )
+            if direct:
+                result = _run_direct_native_pilot(repository, scope, approval, receipt, clock=checked_clock,
+                                                  authorize=authorize)
+            else:
+                store = DailyBatchStore(repository, initialize=False)
+                batch = store.get(approval.batch_id)
+                if (_candidate_digest(batch, approval) != scope.candidate_sha256
+                        or store.export_journal(
+                            approval.batch_id, expected_generation_id=approval.generation_id
+                        ) != (None, None)):
+                    _hold()
+                _matches_prepared_evidence(repository, batch, approval, scope, prepared_evidence, checked_clock())
+                # Existing managed release rechecks the same immutable generation.
+                result = release_managed_receipt(
+                    repository=repository, approval=approval,
+                    authorize=lambda actual: actual == approval and authorize(scope, actual) is True,
+                    clock=checked_clock,
+                )
         if (transport.counters[0] != 1 or sum(transport.counters[1:]) > scope.max_bytes
-                or result.get("confirmed_rows") != 1 or result.get("append_attempts") not in (0, 1)
+                or result.get("confirmed_rows") not in ((0, 1) if direct else (1,))
+                or result.get("append_attempts") not in (0, 1)
+                or (result.get("confirmed_rows") == 0 and result.get("append_attempts") != 0)
+                or (direct and (type(result.get("employer_requests")) is not int
+                                or not 0 <= result["employer_requests"] <= 2))
                 or result.get("replay_appends") != 0):
             _hold()
         return {**result, "counted_transport_bytes": sum(transport.counters[1:]),
