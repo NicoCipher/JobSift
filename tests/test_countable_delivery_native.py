@@ -555,7 +555,7 @@ def test_direct_native_source_and_release_one_counted_session(
         )
         profiles = ClientDeliveryProfileStore(repo)
         profile = profiles.upsert(client_id=brief.client_id, destination_id=destination.destination_id,
-                                  sourcing_plan_id=binding.plan_id, daily_quota=1, timezone="UTC",
+                                  sourcing_plan_id=binding.plan_id, daily_quota=2 if scheduled else 1, timezone="UTC",
                                   status="active", delivery_mode="auto")
     intent = pilot.DirectNativePilotApproval(
         brief.client_id, delivery_profile_control_id(brief.client_id, destination.destination_id),
@@ -650,6 +650,7 @@ def test_direct_native_source_and_release_one_counted_session(
         def capture(self, *args, **kw):
             pair = original(self, *args, **kw)
             journal_reads.append(pair)
+            capture.target = (args, kw)
             return pair
 
         monkeypatch.setattr(DailyBatchStore, "export_journal", capture)
@@ -665,7 +666,20 @@ def test_direct_native_source_and_release_one_counted_session(
         before, after = journal_reads[-1]
         assert before and after and before != after
         assert len(physical) == 1 and len(calls) == 2 and gateway.appends == 1
-        assert len(gateway.rows) == 2 and gateway.rows[-1][3].strip()
+        assert len(gateway.rows) == 2 and gateway.rows[-1][3] == row["descriptionPlain"]
+        original_rows = [r.copy() for r in gateway.rows]
+        now += timedelta(hours=1)
+        run = replace(run, run_id=124, original_hour=run.original_hour+timedelta(hours=1), verified_at=now)
+        env["GITHUB_RUN_ID"] = "124"
+        again = schedule.run_scheduled(env, clock=lambda: now)
+        assert events == ["meter", "claim", "binding", "database"] * 2
+        assert again["confirmed_rows"] == again["append_attempts"] == again["replay_appends"] == 0
+        assert len(physical) == 2 and calls[2] == calls[0]
+        assert gateway.rows == original_rows and gateway.appends == 1
+        with admitted():
+            store = DailyBatchStore(PostgresRepository(_LOCAL_DB, initialized_only=True), initialize=False)
+            args, kw = capture.target
+            assert original(store, *args, **kw) == (before, after)
         return
     session = admitted()
     with session:

@@ -68,7 +68,7 @@ def _require(condition):
         raise GenesisHeld("index journal genesis held")
 
 
-def _api(client, token, method, path, *, expected=200, body=None, cap=64 * 1024, array=False, require_uncached=False):
+def _api(client, token, method, path, *, expected=200, body=None, cap=64 * 1024, array=False, require_uncached=False, require_complete=False):
     _require(type(token) is str and 0 < len(token) <= 4096 and token.isascii() and token.strip() == token)
     url = httpx.URL(_API + path)
     headers = {"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
@@ -85,6 +85,8 @@ def _api(client, token, method, path, *, expected=200, body=None, cap=64 * 1024,
     try:
         _require(response.status_code == expected and not response.history and response.request.url == url
                  and response.request.method == method and not response.headers.get_list("set-cookie"))
+        if require_complete:
+            _require(not response.headers.get_list("link"))
         if require_uncached:
             _require(response.headers.get_list("age") in ([], ["0"]))
         if expected == 204:

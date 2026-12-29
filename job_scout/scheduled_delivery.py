@@ -56,6 +56,8 @@ _KEYS = {
     "intent",
     "rules",
     "other_outstanding_bytes",
+    "reconciled_before",
+    "reconciled_used_bytes",
     "exclusive_budget",
 }
 _POLICY = "JOBSIFT_DELIVERY_POLICY"
@@ -113,6 +115,8 @@ def _project(env, run, now):
         policy["google_principal_sha256"],
         run.original_hour,
         policy["other_outstanding_bytes"],
+        datetime.fromisoformat(policy["reconciled_before"]),
+        policy["reconciled_used_bytes"],
     )
     if not _scope_valid(scope, now):
         _hold()

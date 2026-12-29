@@ -134,6 +134,25 @@ def _exact_marker(result, tag=PILOT_TAG):
         _hold()
 
 
+def _reserved_since_checkpoint(scope, records):
+    prefix = "refs/tags/jobsift-neon-hour-"
+    seen = set()
+    if type(records) is not list:
+        _hold()
+    for record in records:
+        ref = record["ref"]
+        hour = datetime.strptime(ref.removeprefix(prefix), "%Y%m%dT%HZ").replace(tzinfo=UTC)
+        _exact_marker(record, prefix + hour.strftime("%Y%m%dT%HZ"))
+        if (hour < scope.original_hour.replace(day=1, hour=0)
+                or hour > scope.original_hour or hour in seen):
+            _hold()
+        seen.add(hour)
+    if scope.original_hour in seen:
+        raise HourAlreadyClaimed("scheduled hour already claimed")
+    # All revisions have a fixed one MB envelope. Retain ambiguous attempts.
+    return sum(1_000_000 for hour in seen if hour >= scope.reconciled_before)
+
+
 class OneUsePilotTagClaim:
     """Consumes only an already independently authenticated exact pilot scope.
 
@@ -209,12 +228,17 @@ class OneUsePilotTagClaim:
                                          owner_observed=None if witness is None else witness[index])
                 verify_rules()
                 current()
-                existing = _api(client, token, 'GET', _REPO + '/git/matching-refs/' + suffix,
-                                array=True, require_uncached=True)
-                if existing != []:
-                    if type(scope) is ScheduledNativeScope and len(existing) == 1:
-                        _exact_marker(existing[0], tag)
-                        raise HourAlreadyClaimed("scheduled hour already claimed")
+                if type(scope) is ScheduledNativeScope:
+                    month = scope.original_hour.strftime("%Y%m")
+                    prefix = pattern.removeprefix("refs/")[:-1] + month
+                    records = _api(client, token, 'GET', _REPO + '/git/matching-refs/' + prefix,
+                                   array=True, require_uncached=True, require_complete=True,
+                                   cap=1024 * 1024)
+                    reserved = _reserved_since_checkpoint(scope, records)
+                    if not _observation_valid(scope, observation, current(), prior_reservations=reserved):
+                        _hold()
+                elif _api(client, token, 'GET', _REPO + '/git/matching-refs/' + suffix,
+                          array=True, require_uncached=True) != []:
                     _hold()
                 current()
                 # Atomic create-if-absent. Never PATCH, force, or retry. A lost

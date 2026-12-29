@@ -57,6 +57,8 @@ def signed_env(now=NOW, intent=None, **changes):
         "upstream_ip_sha256": "b" * 64,
         "google_principal_sha256": "c" * 64,
         "other_outstanding_bytes": 100,
+        "reconciled_before": now.replace(minute=0,second=0,microsecond=0).isoformat(),
+        "reconciled_used_bytes": 42,
         "intent": fields,
         "rules": rules,
     }
@@ -107,8 +109,8 @@ def test_policy_cannot_be_retargeted_or_reused_as_pilot():
 
 def test_ceiling_and_reserve_including_unreported_charges():
     scope, _, _ = schedule._project(signed_env(), RUN, NOW)
-    # 30 possible slots, 50MB margin and 100 outstanding bytes.
-    limit = 4_000_000_000 - 30_000_000 - 50_000_000 - 100
+    # One new reservation, 50MB margin and 100 outstanding bytes.
+    limit = 4_000_000_000 - 1_000_000 - 50_000_000 - 100
     observation = replace(meter(scope, NOW), used_bytes=limit)
     assert native._observation_valid(scope, observation, NOW)
     for delta in (
@@ -194,3 +196,26 @@ def test_one_mutually_exclusive_schedule():
     assert "github.event_name == 'schedule'" in delivery and "github.run_attempt == 1" in delivery
     assert "group: jobsift-client-delivery-mutation" in delivery
     assert "inputs." not in delivery and "JOBSIFT_NEON_PILOT" not in delivery
+
+
+def test_actual_claims_reconcile_once_and_exclude_skipped_hours():
+    scope, _, _ = schedule._project(signed_env(), RUN, NOW)
+    limit = 4_000_000_000 - 50_000_000 - scope.other_outstanding_bytes - scope.max_bytes
+    scope = replace(scope, reconciled_before=RUN.original_hour - timedelta(hours=4),
+                    reconciled_used_bytes=limit - 2_000_000)
+
+    def marker(hour):
+        return {"ref": f"refs/tags/jobsift-neon-hour-20270102T{hour:02d}Z",
+                "object": {"type": "commit", "sha": tags._ROOT}}
+
+    records = [marker(0), marker(1), marker(4)]
+    reserved = tags._reserved_since_checkpoint(scope, records)
+    assert reserved == 2_000_000
+    for growth in (0, 500_000, 2_000_000, 2_000_001):
+        obs = replace(meter(scope, NOW), used_bytes=scope.reconciled_used_bytes + growth)
+        assert native._observation_valid(scope, obs, NOW, prior_reservations=reserved) == (growth <= reserved)
+    assert not native._observation_valid(scope, meter(scope, NOW), NOW,
+                                         prior_reservations=reserved+1)
+    for bad in (records + [marker(4)], [marker(6)], None):
+        with pytest.raises(native.ProviderPilotHeld):
+            tags._reserved_since_checkpoint(scope, bad)

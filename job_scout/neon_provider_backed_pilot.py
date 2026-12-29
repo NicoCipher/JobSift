@@ -106,6 +106,8 @@ class ScheduledNativeScope(DirectNativePilotScope):
 
     original_hour: datetime
     other_outstanding_bytes: int
+    reconciled_before: datetime
+    reconciled_used_bytes: int
 
 
 def _scheduled_window(scope, now):
@@ -113,6 +115,10 @@ def _scheduled_window(scope, now):
         return False
     return (scope.original_hour <= scope.approved_at
             and scope.deadline < scope.original_hour + timedelta(hours=1)
+            and _utc(scope.reconciled_before) and scope.reconciled_before <= scope.original_hour
+            and scope.reconciled_before == scope.reconciled_before.replace(minute=0, second=0, microsecond=0)
+            and type(scope.reconciled_used_bytes) is int
+            and 0 <= scope.reconciled_used_bytes <= TRANSFER_CEILING_BYTES
             and type(scope.other_outstanding_bytes) is int
             and 0 <= scope.other_outstanding_bytes < TRANSFER_CEILING_BYTES)
 
@@ -250,14 +256,12 @@ def _direct_intent_valid(scope, approval, now):
         return False
 
 
-def _observation_valid(scope, observation, now):
+def _observation_valid(scope, observation, now, *, prior_reservations=0):
     if type(scope) is ScheduledNativeScope:
         if not _scope_valid(scope, now) or type(observation) is not ProjectTransferObservation:
             return False
         start, end = _month(now)
-        # Even if the meter lags, charge every possible UTC slot this month
-        # at the maximum allowed size, including skipped or ambiguous slots.
-        slots = (scope.original_hour - start) // timedelta(hours=1) + 1
+        floor = scope.reconciled_used_bytes if scope.reconciled_before >= start else 0
         return (
             (observation.org_id, observation.project_id) == (scope.org_id, scope.project_id)
             and (observation.period_start, observation.period_end) == (start, end)
@@ -268,7 +272,11 @@ def _observation_valid(scope, observation, now):
             and type(observation.provider_cap_bytes) is int
             and observation.provider_cap_bytes == TRANSFER_CEILING_BYTES
             and type(observation.used_bytes) is int and observation.used_bytes >= 0
-            and observation.used_bytes + slots * 1_000_000 + scope.other_outstanding_bytes
+            and type(prior_reservations) is int and prior_reservations >= 0
+            # Exclusive budget. Meter growth since the signed checkpoint offsets
+            # prior claims once. Outside usage is independently bounded in full.
+            and max(floor + prior_reservations, observation.used_bytes)
+            + scope.max_bytes + scope.other_outstanding_bytes
             + PILOT_MARGIN_BYTES <= TRANSFER_CEILING_BYTES
         )
     return (
@@ -585,6 +593,17 @@ def _run_direct_native_pilot(repository, scope, approval, receipt, *, clock, aut
         if observed != 1 or preparation.spent != 2:
             _hold()
         current()
+        if type(scope) is ScheduledNativeScope:
+            from job_scout.storage.daily_batches import DailyBatchStore
+
+            (job, _proof), = preparation.page.values()
+            group = repository.delivery_group_id(job.id)
+            with repository.connect() as connection:
+                delivered = DailyBatchStore._delivered_groups(
+                    connection, [group], approval.client_id, destination.logical_uri)
+            if group in delivered:
+                return {"confirmed_rows": 0, "append_attempts": 0, "replay_appends": 0,
+                        "employer_requests": preparation.spent}
         _keys, selected = preparation.prepare_page(brief)
         batch = preparation.prepared_batch
         if selected != 1 or batch is None or batch.status != "prepared" or batch.selected_count != 1:

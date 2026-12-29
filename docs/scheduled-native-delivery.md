@@ -38,17 +38,24 @@ Never use test values as deployment configuration.
   create a tag. No update or deletion bypass is allowed. Existing pilot tags
   and rules remain separate. A rule change or ambiguous create holds the run.
 - Sign `exclusive_budget` only if every other consumer is held or covered by
-  `other_outstanding_bytes`, an upper bound on all other unreported and concurrent
-  usage throughout the policy window. Revoke the selector if that ceases to hold.
+  `other_outstanding_bytes`, a bound on all outside transfers since the checkpoint,
+  including reported, pending and concurrent usage throughout the policy window.
+  This prevents outside meter growth from releasing scheduled capacity.
+- Sign a UTC hour boundary in `reconciled_before` and the verified cumulative
+  `reconciled_used_bytes` through that boundary. All earlier reservations must
+  be settled or covered by the outside bound. Never advance this checkpoint
+  based on elapsed time. A new billing month starts at zero. Revoke the selector if that ceases to hold.
 
 ## Accounting and acceptance
 
 Require an active Free plan, a 4,000,000,000-byte provider cap and current
 project observation. Preserve 1,000,000,000 bytes of the free allowance.
-The admission sum includes reported usage, the signed outside bound, a 50 MB
-margin and 1 MB per elapsed UTC slot this month including this hour. This
-conservatively double-counts reported slots and counts skipped slots. It can
-stop early. Each admitted operation gets one physical connection with a 1 MB
+Read the complete current-month immutable claims under the existing mutex.
+Count only actual claims since the checkpoint at their full 1 MB ceiling.
+Skipped hours cost zero. Retain ambiguous attempts. Use the higher of the
+provider reading and the checkpoint plus these reservations, then add
+the signed outside bound, the 50 MB margin and this operation once.
+Missing or paginated evidence blocks admission. Each admitted operation gets one physical connection with a 1 MB
 wire limit, at most two employer requests and at most one row. Transport counts
 and provider billing observations are separate measurements.
 
