@@ -142,15 +142,28 @@ def _confirmed_candidate(c, binding: Binding, reviewed_generation: str | None):
 def guard_before_mutation(
     database: Path, binding: Binding, *, plan_path: Path | None = None,
     requested_batch_id: str | None = None, reviewed_generation: str | None = None,
-    reconciliation_allowed: bool = True,
+    reconciliation_allowed: bool = True, bound_repository=None,
 ) -> dict[str, object] | None:
     """Return a terminal outcome for this bound target; None allows normal processing."""
     from job_scout.orchestration.daily_batch import finalize_daily_batch
 
+    @contextmanager
+    def bound_read():
+        # The explicitly initialized counted repository remains the sole
+        # database connection owner. No environment DSN copy or fallback.
+        from job_scout.storage.postgres import PostgresRepository
+
+        if type(bound_repository) is not PostgresRepository or bound_repository.initialized_only is not True:
+            raise ValueError("bound preparation repository held")
+        with bound_repository.connect() as connection:
+            connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            connection.execute("SET LOCAL statement_timeout = '5s'")
+            yield connection
+
     pending = None
     try:
         files = binding_files(binding, plan_path)
-        with reading(database) as c:
+        with (bound_read() if bound_repository is not None else reading(database)) as c:
             proof = _prove(
                 c, binding, files, postgres=getattr(c, "is_postgres", False),
                 expected_batch_id=requested_batch_id,
@@ -180,7 +193,7 @@ def guard_before_mutation(
                 pending = _confirmed_candidate(c, binding, reviewed_generation)
         if pending is not None:
             result = finalize_daily_batch(
-                repository=create_repository(database, initialized_only=True),
+                repository=bound_repository if bound_repository is not None else create_repository(database, initialized_only=True),
                 batch_id=pending["batch_id"],
                 expected_generation_id=pending["generation_id"],
                 reconcile_only=True,
