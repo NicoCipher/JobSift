@@ -86,7 +86,7 @@ def _api(client, token, method, path, *, expected=200, body=None, cap=64 * 1024,
         _require(response.status_code == expected and not response.history and response.request.url == url
                  and response.request.method == method and not response.headers.get_list("set-cookie"))
         if require_complete:
-            _require(not response.headers.get_list("link"))
+            _require(not response.headers.get_list("link") and not response.headers.get_list("content-range"))
         if require_uncached:
             _require(response.headers.get_list("age") in ([], ["0"]))
         if expected == 204:

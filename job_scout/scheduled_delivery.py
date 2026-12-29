@@ -72,6 +72,7 @@ def _project(env, run, now):
     key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(env[_KEY]))
     key.verify(bytes.fromhex(env[_SIGNATURE]), raw)
     policy = json.loads(raw, object_pairs_hook=_unique, parse_constant=_bad_constant)
+    checkpoint = datetime.fromisoformat(policy["reconciled_before"])
     start = datetime.fromisoformat(policy["valid_from"])
     end = datetime.fromisoformat(policy["expires_at"])
     if (
@@ -83,7 +84,8 @@ def _project(env, run, now):
         or run.mode != "primary"
         or start.tzinfo is not UTC
         or end.tzinfo is not UTC
-        or not start <= run.verified_at <= now < end
+        or checkpoint.tzinfo is not UTC
+        or not checkpoint <= start <= run.verified_at <= now < end
         or not run.original_hour <= now < run.original_hour + timedelta(hours=1)
     ):
         _hold()
@@ -115,7 +117,7 @@ def _project(env, run, now):
         policy["google_principal_sha256"],
         run.original_hour,
         policy["other_outstanding_bytes"],
-        datetime.fromisoformat(policy["reconciled_before"]),
+        checkpoint,
         policy["reconciled_used_bytes"],
     )
     if not _scope_valid(scope, now):

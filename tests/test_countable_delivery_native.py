@@ -496,6 +496,11 @@ def test_direct_native_source_and_release_one_counted_session(
     monkeypatch.setattr(socket.socket, "connect", lambda *args: pytest.fail("network forbidden"))
     monkeypatch.setattr(socket, "getaddrinfo", lambda *args: pytest.fail("DNS forbidden"))
     now = datetime.now(UTC)
+    # The real writer checks wall time. Avoid starting inside the final
+    # seconds of a slot where the scheduled permission must expire.
+    if scheduled and now.minute == 59 and now.second >= 55:
+        time.sleep(60 - now.second)
+        now = datetime.now(UTC)
     deadline = now + timedelta(minutes=5)
     monkeypatch.setattr(pilot, "_PILOT_END", now + timedelta(hours=1))
     brief = SearchBrief.model_validate(US_BRIEF.model_dump(mode="json") | {

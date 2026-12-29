@@ -5,6 +5,7 @@ from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import httpx
 import pytest
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -48,7 +49,7 @@ def signed_env(now=NOW, intent=None, **changes):
         "purpose": "jobsift-scheduled-native-v1",
         "workflow": schedule.WORKFLOW,
         "head": RUN.head,
-        "valid_from": (now - timedelta(days=1)).isoformat(),
+        "valid_from": now.replace(minute=0, second=0, microsecond=0).isoformat(),
         "expires_at": (now + timedelta(days=20)).isoformat(),
         "exclusive_budget": True,
         "org_id": "fixture-org",
@@ -97,6 +98,7 @@ def test_policy_cannot_be_retargeted_or_reused_as_pilot():
         schedule._project(env, RUN, NOW)
     for policy in (
         {"exclusive_budget": False},
+        {"valid_from": (NOW - timedelta(hours=1)).isoformat()},
         {"head": "b" * 40},
         {"expires_at": NOW.isoformat()},
         {"other_outstanding_bytes": -1},
@@ -125,8 +127,10 @@ def test_ceiling_and_reserve_including_unreported_charges():
         assert not native._observation_valid(scope, replace(observation, **delta), NOW)
 
 
-def test_same_policy_two_triggers_only_one_claim(monkeypatch):
-    env = signed_env()
+@pytest.mark.parametrize("over", [False, True])
+def test_same_policy_two_triggers_only_one_claim(monkeypatch, over):
+    # First claim fits. Second hour crosses the ceiling by one byte if over.
+    env = signed_env(reconciled_used_bytes=4_000_000_000 - 50_000_000 - 100 - 2_000_000 + int(over))
     created = []
     monkeypatch.setattr(tags, "_install_token", lambda *_: "fixture")
 
@@ -156,7 +160,7 @@ def test_same_policy_two_triggers_only_one_claim(monkeypatch):
     monkeypatch.setattr(tags, "_api", api)
 
     def consume(now, run_id):
-        run = replace(RUN, run_id=run_id, verified_at=now)
+        run = replace(RUN, run_id=run_id, verified_at=now, original_hour=now.replace(minute=0))
         scope, intent, rules = schedule._project(env, run, now)
         with schedule._client() as client:
             claim = schedule._HourClaim(
@@ -172,7 +176,30 @@ def test_same_policy_two_triggers_only_one_claim(monkeypatch):
     assert consume(NOW, 123).scope.run_id == "123"
     with pytest.raises(native.HourAlreadyClaimed):
         consume(NOW + timedelta(minutes=30), 124)
-    assert [c["ref"] for c in created] == ["refs/tags/jobsift-neon-hour-20270102T05Z"]
+    if over:
+        with pytest.raises(native.ProviderPilotHeld):
+            consume(NOW + timedelta(hours=1), 125)
+        assert len(created) == 1
+    else:
+        assert consume(NOW + timedelta(hours=1), 125).scope.run_id == "125"
+        assert len(created) == 2
+
+
+@pytest.mark.parametrize("headers", [{"Content-Range": "items 0-2/4"}, {"Link": "<next>"}, {}])
+def test_complete_claim_list_rejects_partial_response(headers):
+    def respond(request):
+        return httpx.Response(200, json=[], headers=headers)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        def read():
+            return tags._api(client, "fixture", "GET", "/fixture", array=True, require_complete=True)
+        if headers:
+            from job_scout.index_journal_genesis import GenesisHeld
+
+            with pytest.raises(GenesisHeld):
+                read()
+        else:
+            assert read() == []
 
 
 def test_off_or_manual_stops_before_io(monkeypatch):

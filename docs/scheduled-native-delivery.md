@@ -42,7 +42,7 @@ Never use test values as deployment configuration.
   including reported, pending and concurrent usage throughout the policy window.
   This prevents outside meter growth from releasing scheduled capacity.
 - Sign a UTC hour boundary in `reconciled_before` and the verified cumulative
-  `reconciled_used_bytes` through that boundary. All earlier reservations must
+  `reconciled_used_bytes` through that boundary. The boundary must be at or before policy activation. All earlier reservations must
   be settled or covered by the outside bound. Never advance this checkpoint
   based on elapsed time. A new billing month starts at zero. Revoke the selector if that ceases to hold.
 
