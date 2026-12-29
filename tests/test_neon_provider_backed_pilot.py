@@ -195,3 +195,27 @@ def test_prepared_generation_has_earliest_deadline_before_one_use_claim(changes)
     repinned = replace(SCOPE, prepared_evidence_sha256=pilot._digest(asdict(changed)))
     assert not pilot._prepared_evidence_valid(repinned, APPROVAL, changed, NOW)
     assert not pilot._prepared_evidence_valid(SCOPE, APPROVAL, changed, NOW)
+
+
+def test_static_native_scope_cannot_reuse_managed_evidence_or_larger_cap():
+    from job_scout.managed_receipt_release import StaticAutomaticReleaseApproval
+
+    approval = StaticAutomaticReleaseApproval(
+        **(asdict(APPROVAL) | {
+            "client_id": "nicocipher", "destination_id": "primary-jobs",
+            "profile_control_sha256": "a" * 64, "plan_id": "sample-plan",
+            "brief_revision_id": "sample-revision", "brief_sha256": "f" * 64,
+            "issued_at": NOW,
+        }),
+    )
+    evidence = pilot.StaticPreparedPilotEvidence(
+        **(asdict(EVIDENCE) | {"source": "gem", "brief_revision_id": "sample-revision",
+                              "receipt_sha256": pilot._digest(asdict(approval))})
+    )
+    scope = replace(SCOPE, receipt_sha256=evidence.receipt_sha256,
+                    prepared_evidence_sha256=pilot._digest(asdict(evidence)), max_bytes=1_000_000)
+    assert pilot._prepared_evidence_valid(scope, approval, evidence, NOW)
+    assert not pilot._prepared_evidence_valid(replace(scope, max_bytes=1_000_001), approval, evidence, NOW)
+    assert not pilot._prepared_evidence_valid(scope, APPROVAL, evidence, NOW)
+    assert not pilot._prepared_evidence_valid(scope, approval, EVIDENCE, NOW)
+    assert not pilot._prepared_evidence_valid(scope, replace(approval, brief_sha256="e" * 64), evidence, NOW)
