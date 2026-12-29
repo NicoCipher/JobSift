@@ -27,6 +27,8 @@ from job_scout.neon_counted_relay import RelayTarget
 from job_scout.neon_github_journal_transport import _bad_constant, _unique
 from job_scout.neon_pilot_owner_gate import release_owner_approved_provider_pilot
 from job_scout.neon_provider_backed_pilot import (
+    DirectNativePilotApproval,
+    DirectNativePilotScope,
     PreparedPilotEvidence,
     ProviderPilotScope,
     StaticPreparedPilotEvidence,
@@ -129,7 +131,6 @@ def run_protected_pilot(env, *, clock=_now):
     # Empty prepared environment stays held before any external operation.
     if env.get('JOBSIFT_NEON_PILOT_ENABLED') != 'true':
         _hold()
-    scope = _record(env.get('JOBSIFT_NEON_PILOT_SCOPE'), ProviderPilotScope, ('approved_at', 'deadline'))
     # Both wire records are independently pinned by the same owner gate.
     # Never interpret a managed Review record as a static automatic approval.
     raw_approval = env.get('JOBSIFT_NEON_PILOT_RECEIPT')
@@ -138,14 +139,25 @@ def run_protected_pilot(env, *, clock=_now):
     shape = json.loads(raw_approval, object_pairs_hook=_unique, parse_constant=_bad_constant)
     if type(shape) is not dict:
         _hold()
+    direct = shape.get("action") == "native-source-deliver-one"
     static = shape.get("delivery_mode") == "static-auto-v1"
-    approval = _record(raw_approval, StaticAutomaticReleaseApproval if static else ManagedReleaseApproval,
-                       ('expires_at', 'issued_at') if static else ('expires_at',))
-    evidence = _record(env.get('JOBSIFT_NEON_PILOT_PREPARED_EVIDENCE'),
-                       StaticPreparedPilotEvidence if static else PreparedPilotEvidence,
-                       ('published_at', 'verified_at', 'proof_expires_at', 'observation_expires_at'))
+    if direct and static:
+        _hold()
+    scope = _record(env.get('JOBSIFT_NEON_PILOT_SCOPE'), DirectNativePilotScope if direct else ProviderPilotScope,
+                    ('approved_at', 'deadline'))
+    approval = _record(raw_approval, DirectNativePilotApproval if direct else
+                       StaticAutomaticReleaseApproval if static else ManagedReleaseApproval,
+                       ('expires_at', 'issued_at') if static or direct else ('expires_at',))
+    if direct:
+        if env.get('JOBSIFT_NEON_PILOT_PREPARED_EVIDENCE') not in (None, ""):
+            _hold()
+        evidence = None
+    else:
+        evidence = _record(env.get('JOBSIFT_NEON_PILOT_PREPARED_EVIDENCE'),
+                           StaticPreparedPilotEvidence if static else PreparedPilotEvidence,
+                           ('published_at', 'verified_at', 'proof_expires_at', 'observation_expires_at'))
     host = env.get('JOBSIFT_NEON_PILOT_DB_HOST')
-    if static and (env.get("JOBSIFT_NEON_PILOT_DB_NAME") != "jobsift"
+    if (static or direct) and (env.get("JOBSIFT_NEON_PILOT_DB_NAME") != "jobsift"
                    or env.get("JOBSIFT_NEON_PILOT_DB_ROLE") != "jobsift_owner"
                    or type(scope.max_bytes) is not int or not 0 < scope.max_bytes <= 1_000_000):
         _hold()
