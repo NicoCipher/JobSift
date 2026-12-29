@@ -26,7 +26,7 @@ from job_scout.neon_project_meter import (
     read_free_plan_observation,
     read_project_transfer_observation,
 )
-from job_scout.neon_transfer_budget import _hex
+from job_scout.neon_transfer_budget import TRANSFER_CEILING_BYTES, _hex, _month
 from job_scout.storage.countable_repository_session import SequentialCountedRepositorySession
 
 # This one-time alternative is intentionally much smaller than the available
@@ -39,6 +39,10 @@ _PILOT_END = datetime(2027, 1, 1, tzinfo=UTC)
 
 class ProviderPilotHeld(RuntimeError):
     """Fixed, redacted result. Never retry an unknown operation."""
+
+
+class HourAlreadyClaimed(ProviderPilotHeld):
+    """An exact immutable slot exists. Its delivery outcome remains unknown."""
 
 
 def _hold():
@@ -94,6 +98,23 @@ class DirectNativePilotScope:
     max_bytes: int
     upstream_ip_sha256: str
     google_principal_sha256: str
+
+
+@dataclass(frozen=True, repr=False)
+class ScheduledNativeScope(DirectNativePilotScope):
+    """Short-lived projection of the protected standing policy, never a manual pilot."""
+
+    original_hour: datetime
+    other_outstanding_bytes: int
+
+
+def _scheduled_window(scope, now):
+    if not _utc(scope.original_hour) or scope.original_hour != now.replace(minute=0, second=0, microsecond=0):
+        return False
+    return (scope.original_hour <= scope.approved_at
+            and scope.deadline < scope.original_hour + timedelta(hours=1)
+            and type(scope.other_outstanding_bytes) is int
+            and 0 <= scope.other_outstanding_bytes < TRANSFER_CEILING_BYTES)
 
 
 @dataclass(frozen=True, repr=False)
@@ -153,12 +174,13 @@ class ConsumedProviderPilot:
 
 
 def _scope_valid(scope, now):
-    direct = type(scope) is DirectNativePilotScope
+    direct = type(scope) in (DirectNativePilotScope, ScheduledNativeScope)
     return (
-        type(scope) in (ProviderPilotScope, DirectNativePilotScope)
+        type(scope) in (ProviderPilotScope, DirectNativePilotScope, ScheduledNativeScope)
         and _utc(now) and _utc(scope.approved_at) and _utc(scope.deadline)
         and datetime(2026, 12, 27, 19, 47, 27, tzinfo=UTC) <= scope.approved_at <= now
-        < scope.deadline < _PILOT_END
+        < scope.deadline
+        and (_scheduled_window(scope, now) if type(scope) is ScheduledNativeScope else scope.deadline < _PILOT_END)
         and scope.deadline <= scope.approved_at + timedelta(minutes=10)
         and type(scope.org_id) is str and bool(scope.org_id)
         and scope.org_id == scope.org_id.strip()
@@ -190,7 +212,7 @@ def _direct_intent_valid(scope, approval, now):
         from job_scout.strict_generation_scope import Binding, _validate_policy
         from job_scout.strict_release_guard import binding_files, static_automatic_target_matches
 
-        if (type(scope) is not DirectNativePilotScope or type(approval) is not DirectNativePilotApproval
+        if (type(scope) not in (DirectNativePilotScope, ScheduledNativeScope) or type(approval) is not DirectNativePilotApproval
                 or not _scope_valid(scope, now) or approval.action != "native-source-deliver-one"
                 or not _utc(approval.issued_at) or not _utc(approval.expires_at)
                 or approval.issued_at != scope.approved_at or not now < scope.deadline <= approval.expires_at
@@ -229,6 +251,26 @@ def _direct_intent_valid(scope, approval, now):
 
 
 def _observation_valid(scope, observation, now):
+    if type(scope) is ScheduledNativeScope:
+        if not _scope_valid(scope, now) or type(observation) is not ProjectTransferObservation:
+            return False
+        start, end = _month(now)
+        # Even if the meter lags, charge every possible UTC slot this month
+        # at the maximum allowed size, including skipped or ambiguous slots.
+        slots = (scope.original_hour - start) // timedelta(hours=1) + 1
+        return (
+            (observation.org_id, observation.project_id) == (scope.org_id, scope.project_id)
+            and (observation.period_start, observation.period_end) == (start, end)
+            and _utc(observation.captured_at) and _utc(observation.metadata_updated_at)
+            and start <= observation.metadata_updated_at <= observation.captured_at <= now
+            and now - observation.captured_at <= timedelta(minutes=1)
+            and observation.fresh_metadata
+            and type(observation.provider_cap_bytes) is int
+            and observation.provider_cap_bytes == TRANSFER_CEILING_BYTES
+            and type(observation.used_bytes) is int and observation.used_bytes >= 0
+            and observation.used_bytes + slots * 1_000_000 + scope.other_outstanding_bytes
+            + PILOT_MARGIN_BYTES <= TRANSFER_CEILING_BYTES
+        )
     return (
         _scope_valid(scope, now) and type(observation) is ProjectTransferObservation
         and (observation.org_id, observation.project_id) == (scope.org_id, scope.project_id)
@@ -569,18 +611,21 @@ def _run_direct_native_pilot(repository, scope, approval, receipt, *, clock, aut
         return {**result, "employer_requests": preparation.spent}
 
 
-def release_provider_backed_pilot(
+def release_provider_backed_pilot(*, scope, **kwargs):
+    if type(scope) not in (ProviderPilotScope, DirectNativePilotScope):
+        _hold()
+    return _release_counted(scope=scope, **kwargs)
+
+
+def _release_counted(
     *, scope, approval, prepared_evidence, clock, monotonic=time.monotonic, authorize, consume_once,
     meter_client, meter_api_key, load_binding, dial, driver,
 ):
-    """Separate owner policy, exact prepared receipt only; no sourcing or retry.
+    """Shared counted execution for separately authenticated launchers.
 
-    authorize(scope, approval) must establish the actual current owner run pin,
-    exact candidate independently. Free-plan status is independently read from Neon. consume_once
-    durably consumes that specific approval after the verified control-plane
-    read, before any database credentials are loaded. No real hosted issuer
-    is installed by this module. The same existing release and duplicate path
-    runs inside one byte-counted sequential native session.
+    Each caller supplies its own current authorization and durable one-use
+    claim. Only direct scopes can source. Every route uses the same guarded
+    connection and writer after Free plan, meter and claim readback.
     """
     try:
         from psycopg.rows import dict_row
@@ -594,7 +639,7 @@ def release_provider_backed_pilot(
         from job_scout.storage.postgres import PostgresRepository
 
         before = clock()
-        direct = type(scope) is DirectNativePilotScope
+        direct = type(scope) in (DirectNativePilotScope, ScheduledNativeScope)
         def evidence_valid(now):
             if direct:
                 return prepared_evidence is None and _direct_intent_valid(scope, approval, now)
@@ -618,7 +663,8 @@ def release_provider_backed_pilot(
             _hold()
         observation = read_project_transfer_observation(
             meter_client, api_key=meter_api_key, expected_org_id=scope.org_id,
-            expected_project_id=scope.project_id, expected_provider_cap_bytes=_PROVIDER_CAP,
+            expected_project_id=scope.project_id, expected_provider_cap_bytes=(
+                TRANSFER_CEILING_BYTES if type(scope) is ScheduledNativeScope else _PROVIDER_CAP),
             clock=clock,
         )
         observed = clock()
@@ -719,5 +765,7 @@ def release_provider_backed_pilot(
             _hold()
         return {**result, "counted_transport_bytes": sum(transport.counters[1:]),
                 "provider_reported_transfer_bytes": observation.used_bytes}
+    except HourAlreadyClaimed:
+        raise
     except Exception:  # noqa: BLE001 -- no private details or retry.
         _hold()

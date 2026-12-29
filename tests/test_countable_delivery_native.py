@@ -473,7 +473,10 @@ def _exercise_recurring_handoff(repo, scope, brief, profile, employer, monkeypat
     return batch, expiry, result
 
 
-def test_direct_native_source_and_release_one_counted_session(migration_database, monkeypatch, tmp_path):  # noqa: F811
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_direct_native_source_and_release_one_counted_session(
+    migration_database, monkeypatch, tmp_path, scheduled,  # noqa: F811
+):
     """One existing direct employer-board observation and counted original writer."""
     import json
 
@@ -596,6 +599,74 @@ def test_direct_native_source_and_release_one_counted_session(migration_database
 
     monkeypatch.setattr(managed_receipt_release, "GoogleSheetsGateway", fake_gateway)
     physical.clear()
+    if scheduled:
+        from test_scheduled_delivery import RUN, meter, signed_env
+
+        from job_scout import scheduled_delivery as schedule
+        from job_scout.neon_project_meter import FreePlanObservation
+        from job_scout.storage.daily_batches import DailyBatchStore
+
+        events = []
+        run = replace(RUN, verified_at=now, original_hour=now.replace(minute=0, second=0, microsecond=0))
+        env = signed_env(now, intent)
+        env.update(JOBSIFT_DELIVERY_DSN=_LOCAL_DB, JOBSIFT_DELIVERY_GOOGLE_JSON="{}")
+        monkeypatch.setattr(schedule, "verify_recurring_run", lambda *args, **kw: run)
+        monkeypatch.setattr(schedule, "_literal_dial", lambda *_: None)
+        monkeypatch.setattr(schedule, "_validate_google_service_account", lambda *_: events.append("binding"))
+        monkeypatch.setattr(pilot, "_binding_digest", lambda _: "a"*64)
+        monkeypatch.setattr(pilot, "read_free_plan_observation",
+                            lambda *a, **kw: FreePlanObservation("fixture-org", now))
+
+        def observe(*args, **kw):
+            assert kw["expected_provider_cap_bytes"] == 4_000_000_000
+            events.append("meter")
+            return meter(scope, now)
+
+        def claim(self, actual, observation, plan, at):
+            assert self._authorize(actual, self._approval)
+            events.append("claim")
+            return pilot.ConsumedProviderPilot(actual, pilot._observation_digest(observation, plan),
+                                               at, str(uuid4()))
+
+        class LocalTransport:
+            counters = (1, 22, 33)
+
+            def __init__(self, **kw):
+                assert kw["scope"].max_bytes == 1_000_000
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def __call__(self, **kw):
+                events.append("database")
+                return controlled(**kw)
+
+        journal_reads = []
+        original = DailyBatchStore.export_journal
+
+        def capture(self, *args, **kw):
+            pair = original(self, *args, **kw)
+            journal_reads.append(pair)
+            return pair
+
+        monkeypatch.setattr(DailyBatchStore, "export_journal", capture)
+        monkeypatch.setattr(pilot, "read_project_transfer_observation", observe)
+        monkeypatch.setattr(schedule._HourClaim, "__call__", claim)
+        monkeypatch.setattr(pilot, "_ProviderPilotTransport", LocalTransport)
+        result = schedule.run_scheduled(env, clock=lambda: now)
+        assert events == ["meter", "claim", "binding", "database"]
+        assert result == {"confirmed_rows": 1, "append_attempts": 1, "replay_appends": 0,
+                          "employer_requests": 2, "counted_transport_bytes": 55,
+                          "provider_reported_transfer_bytes": 42}
+        assert journal_reads[0] == (None, None)
+        before, after = journal_reads[-1]
+        assert before and after and before != after
+        assert len(physical) == 1 and len(calls) == 2 and gateway.appends == 1
+        assert len(gateway.rows) == 2 and gateway.rows[-1][3].strip()
+        return
     session = admitted()
     with session:
         repo = PostgresRepository(_LOCAL_DB, initialized_only=True)
