@@ -478,6 +478,32 @@ def run_once(
     from job_scout.strict_release_guard import active_binding, binding_files, guard_before_mutation
 
     binding = active_binding()
+    static_auto_preparation = bool(
+        config.prepare_for_auto_profile and binding is not None and binding.authority == "file"
+    )
+    if static_auto_preparation:
+        from job_scout.compact_core_proof import CoreCompactPublicationProof
+
+        # The original registered file-profile uses the same preparation and
+        # duplicate-safe writer, not a managed Review receipt. Only the
+        # trusted counted producer can supply the actual form proofs/snapshot.
+        # The file binding and current destination are rechecked under the
+        # existing preparation lock. The protected caller still must authorize
+        # both source and counted transport; this is not an authority issuer.
+        proofs = (*(ashby_publication_proofs or ()), *(employer_publication_proofs or ()))
+        if (
+            (binding.client_id, binding.destination_id) != ("nicocipher", "primary-jobs")
+            or config.destination_id != binding.destination_id
+            or config.max_profile_batch_size != 1
+            or brief_override is not None
+            or recent_inventory_snapshot is None
+            or len(recent_inventory_snapshot.jobs) != 1
+            or len(proofs) != 1
+            or isinstance(proofs[0], CoreCompactPublicationProof)
+            or proofs[0].job_id != recent_inventory_snapshot.jobs[0].id
+            or not (recent_inventory_snapshot.jobs[0].description_text or "").strip()
+        ):
+            raise ValueError("static automatic preparation requires one exact full native form proof")
     plan: SourcingPlan | None = None
     brief_path: Path | None = None
     if brief_override is not None:
@@ -518,6 +544,11 @@ def run_once(
             brief = load_search_brief(brief_path)
         plan_id = plan.plan_id
         brief_revision_id = brief_path.stem
+    if static_auto_preparation and (
+        brief.client_id != binding.client_id or plan_id != binding.plan_id
+        or brief_revision_id != binding.revision or brief_sha != binding.digest
+    ):
+        return {"action": "strict_pending_scope_hold"}
     strict_bound = (
         binding is not None and not config.validation_only and not config.manual_export
         and (brief.client_id == binding.client_id or plan_id == binding.plan_id)
@@ -623,6 +654,15 @@ def run_once(
                 raise ValueError("max_profile_batch_size must be at least 1")
             effective_quota = min(effective_quota, config.max_profile_batch_size)
         profile_auto_release = profile.delivery_mode == "auto"
+        if static_auto_preparation:
+            from job_scout.manual_yield import _US_TAB
+
+            if (profile.status != "active" or not profile_auto_release
+                    or destination_record.purpose != "verified"
+                    or not destination_record.column_mapping.get("Job Description")
+                    or sha256(f"{destination_record.spreadsheet_id}:{destination_record.sheet_id}".encode()).hexdigest()
+                    != _US_TAB):
+                return {"action": "strict_pending_scope_hold"}
         if config.prepare_for_auto_profile:
             if not profile_auto_release:
                 raise ValueError("automatic proof preparation scope requires active automatic profile mode")
@@ -1097,7 +1137,10 @@ def run_once(
         source_failures=failures,
         ashby_publication_proofs=scoped_ashby_proofs,
         employer_publication_proofs=scoped_employer_proofs,
-        managed_proof_delivery_mode="auto" if config.prepare_for_auto_profile else None,
+        managed_proof_delivery_mode=(
+            "auto" if config.prepare_for_auto_profile and not static_auto_preparation else None
+        ),
+        static_auto_prepared="static-auto-v1" if static_auto_preparation else None,
     )
     batch = prepare_daily_batch(repository=repository, request=request)
     if config.manual_export:
