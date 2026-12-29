@@ -747,7 +747,7 @@ def extract_headcountlabs_lead(
                 saw_url = url
             # Explicit private-only provider: never allow a future general
             # extractor to route this source into the board-admission queue.
-            if source_platform in {"pinpoint", "teamtailor", "breezy", "recruitee", "personio"}:
+            if source_platform in {"gem", "pinpoint", "teamtailor", "breezy", "recruitee", "personio"}:
                 continue
             candidate = extractor(url) or _workable_candidate(url)
             if candidate is not None:
