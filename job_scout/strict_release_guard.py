@@ -238,6 +238,19 @@ class StaticAutoReleaseControl:
     expires_at: datetime
 
 
+def static_automatic_target_matches(binding, destination=None):
+    """Reuse the existing original profile/physical tab constraint."""
+    from job_scout.manual_yield import _US_TAB
+
+    if (type(binding) is not Binding or binding.authority != "file"
+            or (binding.client_id, binding.destination_id) != ("nicocipher", "primary-jobs")):
+        return False
+    return destination is None or (
+        (destination.client_id, destination.destination_id) == (binding.client_id, binding.destination_id)
+        and sha256(f"{destination.spreadsheet_id}:{destination.sheet_id}".encode()).hexdigest() == _US_TAB
+    )
+
+
 def check_static_auto_control(c, result, control, *, now):
     """Refuse a new append if the original Cypher profile/authority changed.
 
@@ -247,7 +260,6 @@ def check_static_auto_control(c, result, control, *, now):
     from job_scout.delivery_destinations import ClientSheetDestinationStore
     from job_scout.delivery_profiles import ClientDeliveryProfileStore
     from job_scout.headcount_precharged_verification import recurring_profile_control_sha256
-    from job_scout.manual_yield import _US_TAB
 
     request = result.request
     binding = active_binding()
@@ -265,7 +277,7 @@ def check_static_auto_control(c, result, control, *, now):
             or request.requested_quota != 1 or result.selected_count != 1 or request.include_needs_review
             or not request.uses_bound_publication_proof or request.managed_proof_delivery_mode is not None
             or request.static_auto_prepared != "static-auto-v1"
-            or binding is None or binding.authority != "file" or not matches(binding,request.client_id,request.destination_id)):
+            or not static_automatic_target_matches(binding) or not matches(binding,request.client_id,request.destination_id)):
         raise RetryableDestinationConflict("static automatic control held")
     profile_row=ClientDeliveryProfileStore._select(c,request.client_id,request.destination_id)
     destination_row=c.execute("SELECT * FROM client_sheet_destinations WHERE client_id=? AND destination_id=?",
@@ -277,7 +289,7 @@ def check_static_auto_control(c, result, control, *, now):
     if (profile.status!="active" or profile.delivery_mode!="auto" or profile.sourcing_plan_id!=binding.plan_id
             or destination.status!="ready" or destination.purpose!="verified"
             or destination.config_sha256!=control.destination_config_sha256
-            or sha256(f"{destination.spreadsheet_id}:{destination.sheet_id}".encode()).hexdigest()!=_US_TAB
+            or not static_automatic_target_matches(binding, destination)
             or not destination.column_mapping.get("Job Description")
             or recurring_profile_control_sha256(profile,destination.config_sha256)!=control.profile_control_sha256
             or ClientDeliveryProfileStore.delivered_today_under_lock(c,profile,destination,now=now)>=profile.daily_quota):
