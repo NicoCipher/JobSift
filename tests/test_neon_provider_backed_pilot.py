@@ -219,3 +219,61 @@ def test_static_native_scope_cannot_reuse_managed_evidence_or_larger_cap():
     assert not pilot._prepared_evidence_valid(scope, APPROVAL, evidence, NOW)
     assert not pilot._prepared_evidence_valid(scope, approval, EVIDENCE, NOW)
     assert not pilot._prepared_evidence_valid(scope, replace(approval, brief_sha256="e" * 64), evidence, NOW)
+
+
+def test_direct_native_intent_is_exact_file_and_admitted_board(tmp_path, monkeypatch):
+    import hashlib
+    import json
+
+    from test_strict_generation_scope_probe import brief
+
+    from job_scout.delivery_profiles import delivery_profile_control_id
+    from job_scout.domain.models import SearchBrief
+    from job_scout.production_registry import ProductionSourceRegistry
+
+    root = tmp_path / "config"
+    plan_dir = root / "sourcing_plans"
+    registry_dir = root / "source_registries"
+    plan_dir.mkdir(parents=True)
+    registry_dir.mkdir()
+    source_brief = SearchBrief.model_validate(brief().model_dump(mode="json") | {
+        "client_id": "nicocipher", "posting_freshness": {"max_age_hours": 72, "unknown_policy": "reject"},
+    })
+    brief_bytes = source_brief.model_dump_json().encode()
+    (root / "search_briefs").mkdir()
+    (root / "search_briefs" / "sample-revision.json").write_bytes(brief_bytes)
+    (plan_dir / "plan.json").write_text(json.dumps({
+        "plan_id": "sample-plan", "search_brief": "../search_briefs/sample-revision.json",
+        "database": "unused.db", "csv": "unused.csv",
+        "targets": [{"source": "ashby", "company": "Fixture", "board": "sample"}],
+    }))
+    registry = ProductionSourceRegistry.model_validate({
+        "registry_id": "fixture", "target_universe_git_blob_sha": "a"*40,
+        "health_manifest_sha256": "b"*64, "health_evidence_updated_at": NOW.isoformat(),
+        "target_counts_by_source": {"ashby": 1},
+        "targets": [{"target_identity": "ashby:sample", "source": "ashby",
+                     "coordinates": {"board": "sample"}, "company_hint": "Fixture"}],
+    })
+    registry_bytes = registry.model_dump_json().encode()
+    (registry_dir / "production_active_v1.json").write_bytes(registry_bytes)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("JOBSIFT_PLAN_DIR", str(plan_dir))
+    approval = pilot.DirectNativePilotApproval(
+        "nicocipher", delivery_profile_control_id("nicocipher", "primary-jobs"),
+        "primary-jobs", "a"*64, "fixture-sheet", 17, "b"*64,
+        "sample-plan", "sample-revision", hashlib.sha256(brief_bytes).hexdigest(),
+        hashlib.sha256(registry_bytes).hexdigest(), "sample", NOW, DEADLINE,
+    )
+    scope = pilot.DirectNativePilotScope(
+        "fixture", "withered-sound-28731894", "123", "a"*40, "b"*64,
+        pilot._digest(asdict(approval)), "d"*64, NOW, DEADLINE, 1_000_000, "f"*64, "a"*64,
+    )
+    assert pilot._direct_intent_valid(scope, approval, NOW)
+    assert not pilot._direct_intent_valid(replace(scope, max_bytes=1_000_001), approval, NOW)
+    assert not pilot._direct_intent_valid(SCOPE, approval, NOW)
+    for change in (
+        {"board": "unapproved"}, {"client_id": "other"}, {"brief_sha256": "d"*64},
+        {"registry_sha256": "c"*64}, {"action": "append_one"},
+    ):
+        wrong = replace(approval, **change)
+        assert not pilot._direct_intent_valid(replace(scope, receipt_sha256=pilot._digest(asdict(wrong))), wrong, NOW)
