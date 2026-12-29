@@ -1185,6 +1185,7 @@ class _PrivateObservedForm:
     body_sha256: str | None = field(default=None, repr=False)
     observed_at: datetime | None = field(default=None, repr=False)
     requests: int = 0
+    hosted_identity: tuple[str, str, str, str] | None = field(default=None, repr=False)
 
     @classmethod
     def capture(cls, job: Job, proof: ApplicationProof) -> _PrivateObservedForm | None:
@@ -1193,10 +1194,22 @@ class _PrivateObservedForm:
         if (proof.status != "visible_application_controls" or not proof.requests or not proof.form_url
                 or not _exact(job, proof.form_url) or not private_report_url_allowed(job.source, proof.form_url)):
             return None
+        identity = None
+        if job.source in {"greenhouse", "workday"}:
+            board = _private_board(job.source, job.source_board_id)
+            posting = _private_posting(job.source, job.source_job_id)
+            if (not board or not posting or not job.id or type(proof.requests) is not int
+                    or proof.requests not in (1, 2) or type(proof.body_sha256) is not str
+                    or not re.fullmatch(r"[0-9a-f]{64}", proof.body_sha256)):
+                return None
+            identity = (job.id, job.source, board, posting)
         return cls(str(job.canonical_url), str(job.apply_url) if job.apply_url else None,
-                   proof.form_url, proof.body_sha256, datetime.now(UTC), proof.requests)
+                   proof.form_url, proof.body_sha256, datetime.now(UTC), proof.requests, identity)
 
     def matches(self, candidate: _PrivateSelectedCandidate) -> bool:
+        if self.hosted_identity is not None or candidate.provider in {"greenhouse", "workday"}:
+            if self.hosted_identity != (candidate.job_id, candidate.provider, candidate.board, candidate.posting):
+                return False
         return (candidate.canonical, candidate.apply) == (self.canonical, self.apply)
 
 
