@@ -7,7 +7,7 @@ from job_scout.application_proof import probe_application
 
 GH = "https://job-boards.greenhouse.io/fixture/jobs/123"
 WD = "https://fixture.wd5.myworkdayjobs.com/en-US/Careers/job/Remote/Engineer_R-99"
-FORM = ('<form method="post"><input type="email" name="email">'
+FORM = ('<form method="post" enctype="multipart/form-data"><input type="email" name="email">'
         '<input type="file" name="resume"><button type="submit">Apply</button></form>')
 
 
@@ -19,6 +19,12 @@ class TestHostedApplication(TestCase):
         ):
             for url, html, accepted, requests in (
                 (application, FORM, True, 1),
+                (application, '<form method="get"><input name="q"></form>' + FORM, True, 1),
+                (application, FORM + FORM, False, 1),
+                (application, FORM.replace('name="email"', 'id="email"'), False, 1),
+                (application, FORM.replace('name="resume"', 'id="resume"'), False, 1),
+                (application, FORM.replace('enctype="multipart/form-data"', ''), False, 1),
+                (application, FORM.replace("<button", '<button formenctype="text/plain"'), False, 1),
                 (application, "<p>Vacancy open</p><button>Apply</button>", False, 1),
                 (application, "Applications are closed" + FORM, False, 1),
                 (application, FORM.replace("post", "dialog"), False, 1),

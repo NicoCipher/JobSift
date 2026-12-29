@@ -203,8 +203,10 @@ class _ApplicationForm(HTMLParser):
                 resolved = urljoin(self.url, action)
                 if self.job.source in {"greenhouse", "workday"} and (
                     (a.get("method") or "").lower() != "post" or resolved != self.url
+                    or (a.get("enctype") or "").lower() != "multipart/form-data"
                 ):
-                    self.invalid = True
+                    # Ignore unrelated forms without invalidating a separate application.
+                    self.controls = None
                 elif (
                     self.job.source == "pinpoint"
                     and _exact(self.job, self.url)
@@ -226,7 +228,9 @@ class _ApplicationForm(HTMLParser):
                 }.get(name, name)
             # Controls explicitly associated with other forms or another action
             # cannot establish the current exact candidate application path.
-            if ((self.job.source in {"greenhouse", "workday"} and "formmethod" in a)
+            hosted = self.job.source in {"greenhouse", "workday"}
+            if ((hosted and ("formmethod" in a or "formenctype" in a
+                             or (kind != "submit" and not (a.get("name") or "").strip())))
                     or "form" in a or "formaction" in a or "readonly" in a or kind == "hidden"
                     or (a.get("formmethod") or "").strip().lower() == "dialog"):
                 pass
