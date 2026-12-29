@@ -6,7 +6,10 @@ import base64
 import json
 import re
 import sqlite3
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from pathlib import PurePosixPath
 from uuid import UUID
 
 from cryptography.exceptions import InvalidTag
@@ -70,18 +73,45 @@ def _decode(s: str) -> bytes:
     return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
 
 
+@dataclass(frozen=True)
+class StaticReviewRegistration:
+    destination_id: str
+    sourcing_plan_id: str
+    brief_revision: str
+    brief_sha256: str
+    brief: object
+
+
 class DeferredReviewStore:
     """Explicit caller only. No env discovery, default handler, or schema installation."""
 
-    def __init__(self, repository, *, profile_id: str, key: bytes):
+    def __init__(self, repository, *, profile_id: str, key: bytes, static_binding=None):
         if not _PROFILE.fullmatch(profile_id) or len(key) != 32:
             raise ValueError("invalid private discovery Review configuration")
+        if static_binding is not None:
+            from job_scout.strict_generation_scope import Binding
+            from job_scout.strict_release_guard import (
+                active_binding,
+                static_automatic_target_matches,
+            )
+
+            if (type(static_binding) is not Binding or not static_automatic_target_matches(static_binding)
+                    or active_binding() != static_binding
+                    or profile_id != delivery_profile_control_id(static_binding.client_id,
+                                                                 static_binding.destination_id)):
+                raise ValueError("invalid static Review scope")
         self.repository = repository
         self.profile_id = profile_id
         self._key = key
+        self.static_binding = static_binding
 
     def _context(self) -> str:
-        return f"{_NS}:{self.profile_id}"
+        context = f"{_NS}:{self.profile_id}"
+        if self.static_binding is not None:
+            # An existing managed snapshot is not implicitly re-authorized
+            # for a file profile. Preserve its original bytes on mismatch.
+            return f"{context}:file:{self.static_binding.digest}"
+        return context
 
     def _read_row(self, c):
         return c.execute(
@@ -129,6 +159,49 @@ class DeferredReviewStore:
         managed = c.execute(
             "SELECT * FROM operator_clients WHERE client_id=?", (client_id,),
         ).fetchone()
+        if self.static_binding is not None:
+            from job_scout.domain.models import SearchBrief
+            from job_scout.sourcing_plan import SourcingPlan
+            from job_scout.strict_generation_scope import _validate_policy
+            from job_scout.strict_release_guard import (
+                active_binding,
+                binding_files,
+                static_automatic_target_matches,
+            )
+
+            binding = self.static_binding
+            if managed is not None or client_id != binding.client_id or active_binding() != binding:
+                raise ValueError("static Review profile changed")
+            if c.execute("SELECT 1 FROM operator_clients WHERE sourcing_plan_id=?",
+                         (binding.plan_id,)).fetchone() is not None:
+                raise ValueError("static Review plan is managed")
+            files = binding_files(binding)
+            if files is None or sha256(files.brief_json).hexdigest() != binding.digest:
+                raise ValueError("static Review brief changed")
+            plan = SourcingPlan.model_validate_json(files.plan_json)
+            brief = SearchBrief.model_validate_json(files.brief_json)
+            profile = c.execute(
+                "SELECT sourcing_plan_id,status,delivery_mode FROM client_delivery_profiles "
+                "WHERE client_id=? AND destination_id=?",
+                (client_id, binding.destination_id),
+            ).fetchone()
+            destination = c.execute(
+                "SELECT * FROM client_sheet_destinations WHERE client_id=? AND destination_id=? AND status='ready'",
+                (client_id, binding.destination_id),
+            ).fetchone()
+            if (
+                plan.plan_id != binding.plan_id or plan.search_brief != files.brief_path_as_declared
+                or PurePosixPath(plan.search_brief).stem != binding.revision
+                or not _validate_policy(brief, client_id) or profile is None or destination is None
+                or profile["sourcing_plan_id"] != binding.plan_id or profile["delivery_mode"] != "auto"
+                or profile["status"] not in ({"active", "paused"} if allow_paused_recovery else {"active"})
+                or ClientSheetDestinationStore._from_row(destination).purpose != "verified"
+                or not static_automatic_target_matches(binding, ClientSheetDestinationStore._from_row(destination))
+                or self.profile_id != delivery_profile_control_id(client_id, binding.destination_id)
+            ):
+                raise ValueError("static Review profile is not authorized")
+            return StaticReviewRegistration(binding.destination_id, binding.plan_id,
+                                            binding.revision, binding.digest, brief)
         if managed is None:
             raise ValueError("unregistered Review client")
         config = OperatorClientStore._from_row(managed)
