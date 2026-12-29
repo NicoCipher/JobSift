@@ -44,6 +44,8 @@ class ReviewPreviewAuthorization:
     preview_config_sha256: str
     # Explicit provider + exact missing-proof combination. Empty is a hold.
     allowlist: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    # Explicit file-scope proof; legacy managed policy fingerprint is unchanged.
+    static_file_sha256: str | None = None
 
     def __post_init__(self):
         if (
@@ -54,11 +56,18 @@ class ReviewPreviewAuthorization:
                    or tuple(sorted(set(missing))) != missing
                    for provider, missing in self.allowlist)
             or tuple(sorted(set(self.allowlist))) != self.allowlist
+            or (self.static_file_sha256 is not None and (
+                not isinstance(self.static_file_sha256, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", self.static_file_sha256)))
         ):
             raise ValueError("invalid Review preview authorization")
 
     @property
     def fingerprint(self) -> str:
+        if self.static_file_sha256 is not None:
+            return digest(["review-preview-policy-v2", self.static_file_sha256, self.allowlist,
+                           self.client_id, self.verified_destination_id, self.verified_config_sha256,
+                           self.preview_destination_id, self.preview_config_sha256])
         return digest(["review-preview-policy-v1", self.allowlist])
 
     def permits(self, evidence) -> bool:
@@ -95,6 +104,9 @@ class _PreviewGate:
     def __post_init__(self):
         if (
             not self.authorization.allowlist
+            or self.authorization.static_file_sha256 != getattr(
+                getattr(self.private, "static_binding", None), "digest", None
+            )
             or self.private.repository is not self.repository
             or self.private.profile_id != delivery_profile_control_id(
                 self.authorization.client_id, self.authorization.verified_destination_id
