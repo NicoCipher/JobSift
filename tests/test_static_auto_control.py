@@ -368,3 +368,79 @@ def test_existing_native_source_preparation_uses_static_file_profile(scoped, mon
                                   expected_generation_id=batch.generation_id, static_auto_control=control)
     assert result.status == "delivered" and gateway.append_calls == 1
     assert gateway.values[1][3].strip()
+
+
+def test_uncertain_candidates_are_visible_without_changing_verified_sheet(tmp_path, monkeypatch):
+    import json
+
+    import test_review_preview_receipt as fixture
+    from test_strict_generation_scope_probe import brief
+
+    from job_scout.deferred_review_store import DeferredReviewStore
+    from job_scout.delivery_destinations import ClientSheetDestinationStore
+    from job_scout.delivery_profiles import delivery_profile_control_id
+    from job_scout.operator_clients import OperatorClientStore
+    from job_scout.review_evidence import ReviewEvidence, _stable_brief_fingerprint
+    from job_scout.review_preview import ReviewPreviewAuthorization
+    from job_scout.review_preview_runner import run_review_preview
+    from job_scout.storage.source_discovery import SourceDiscoveryStore
+    from job_scout.strict_generation_scope import FileSnapshot
+
+    repo = SQLiteRepository(tmp_path / "preview.sqlite")
+    SourceDiscoveryStore(repo)
+    DailyBatchStore(repo)
+    OperatorClientStore(repo)
+    book = fixture.Workbook()
+    book.rows["US Jobs"][0].append("Description")
+    destinations = ClientSheetDestinationStore(repo)
+    parent = destinations.register_google_sheet(
+        client_id="nicocipher", destination_id="primary-jobs", display_name="Fixture",
+        spreadsheet="isolated-book", tab_name="US Jobs", column_mapping=fixture.MAPPING | {
+            "Job Description": "Description",
+        }, gateway=book,
+    )
+    preview = destinations.register_google_sheet(
+        client_id=parent.client_id, destination_id="fixture-review", display_name="Fixture",
+        spreadsheet="isolated-book", tab_name="US Needs Review", column_mapping=fixture.PREVIEW_MAPPING,
+        gateway=book, purpose="needs_review", preview_of_destination_id=parent.destination_id,
+    )
+    ClientDeliveryProfileStore(repo).upsert(
+        client_id=parent.client_id, destination_id=parent.destination_id, sourcing_plan_id="sample-plan",
+        daily_quota=5, timezone="UTC", status="active", delivery_mode="auto",
+    )
+    scoped_brief = brief().model_copy(update={"client_id": parent.client_id})
+    raw = scoped_brief.model_dump_json().encode()
+    path = "sample-revision.json"
+    files = FileSnapshot(json.dumps({
+        "plan_id": "sample-plan", "search_brief": path, "database": "unused.db", "csv": "unused.csv",
+        "targets": [{"source": "greenhouse", "company": "Sample", "board": "sample"}],
+    }).encode(), path, raw)
+    binding = Binding(parent.client_id, parent.destination_id, "sample-plan",
+                      "file", "sample-revision", sha256(raw).hexdigest())
+    monkeypatch.setattr(strict_release_guard, "active_binding", lambda: binding)
+    monkeypatch.setattr(strict_release_guard, "binding_files", lambda *args: files)
+    monkeypatch.setattr(manual_yield, "_US_TAB", sha256(f"{parent.spreadsheet_id}:{parent.sheet_id}".encode()).hexdigest())
+    private = DeferredReviewStore(repo, profile_id=delivery_profile_control_id(parent.client_id, parent.destination_id),
+                                  key=b"q"*32, static_binding=binding)
+    now = datetime.now(UTC)
+    evidence = ReviewEvidence(
+        board="acme", provider_posting_id=fixture.POST, canonical_url=fixture.URL,
+        title="Backend Engineer", employer="Acme", client_id=parent.client_id, region="us",
+        brief_sha256=_stable_brief_fingerprint(scoped_brief), countries_matching_scope=("US",),
+        observed_at=now, advertised_at=now-timedelta(hours=1), expires_at=now+timedelta(hours=2),
+    )
+    assert private.stash(brief=scoped_brief, items=[evidence], withdrawn=[], observed_at=now) == 1
+    legacy = ReviewPreviewAuthorization(parent.client_id, parent.destination_id, parent.config_sha256,
+                                        preview.destination_id, preview.config_sha256, fixture.ALLOWLIST)
+    with pytest.raises(ValueError):
+        run_review_preview(repository=repo, authorization=legacy, key=b"q"*32, gateway_factory=lambda: book)
+    auth = replace(legacy, static_file_sha256=binding.digest)
+    assert auth.fingerprint != legacy.fingerprint
+    result = run_review_preview(repository=repo, authorization=auth, key=b"q"*32, gateway_factory=lambda: book)
+    assert result["action"] == "review_preview_delivered"
+    assert book.appends == ["US Needs Review"]
+    assert len(book.rows["US Jobs"]) == 1
+    assert book.rows["US Needs Review"][1][-1] == fixture.REVIEW_DISPOSITION
+    second = run_review_preview(repository=repo, authorization=auth, key=b"q"*32, gateway_factory=lambda: book)
+    assert second["action"] == "review_preview_empty"
+    assert book.appends == ["US Needs Review"]
