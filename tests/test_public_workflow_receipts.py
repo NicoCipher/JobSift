@@ -69,7 +69,7 @@ def test_source_discovery_public_log_and_private_report(tmp_path, fake_python, r
         "--base-registry", "config/source_registries/production_active_v1.json",
         "--max-health-checks", "300", "--admission-max-age-hours", "48",
         "--output", "source-discovery-result/report.json",
-        *(["--include-reviewed-greenhouse-v1", "--skip-discovery"] if reviewed == "true" else []),
+        *(["--include-reviewed-greenhouse-v1", "--skip-discovery"] if reviewed == "true" else ["--ordinary-runtime-budget-seconds", "1200"]),
     ]
     assert result.stderr.strip() == ("Source discovery command failed." if code else "")
 

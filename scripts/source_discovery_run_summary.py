@@ -39,6 +39,8 @@ def discovery_summary(report: object) -> str:
         f"- Newly admitted boards: {counter(health, 'newly_admitted')}",
         "- Inventory refresh and sheet delivery are separate outcomes.",
     ]
+    if type(health.get("deferred_due_to_runtime")) is int and health["deferred_due_to_runtime"] > 0:
+        lines.append(f"- Health pass incomplete: {health['deferred_due_to_runtime']} unchecked boards remain due after the runtime budget.")
     if isinstance(reviewed, dict):
         def size(key: str, expected_type: type) -> str:
             value = reviewed.get(key)
@@ -88,6 +90,19 @@ def main() -> None:
     except (OSError, UnicodeError, ValueError):
         payload = None
     print(discovery_summary(payload))
+    if payload is None:
+        try:
+            progress = json.loads(args.report.with_suffix(".progress.json").read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            return
+        stages = {"initializing", "common_crawl", "headcountlabs", "selecting_health", "health",
+                  "finalizing_health", "post_admission_verification", "complete"}
+        if isinstance(progress, dict) and isinstance(progress.get("stage"), str) and progress["stage"] in stages:
+            print(f"Last recorded phase: {progress['stage']}.")
+            for key in ("elapsed_seconds", "selected", "committed", "deferred_due_to_runtime"):
+                value = progress.get(key)
+                if type(value) is int and value >= 0:
+                    print(f"- {key}: {value}")
 
 
 if __name__ == "__main__":

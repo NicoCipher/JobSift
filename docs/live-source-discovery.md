@@ -86,6 +86,16 @@ is not changed by these admission limits.
 manually dispatched. It performs bounded discovery and at most 300 provider health
 checks per run.
 
+The ordinary workflow stops starting new health probes after 20 minutes of
+elapsed discovery-command time, leaving the remaining candidates due for later
+checks and allowing completed evidence to flush and the report to finish. This
+is a soft stopping point, not a hard timeout for other stages. The existing
+30-minute job timeout, request limits, and 48-hour admission expiry remain
+unchanged. Reviewed and publication-protected paths do not use this new
+ordinary-run option. The aggregate progress artifact records the last phase
+and committed health count even if the final report is missing; it contains no
+provider coordinates, credentials, or response bodies.
+
 The hourly inventory refresh reads current admissions from the same Neon/Postgres
 database. If the discovery workflow is unavailable, previously admitted targets
 automatically stop entering runtime after the 48-hour health-evidence window;
