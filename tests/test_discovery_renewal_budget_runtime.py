@@ -78,6 +78,9 @@ def exercise_renewal_selector(store):
     )
     # An ordinary current-protected fresh row is missing: change nothing.
     assert store.health_candidates(now=NOW, limit=300, renewal_budget=proof) == baseline
+    assert store.health_candidates(
+        now=NOW, limit=300, renewal_budget=proof, rotate_saturated_ordinary=True,
+    ) == baseline
     with store.repository.connect() as connection:
         connection.execute(
             "DELETE FROM source_discovery_targets WHERE target_identity=?", (key("old-299"),),
@@ -93,6 +96,9 @@ def exercise_renewal_selector(store):
     assert selected[1:281] == baseline[:280]
     assert selected[296:] == baseline[280:284]
     assert store.health_candidates(now=NOW, limit=300) == baseline
+    assert store.health_candidates(
+        now=NOW, limit=300, renewal_budget=proof, rotate_saturated_ordinary=True,
+    ) == selected
 
     for invalid in (
         replace(proof, current=opportunity(unused=299)),
@@ -110,6 +116,9 @@ def exercise_renewal_selector(store):
         replace(proof, deferrable_overdue=()),
     ):
         assert store.health_candidates(now=NOW, limit=300, renewal_budget=invalid) == baseline
+        assert store.health_candidates(
+            now=NOW, limit=300, renewal_budget=invalid, rotate_saturated_ordinary=True,
+        ) == baseline
 
 
 def test_selector_replaces_only_fifteen_strictly_overdue_choices(store):
