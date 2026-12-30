@@ -176,8 +176,11 @@ def _request_deadline(client, clock, started_at, deadline, *, max_requests=None,
 
 def _mixed_profile_matches(preparation, scope):
     grant = preparation.grant
-    profile = ClientDeliveryProfileStore(preparation.repository).get(grant.client_id,grant.config.destination_id)
-    destination = ClientSheetDestinationStore(preparation.repository).get(grant.client_id,grant.config.destination_id)
+    from job_scout.teamtailor_discovery_preparation import registration_reads
+
+    with registration_reads(preparation.repository) as reader:
+        profile = ClientDeliveryProfileStore(reader).get(grant.client_id, grant.config.destination_id)
+        destination = ClientSheetDestinationStore(reader).get(grant.client_id, grant.config.destination_id)
     return (profile.status == 'active'
         and grant.profile_id == delivery_profile_control_id(profile.client_id,profile.destination_id)
         and destination.status == 'ready' and destination.purpose == 'verified'

@@ -91,3 +91,10 @@ path and the source-only search runtime are separate. Compact Lever and
 SmartRecruiters preparation remains review-only. Greenhouse and Workday
 still need a supported automatic proof handoff. No production profile is
 changed by this patch.
+
+For private managed employer boards, an automatic grant must match the
+registered automatic profile, its exact publication policy, the current
+ownership, terms and egress review, and a separate standing publication
+approval. Recheck the employer through the final write. A review-mode
+grant alone never authorizes publication. Overlapping board and index
+observations share the existing request and database lease limits.

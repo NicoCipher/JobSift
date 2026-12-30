@@ -62,16 +62,22 @@ def _check(ok):
         raise IndexJournalHeld("private employer scope held")
 
 
-def reviewed_coordinates(access, *, run, grant, registry, now):
+def reviewed_coordinates(access, *, run, grant, registry, now, publication=None):
     _check(type(access) is CurrentEmployerAccess and type(run) is VerifiedRecurringRun
            and access.run == run and access.region == "us" and registry.mode == "mixed"
            and access.registry_sha256 == registry.approved_registry_sha256
            and _sha(access.registry_sha256, 64) and _sha(access.egress_sha256, 64)
            and type(access.publication_policy) is bytes and type(access.reviews) is tuple
            and 1 <= len(access.reviews) <= 18 and type(grant) is PublicationPreparationGrant
-           and grant.expected_region in (None, "us") and not grant.config.prepare_for_auto_profile
+           and grant.expected_region in (None, "us")
            and run.original_hour <= run.verified_at <= now < grant.expires_at
            <= run.original_hour + timedelta(hours=1))
+    if grant.config.prepare_for_auto_profile:
+        from job_scout.managed_recurring_verification import _current_publication
+
+        _current_publication(publication, run, grant, registry, now)
+    else:
+        _check(publication is None)
     parsed = load_publication_grant_bytes(
         access.publication_policy, grant.reservation_sha256, database=grant.config.database_path,
         output=grant.config.reports_dir / "unused", client_id=grant.client_id,
@@ -95,12 +101,17 @@ def reviewed_coordinates(access, *, run, grant, registry, now):
 class _BoundEmployerAccess:
     """Bound to one direct client and the already counted operation."""
 
-    def __init__(self, *, repository, client, run, grant, registry, access, authorize, clock):
+    def __init__(self, *, repository, client, run, grant, registry, access, authorize, clock,
+                 publication=None, authorize_publication=None):
         from job_scout.managed_recurring_verification import _counted
 
         _counted(repository, grant.expires_at)
         _check(_direct_client(client, client._transport))
-        self.coordinates = reviewed_coordinates(access, run=run, grant=grant, registry=registry, now=clock())
+        self.coordinates = reviewed_coordinates(
+            access, run=run, grant=grant, registry=registry, now=clock(), publication=publication,
+        )
+        self.automatic = publication is not None
+        _check(not self.automatic or callable(authorize_publication))
         self.repository = repository
         self.client = client
         self.transport = client._transport
@@ -111,6 +122,12 @@ class _BoundEmployerAccess:
         self.revoked = False
 
         def current():
+            if self.automatic:
+                from job_scout.managed_recurring_verification import _current_publication
+
+                _current_publication(publication, run, grant, registry, clock())
+                _check(authorize_publication(run, publication, None, self.session) is True)
+                _current_publication(publication, run, grant, registry, clock())
             verified = authorize(run, grant, registry)
             return type(verified) is CurrentEmployerAccess and verified == access
 

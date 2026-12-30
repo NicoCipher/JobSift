@@ -358,7 +358,8 @@ def run_admitted_verification(*, repository, env, raw_policy, policy_sha256, acc
             access = None
             if type(decision) is CurrentEmployerAccess:
                 access = _BoundEmployerAccess(repository=repository, client=employer, run=run,
-                    grant=grant, registry=registry, access=decision, authorize=authorize, clock=clock)
+                    grant=grant, registry=registry, access=decision, authorize=authorize, clock=clock,
+                    publication=standing_publication, authorize_publication=authorize_publication)
             else:
                 _require(decision is True)
             board_permission = None
@@ -454,8 +455,19 @@ def run_admitted_verification(*, repository, env, raw_policy, policy_sha256, acc
                 prepared=_prepared_result(batch=batch,grant=grant,registry=registry,managed=managed,
                     destination=destination,control=control,observed=len(page.leads),sent=sent,now=clock())
             if automatic:
+                final_permission = authorize_publication
+                if access is not None:
+                    # Check both approvals through final append, including inside
+                    # the writer transaction where a free lease is unavailable.
+                    def final_permission(actual_run, authority, operation, session):
+                        if not access.claimed or access.revoked or session is not access.session:
+                            return False
+                        current_access = authorize(run, grant, registry)
+                        return (type(current_access) is CurrentEmployerAccess and current_access == decision
+                                and authorize_publication(actual_run, authority, operation, session) is True)
+
                 return _publish_committed_native(repository=repository,prepared=prepared,authority=standing_publication,
-                    run=run,grant=grant,registry=registry,authorize_publication=authorize_publication,
+                    run=run,grant=grant,registry=registry,authorize_publication=final_permission,
                     claim_publication=claim_publication,clock=clock)
             return prepared
     except Exception:  # noqa: BLE001 -- never emit provider, account or registry details.
