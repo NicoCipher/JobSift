@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
-import {backupSlot,decideBackup,runInventoryBackup} from '../../lib/inventory-backup-timer.ts';
+import {backupVerificationToken,backupSlot,decideBackup,runInventoryBackup} from '../../lib/inventory-backup-timer.ts';
 const t=new Date('2026-12-30T17:55:00.000Z');
 const now=t.getTime();
 const slot='timer-20261230T1755Z';
@@ -54,4 +54,11 @@ test('a crash/unknown response after claim leaves the slot permanently spent',as
 });
 test('uncertain atomic claim never submits a GitHub dispatch',async()=>{
  const f=fixture();await assert.rejects(runInventoryBackup(t,env,async()=>{throw Error('unknown claim')},f.mock,()=>now),/unknown claim/);assert.equal(f.calls.filter(x=>x.url.endsWith('/dispatches')).length,0);
+});
+
+test('disabled production verification uses a separate deployment-only token',()=>{
+ const production={VERCEL_ENV:'production',VERCEL_DEPLOYMENT_ID:'dpl_abc123'};
+ assert.equal(backupVerificationToken(production),'jobsift-inventory-backup-verification:dpl_abc123');
+ assert.notEqual(backupVerificationToken({...production,VERCEL_DEPLOYMENT_ID:'dpl_other'}),backupVerificationToken(production));
+ for(const invalid of [{},{...production,VERCEL_ENV:'preview'},{...production,JOBSIFT_BACKUP_TIMER_APP:'configured'},{...production,VERCEL_DEPLOYMENT_ID:'bad'}]) assert.equal(backupVerificationToken(invalid),null);
 });
