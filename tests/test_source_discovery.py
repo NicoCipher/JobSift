@@ -13,6 +13,7 @@ from job_scout.production_registry import (
     ProductionTarget,
 )
 from job_scout.source_discovery import (
+    DISCOVERY_QUERIES,
     CommonCrawlDiscovery,
     DiscoveryQuery,
     SourceAdmissionProbe,
@@ -394,6 +395,69 @@ def test_common_crawl_opens_circuit_after_consecutive_index_outages(
         discovery_source="commoncrawl-cdx",
         query_id="lever",
     ) is None
+
+
+@pytest.mark.parametrize("spacing", [timedelta(hours=8), timedelta(days=1)])
+def test_common_crawl_rotates_query_priority_across_outage_runs(tmp_path, spacing):
+    attempts = []
+
+    def handler(request: httpx.Request):
+        if request.url.path == "/collinfo.json":
+            return httpx.Response(200, json=[{
+                "id": "CC-MAIN-fixture",
+                "cdx-api": "https://index.commoncrawl.org/fixture-index",
+            }])
+        assert request.url.params.get("showNumPages") == "true"
+        attempts.append(request.url.params["url"])
+        return httpx.Response(503)
+
+    store = SourceDiscoveryStore(SQLiteRepository(tmp_path / "rotation.sqlite3"))
+    patterns = set()
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        discovery = CommonCrawlDiscovery(client, store, delay_seconds=0,
+                                         rotate_query_order=True)
+        for n in range(len(DISCOVERY_QUERIES)):
+            attempts.clear()
+            observed = NOW + n * spacing
+            report = discovery.discover(base_target_identities=set(), observed_at=observed)
+            assert len(attempts) == 6
+            assert report["queries_failed"] == 2
+            assert report["queries_skipped"] == len(DISCOVERY_QUERIES) - 2
+            patterns.update(attempts)
+            assert all(store.get_cursor(discovery_source="commoncrawl-cdx", query_id=q.query_id)
+                       is None for q in DISCOVERY_QUERIES)
+        previous = attempts.copy()
+        attempts.clear()
+        discovery.discover(base_target_identities=set(), observed_at=observed + timedelta(minutes=5))
+        assert attempts == previous
+    assert patterns == {q.pattern for q in DISCOVERY_QUERIES}
+
+
+def test_common_crawl_query_rotation_preserves_successful_page_cursors(tmp_path):
+    page_requests = []
+
+    def handler(request: httpx.Request):
+        if request.url.path == "/collinfo.json":
+            return httpx.Response(200, json=[{
+                "id": "CC-MAIN-fixture",
+                "cdx-api": "https://index.commoncrawl.org/fixture-index",
+            }])
+        if request.url.params.get("showNumPages") == "true":
+            return httpx.Response(200, json={"pages": 3})
+        page_requests.append((request.url.params["url"], int(request.url.params["page"])))
+        return httpx.Response(200, text="")
+
+    store = SourceDiscoveryStore(SQLiteRepository(tmp_path / "rotation-success.sqlite3"))
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        discovery = CommonCrawlDiscovery(client, store, delay_seconds=0, rotate_query_order=True)
+        assert discovery.discover(base_target_identities=set(), observed_at=NOW)["queries_succeeded"] == len(DISCOVERY_QUERIES)
+        first_pages = dict(page_requests)
+        page_requests.clear()
+        assert discovery.discover(base_target_identities=set(), observed_at=NOW+timedelta(hours=8))["queries_succeeded"] == len(DISCOVERY_QUERIES)
+    assert set(dict(page_requests)) == set(first_pages)
+    for query in DISCOVERY_QUERIES:
+        stride = CommonCrawlDiscovery._page_stride(query_id=query.query_id, pages=3)
+        assert dict(page_requests)[query.pattern] == (first_pages[query.pattern] + stride) % 3
 
 
 def test_common_crawl_404_page_count_still_fails_closed(tmp_path: Path) -> None:
@@ -1223,3 +1287,44 @@ def test_run_report_counts_only_actual_committed_admission_transitions(tmp_path,
         identities["new"], identities["reactivated"], identities["duplicate"],
     }
     assert report["runtime_overlay"]["dynamic_admitted_targets"] == 3
+
+
+@pytest.mark.parametrize(
+    "reviewed,skip,injected,expected",
+    [(False, False, False, ["ordinary"]), (True, False, False, ["strict"]),
+     (False, True, False, []), (False, False, True, ["injected"])],
+)
+def test_ordinary_discovery_only_rotates_builtin_query_order(
+    tmp_path, monkeypatch, reviewed, skip, injected, expected,
+):
+    from types import SimpleNamespace
+
+    from job_scout import source_discovery
+
+    seen = []
+
+    class Builtin:
+        def __init__(self, client, store, *, delay_seconds, **kwargs):
+            if kwargs:
+                assert kwargs == {"rotate_query_order": True}
+                seen.append("ordinary")
+            else:
+                seen.append("strict")
+
+        def discover(self, **kwargs):
+            return {"queries_failed": 0, "queries": []}
+
+    def injected_factory(client, store, *, delay_seconds):
+        seen.append("injected")
+        return SimpleNamespace(discover=lambda **_: {"queries_failed": 0, "queries": []})
+
+    monkeypatch.setattr(source_discovery, "CommonCrawlDiscovery", Builtin)
+    monkeypatch.setattr(source_discovery, "_queue_reviewed_greenhouse", lambda *a, **kw: {})
+    monkeypatch.setattr(SourceAdmissionProbe, "probe", lambda *a, **kw: pytest.fail("no live health requests"))
+    registry = tmp_path / "registry.json"
+    registry.write_text(_base_registry().model_dump_json(), encoding="utf-8")
+    run_once(database=tmp_path / "db.sqlite", base_registry_path=registry,
+             output=tmp_path / "report.json", max_health_checks=1, now=NOW,
+             enable_headcountlabs=False, include_reviewed_greenhouse_v1=reviewed,
+             skip_discovery=skip, discovery_factory=injected_factory if injected else None)
+    assert seen == expected

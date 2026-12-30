@@ -176,6 +176,7 @@ class CommonCrawlDiscovery:
         retries: int = 2,
         queries: tuple[DiscoveryQuery, ...] = DISCOVERY_QUERIES,
         initial_pass: int = 0,
+        rotate_query_order: bool = False,
     ) -> None:
         self.client = client
         self.store = store
@@ -183,6 +184,7 @@ class CommonCrawlDiscovery:
         self.retries = retries
         self.queries = queries
         self.initial_pass = initial_pass
+        self.rotate_query_order = rotate_query_order
 
     def _pause(self, multiplier: int = 1) -> None:
         if self.delay_seconds:
@@ -330,7 +332,17 @@ class CommonCrawlDiscovery:
         unique_run_targets: set[str] = set()
         consecutive_unavailable_failures = 0
 
-        for query_index, query in enumerate(self.queries):
+        queries = self.queries
+        if self.rotate_query_order and queries:
+            # Give every provider a first turn across normal discovery slots.
+            # The day component avoids repeating a subset if only one daily
+            # slot runs; same-slot replay retains the identical order.
+            instant = observed_at.astimezone(UTC)
+            slot = int(instant.timestamp()) // (8 * 60 * 60)
+            offset = (slot + instant.date().toordinal()) % len(queries)
+            queries = queries[offset:] + queries[:offset]
+
+        for query_index, query in enumerate(queries):
             try:
                 cursor = self.store.get_cursor(
                     discovery_source=DISCOVERY_SOURCE,
@@ -367,7 +379,7 @@ class CommonCrawlDiscovery:
                 ):
                     consecutive_unavailable_failures += 1
                     if consecutive_unavailable_failures >= 2:
-                        skipped_queries = self.queries[query_index + 1 :]
+                        skipped_queries = queries[query_index + 1 :]
                         for skipped_query in skipped_queries:
                             query_reports.append(
                                 {
@@ -896,10 +908,25 @@ def run_once(
             discovery = {"status": "skipped"}
         else:
             try:
+                query_options = {}
+                if (
+                    discovery_factory is None
+                    and include_reviewed_greenhouse_v1 is not True
+                    and renewal_budget is None
+                    and deferred_review_binding is None
+                    and not deferred_review_stores
+                    and not enable_ashby_board_review
+                    and all(grant is None for grant in (
+                        teamtailor_publication_grant, pinpoint_publication_grant,
+                        publication_preparation_grant,
+                    ))
+                ):
+                    query_options["rotate_query_order"] = True
                 discovery = (discovery_factory or CommonCrawlDiscovery)(
                     client,
                     store,
                     delay_seconds=discovery_delay_seconds,
+                    **query_options,
                 ).discover(
                     base_target_identities=base_target_identities,
                     observed_at=current,
