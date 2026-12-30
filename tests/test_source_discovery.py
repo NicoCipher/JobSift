@@ -841,6 +841,7 @@ def test_expiry_guard_bounded_first_probe_share(
         limit=limit,
         admission_max_age_hours=48,
         expiry_guard_hours=6,
+        rotate_saturated_ordinary=True,
     )
 
     assert len(selected) == limit
