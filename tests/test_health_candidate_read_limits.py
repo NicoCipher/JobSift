@@ -1,4 +1,4 @@
-"""Actual queue-query result volume, identical selection and ordering."""
+"""Actual query result volume, preserving selection except for the bounded saturation share."""
 import json
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -81,12 +81,16 @@ def exercise_health_read_limits(store, monkeypatch, *, size=300):
 
     measurements = {}
 
-    def compare(name, now, limit, old_rows, new_rows, reasons, expected_limits):
+    def compare(name, now, limit, old_rows, new_rows, reasons, expected_limits, rotation=0):
         old = _capture(store, monkeypatch, now=now, limit=limit, full_lookahead=True)
         new = _capture(store, monkeypatch, now=now, limit=limit)
-        # Every returned dictionary (including reviewed source fields), order,
-        # and selection reason is identical to the original full-query path.
-        assert new[0] == old[0]
+        if rotation:
+            assert len(old[0]) == len(new[0]) == limit
+            assert new[0][:-rotation] == old[0][:-rotation]
+            assert all(row["health_selection_reason"] == "new_candidate" for row in new[0][-rotation:])
+            assert len({row["target_identity"] for row in new[0]}) == limit
+        else:
+            assert new[0] == old[0]
         assert old[1] == old_rows and new[1] == new_rows
         assert new[2] < old[2]
         assert old[3] == [limit,limit,limit] and new[3] == expected_limits
@@ -94,10 +98,15 @@ def exercise_health_read_limits(store, monkeypatch, *, size=300):
                 for reason in reasons} == reasons
         measurements[name]=(old[1],new[1],old[2],new[2])
 
-    compare("urgent_full",NOW,size,3*size,size,{"expiry_guard":size},[size])
+    rotation = max(1, size // 20)
+    compare("urgent_full", NOW, size, 3*size, size+rotation,
+            {"expiry_guard": size-rotation, "new_candidate": rotation}, [size, rotation],
+            rotation=rotation)
     compare("no_urgent",NOW-timedelta(hours=3),size,2*size,size+size//2,
             {"new_candidate":size//2,"routine":size-size//2},[size,size,size-size//2])
-    compare("all_active_urgent",NOW+timedelta(hours=20),size,2*size,size,{"expiry_guard":size},[size])
+    compare("all_active_urgent", NOW+timedelta(hours=20), size, 2*size, size+rotation,
+            {"expiry_guard": size-rotation, "new_candidate": rotation}, [size, rotation],
+            rotation=rotation)
 
     urgent_left=size//3
     with store.repository.connect() as connection:
@@ -125,8 +134,8 @@ def exercise_health_read_limits(store, monkeypatch, *, size=300):
     return measurements
 
 
-def test_ordinary_health_lookahead_is_bounded_without_changing_selection(tmp_path, monkeypatch):
+def test_ordinary_health_lookahead_is_bounded_with_saturation_rotation(tmp_path, monkeypatch):
     store=SourceDiscoveryStore(SQLiteRepository(tmp_path/"fixture.sqlite"))
     measurements=exercise_health_read_limits(store,monkeypatch)
-    assert measurements["urgent_full"][0:2]==(900,300)
+    assert measurements["urgent_full"][0:2]==(900,315)
     print("Logical queue result bytes (old/new):",measurements)
