@@ -782,8 +782,11 @@ def test_health_candidates_preserve_one_hour_admission_window(
     assert selected[0]["health_selection_reason"] == "new_candidate"
 
 
-def test_expiry_guard_can_use_full_health_budget(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    "limit,expected_new,unchecked_count", [(1, 0, 1), (2, 0, 1), (3, 1, 1), (3, 0, 0)],
+)
+def test_expiry_guard_bounded_first_probe_share(
+    tmp_path: Path, limit: int, expected_new: int, unchecked_count: int,
 ) -> None:
     store = SourceDiscoveryStore(SQLiteRepository(tmp_path / "jobs.sqlite3"))
 
@@ -816,34 +819,36 @@ def test_expiry_guard_can_use_full_health_budget(
             },
         )
 
-    unchecked_url = (
-        "https://jobs.smartrecruiters.com/"
-        "UncheckedGuard/744000500000001-software-engineer"
-    )
-    unchecked = candidate_from_url(unchecked_url)
-    assert unchecked is not None
-    store.observe_candidate(
-        **unchecked,
-        discovery_source="commoncrawl-cdx",
-        crawl_id="CC-MAIN-2026-39",
-        query_id="smartrecruiters",
-        captured_at="20261003140000",
-        discovered_url=unchecked_url,
-        observed_at=NOW,
-    )
+    for index in range(unchecked_count):
+        unchecked_url = (
+            "https://jobs.smartrecruiters.com/"
+            f"UncheckedGuard{index}/744000500000001-software-engineer"
+        )
+        unchecked = candidate_from_url(unchecked_url)
+        assert unchecked is not None
+        store.observe_candidate(
+            **unchecked,
+            discovery_source="commoncrawl-cdx",
+            crawl_id="CC-MAIN-2026-39",
+            query_id="smartrecruiters",
+            captured_at="20261003140000",
+            discovered_url=unchecked_url,
+            observed_at=NOW,
+        )
 
     selected = store.health_candidates(
         now=NOW + timedelta(hours=43),
-        limit=2,
+        limit=limit,
         admission_max_age_hours=48,
         expiry_guard_hours=6,
     )
 
-    assert len(selected) == 2
-    assert all(
-        candidate["health_selection_reason"] == "expiry_guard"
-        for candidate in selected
-    )
+    assert len(selected) == limit
+    assert sum(row["health_selection_reason"] == "new_candidate" for row in selected) == expected_new
+    assert sum(row["health_selection_reason"] == "expiry_guard" for row in selected) == limit - expected_new
+    assert len({row["target_identity"] for row in selected}) == limit
+    assert len(store.admitted_targets(now=NOW + timedelta(hours=43))) == 3
+    assert not store.admitted_targets(now=NOW + timedelta(hours=49))
 
 
 def test_run_once_persists_completed_health_chunks_before_later_failure(
