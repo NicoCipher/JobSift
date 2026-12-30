@@ -57,7 +57,9 @@ def _capture(store, monkeypatch, *, now, limit, full_lookahead=False):
             # reorder for a test oracle of the prior ordinary queue assembly.
             patch.setattr(storage, "validated_evidence", lambda *args, **kwargs: object())
             patch.setattr(storage, "verified_first_probe_lane", lambda selected, *args, **kwargs: selected)
-        selected = store.health_candidates(now=now, limit=limit)
+        selected = store.health_candidates(
+            now=now, limit=limit, rotate_saturated_ordinary=not full_lookahead,
+        )
     byte_count = sum(len(json.dumps(dict(row), sort_keys=True, default=str).encode()) for row in rows)
     return selected, len(rows), byte_count, limits
 
