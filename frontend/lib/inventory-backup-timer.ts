@@ -7,7 +7,7 @@ const base = "https://api.github.com";
 const runPath = `/repos/${repo}/actions/workflows/${workflow}`;
 const windowMs = 20 * 60 * 1000;
 
-export type TimerResult = "disabled" | "outside-slot" | "workflow-paused" | "inventory-running" | "already-ran" | "history-uncertain" | "dispatched";
+export type TimerResult = "disabled" | "outside-slot" | "workflow-paused" | "inventory-running" | "already-ran" | "history-uncertain" | "already-claimed" | "dispatched";
 type Credentials = { appId: string; installationId: string; privateKey: string };
 type Run = { id: number; event: string; status: string; conclusion: string | null; created_at: string; head_branch: string; display_title: string };
 type Fetcher = typeof fetch;
@@ -83,7 +83,7 @@ export function decideBackup(slot: string, scheduledAt: Date, history: unknown):
   if (runs.some(r => r.head_branch === "main" && (r.display_title === `JobSift backup timer ${slot}` || (r.event === "schedule" && r.conclusion === "success" && Date.parse(r.created_at) >= start)))) return "already-ran";
   return null;
 }
-export async function runInventoryBackup(scheduledAt: Date, env: NodeJS.ProcessEnv, fetcher: Fetcher = fetch, clock: () => number = Date.now): Promise<TimerResult> {
+export async function runInventoryBackup(scheduledAt: Date, env: NodeJS.ProcessEnv, claimSlot: (slot: string) => Promise<boolean>, fetcher: Fetcher = fetch, clock: () => number = Date.now): Promise<TimerResult> {
   // The app is scoped to this single existing workflow; no DB/Sheets access.
   // No credential installed in preview, and no dispatch until production
   // secret and explicit existing workflow enable switch are configured.
@@ -98,6 +98,11 @@ export async function runInventoryBackup(scheduledAt: Date, env: NodeJS.ProcessE
   const history = await getJson(await call(fetcher, `${runPath}/runs?per_page=100&created=${encodeURIComponent(`>=${since}`)}`, token));
   const decision = decideBackup(slot, scheduledAt, history);
   if (decision) return decision;
+  if (!backupSlot(scheduledAt, clock())) return "outside-slot";
+  // Reserve the slot atomically and permanently for its validity window before
+  // sending a POST. If the caller crashes after claim, this slot is skipped;
+  // duplicate wakeups cannot dispatch even if GitHub history stays stale.
+  if (!await claimSlot(slot)) return "already-claimed";
   if (!backupSlot(scheduledAt, clock())) return "outside-slot";
   // A failed or ambiguous dispatch is not retried by this function. The
   // workflow itself serializes the shared cohort, inventory and delivery.
