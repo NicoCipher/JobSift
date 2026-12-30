@@ -66,3 +66,35 @@ After separately approved activation, verify the qualifying link and description
 journal, one row and zero replay appends, then observe ordinary scheduled operation.
 On uncertainty hold the selector off and reconcile the existing generation.
 Never delete a claim, retry an ambiguous write or bypass the managed writer.
+
+## Guarded board discovery and managed verification
+
+Public discovery is separately opt-in. With the transfer guard on, a first
+scheduled run on main can use the existing Common Crawl and health probes in
+disposable SQLite when JOBSIFT_BOARD_DISCOVERY_HEAD matches the exact checked-out
+commit and scheduled publication is off. No credentials are needed. Existing
+manual, publication and unpinned paths retain their admission checks. The
+eight-hour offset advances the search even without a persistent cursor.
+Only healthy targets and their evidence are exported. Incomplete discovery
+fails before export. This snapshot is an observation, not an employer grant or
+a database update. It is not yet consumed by the scheduled writer.
+
+The managed recurring verifier can prepare an Ashby board result for an
+already automatic profile under a current standing publication and distinct
+board authorization. It rechecks both before each request and before preparation.
+A search observation for Ashby blocks the fallback, including a negative one.
+The source-only runtime still has no publication authority.
+
+Do not enable the full rollout based on these fixtures. The file-bound
+scheduled entry point still covers one Ashby board. The managed automatic
+path and the source-only search runtime are separate. Compact Lever and
+SmartRecruiters preparation remains review-only. Greenhouse and Workday
+still need a supported automatic proof handoff. No production profile is
+changed by this patch.
+
+For private managed employer boards, an automatic grant must match the
+registered automatic profile, its exact publication policy, the current
+ownership, terms and egress review, and a separate standing publication
+approval. Recheck the employer through the final write. A review-mode
+grant alone never authorizes publication. Overlapping board and index
+observations share the existing request and database lease limits.

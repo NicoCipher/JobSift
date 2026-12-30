@@ -175,12 +175,14 @@ class CommonCrawlDiscovery:
         delay_seconds: float = 2.0,
         retries: int = 2,
         queries: tuple[DiscoveryQuery, ...] = DISCOVERY_QUERIES,
+        initial_pass: int = 0,
     ) -> None:
         self.client = client
         self.store = store
         self.delay_seconds = delay_seconds
         self.retries = retries
         self.queries = queries
+        self.initial_pass = initial_pass
 
     def _pause(self, multiplier: int = 1) -> None:
         if self.delay_seconds:
@@ -341,6 +343,11 @@ class CommonCrawlDiscovery:
                         query_id=query.query_id,
                         pages=pages,
                     )
+                    # A fresh disposable store has no prior cursor. Walk the same
+                    # coprime stride as the persistent discovery path.
+                    if self.initial_pass:
+                        stride = self._page_stride(query_id=query.query_id, pages=pages)
+                        page = (page + self.initial_pass * stride) % pages
                 else:
                     pages = int(cursor["pages"])
                     page = int(cursor["page"])

@@ -36,7 +36,8 @@ from job_scout.storage.shared_index_journal import IndexJournalHeld
 __all__ = ["pytestmark"]
 
 
-@pytest.mark.parametrize("case", ["index", "board", "closed", "revoked", "revoked_after_form"])
+@pytest.mark.parametrize("case", ["index", "board", "closed", "revoked", "revoked_after_form",
+                                  "auto_index", "auto_board", "auto_revoked", "auto_missing", "auto_overlap", "auto_revoke_at_claim"])
 def test_current_private_grant_uses_only_its_exact_approved_form(
     migration_database, monkeypatch, tmp_path, case,  # noqa: F811
 ):
@@ -55,9 +56,19 @@ def test_current_private_grant_uses_only_its_exact_approved_form(
         pytest.skip("hourly boundary")
     monkeypatch.setattr(board, "NOW", now)
     native = PostgresRepository(_LOCAL_DB, initialized_only=True)
-    brief, sheet, _, template, old, _ = fixture(native, monkeypatch, tmp_path)
+    brief, sheet, dest, template, old, _ = fixture(native, monkeypatch, tmp_path)
+    automatic = case.startswith("auto_")
+    board_only = case in ("board", "auto_board")
+    if automatic:
+        profiles = runner.ClientDeliveryProfileStore(native)
+        prior = profiles.get(brief.client_id, dest.destination_id)
+        profile = profiles.upsert(client_id=brief.client_id, destination_id=dest.destination_id,
+            sourcing_plan_id=prior.sourcing_plan_id, daily_quota=5, timezone="UTC", status="active",
+            delivery_mode="auto")
+        managed = runner.OperatorClientStore(native).get_for_profile(brief.client_id, dest.destination_id)
+
     raw = json.dumps({**json.loads(old.policy_bytes), "expires_at": expiry.isoformat(),
-                      "board_discovery_enabled": case == "board"}).encode()
+                      "board_discovery_enabled": board_only or case == "auto_overlap", "delivery_mode": "auto" if automatic else "review"}).encode()
     grant = load_publication_grant_bytes(raw, hashlib.sha256(raw).hexdigest(), database=tmp_path / "unused",
         output=tmp_path / "unused-out", client_id=template.client_id, profile_id=template.profile_id, now=now)
     run = VerifiedRecurringRun(123, "d"*40, hour, "manual" if case == "index" else "primary", now)
@@ -90,7 +101,7 @@ def test_current_private_grant_uses_only_its_exact_approved_form(
 
     def source(scope, **kwargs):
         calls.append("list")
-        leads = () if case == "board" else (indexed(brief),)
+        leads = () if board_only else (indexed(brief),)
         return RecurringDiscoveryPage(hour, leads, (), (), _scope=scope)
 
     monkeypatch.setattr(runner.DeferredReviewStore, "stash", lambda *args, **kw: pytest.fail("unapproved Review write"))
@@ -109,12 +120,34 @@ def test_current_private_grant_uses_only_its_exact_approved_form(
         clock=time.monotonic, deadline=time.monotonic()+60, max_leases=64,
     ):
         repo = PostgresRepository(_LOCAL_DB, initialized_only=True)
+        options = {}
+        claims = []
+        if automatic and case != "auto_missing":
+            from uuid import uuid4
+
+            witness = runner.CurrentStandingAutomaticPublication(
+                "c"*64, run.run_id, run.head, run.original_hour, grant.client_id, grant.profile_id,
+                dest.destination_id, dest.config_sha256, dest.spreadsheet_id, dest.sheet_id,
+                runner.recurring_profile_control_sha256(profile, dest.config_sha256),
+                managed.brief_revision, managed.brief_sha256, sha, grant.reservation_id,
+                grant.reservation_sha256, str(uuid4()), "d"*64, 5, 1, now, expiry,
+                "append_one_with_date" if runner.DELIVERED_ON in dest.column_mapping else "append_one")
+            def claim(actual, authority, operation, session):
+                assert actual == run and authority == witness
+                claims.append(operation)
+                return True
+
+            _fake_google(monkeypatch, sheet)
+            options.update(standing_publication=witness, claim_publication=claim,
+                authorize_publication=lambda *_: not (case == "auto_revoked" and URL in calls))
+
         def invoke(permission):
             return runner.run_admitted_verification(
-                repository=repo, env={}, raw_policy=b"fixture", policy_sha256="a"*64,
+                repository=repo, env={}, **options, raw_policy=b"fixture", policy_sha256="a"*64,
                 account_witness=None, registry=snapshot, grant=grant, review_key=KEY,
                 authorize=lambda *args: False if (
                     case == "revoked" and URL in calls or case == "revoked_after_form" and APPLY in calls
+                    or case == "auto_revoke_at_claim" and claims
                 ) else permission,
                 installation_token="fixture", account_key="fixture", checkpoint_key=b"k"*32,
             )
@@ -127,7 +160,20 @@ def test_current_private_grant_uses_only_its_exact_approved_form(
             with pytest.raises(IndexJournalHeld):
                 invoke(invalid)
         assert not calls and count_claims(repo) == 0
-        if case.startswith("revoked"):
+        if case == "auto_missing":
+            with pytest.raises(IndexJournalHeld):
+                invoke(access)
+            assert not calls and not claims and count_claims(repo) == 0
+            return
+        if case == "auto_revoke_at_claim":
+            with pytest.raises(IndexJournalHeld):
+                invoke(access)
+            assert len(claims) == 1
+        elif case == "auto_revoked":
+            with pytest.raises(IndexJournalHeld):
+                invoke(access)
+            assert calls == ["list", URL] and not claims
+        elif case.startswith("revoked"):
             try:
                 held = invoke(access)
                 assert held.prepared == 0
@@ -136,7 +182,50 @@ def test_current_private_grant_uses_only_its_exact_approved_form(
             assert calls == ["list", URL] + ([APPLY] if case == "revoked_after_form" else [])
         else:
             result = invoke(access)
-            assert calls == ["list", *([board.FEED] if case == "board" else []), URL, APPLY]
+            expected = ["list", *([board.FEED] if board_only else []), URL, APPLY]
+            if case == "auto_overlap":
+                expected.append(board.FEED)
+            assert calls == expected
             assert result.prepared == int(case != "closed") and result.employer_requests == len(calls)-1
-        assert count_claims(repo) == 1 and sheet.append_calls == 0
+            if automatic:
+                assert len(claims) == result.confirmed_rows == 1
+        assert count_claims(repo) == 1
+        assert sheet.append_calls == int(case in {"auto_index", "auto_board", "auto_overlap"})
         assert not teamtailor_private_review.TEAMTAILOR_PRIVATE_REVIEW_ALLOWED_BOARDS
+
+
+def _fake_google(monkeypatch, sheet):
+    import google.auth
+    import google.auth.transport.requests
+
+    root = f"https://sheets.googleapis.com/v4/spreadsheets/{sheet.spreadsheet}"
+    props = {"sheetId": sheet.sheet_id, "title": sheet.title}
+
+    class Session:
+        def get(self, url, *, params, allow_redirects, **kwargs):
+            assert url == root and not allow_redirects
+            tab = {"properties": props}
+            if "ranges" in params:
+                assert params["ranges"] == f"'{sheet.title}'"
+                tab["data"] = [{"rowData": [
+                    {"values": [{"formattedValue": value} if value else {} for value in row]}
+                    for row in sheet.values
+                ]}]
+            return httpx.Response(200, request=httpx.Request("GET",url),
+                                  json={"spreadsheetId": sheet.spreadsheet,"sheets":[tab]})
+
+        def post(self, url, *, json, allow_redirects, **kwargs):
+            assert url == root + ":batchUpdate" and not allow_redirects
+            assert not sheet.append_calls
+            request, = json["requests"]
+            append = request["appendCells"]
+            assert append["sheetId"] == sheet.sheet_id
+            row, = append["rows"]
+            values = [cell["userEnteredValue"]["stringValue"] for cell in row["values"]]
+            assert APPLY in values
+            sheet.append_table_rows(sheet.spreadsheet, sheet.title, [values])
+            return httpx.Response(200, request=httpx.Request("POST",url),json={})
+
+    monkeypatch.setattr(google.auth, "default", lambda **kwargs: (object(), None))
+    monkeypatch.setattr(google.auth.transport.requests, "AuthorizedSession",
+                        lambda credentials, max_refresh_attempts: Session() if max_refresh_attempts == 0 else None)

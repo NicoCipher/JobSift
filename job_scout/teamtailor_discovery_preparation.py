@@ -243,7 +243,7 @@ class TeamtailorDiscoveryPreparation:
                     or employer_access.coordinates != missing_private
                     or replace(grant, config=employer_access.grant.config) != employer_access.grant
                     or grant.config.destination_id != employer_access.grant.config.destination_id
-                    or grant.config.prepare_for_auto_profile):
+                    or grant.config.prepare_for_auto_profile is not employer_access.automatic):
                 raise ValueError("private employer scope held")
             self._private_coordinates = employer_access.coordinates
         elif private_board_fixture is not None:

@@ -41,6 +41,8 @@ APPLICATION = row(BOARD, 1)["applyUrl"]
 @pytest.mark.parametrize(("case", "expected"), [
     ("manual", [API, APPLICATION]),
     ("primary", [API, APPLICATION]),
+    ("automatic", [API, APPLICATION]),
+    ("automatic_revoked", [API]),
     ("duplicate", [API]),
     ("duplicate_alias", [API]),
     ("revoked_after_stage", [API, APPLICATION]),
@@ -74,8 +76,16 @@ def test_recurring_ashby_board_requires_current_scope_and_exact_form(
         repo, monkeypatch, tmp_path, scopes=(("ashby", frozenset(boards)),),
         cap=4 if case == "too_small" else 5,
     )
+    automatic = case.startswith("automatic")
+    if automatic:
+        profiles = ClientDeliveryProfileStore(repo)
+        original = profiles.get(brief.client_id, dest.destination_id)
+        profiles.upsert(client_id=brief.client_id, destination_id=dest.destination_id,
+                        sourcing_plan_id=original.sourcing_plan_id, daily_quota=10, timezone="UTC",
+                        status="active", delivery_mode="auto")
     grant = replace(
-        prior, config=replace(prior.config, quota=1, max_profile_batch_size=1),
+        prior, config=replace(prior.config, quota=1, max_profile_batch_size=1,
+                              prepare_for_auto_profile=automatic),
         board_discovery_enabled=case != "no_opt_in",
         reservation_id=str(uuid4()), reservation_sha256="f"*64,
     )
@@ -127,7 +137,7 @@ def test_recurring_ashby_board_requires_current_scope_and_exact_form(
 
     def authorize():
         checks.append(len(calls))
-        if case == "revoked":
+        if case in {"revoked", "automatic_revoked"}:
             return not calls
         if case == "revoked_after_stage":
             return not prep.page
@@ -154,7 +164,7 @@ def test_recurring_ashby_board_requires_current_scope_and_exact_form(
         headers = {"Retry-After": "30"} if case == "throttled_form" else {}
         return httpx.Response(200, text=_FORM, headers={"Content-Type": "text/html", **headers})
 
-    success = case in {"manual", "primary"}
+    success = case in {"manual", "primary", "automatic"}
     with httpx.Client(transport=httpx.MockTransport(respond), trust_env=False) as client:
         args = {"preparation": prep, "approved_companies": approved, "brief": brief, "client": client,
                     "now": NOW, "max_employer_requests": grant.max_requests, "prepare_native": True}
@@ -163,7 +173,7 @@ def test_recurring_ashby_board_requires_current_scope_and_exact_form(
         try:
             result = _route_native(page, scope, **args)
         except IndexJournalHeld:
-            if case not in {"revoked", "revoked_after_form", "revoked_after_stage", "denied", "changed_registry",
+            if case not in {"automatic_revoked", "revoked", "revoked_after_form", "revoked_after_stage", "denied", "changed_registry",
                             "missing_snapshot", "missing_registry_entry"}:
                 raise
         else:
@@ -177,6 +187,21 @@ def test_recurring_ashby_board_requires_current_scope_and_exact_form(
     receipt = DailyBatchStore(repo).recover_unresolved(brief.client_id, dest.logical_uri)
     if success:
         assert receipt.selected_count == 1
+        if automatic:
+            from job_scout.managed_recurring_verification import (
+                NativeAutomaticPreparation,
+                _prepared_result,
+            )
+            from job_scout.operator_clients import OperatorClientStore
+
+            registered = OperatorClientStore(repo).get_for_profile(brief.client_id, dest.destination_id)
+            result = _prepared_result(
+                batch=receipt, grant=grant, registry=snapshot, managed=registered,
+                destination=dest, control=scope.profile_control_sha256, observed=len(leads),
+                sent=len(calls), now=NOW,
+            )
+            assert isinstance(result, NativeAutomaticPreparation)
+            assert receipt.request.managed_proof_delivery_mode == "auto"
         proof, = receipt.request.ashby_publication_proofs
         assert isinstance(proof, AshbyPublicationProof)
         assert proof.authority == "ashby_employer_published_at"
