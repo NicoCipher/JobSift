@@ -48,7 +48,24 @@
       "cipher/standing-verified-automatic-pipeline": false,
       "cipher/standing-source-runtime": false,
       "cipher/credential-verification-only": false,
-      "cipher/original-automatic-sheet-delivery": false
+      "cipher/original-automatic-sheet-delivery": false,
+      "cipher/inventory-backup-timer": false
+    }
+  },
+  "schedules": {
+    "jobsift-inventory-backup": {
+      "schedule": "55 * * * *",
+      "timezone": "UTC",
+      "function": "api/internal/inventory-backup"
+    }
+  },
+  "functions": {
+    "app/api/internal/inventory-backup/route.ts": {
+      "experimentalTriggers": [
+        {
+          "type": "schedule/v1beta"
+        }
+      ]
     }
   }
 }
