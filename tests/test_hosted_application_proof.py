@@ -41,7 +41,7 @@ class TestHostedApplication(TestCase):
                                           canonical_url=canonical, apply_url=url)
                     calls = []
 
-                    def respond(request):
+                    def respond(request, *, calls=calls, html=html):
                         calls.append((request.method, str(request.url)))
                         return httpx.Response(200, text=html, headers={"Content-Type": "text/html"})
 
