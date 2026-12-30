@@ -44,6 +44,7 @@ def _valid_board(provider, board):
     from job_scout.gem_identity import _GEM_BOARD
     from job_scout.personio_identity import _ORIGIN
     from job_scout.production_registry import WORKABLE_ALLOWED_BOARDS
+    from job_scout.recruitee_identity import _BOARD as RECRUITEE_BOARD
 
     if type(board) is not str or type(provider) is not str:
         return False
@@ -53,6 +54,8 @@ def _valid_board(provider, board):
         return re.fullmatch(_ORIGIN, board) is not None
     if provider == "gem":
         return _GEM_BOARD.fullmatch(board) is not None
+    if provider == "recruitee":
+        return RECRUITEE_BOARD.fullmatch(board) is not None
     return (provider in {"teamtailor", "breezy", "pinpoint"}
             and re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", board) is not None)
 
