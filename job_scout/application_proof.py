@@ -29,7 +29,8 @@ _CLOSED = re.compile(
     r"\b(?:no longer accepting (?:new )?applications"
     r"|applications (?:are )?(?:closed|no longer (?:being )?accepted)"
     r"|(?:job(?: posting)?|position|vacancy|opening) (?:is |has (?:been )?)?"
-    r"(?:closed|filled|expired|unavailable|no longer (?:available|open)))\b",
+    r"(?:closed|filled|expired|withdrawn|unavailable|no longer (?:available|open))"
+    r"|(?:the )?application deadline (?:has passed|has expired))\b",
     re.IGNORECASE,
 )
 _COORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
