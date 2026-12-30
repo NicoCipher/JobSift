@@ -26,6 +26,7 @@ concurrency:
 
 jobs:
   discover-and-admit:
+    if: ${{ !(github.event_name == 'schedule' && github.repository_id == '1356268330' && github.ref == 'refs/heads/main' && vars.JOBSIFT_NEON_TRANSFER_GUARD == 'true' && vars.JOBSIFT_BOARD_DISCOVERY_HEAD == github.sha && vars.JOBSIFT_SCHEDULED_PUBLICATION_ENABLED != 'true') }}
     concurrency:
       group: jobsift-client-delivery-mutation
       queue: max
@@ -163,3 +164,34 @@ jobs:
           path: source-discovery-result/
           if-no-files-found: warn
           retention-days: 14
+
+  public-board-discovery:
+    if: ${{ github.event_name == 'schedule' && github.repository_id == '1356268330' && github.ref == 'refs/heads/main' && vars.JOBSIFT_NEON_TRANSFER_GUARD == 'true' && vars.JOBSIFT_BOARD_DISCOVERY_HEAD == github.sha && vars.JOBSIFT_SCHEDULED_PUBLICATION_ENABLED != 'true' && github.run_attempt == 1 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      JOBSIFT_PERSISTENCE_BACKEND: sqlite
+      JOBSIFT_NEON_TRANSFER_GUARD: 'true'
+      JOBSIFT_HEADCOUNTLABS_ENABLED: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install .
+      - name: Discover public boards without database or index credentials
+        run: python -I -m job_scout.public_board_snapshot
+      - name: Report local board health only
+        if: always()
+        run: python scripts/source_discovery_run_summary.py source-discovery-result/report.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jobsift-public-boards-${{ github.run_id }}
+          path: source-discovery-result/boards.json
+          if-no-files-found: error
+          retention-days: 2

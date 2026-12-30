@@ -73,7 +73,7 @@ from job_scout.storage import daily_batches, sqlite
 from job_scout.storage.daily_batches import DailyBatchStore
 
 
-@pytest.mark.parametrize("route",["board","index"])
+@pytest.mark.parametrize("route",["board","index","both"])
 @pytest.mark.parametrize("sets_cookie",[False,True])
 def test_all_seven_optional_providers_run_automatic_shared_pipeline(repo,monkeypatch,tmp_path,route,sets_cookie):  # noqa: F811
     brief,sheet,dest,grant=mixed_setup(repo,monkeypatch,tmp_path,cap=15)
@@ -131,8 +131,8 @@ def test_all_seven_optional_providers_run_automatic_shared_pipeline(repo,monkeyp
         if url in {WK_WIDGET,WK_DETAIL,WK_URL,WK_URL+"/apply"}:return fixture.handler(req)
         assert req.url.host=="api.headcountlabs.com"
         if req.url.path=="/v1/usage/analytics":return httpx.Response(200,json={"data":[]})
-        if req.url.path=="/v1/jobs/count":return httpx.Response(200,json={"count":len(index_leads) if route=="index" else 0})
-        assert route=="index" and req.url.path=="/v1/jobs"
+        if req.url.path=="/v1/jobs/count":return httpx.Response(200,json={"count":len(index_leads) if route!="board" else 0})
+        assert route!="board" and req.url.path=="/v1/jobs"
         return httpx.Response(200,json={"data":index_leads,"next_cursor":None})
     def public_response(req):
         is_employer = req.url.host != "api.headcountlabs.com"
@@ -149,7 +149,7 @@ def test_all_seven_optional_providers_run_automatic_shared_pipeline(repo,monkeyp
     slot_count=2 if route=="index" else 4
     for n in range(slot_count):
         clock["now"]=start+timedelta(hours=(16 if route=="index" else 8)*n)
-        g=replace(grant,provider_boards=tuple(scopes),board_discovery_enabled=route=="board",rotation_stride=2 if route=="index" else 1,expected_region="us" if route=="index" else None,expires_at=clock["now"]+timedelta(hours=1),
+        g=replace(grant,provider_boards=tuple(scopes),board_discovery_enabled=route!="index",rotation_stride=2 if route=="index" else 1,expected_region="us" if route=="index" else None,expires_at=clock["now"]+timedelta(hours=1),
                   reservation_id=str(uuid4()),reservation_sha256="a"*64,config=replace(grant.config,prepare_for_auto_profile=True))
         before=len(calls);append_before=sheet.append_calls
         def deny_gateway(*_a,**_k):pytest.fail("acquisition touched a sheet")
@@ -161,7 +161,9 @@ def test_all_seven_optional_providers_run_automatic_shared_pipeline(repo,monkeyp
                 deferred_review_binding=(g.client_id,g.profile_id,KEY),publication_preparation_grant=g)
         rr=r["headcountlabs"];results.append(rr)
         ats_calls=[u for u in calls[before:] if "api.headcountlabs.com" not in u]
-        if route=="index":
+        if route=="both":
+            assert len(ats_calls)<=g.max_requests
+        elif route=="index":
             assert len(ats_calls)==(12 if n==0 else 4), (n,ats_calls,rr)
             assert rr["retry_required"]==int(n==0)
         else:
@@ -169,6 +171,8 @@ def test_all_seven_optional_providers_run_automatic_shared_pipeline(repo,monkeyp
             assert len(ats_calls)==(6 if n<3 else 4)
         assert sheet.append_calls==append_before
         batch=DailyBatchStore(repo).recover_unresolved(brief.client_id,dest.logical_uri)
+        if route=="both" and batch is None:
+            continue
         assert batch is not None, (n, rr, calls[before:], observed)
         selected_ids={item.representative_job_id for item in batch.items}
         observed.update(p.source for p in batch.request.employer_publication_proofs if p.job_id in selected_ids)
@@ -180,4 +184,12 @@ def test_all_seven_optional_providers_run_automatic_shared_pipeline(repo,monkeyp
                 brief_revision_id_override=batch.request.brief_revision_id,brief_sha256_override=batch.request.brief_sha256)
         assert DailyBatchStore(repo).get(batch.batch_id).status=="delivered"
     assert observed==set(dict(scopes)), (observed,results)
-    assert sheet.append_calls==slot_count and selected_total==7 and len(sheet.values)-initial_rows==7
+    if route=="both":
+        assert 1 <= sheet.append_calls <= slot_count
+        feeds = {TT_FEED, PIN_FEED, GEM_FEED, REC_FEED, BREEZY_FEED, PERSONIO_FEED, WK_WIDGET}
+        assert feeds.intersection(calls)
+        assert len({tuple(row) for row in sheet.values[initial_rows:]}) == 7
+        assert any("/v1/jobs?" in url for url in calls)
+    else:
+        assert sheet.append_calls==slot_count
+    assert selected_total==7 and len(sheet.values)-initial_rows==7

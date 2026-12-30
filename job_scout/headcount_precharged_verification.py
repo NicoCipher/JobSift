@@ -315,7 +315,7 @@ def _route_native(page, scope, *, preparation, approved_companies, brief, client
     ashby_target = None
     if (prepare_native and not admitted and callable(authorize_ashby_board)
             and grant.board_discovery_enabled is True and max_employer_requests >= 5
-            and not grant.config.prepare_for_auto_profile and not preparation.private_scope_active
+            and not preparation.private_scope_active
             and scope.registry_snapshot is not None and len(grant.provider_boards) == 1
             and grant.provider_boards[0][0] == "ashby" and len(grant.provider_boards[0][1]) == 1
             and [count for name, count in page.present if name == "ashby"] == [0]

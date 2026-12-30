@@ -366,7 +366,7 @@ def run_admitted_verification(*, repository, env, raw_policy, policy_sha256, acc
                 _require(decision is True and callable(authorize_ashby_board)
                          and type(grant) is PublicationPreparationGrant
                          and grant.board_discovery_enabled is True and grant.max_requests >= 5
-                         and not grant.config.prepare_for_auto_profile
+                         and (not grant.config.prepare_for_auto_profile or automatic)
                          and len(grant.provider_boards) == 1)
                 provider_name, boards = grant.provider_boards[0]
                 _require(provider_name == "ashby" and len(boards) == 1
@@ -374,6 +374,10 @@ def run_admitted_verification(*, repository, env, raw_policy, policy_sha256, acc
 
                 def board_permission():
                     _counted(repository, grant.expires_at)
+                    if automatic:
+                        _current_publication(standing_publication, run, grant, registry, clock())
+                        _require(authorize_publication(run, standing_publication, None, _adapter.get()) is True)
+                        _counted(repository, standing_publication.expires_at)
                     _require(authorize(run, grant, registry) is True
                              and authorize_ashby_board(run, grant, registry) is True)
                     _counted(repository, grant.expires_at)
