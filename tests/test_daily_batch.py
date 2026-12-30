@@ -289,6 +289,23 @@ def test_company_cap_is_configurable_and_diversity_precedes_second_slot(repo, tm
     assert companies[:2] == ["Alpha", "Beta"]
 
 
+def test_three_distinct_jobs_per_employer_preserves_diversity(repo, tmp_path):
+    jobs = [
+        posting(n, company="Alpha", employer_id="alpha") for n in range(1, 5)
+    ] + [posting(5, company="Beta", employer_id="beta")]
+    seed(repo, jobs)
+    result = prepare(
+        repo, request(repo, tmp_path / "out.csv", jobs, quota=6,
+                      max_jobs_per_employer_per_batch=3),
+    )
+    companies = [row["Company Name"] for row in DailyBatchStore(repo).export_rows(result.batch_id)]
+    assert result.selected_count == 4
+    assert companies.count("Alpha") == 3
+    assert companies.count("Beta") == 1
+    assert companies[:2] == ["Alpha", "Beta"]
+    assert result.counts.company_cap_suppressed_groups == 1
+
+
 def test_employer_cooldown_suppresses_new_role_without_rejecting_it(repo, tmp_path):
     destination = tmp_path / "out.csv"
     first = posting(1, company="Reddit", employer_id="reddit")

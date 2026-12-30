@@ -11,7 +11,7 @@ import json
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import Literal
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
@@ -430,6 +430,63 @@ class ClientDeliveryProfileStore:
             )
             self.write_prepared(connection, value)
         return value
+
+    def update_equivalent_file_plan(
+        self, profile: ClientDeliveryProfile, *, new_plan_id: str,
+    ) -> ClientDeliveryProfile:
+        """Change just the file-backed plan under the shared writer lock.
+
+        The operator verifies the path and equivalent policy before calling this.
+        No pending logical or physical Sheet append may cross a policy change.
+        """
+        with self.repository.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = self._select(connection, profile.client_id, profile.destination_id)
+            if row is None or self._from_row(row) != profile:
+                raise BatchConflict("delivery profile changed; retry from current status")
+            managed = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='operator_clients'"
+            ).fetchone()
+            if managed and connection.execute(
+                "SELECT 1 FROM operator_clients WHERE client_id=?", (profile.client_id,),
+            ).fetchone():
+                raise BatchConflict("managed criteria must use the existing criteria control")
+            dest_row = connection.execute(
+                "SELECT * FROM client_sheet_destinations WHERE client_id=? AND destination_id=?",
+                (profile.client_id, profile.destination_id),
+            ).fetchone()
+            if dest_row is None:
+                raise BatchConflict("registered delivery destination required")
+            destination = ClientSheetDestinationStore._from_row(dest_row)
+            if destination.purpose != "verified" or destination.status != "ready":
+                raise BatchConflict("verified ready delivery destination required")
+            legacy = f"gsheet://{destination.spreadsheet_id}/" + quote(destination.tab_name, safe="")
+            if connection.execute(
+                "SELECT 1 FROM daily_batches WHERE client_id=? AND destination IN (?,?) "
+                "AND status!='delivered' AND (status='prepared' OR export_before_sha256 IS NOT NULL "
+                "OR export_after_sha256 IS NOT NULL OR (status='failed' AND delivered_at IS NULL "
+                "AND error LIKE 'prepared posting is no longer fresh at delivery:%')) LIMIT 1",
+                (profile.client_id, destination.logical_uri, legacy),
+            ).fetchone():
+                raise BatchConflict("resolve the pending delivery batch before changing the plan")
+            require_no_unresolved_legacy_append(connection, profile.client_id, legacy)
+            if new_plan_id == profile.sourcing_plan_id:
+                return profile
+            value = profile.model_copy(update={
+                "sourcing_plan_id": new_plan_id, "updated_at": datetime.now(UTC)
+            })
+            result = connection.execute(
+                "UPDATE client_delivery_profiles SET sourcing_plan_id=?,updated_at=? "
+                "WHERE client_id=? AND destination_id=? AND sourcing_plan_id=? AND updated_at=?",
+                (value.sourcing_plan_id, value.updated_at.isoformat(), profile.client_id,
+                 profile.destination_id, profile.sourcing_plan_id, profile.updated_at.isoformat()),
+            )
+            if result.rowcount != 1:
+                raise BatchConflict("delivery profile changed; retry from current status")
+            actual = self._select(connection, profile.client_id, profile.destination_id)
+            if actual is None or self._from_row(actual) != value:
+                raise BatchConflict("plan change could not be verified")
+            return value
 
     def public_status(
         self,

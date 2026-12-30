@@ -1929,3 +1929,28 @@ def test_postgres_compact_core_marker_survives_projection_and_ordinary_upsert(mi
         ).fetchone()[0])
     assert requires_compact_proof(retained) and retained.description_text is None
     assert match_job(retained, brief).decision is MatchDecision.REJECT
+
+
+def test_postgres_equivalent_file_plan_update_is_exact_and_idempotent(migration_database):
+    from test_delivery_profiles import register
+
+    repo = PostgresRepository(migration_database)
+    destination = register(repo, client="fixture-cap-client")
+    profiles = ClientDeliveryProfileStore(repo)
+    profile = profiles.upsert(
+        client_id=destination.client_id, destination_id=destination.destination_id,
+        sourcing_plan_id="fixture-v2", daily_quota=100, status="active",
+        delivery_mode="auto", timezone="UTC",
+    )
+    prepared = ClientDeliveryProfileStore(
+        PostgresRepository(migration_database, initialized_only=True)
+    )
+    after = prepared.update_equivalent_file_plan(profile, new_plan_id="fixture-v4")
+    assert after.sourcing_plan_id == "fixture-v4"
+    assert prepared.get(profile.client_id, profile.destination_id) == after
+    assert after.model_dump(exclude={"sourcing_plan_id", "updated_at"}) == profile.model_dump(
+        exclude={"sourcing_plan_id", "updated_at"}
+    )
+    assert prepared.update_equivalent_file_plan(after, new_plan_id="fixture-v4") == after
+    with pytest.raises(BatchConflict, match="changed"):
+        prepared.update_equivalent_file_plan(profile, new_plan_id="fixture-v3")

@@ -21,6 +21,7 @@ on:
           - set-quota
           - set-mode
           - set-timezone
+          - set-employer-cap
           - run-now
           - release-batch
           - release-selection
@@ -59,6 +60,15 @@ on:
         description: Opaque reviewed batch revision for release-selection
         required: false
         type: string
+      employer_cap:
+        description: Distinct jobs per employer per batch
+        required: false
+        type: choice
+        default: "1"
+        options:
+          - "1"
+          - "2"
+          - "3"
       control_request_id:
         description: Opaque correlation ID from the operator interface
         required: false
@@ -186,6 +196,9 @@ jobs:
           CONTROL_DAILY_QUOTA: ${{ inputs.daily_quota }}
           CONTROL_DELIVERY_MODE: ${{ inputs.delivery_mode }}
           CONTROL_TIMEZONE: ${{ inputs.timezone }}
+          CONTROL_EMPLOYER_CAP: ${{ inputs.employer_cap }}
+          CONTROL_STANDING_DELIVERY: ${{ vars.JOBSIFT_SCHEDULED_DELIVERY || 'false' }}
+          CONTROL_RECURRING_INDEX: ${{ vars.JOBSIFT_RECURRING_INDEX_JOURNAL_ENABLED || 'false' }}
           CONTROL_BATCH_ID: ${{ inputs.batch_id }}
           CONTROL_REMOVED_ORDINALS: ${{ inputs.removed_ordinals }}
           CONTROL_EXPECTED_GENERATION_ID: ${{ inputs.expected_generation_id }}
@@ -237,6 +250,14 @@ jobs:
                 --database "$JOBSIFT_DATABASE" \
                 --profile-id "$profile_id" \
                 --timezone "$CONTROL_TIMEZONE"
+              ;;
+            set-employer-cap)
+              test -n "$profile_id" || { echo "profile_id is required"; exit 1; }
+              test "$CONTROL_STANDING_DELIVERY" = false && test "$CONTROL_RECURRING_INDEX" = false || { echo "Update the active standing policy before changing the file plan."; exit 1; }
+              python -m job_scout.cli delivery-profile set-employer-cap \
+                --database "$JOBSIFT_DATABASE" \
+                --profile-id "$profile_id" \
+                --employer-cap "$CONTROL_EMPLOYER_CAP"
               ;;
             run-now)
               test -n "$profile_id" || { echo "profile_id is required"; exit 1; }
