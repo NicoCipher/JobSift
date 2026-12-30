@@ -72,3 +72,31 @@ def test_headcount_status_does_not_publish_arbitrary_report_strings():
         assert f"Headcount Labs discovery: {status}" in discovery_summary(data)
     data["headcountlabs"]["status"] = "disabled"
     assert "Headcount Labs discovery:" not in discovery_summary(data)
+
+
+def test_incomplete_health_pass_is_reported_separately_from_discovery():
+    data = report("success")
+    data["health"].update(checked=100, deferred_due_to_runtime=200)
+    summary = discovery_summary(data)
+    assert "Health pass incomplete: 200 unchecked boards remain due" in summary
+    assert "Boards checked for health: 100" in summary
+
+
+def test_missing_final_report_uses_safe_aggregate_progress(tmp_path, monkeypatch, capsys):
+    import json
+    import sys
+
+    from scripts.source_discovery_run_summary import main
+
+    output = tmp_path / "report.json"
+    output.with_suffix(".progress.json").write_text(json.dumps({
+        "stage": "health", "elapsed_seconds": 1234, "selected": 300, "committed": 100,
+        "private": "PRIVATE_PROVIDER_COORDINATE",
+    }))
+    monkeypatch.setattr(sys, "argv", ["summary", str(output)])
+    main()
+    result = capsys.readouterr().out
+    assert "New admissions are unknown" in result
+    assert "Last recorded phase: health" in result
+    assert "committed: 100" in result
+    assert "PRIVATE_PROVIDER_COORDINATE" not in result

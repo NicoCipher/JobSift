@@ -50,8 +50,8 @@ def test_workflow_pilot_default_auth_and_existing_concurrency_are_explicit():
 @pytest.mark.parametrize(
     ("requested", "authorized", "preflight", "expected_code", "expected_argv"),
     [
-        ("false", "false", "0", 0, NORMAL_ARGV),
-        ("false", "true", "0", 0, NORMAL_ARGV),
+        ("false", "false", "0", 0, [*NORMAL_ARGV, "--ordinary-runtime-budget-seconds", "1200"]),
+        ("false", "true", "0", 0, [*NORMAL_ARGV, "--ordinary-runtime-budget-seconds", "1200"]),
         ("true", "false", "0", 2, None),
         ("true", "true", "1", 1, None),
         ("true", "true", "0", 0, [*NORMAL_ARGV, "--include-reviewed-greenhouse-v1", "--skip-discovery"]),

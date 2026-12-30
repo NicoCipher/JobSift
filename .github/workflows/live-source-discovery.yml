@@ -86,6 +86,8 @@ jobs:
               raise SystemExit("Reviewed pilot ownership evidence is no longer current.")
           PY
             reviewed_args+=(--include-reviewed-greenhouse-v1 --skip-discovery)
+          else
+            reviewed_args+=(--ordinary-runtime-budget-seconds 1200)
           fi
 
           mkdir -p source-discovery-result

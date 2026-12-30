@@ -916,9 +916,10 @@ def test_expiry_guard_bounded_first_probe_share(
     assert not store.admitted_targets(now=NOW + timedelta(hours=49))
 
 
+@pytest.mark.parametrize("runtime_budget", [None, 1200])
 def test_run_once_persists_completed_health_chunks_before_later_failure(
     tmp_path: Path,
-    monkeypatch,
+    monkeypatch, runtime_budget,
 ) -> None:
     database = tmp_path / "jobs.sqlite3"
     store = SourceDiscoveryStore(SQLiteRepository(database))
@@ -973,6 +974,7 @@ def test_run_once_persists_completed_health_chunks_before_later_failure(
             health_delay_seconds=0,
             skip_discovery=True,
             now=NOW,
+            ordinary_runtime_budget_seconds=runtime_budget,
         )
     except RuntimeError as exc:
         assert str(exc) == "simulated late health failure"
@@ -981,6 +983,12 @@ def test_run_once_persists_completed_health_chunks_before_later_failure(
 
     summary = SourceDiscoveryStore(SQLiteRepository(database)).summary(now=NOW)
     assert summary["health_evidence_rows"] == 10
+    assert not (tmp_path / "report.json").exists()
+    if runtime_budget is not None:
+        progress = json.loads((tmp_path / "report.progress.json").read_text())
+        assert progress["stage"] == "health"
+        assert progress["committed"] == 10
+        assert progress["newly_admitted"] == 10
 
 
 
@@ -1328,3 +1336,62 @@ def test_ordinary_discovery_only_rotates_builtin_query_order(
              enable_headcountlabs=False, include_reviewed_greenhouse_v1=reviewed,
              skip_discovery=skip, discovery_factory=injected_factory if injected else None)
     assert seen == expected
+
+
+@pytest.mark.parametrize("budget,expected", [(12, 3), (60, 11)])
+def test_ordinary_runtime_budget_commits_completed_probes_and_leaves_tail_due(tmp_path, monkeypatch, budget, expected):
+    database = tmp_path / "jobs.sqlite3"
+    store = SourceDiscoveryStore(SQLiteRepository(database))
+    for index in range(11):
+        url = f"https://jobs.smartrecruiters.com/Board{index}/74400010000000{index}-software-engineer"
+        candidate = candidate_from_url(url)
+        assert candidate is not None
+        store.observe_candidate(
+            **candidate, discovery_source="commoncrawl-cdx", crawl_id="CC-MAIN-2026-39",
+            query_id="smartrecruiters", captured_at=f"2026100312{index:02d}00",
+            discovered_url=url, observed_at=NOW,
+        )
+    registry_path = tmp_path / "registry.json"
+    registry_path.write_text(json.dumps(_base_registry().model_dump(mode="json")))
+    clock = 0
+    calls = []
+
+    monkeypatch.setattr("job_scout.source_discovery.monotonic", lambda: clock)
+
+    def probe(_self, candidate):
+        nonlocal clock
+        clock += 5
+        calls.append(candidate["target_identity"])
+        return {"classification": "active", "request_count": 1, "http_status": 200,
+                "current_postings": 1, "inventory_exact": True, "error": None}
+
+    monkeypatch.setattr(SourceAdmissionProbe, "probe", probe)
+    report = run_once(database=database, base_registry_path=registry_path, output=tmp_path / "report.json",
+                      max_health_checks=11, skip_discovery=True, enable_headcountlabs=False, now=NOW,
+                      ordinary_runtime_budget_seconds=budget)
+    assert len(calls) == expected
+    assert report["health"]["checked"] == expected
+    assert report["health"]["selected"] == 11
+    assert report["health"]["deferred_due_to_runtime"] == 11 - expected
+    assert report["health"]["newly_admitted"] == expected
+    assert store.summary(now=NOW)["health_evidence_rows"] == expected
+    due = store.health_candidates(now=NOW, limit=11, admission_max_age_hours=48)
+    assert len(due) == 11 - expected
+    assert not set(calls).intersection(row["target_identity"] for row in due)
+    assert json.loads((tmp_path / "report.progress.json").read_text()) == {
+        "stage": "complete", "elapsed_seconds": expected * 5, "selected": 11, "committed": expected,
+        "deferred_due_to_runtime": 11 - expected,
+    }
+    assert json.loads((tmp_path / "report.json").read_text()) == report
+
+
+@pytest.mark.parametrize("budget,extra", [(0, {}), (1201, {}), (True, {}), (60, {"include_reviewed_greenhouse_v1": True})])
+def test_ordinary_runtime_budget_does_not_apply_to_scoped_or_invalid_runs(tmp_path, monkeypatch, budget, extra):
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("invalid ordinary runtime budget reached database")
+
+    monkeypatch.setattr("job_scout.source_discovery.create_repository", forbidden)
+    with pytest.raises(ValueError, match="runtime budget is only for ordinary discovery"):
+        run_once(database=tmp_path / "db.sqlite", base_registry_path=tmp_path / "registry.json",
+                 output=tmp_path / "report.json", ordinary_runtime_budget_seconds=budget, **extra)
+    assert list(tmp_path.iterdir()) == []

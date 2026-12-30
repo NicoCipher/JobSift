@@ -13,6 +13,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urlsplit
 
@@ -761,6 +762,7 @@ def run_once(
     teamtailor_publication_grant=None,
     pinpoint_publication_grant=None,
     publication_preparation_grant=None,
+    ordinary_runtime_budget_seconds: int | None = None,
 ) -> dict[str, Any]:
     if (
         type(max_health_checks) is not int or not 1 <= max_health_checks <= MAX_HEALTH_CHECKS
@@ -768,6 +770,35 @@ def run_once(
         or not 1 <= admission_max_age_hours <= MAX_ADMISSION_HEALTH_AGE_HOURS
     ):
         raise ValueError("source discovery cannot increase health budget or evidence age, or use nonpositive limits")
+    if ordinary_runtime_budget_seconds is not None and (
+        type(ordinary_runtime_budget_seconds) is not int
+        or not 1 <= ordinary_runtime_budget_seconds <= 1200
+        or renewal_budget is not None or include_reviewed_greenhouse_v1
+        or deferred_review_binding is not None or deferred_review_stores
+        or enable_ashby_board_review or any(grant is not None for grant in (
+            teamtailor_publication_grant, pinpoint_publication_grant, publication_preparation_grant,
+        ))
+    ):
+        raise ValueError("runtime budget is only for ordinary discovery")
+    started = monotonic()
+    health_deadline = (started + ordinary_runtime_budget_seconds
+                       if ordinary_runtime_budget_seconds is not None else None)
+    progress_path = output.with_suffix(".progress.json")
+
+    def progress(stage: str, **counts: int) -> None:
+        if health_deadline is None:
+            return
+        # The upload step can still retain this aggregate artifact if the hard
+        # GitHub timeout interrupts a provider or database operation. No URLs,
+        # provider response bodies, credentials or exception strings are included.
+        progress_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = progress_path.with_suffix(".tmp")
+        temporary.write_text(json.dumps({
+            "stage": stage, "elapsed_seconds": int(monotonic() - started), **counts,
+        }) + "\n", encoding="utf-8")
+        temporary.replace(progress_path)
+
+    progress("initializing")
     # Explicit scoped publication must not claim a grant, connect, or fall
     # through to its independent board collector while shared authority is
     # held. Ordinary discovery retains its existing Common Crawl/health path.
@@ -900,6 +931,7 @@ def run_once(
     private_review_throttled_sources: set[str] = set()
 
     discovery: dict[str, Any]
+    progress("common_crawl")
     with httpx.Client(
         timeout=httpx.Timeout(30.0),
         headers={"User-Agent": DISCOVERY_USER_AGENT},
@@ -940,6 +972,7 @@ def run_once(
                 discovery = {"status": "failed", "error": str(exc)}
 
         if headcountlabs_active:
+            progress("headcountlabs")
             try:
                 from job_scout.headcount_europe import load_active_europe_brief
                 from job_scout.headcountlabs_verify import (
@@ -1226,6 +1259,7 @@ def run_once(
             current=reviewed_authority_as_of,
         )
 
+    progress("selecting_health")
     base_folded = {identity.casefold() for identity in base_identities}
     candidates = store.health_candidates(
         now=current,
@@ -1250,6 +1284,8 @@ def run_once(
     reactivated = 0
     health_results: list[tuple[str, datetime, dict[str, Any]]] = []
     health_batch_size = 10
+    deferred_due_to_runtime = 0
+    progress("health", selected=len(candidates), committed=0)
 
     def flush_health_results() -> None:
         nonlocal newly_admitted, reactivated
@@ -1264,6 +1300,8 @@ def run_once(
                     reviewed_newly_admitted.add(identity)
             elif transition == "reactivated":
                 reactivated += 1
+        progress("health", selected=len(candidates), committed=checked,
+                 newly_admitted=newly_admitted, reactivated=reactivated)
 
     with httpx.Client(
         timeout=httpx.Timeout(20.0),
@@ -1273,7 +1311,12 @@ def run_once(
             client,
             delay_seconds=health_delay_seconds,
         )
-        for candidate in candidates:
+        for index, candidate in enumerate(candidates):
+            # Leave the unchecked tail due for the next ordinary pass. Do not
+            # mark it failed or renew health without an actual provider result.
+            if health_deadline is not None and monotonic() >= health_deadline:
+                deferred_due_to_runtime = len(candidates) - index
+                break
             promoted = candidate["health_selection_reason"] == "budget_first_probe"
             reviewed_only = "reviewed_first_discovered_at" in candidate
             attempt_time = (
@@ -1329,6 +1372,8 @@ def run_once(
             if len(health_results) >= health_batch_size:
                 flush_health_results()
     flush_health_results()
+    progress("finalizing_health", selected=len(candidates), committed=checked,
+             deferred_due_to_runtime=deferred_due_to_runtime)
     evidence_cleanup = store.prune_evidence(now=current, retention_days=30)
 
     admitted, admission_health_evidence = store.admitted_snapshot(
@@ -1342,6 +1387,8 @@ def run_once(
     if pending_direct and headcountlabs_report is not None and headcountlabs_report.get("status") != "failed":
         from job_scout.headcountlabs_verify import persist_admitted_verified_leads
 
+        progress("post_admission_verification", selected=len(candidates), committed=checked,
+                 deferred_due_to_runtime=deferred_due_to_runtime)
         now_approved = {target.target_identity: target.company_hint for target in admitted}
         with httpx.Client(timeout=httpx.Timeout(30.0), headers={"User-Agent": DISCOVERY_USER_AGENT}) as client:
             for brief_id in {brief.client_id for _, brief in pending_direct}:
@@ -1395,6 +1442,8 @@ def run_once(
         "runtime_overlay": overlay,
         "runtime_registry_sha256": sha256_json(runtime.model_dump(mode="json")),
     }
+    if health_deadline is not None:
+        payload["health"].update(selected=len(candidates), deferred_due_to_runtime=deferred_due_to_runtime)
     if reviewed_seed is not None:
         payload["reviewed_seed"] = {
             **reviewed_seed,
@@ -1417,6 +1466,8 @@ def run_once(
         json.dumps(payload, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
+    progress("complete", selected=len(candidates), committed=checked,
+             deferred_due_to_runtime=deferred_due_to_runtime)
     return payload
 
 
@@ -1429,6 +1480,7 @@ def main() -> None:
     run.add_argument("--base-registry", type=Path, required=True)
     run.add_argument("--output", type=Path, required=True)
     run.add_argument("--max-health-checks", type=int, default=200)
+    run.add_argument("--ordinary-runtime-budget-seconds", type=int)
     run.add_argument("--discovery-delay-seconds", type=float, default=2.0)
     run.add_argument("--health-delay-seconds", type=float, default=0.1)
     run.add_argument("--admission-max-age-hours", type=int, default=48)
@@ -1515,6 +1567,7 @@ def main() -> None:
                 deferred_review_binding=review_binding,
                 enable_ashby_board_review=args.enable_ashby_board_review,
                 publication_preparation_grant=grant,
+                ordinary_runtime_budget_seconds=args.ordinary_runtime_budget_seconds,
             )
         except PrivateReviewUnavailable as exc:
             parser.error(str(exc))
