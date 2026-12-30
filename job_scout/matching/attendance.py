@@ -1,6 +1,10 @@
 """High-precision attendance evidence for opted-in, remote-only briefs."""
 
 import re
+from uuid import UUID
+
+from job_scout.domain.models import Job
+from job_scout.normalization.core import html_to_text
 
 _CLAUSES = re.compile(r"[\n;!?]+|(?<!\w\.\w)\.(?=\s|$)")
 _PHYSICAL = re.compile(
@@ -9,7 +13,9 @@ _PHYSICAL = re.compile(
     r"(?:(?!(?:home|remote|virtual)\b)[\w-]+ ){1,3})office(?!\s+hours\b))\b"
 )
 _RECURRENCE = re.compile(
-    r"\b(?:daily|weekly|monthly|quarterly|annually|yearly|"
+    r"\b(?:daily|(?:bi[- ]?)?weekly|fortnightly|monthly|quarterly|annually|yearly|"
+    r"every (?:other )?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|"
+    r"annual (?=in[- ]person (?:meetings?|retreats?|gatherings?|off[- ]?sites?)\b)|"
     r"(?:each|every|once (?:a|per)|twice (?:a|per))\s+(?:week|month|quarter|year)|"
     r"(?:[1-9][0-9]*|one|two|three|four|five)\s+(?:days?|times?)\s+"
     r"(?:a|per|each|every)\s+(?:week|month|quarter|year)|"
@@ -54,6 +60,18 @@ _ONE_OFF_ONBOARDING = re.compile(
     r"(?:(?:the|your|initial)\s+)?onboarding\b"
 )
 _NON_VISIT = re.compile(r"\bmust not\s+(?:attend|travel|join|meet|work|be)\b")
+
+
+# Accept only an explicit, unconditional choice for the same occurrence.
+# Full-clause matching avoids waiving another obligation or conditional access.
+_DIRECT_REMOTE_ALTERNATIVE = re.compile(
+    r"(?:you )?must (?:attend|join) (?:the )?" + _RECURRENCE.pattern
+    + r" (?:in[- ]person|on[- ]?site) (?:team )?"
+    r"(?:meetings?|sessions?|gatherings?|retreats?|off[- ]?sites?)"
+    r",? or (?:(?:alternatively|you (?:may|can)) )?"
+    r"(?:(?:attend|join|participate) )?"
+    r"(?:remotely|online|virtually|(?:by|via) video)"
+)
 
 
 _REFERENCED_EVENT = re.compile(
@@ -183,6 +201,7 @@ def has_recurring_physical_attendance(description: str) -> bool:
             or _INTERVIEW.search(clean)
             or _ONE_OFF_ONBOARDING.search(clean)
             or _NON_VISIT.search(clean)
+            or _DIRECT_REMOTE_ALTERNATIVE.fullmatch(clean.strip(" \t•-:"))
         )
         if not excluded:
             if (
@@ -203,3 +222,70 @@ def has_recurring_physical_attendance(description: str) -> bool:
                 return True
         previous = clean if not excluded else ""
     return _scoped_employer_events(normal)
+
+
+LEVER_PUBLIC_ATTENDANCE_KEY = "lever_public_requirements_recurring_attendance_v1"
+_LEVER_PUBLIC_HOSTS = {"global": "jobs.lever.co", "eu": "jobs.eu.lever.co"}
+_REQUIREMENT_HEADINGS = frozenset({
+    "requirements", "job requirements", "qualifications", "required qualifications",
+    "minimum qualifications",
+})
+_NON_REQUIREMENT_CONTEXT = re.compile(
+    r"\b(?:answer|respond|question|prompt|select yes|select no|clients?|customers?|interviews?)\b",
+    re.IGNORECASE,
+)
+_PUBLIC_LIST_ITEM = re.compile(r"<li>(.*?)</li>", re.DOTALL | re.IGNORECASE)
+_PUBLIC_LIST_TAGS = re.compile(r"</?(?:ul|ol|li|strong|em|b|i)>|<br\s*/?>", re.IGNORECASE)
+
+
+def exact_lever_public_posting(board: str, posting: str, hosted: str, apply: str) -> bool:
+    """Use only a concrete official tenant/instance/UUID job-and-apply pair."""
+    instance, _, site = board.partition(":")
+    host = _LEVER_PUBLIC_HOSTS.get(instance)
+    if host is None or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", site):
+        return False
+    try:
+        provider_id = UUID(posting)
+    except ValueError:
+        return False
+    if not provider_id.int or str(provider_id) != posting.casefold():
+        return False
+    path = f"https://{host}/{site}/{posting}"
+    return hosted == path and apply == f"{path}/apply"
+
+
+def lever_public_requirements_show_attendance(sections: object) -> bool:
+    """Read only bounded, documented public requirement list items, not forms."""
+    if type(sections) is not list or len(sections) > 16:
+        return False
+    for section in sections:
+        if type(section) is not dict:
+            continue
+        heading, content = section.get("text"), section.get("content")
+        if (
+            type(heading) is not str or len(heading) > 80
+            or heading.strip().casefold().rstrip(":") not in _REQUIREMENT_HEADINGS
+            or type(content) is not str or len(content) > 8_192
+            or "<" in _PUBLIC_LIST_TAGS.sub("", content)
+        ):
+            continue
+        for item in _PUBLIC_LIST_ITEM.findall(content):
+            text = html_to_text(item)
+            if (
+                text and "?" not in text
+                and not _NON_REQUIREMENT_CONTEXT.search(text)
+                and has_recurring_physical_attendance(text)
+            ):
+                return True
+    return False
+
+
+def has_bound_lever_public_attendance(job: Job) -> bool:
+    """A negative-only marker from the public Lever list collection path."""
+    return (
+        job.source == "lever"
+        and job.raw_metadata.get(LEVER_PUBLIC_ATTENDANCE_KEY) is True
+        and exact_lever_public_posting(
+            job.source_board_id, job.source_job_id, str(job.canonical_url), str(job.apply_url),
+        )
+    )

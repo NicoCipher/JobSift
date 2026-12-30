@@ -860,11 +860,19 @@ def test_live_refresh_workflow_uses_refresh_collector_contract():
     assert "JOBSIFT_PERSISTENCE_BACKEND: postgres" in workflow
     assert "NEON_DATABASE_URL" in workflow
     assert "TURSO_DATABASE_URL" not in workflow
-    assert workflow.count("group: jobsift-client-delivery-mutation") == 1
-    assert workflow.count("queue: max") == 2
+    # All five DB-bearing jobs share the existing mutation lock.
+    # Idle proof recovery is not permitted to run the inventory producer.
+    assert workflow.count("group: jobsift-client-delivery-mutation") == 5
+    ordinary = workflow.split("  persist-and-deliver:", 1)[1].split("  consume-prepared-auto-proof:", 1)[0]
+    idle = workflow.split("  consume-prepared-auto-proof:", 1)[1].split("  operator-snapshot:", 1)[0]
+    assert "group: jobsift-client-delivery-mutation" in ordinary and "needs.plan.outputs.should_run == 'true'" in ordinary
+    assert "group: jobsift-client-delivery-mutation" in idle and "needs.plan.outputs.should_run == 'false'" in idle
+    assert "needs.plan.outputs.proof_receipt_due == 'true'" in idle
+    assert workflow.count("queue: max") == 6
+    assert "queue: max" in ordinary and "queue: max" in idle
     assert "group: jobsift-live-inventory-refresh" in workflow
     persist_job = workflow.index("persist-and-deliver:")
-    mutation_lock = workflow.index("group: jobsift-client-delivery-mutation")
+    mutation_lock = workflow.index("group: jobsift-client-delivery-mutation", persist_job)
     verify_snapshot = workflow.index("Verify active profile snapshot")
     fan_in = workflow.index("python -m job_scout.inventory_refresh fan-in")
     deliver = workflow.index("Deliver to active client profiles")
@@ -884,13 +892,13 @@ def test_live_refresh_delivers_before_retention_cleanup():
 
     fan_in = workflow.index("python -m job_scout.inventory_refresh fan-in")
     deliver = workflow.index("Deliver to active client profiles")
-    complete = workflow.index("Mark scheduled cohort complete")
+    complete = workflow.index("--schedule-completion-output refresh-result/schedule-complete.json")
     prune_step = workflow.index("Prune stale inventory")
     prune = workflow.index("python -m job_scout.inventory_refresh prune")
 
     assert "--skip-retention" in workflow[fan_in:deliver]
-    assert fan_in < complete < deliver < prune
-    assert "if: ${{ always() }}" in workflow[prune_step:prune]
+    assert complete < fan_in < deliver < prune
+    assert "if: ${{ always() && steps.legacy_neon_admission.outcome == 'success' }}" in workflow[prune_step:prune]
 
 
 def test_live_refresh_workflow_enforces_logical_scheduler_contract():
@@ -902,11 +910,11 @@ def test_live_refresh_workflow_enforces_logical_scheduler_contract():
     build = workflow.index("Build rotating refresh cohort")
     collect = workflow.index("  collect:")
     persist = workflow.index("  persist-and-deliver:")
-    complete = workflow.index("Mark scheduled cohort complete")
+    complete = workflow.index("--schedule-completion-output refresh-result/schedule-complete.json")
     prune = workflow.index("Prune stale inventory")
 
     scheduler_block = workflow[resolver:build]
-    completion_block = workflow[complete:workflow.index("Configure Google credentials")]
+    completion_block = workflow[workflow.index("- name: Persist shared inventory"):workflow.index("Configure Google credentials")]
 
     assert '- cron: "19,49 * * * *"' in workflow
     assert "2,17,32,47" not in workflow
@@ -934,9 +942,10 @@ def test_live_refresh_workflow_enforces_logical_scheduler_contract():
     ]
     assert "if: ${{ needs.plan.outputs.should_run == 'true' }}" in workflow[collect:persist]
     assert "needs.plan.outputs.should_run == 'true'" in workflow[persist:complete]
-    assert "if: ${{ needs.plan.outputs.mode == 'scheduled' }}" in completion_block
-    assert '--cohort "${{ needs.plan.outputs.cohort }}"' in completion_block
-    assert "--fan-in-report refresh-result/report.json" in completion_block
+    assert 'if [ "$REFRESH_MODE" = scheduled ]; then' in completion_block
+    assert '--scheduled-cohort "$LOGICAL_COHORT"' in completion_block
+    assert "--schedule-completion-output refresh-result/schedule-complete.json" in completion_block
+    assert "inventory_refresh schedule-complete" not in completion_block
     assert "schedule-complete" not in scheduler_block
     assert complete < workflow.index("Configure Google credentials") < prune
 

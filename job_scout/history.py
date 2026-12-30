@@ -10,18 +10,26 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+from job_scout.breezy_identity import exact_breezy_coordinates
+from job_scout.greenhouse_identity import greenhouse_embed_identity
 from job_scout.normalization.core import canonicalize_url
+from job_scout.personio_identity import exact_personio_coordinates
+from job_scout.pinpoint_identity import pinpoint_history_coordinates
+from job_scout.recruitee_identity import exact_recruitee_coordinates
 from job_scout.target_universe import (
     _xlsx_rows,
     _xlsx_shared_strings,
     _xlsx_sheets,
     read_historical_links,
 )
+from job_scout.teamtailor_identity import exact_teamtailor_coordinates
+from job_scout.workable_identity import exact_workable_coordinates
 
 _BOARD = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
 _WORKDAY_HOST = re.compile(r"^(?P<tenant>[a-z0-9][a-z0-9-]*)\.wd\d+\.myworkdayjobs\.com$")
 _LOCALE = re.compile(r"^[a-z]{2}(?:-[a-z]{2})?$")
 _WORKDAY_JOB_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,99}$")
+
 
 
 @dataclass(frozen=True)
@@ -52,8 +60,26 @@ def _parts(url: str) -> list[str]:
 
 def source_identity(url: str) -> tuple[str | None, str | None, str | None]:
     """Return a provider identity only when URL structure makes all parts explicit."""
-    parsed = urlsplit(url)
-    host, parts = (parsed.hostname or "").casefold(), _parts(url)
+    # Reuse the exact public routes from the scoped provider observers.
+    # Match the raw URL, not decoded path parts or a normalized hostname:
+    # these identities do not authorize alternate tenants, query strings,
+    # redirects, credentials, or unrelated application destinations.
+    for source, coordinates in (
+        ("workable", exact_workable_coordinates(url)),
+        ("greenhouse", greenhouse_embed_identity(url)),
+        ("pinpoint", pinpoint_history_coordinates(url)),
+        ("personio", exact_personio_coordinates(url, allow_application=True)),
+        ("teamtailor", exact_teamtailor_coordinates(url, allow_application=True)),
+        ("breezy", exact_breezy_coordinates(url, allow_application=True)),
+        ("recruitee", exact_recruitee_coordinates(url, allow_application=True)),
+    ):
+        if coordinates is not None:
+            return source, *coordinates
+    try:
+        parsed = urlsplit(url)
+        host, parts = (parsed.hostname or "").casefold(), _parts(url)
+    except ValueError:
+        return None, None, None
     if (
         host in {"job-boards.greenhouse.io", "job-boards.eu.greenhouse.io"}
         and len(parts) >= 3
@@ -99,6 +125,14 @@ def source_identity(url: str) -> tuple[str | None, str | None, str | None]:
         posting_id = parts[1].split("-", 1)[0]
         if posting_id.isascii() and posting_id.isdigit():
             return "smartrecruiters", parts[0].casefold(), posting_id
+    # New review providers use their strict exact canonical route only; never
+    # infer account ownership or normalize unknown application variants.
+    if host == "jobs.gem.com":
+        from job_scout.gem_identity import exact_gem_coordinates
+
+        identity = exact_gem_coordinates(url)
+        if identity is not None:
+            return "gem", *identity
     workday = _WORKDAY_HOST.fullmatch(host)
     if workday:
         offset = 1 if parts and _LOCALE.fullmatch(parts[0].casefold()) else 0
@@ -121,7 +155,7 @@ def operator_status(value: str) -> str:
 
 def historical_records(path: str | Path) -> list[HistoricalRecord]:
     records = []
-    for link in read_historical_links(Path(path)):
+    for link in read_historical_links(Path(path), exclude_review_preview=True):
         source, board, job = source_identity(link.url)
         records.append(
             HistoricalRecord(
@@ -149,7 +183,10 @@ def explicit_blacklist_evidence(path: str | Path) -> list[HistoricalBlacklistEvi
     with zipfile.ZipFile(workbook) as archive:
         shared = _xlsx_shared_strings(archive)
         for sheet, worksheet_path in _xlsx_sheets(archive):
-            if "blacklist" not in sheet.casefold():
+            # The archived V1 workbook explicitly used Blacklisted!!!!. The
+            # short conventional labels are exact alternatives, not substrings:
+            # drafts, exclusion lists and "Not Blacklisted" are not evidence.
+            if sheet.strip().casefold() not in {"blacklist", "blacklisted", "blacklisted!!!!"}:
                 continue
             for row, values in _xlsx_rows(archive, worksheet_path, shared):
                 for value in values.values():

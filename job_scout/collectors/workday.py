@@ -15,11 +15,11 @@ import uuid
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from email.utils import parsedate_to_datetime
 from functools import partial
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 from pydantic import ValidationError
@@ -162,6 +162,10 @@ class _QueryResult:
     @property
     def complete(self) -> bool:
         return self.total is not None and not self.errors and len(self.paths) == self.total
+
+
+class WorkdayPostingClosed(ValueError):
+    """The matching CXS detail explicitly states it is no longer posted."""
 
 
 class WorkdayCollector:
@@ -678,8 +682,16 @@ class WorkdayCollector:
         # it, retain the cross-endpoint consistency check.
         if external_path is not None and external_path != expected_path:
             raise ValueError("detail externalPath does not match list path")
-        if not isinstance(external_url, str) or not self._http_url(external_url):
-            raise ValueError("externalUrl is missing or invalid")
+        if not isinstance(external_url, str) or not self._exact_vacancy_url(
+            external_url, config, expected_path,
+        ):
+            raise ValueError("externalUrl does not identify the expected Workday vacancy")
+        # A still-readable detail can belong to a withdrawn posting. Only
+        # accept a negative after binding its identity to this exact request.
+        if info.get("posted") is False:
+            raise WorkdayPostingClosed("Workday posting withdrawn")
+        if "posted" in info and info["posted"] is not True:
+            raise ValueError("Workday posted status is malformed")
         description_html = (
             info.get("jobDescription") if isinstance(info.get("jobDescription"), str) else None
         )
@@ -696,7 +708,9 @@ class WorkdayCollector:
             else RemoteStatus.UNKNOWN
         )
         employment = _EMPLOYMENT_TYPES.get(self._normalized_phrase(info.get("timeType")))
-        posted_at = self._date(info.get("startDate"))
+        # Preserve the raw date for Review, but do not use it for automatic
+        # freshness on a detail missing the employer's publication flag.
+        posted_at = self._date(info.get("startDate")) if info.get("posted") is True else None
         job_url = canonicalize_url(external_url)
         evidence = {
             "job_req_id": provider_id.strip(),
@@ -796,14 +810,55 @@ class WorkdayCollector:
         if not isinstance(value, str):
             return None
         try:
-            return datetime.fromisoformat(value).replace(tzinfo=UTC)
-        except ValueError:
+            stamp = datetime.fromisoformat(value)
+            if stamp.utcoffset() is not None:
+                return stamp.astimezone(UTC)
+            # Workday's observed startDate is a calendar day. Preserve its
+            # established conservative UTC-midnight mapping without treating
+            # an offsetless time-of-day as authoritative publication evidence.
+            day = date.fromisoformat(value)
+            return datetime(day.year, day.month, day.day, tzinfo=UTC)
+        except (ValueError, OverflowError):
             return None
 
     @staticmethod
-    def _http_url(value: str) -> bool:
+    def _exact_vacancy_url(
+        value: str, config: WorkdayTargetConfig, expected_path: str,
+    ) -> bool:
+        # The public posting URL includes the explicit site, optionally a
+        # locale, and then the same exact /job/... path read from CXS.
+        # Keep provider query parameters, but do not accept a board home,
+        # API endpoint, foreign tenant/site or different vacancy.
+        # urlsplit strips tabs and line breaks, and loses empty fragments.
+        if "#" in value or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value):
+            return False
         parts = urlsplit(value)
-        return parts.scheme in {"http", "https"} and bool(parts.netloc)
+        if (
+            parts.scheme != "https" or parts.netloc.casefold() != config.host.casefold()
+            or parts.fragment or not expected_path.startswith("/job/")
+        ):
+            return False
+
+        def segments(path: str) -> list[str] | None:
+            out = [unquote(seg, errors="strict") for seg in path.removeprefix("/").removesuffix("/").split("/")]
+            return out if all(
+                seg and seg not in {".", ".."}
+                and not any(c in "/\\?#%" or ord(c) < 32 or ord(c) == 127 for c in seg)
+                for seg in out
+            ) else None
+
+        try:
+            route = segments(parts.path)
+            expected = segments(expected_path)
+        except (ValueError, UnicodeError):
+            return False
+        if not route or not expected:
+            return False
+        if len(route) == len(expected) + 2 and re.fullmatch(
+            r"[a-z]{2,3}(?:-[a-z0-9]{2,8})*", route[0], flags=re.IGNORECASE | re.ASCII,
+        ):
+            route = route[1:]
+        return route == [config.site, *expected]
 
     def _pause(self) -> None:
         if self.delay > 0:

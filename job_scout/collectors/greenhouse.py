@@ -4,9 +4,10 @@ import re
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, ValidationError, field_validator
 
 from job_scout.domain.models import (
     CollectionResult,
@@ -15,8 +16,11 @@ from job_scout.domain.models import (
     Job,
     SourceTarget,
 )
+from job_scout.greenhouse_identity import greenhouse_url_conflicts
+from job_scout.greenhouse_pair import PAIR, official_pair
 from job_scout.greenhouse_request import greenhouse_request
 from job_scout.incremental_collection import IncrementalTargetState
+from job_scout.incremental_funnel import greenhouse_index_revision, select_index_details
 from job_scout.normalization.core import (
     canonicalize_url,
     classify_remote,
@@ -30,6 +34,8 @@ _DEADLINE_TIME = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
     r"(?:\.[0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
 )
+
+
 
 
 class _Location(BaseModel):
@@ -60,6 +66,17 @@ class _GreenhouseJob(BaseModel):
     offices: list[_Office] = Field(default_factory=list)
     metadata: Any = None
 
+    @field_validator("first_published", mode="before")
+    @classmethod
+    def _aware_publication(cls, value: Any) -> datetime | None:
+        if not isinstance(value, str):
+            return None
+        try:
+            stamp = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+        return stamp if stamp.utcoffset() is not None else None
+
 
 class _Payload(BaseModel):
     jobs: list[Any]
@@ -68,7 +85,8 @@ class _Payload(BaseModel):
 class GreenhouseCollector:
     source = "greenhouse"
     base_url = "https://boards-api.greenhouse.io/v1/boards"
-    incremental_overlap = timedelta(hours=26)
+    # Match the existing 72-hour delivery gate, including the boundary.
+    incremental_overlap = timedelta(hours=72)
 
     def __init__(
         self,
@@ -95,6 +113,7 @@ class GreenhouseCollector:
         }
         self.incremental_enabled = incremental_states is not None
         self.last_counts: dict[str, int] = {}
+        self.last_retained_revisions: dict[str, str] = {}
 
     def _get(self, url: str, **kwargs: Any) -> httpx.Response:
         return greenhouse_request(
@@ -102,6 +121,7 @@ class GreenhouseCollector:
         )
 
     def collect(self, target: SourceTarget) -> CollectionResult:
+        self.last_retained_revisions = {}
         board = target.board_id.strip()
         url = f"{self.base_url}/{board}/jobs"
         state = self.incremental_states.get(board.casefold()) if self.incremental_enabled else None
@@ -122,8 +142,17 @@ class GreenhouseCollector:
             "detail_deferred": 0,
             "vanished": 0,
             "quarantined": 0,
+            "http_requests": 0,
+            "http_body_bytes": 0,
         }
         try:
+            if (
+                state is not None and state.provider_revisions
+                and board not in self.list_only_boards and not self.capture_detail_deadline
+            ):
+                light = self._collect_light_index(target, url, state)
+                if light is not None:
+                    return light
             if board in self.list_only_boards:
                 # A reclaimed invalid board cost one GET. No retries, redirects or detail calls.
                 with httpx.Client(
@@ -135,6 +164,8 @@ class GreenhouseCollector:
                     )
             else:
                 response = self._get(url, params={"content": "true"})
+            self.last_counts["http_requests"] += 1
+            self.last_counts["http_body_bytes"] += len(response.content)
             if board in self.list_only_boards and response.status_code == 206:
                 return self._failure(target, CollectionStatus.PROVIDER_ERROR, "incomplete index")
             if response.status_code == 404:
@@ -158,7 +189,13 @@ class GreenhouseCollector:
                     target, CollectionStatus.PROVIDER_ERROR, f"HTTP {response.status_code}"
                 )
             response.raise_for_status()
-            payload = _Payload.model_validate(response.json())
+            if response.status_code != 200:
+                return self._failure(target, CollectionStatus.PROVIDER_ERROR, f"HTTP {response.status_code}")
+            raw = response.json()
+            payload = _Payload.model_validate(raw)
+            meta = raw.get("meta")
+            total = meta.get("total") if isinstance(meta, dict) else None
+            ids = {row.get("id") for row in payload.jobs if isinstance(row, dict) and type(row.get("id")) is int}
             self.last_counts["raw_received"] = len(payload.jobs)
             jobs: list[Job] = []
             errors: list[str] = []
@@ -171,8 +208,12 @@ class GreenhouseCollector:
                         jobs.append(self._normalize(item, target))
                         continue
 
+                    self._validate_hosted_coordinates(item, board)
                     previous_posted_at = active_posted.get(source_job_id)
-                    if item.first_published is None and previous_posted_at is not None:
+                    if (
+                        item.first_published is None and raw_job.get("first_published") is None
+                        and previous_posted_at is not None and previous_posted_at.utcoffset() is not None
+                    ):
                         item = item.model_copy(update={"first_published": previous_posted_at})
                         self.last_counts["reused_posted_at"] += 1
 
@@ -183,6 +224,12 @@ class GreenhouseCollector:
                         ):
                             self.last_counts["suppressed_known_stale"] += 1
                             continue
+                        jobs.append(self._normalize(item, target))
+                        continue
+
+                    if source_job_id in known_ids and raw_job.get("first_published") is not None:
+                        # Explicit offsetless publication is never recovered from stale
+                        # history. Keep the observed identity, but record unknown age.
                         jobs.append(self._normalize(item, target))
                         continue
 
@@ -200,6 +247,8 @@ class GreenhouseCollector:
 
                     self.last_counts["detail_requests"] += 1
                     detail_response = self._get(f"{url}/{item.id}")
+                    self.last_counts["http_requests"] += 1
+                    self.last_counts["http_body_bytes"] += len(detail_response.content)
                     if detail_response.status_code in {404, 410}:
                         # Vanished postings are terminal evidence for this index row.
                         # They must not consume the hydration cap, otherwise a run can
@@ -260,6 +309,7 @@ class GreenhouseCollector:
                             raise ValueError(
                                 "hydrated posting id does not match indexed posting"
                             )
+                        self._validate_hosted_coordinates(detail, board)
                     except (ValueError, ValidationError) as exc:
                         # A provider row that consistently returns HTTP 200 but an
                         # unusable detail payload is terminal for freshness
@@ -295,6 +345,8 @@ class GreenhouseCollector:
                 errors.append(
                     "incremental detail hydration cap reached; deferred unseen postings"
                 )
+            if not errors and not self.last_counts["vanished"] and type(total) is int and total == len(payload.jobs) == len(ids):
+                self.last_counts["full_board_payload"] = 1
             self.last_counts["normalized"] = len(jobs)
             return CollectionResult(
                 source=self.source,
@@ -318,6 +370,148 @@ class GreenhouseCollector:
             return self._failure(
                 target, CollectionStatus.PROVIDER_ERROR, f"HTTP {exc.response.status_code}"
             )
+
+    @staticmethod
+    def _revision(item: _GreenhouseJob) -> str | None:
+        return greenhouse_index_revision(
+            item.updated_at, item.title, item.location.name if item.location else None,
+            str(item.absolute_url),
+        )
+
+    def _collect_light_index(
+        self, target: SourceTarget, url: str, state: IncrementalTargetState,
+    ) -> CollectionResult | None:
+        """Use the public description-free index on a warm, low-churn board."""
+        response = self._get(url, params={"content": "false"})
+        self.last_counts["http_requests"] += 1
+        self.last_counts["http_body_bytes"] += len(response.content)
+        # Do not retry via the alternate representation to work around a
+        # provider denial, partial response, or throttling.
+        if response.status_code != 200:
+            status = {
+                404: CollectionStatus.INVALID_TARGET,
+                401: CollectionStatus.AUTHENTICATION_FAILURE,
+                403: CollectionStatus.RATE_LIMITED if "retry-after" in response.headers else CollectionStatus.FORBIDDEN,
+                429: CollectionStatus.RATE_LIMITED,
+            }.get(response.status_code, CollectionStatus.PROVIDER_ERROR)
+            return self._failure(target, status, f"lightweight index HTTP {response.status_code}")
+
+        try:
+            raw = response.json()
+            payload = _Payload.model_validate(raw)
+            total = raw.get("meta", {}).get("total")
+            items = [_GreenhouseJob.model_validate(row) for row in payload.jobs]
+            indexed = {item.id: item for item in items}
+            explicitly_invalid_pub = {
+                item.id for row, item in zip(payload.jobs, items, strict=True)
+                if row.get("first_published") is not None and item.first_published is None
+            }
+        except (AttributeError, ValueError, ValidationError):
+            return None
+        if type(total) is not int or total != len(indexed) or total != len(payload.jobs):
+            # A missing/duplicate/paginated list cannot close any posting.
+            return None
+        try:
+            for item in indexed.values():
+                self._validate_hosted_coordinates(item, target.board_id.strip())
+        except ValueError as exc:
+            return self._failure(target, CollectionStatus.PARSE_FAILURE, f"lightweight index rejected: {exc}")
+        known = set(state.known_source_job_ids)
+        stale = {
+            str(pid) for pid, item in indexed.items()
+            if str(pid) in known and item.first_published is not None
+            and self._outside_incremental_overlap(item.first_published)
+        }
+        revisions = {str(pid): self._revision(item) for pid, item in indexed.items() if str(pid) not in stale}
+        # An entirely date-less index cannot reuse even the revisions for
+        # already proven postings. If today's probe already has to fall back
+        # before any detail, remember that incompatibility for the next run.
+        known_revision_without_publication = (
+            bool(indexed) and all(item.first_published is None for item in indexed.values())
+            and any(
+                token and state.provider_revisions.get(pid) == token
+                and pid in state.active_posted_at_by_source_job_id
+                for pid, token in revisions.items()
+            )
+        )
+        # A conflicting publication token takes precedence over a matching edit signal.
+        for pid, item in indexed.items():
+            if str(pid) in stale:
+                continue
+            claimed = state.active_posted_at_by_source_job_id.get(str(pid))
+            if item.first_published is None or item.first_published != claimed:
+                revisions[str(pid)] = None
+        details, retained = select_index_details(self.source, revisions, state.provider_revisions)
+        # One bulk response is cheaper than a detail-request storm. Keep the
+        # original path on high-churn or incompletely seeded boards.
+        if len(details) > min(8, self.incremental_detail_limit, max(1, total // 4)):
+            if known_revision_without_publication:
+                self.last_counts["lightweight_pub_miss"] = 1
+            return None
+        missed = state.lightweight_detail_shape_miss_at
+        now = datetime.now(UTC)
+        if details and missed is not None and now - timedelta(hours=24) < missed <= now:
+            # The exact detail API previously omitted matching evidence. Keep
+            # cheap unchanged-index reads but bypass known futile details when
+            # a changed row would require full normalization.
+            self.last_counts["lightweight_detail_shape_backoff"] = 1
+            return None
+        jobs: list[Job] = []
+        for pid in details:
+            response = self._get(f"{url}/{pid}")
+            self.last_counts["http_requests"] += 1
+            self.last_counts["http_body_bytes"] += len(response.content)
+            self.last_counts["detail_requests"] += 1
+            if response.status_code != 200:
+                status = {
+                    401: CollectionStatus.AUTHENTICATION_FAILURE,
+                    403: CollectionStatus.RATE_LIMITED if "retry-after" in response.headers else CollectionStatus.FORBIDDEN,
+                    429: CollectionStatus.RATE_LIMITED,
+                }.get(response.status_code, CollectionStatus.PROVIDER_ERROR)
+                return self._failure(target, status, f"lightweight detail HTTP {response.status_code}")
+            try:
+                raw_detail = response.json()
+                detail = _GreenhouseJob.model_validate(raw_detail)
+                index = indexed[int(pid)]
+                if not {"content", "departments", "offices", "metadata"}.issubset(detail.model_fields_set):
+                    # The public detail API need not disclose office/department
+                    # evidence. Preserve full normalization in that case.
+                    # Only a bound, well-dated exact row establishes the shape
+                    # incompatibility, not an ambiguous or contradicted reply.
+                    index_revision = self._revision(index)
+                    if (
+                        response.url == httpx.URL(f"{url}/{pid}") and not response.history
+                        and detail.id == index.id and detail.absolute_url == index.absolute_url
+                        and index_revision is not None and self._revision(detail) == index_revision
+                        and index.first_published is not None
+                        and detail.first_published == index.first_published
+                    ):
+                        self.last_counts["lightweight_detail_shape_miss"] = 1
+                    return None
+                if (
+                    detail.id != index.id or detail.absolute_url != index.absolute_url
+                    or self._revision(detail) != self._revision(index)
+                    or (index.first_published is not None and detail.first_published != index.first_published)
+                ):
+                    raise ValueError("detail changed during index read")
+                prior = state.active_posted_at_by_source_job_id.get(pid)
+                if (
+                    detail.first_published is None and prior is not None and prior.utcoffset() is not None
+                    and raw_detail.get("first_published") is None and int(pid) not in explicitly_invalid_pub
+                ):
+                    detail = detail.model_copy(update={"first_published": prior})
+                jobs.append(self._normalize(detail, target))
+            except (ValueError, ValidationError) as exc:
+                return self._failure(target, CollectionStatus.PARSE_FAILURE, f"lightweight detail rejected: {exc}")
+        self.last_retained_revisions = retained
+        self.last_counts.update(
+            raw_received=total, normalized=len(jobs), lightweight_index=1,
+            suppressed_known_stale=len(stale),
+        )
+        return CollectionResult(
+            source=self.source, target=target, status=CollectionStatus.SUCCESS,
+            raw_postings_received=total, jobs=jobs,
+        )
 
     @staticmethod
     def _detail_deadline(
@@ -366,7 +560,13 @@ class GreenhouseCollector:
     ) -> CollectionResult:
         return CollectionResult(source=self.source, target=target, status=status, errors=[message])
 
+    @staticmethod
+    def _validate_hosted_coordinates(item: _GreenhouseJob, board: str) -> None:
+        if greenhouse_url_conflicts(str(item.absolute_url), board, item.id):
+            raise ValueError("Greenhouse hosted URL posting mismatch")
+
     def _normalize(self, item: _GreenhouseJob, target: SourceTarget) -> Job:
+        self._validate_hosted_coordinates(item, target.board_id.strip())
         text = html_to_text(item.content)
         canonical = canonicalize_url(str(item.absolute_url))
         location = item.location.name if item.location else None
@@ -391,6 +591,13 @@ class GreenhouseCollector:
             "absolute_url": str(item.absolute_url),
             "employment_type_evidence": employment_evidence,
         }
+        extra = item.model_extra or {}
+        pair = official_pair(extra.get("internal_job_id"), extra.get("requisition_id"))
+        official = urlsplit(str(item.absolute_url))
+        if (pair is not None and official.scheme == "https" and official.netloc in {"boards.greenhouse.io", "job-boards.greenhouse.io"}
+                and official.path.rstrip("/") == f"/{target.board_id}/jobs/{item.id}"
+                and not official.fragment):
+            raw_metadata[PAIR] = pair
         return Job(
             id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"greenhouse:{target.board_id}:{item.id}")),
             source=self.source,

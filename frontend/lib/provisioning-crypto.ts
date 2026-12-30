@@ -41,10 +41,11 @@ export function encryptProvisioningPayload(
 export function decryptProvisioningPayload(
   rawKey: string,
   envelope: string,
+  associatedData?: string,
 ): string | null {
   const key = keyBytes(rawKey);
-  const [version, ivRaw, ciphertextRaw, tagRaw] = envelope.split(".");
-  if (!key || version !== "v1" || !ivRaw || !ciphertextRaw || !tagRaw) {
+  const [version, ivRaw, ciphertextRaw, tagRaw, extra] = envelope.split(".", 5);
+  if (!key || version !== "v1" || !ivRaw || !ciphertextRaw || !tagRaw || extra !== undefined) {
     return null;
   }
   try {
@@ -53,6 +54,7 @@ export function decryptProvisioningPayload(
     const tag = Buffer.from(tagRaw, "base64url");
     if (iv.length !== 12 || tag.length !== 16) return null;
     const decipher = createDecipheriv("aes-256-gcm", key, iv);
+    if (associatedData !== undefined) decipher.setAAD(Buffer.from(associatedData, "utf8"));
     decipher.setAuthTag(tag);
     return Buffer.concat([
       decipher.update(ciphertext),

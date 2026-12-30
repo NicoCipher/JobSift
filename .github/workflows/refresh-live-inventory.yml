@@ -1,9 +1,14 @@
 name: Refresh Live Job Inventory
-run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.timer_backup && format('JobSift backup timer {0}', inputs.timer_slot) || 'Refresh Live Job Inventory' }}
+run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.timer_backup && format('JobSift backup timer {0}', inputs.timer_slot) || (github.event_name == 'workflow_dispatch' && !inputs.timer_backup && inputs.control_request_id && format(inputs.standing_source_only && 'JobSift source control · {0}' || 'JobSift inventory control · {0}', inputs.control_request_id)) || 'Refresh Live Job Inventory' }}
 
 on:
   workflow_dispatch:
     inputs:
+      standing_source_only:
+        description: "Manual source-only command; never fall back to legacy inventory or delivery"
+        required: false
+        default: false
+        type: boolean
       timer_backup:
         description: "Authorize the dedicated backup timer principal only"
         required: false
@@ -16,7 +21,7 @@ on:
       workday_targets:
         description: "Guarded Workday targets per hourly refresh (1, 5, 10, 20, or 25)"
         required: false
-        default: "1"
+        default: "25"
         type: choice
         options:
           - "1"
@@ -78,18 +83,35 @@ concurrency:
 
 jobs:
   plan:
+    if: ${{ vars.JOBSIFT_RECURRING_INDEX_JOURNAL_ENABLED != 'true' && inputs.standing_source_only != true && vars.JOBSIFT_SCHEDULED_DELIVERY != 'true' }}
+    concurrency:
+      group: jobsift-client-delivery-mutation
+      queue: max
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
       JOBSIFT_DATABASE: /tmp/jobsift-plan.sqlite3
       JOBSIFT_PERSISTENCE_BACKEND: postgres
       NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+      JOBSIFT_NEON_TRANSFER_GUARD: ${{ vars.JOBSIFT_NEON_TRANSFER_GUARD || 'false' }}
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       should_run: ${{ steps.matrix.outputs.should_run }}
+      proof_receipt_due: ${{ steps.schedule.outputs.proof_receipt_due }}
       cohort: ${{ steps.schedule.outputs.cohort }}
       mode: ${{ steps.trigger.outputs.mode }}
+      backup_slot: ${{ steps.trigger.outputs.backup_slot }}
     steps:
+      - name: Hold unadmitted Neon work
+        id: legacy_neon_admission
+        shell: bash
+        run: |
+          case "$JOBSIFT_NEON_TRANSFER_GUARD" in
+            false) ;;
+            *) echo 'Protected transfer admission held.' >&2; exit 2 ;;
+          esac
+
       - uses: actions/checkout@v4
 
       - name: Determine authorized refresh mode
@@ -118,16 +140,22 @@ jobs:
 
       - name: Resolve logical refresh cohort
         id: schedule
+        env:
+          CHECK_AUTO_PROOFS: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && vars.JOBSIFT_SCHEDULED_PUBLICATION_ENABLED == 'true' }}
         run: |
           test -n "$NEON_DATABASE_URL" || { echo "Missing NEON_DATABASE_URL secret"; exit 1; }
           mkdir -p refresh-plan
+          proof_receipt_due=false
           if [ "${{ steps.trigger.outputs.mode }}" = "scheduled" ]; then
-            python -m job_scout.inventory_refresh schedule-prepare \
+            proof_args=()
+            if [ "$CHECK_AUTO_PROOFS" = true ]; then proof_args+=(--check-auto-proof-receipts); fi
+            python -m job_scout.inventory_refresh schedule-prepare "${proof_args[@]}" \
               --database "$JOBSIFT_DATABASE" \
               --max-lag-hours 24 \
               --output refresh-plan/schedule.json \
               --recovery-output refresh-plan/schedule-recovery.json
             should_run="$(python -c 'import json; print(str(json.load(open("refresh-plan/schedule.json"))["should_run"]).lower())')"
+            proof_receipt_due="$(python -c 'import json; print(str(json.load(open("refresh-plan/schedule.json")).get("proof_receipt_due",False)).lower())')"
             cohort="$(python -c 'import json; v=json.load(open("refresh-plan/schedule.json"))["cohort"]; print("" if v is None else v)')"
           else
             should_run=true
@@ -135,6 +163,7 @@ jobs:
             python -c 'import json,sys; json.dump({"should_run": True, "cohort": int(sys.argv[1]), "trigger": "workflow_dispatch"}, open("refresh-plan/schedule.json","w"), indent=2)' "$cohort"
           fi
           echo "should_run=$should_run" >> "$GITHUB_OUTPUT"
+          echo "proof_receipt_due=$proof_receipt_due" >> "$GITHUB_OUTPUT"
           echo "cohort=$cohort" >> "$GITHUB_OUTPUT"
 
       # An early failure produces no worker plan. Preserve a small proof
@@ -175,6 +204,14 @@ jobs:
           if-no-files-found: error
           retention-days: 2
 
+      - name: Restore incremental employer checkpoint
+        if: ${{ steps.schedule.outputs.should_run == 'true' && github.ref == 'refs/heads/main' && vars.JOBSIFT_INCREMENTAL_FUNNEL_ENABLED == 'true' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: refresh-plan/incremental-checkpoint.json
+          key: jobsift-incremental-main-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: jobsift-incremental-main-v1-
+
       - name: Build rotating refresh cohort
         if: ${{ steps.schedule.outputs.should_run == 'true' }}
         env:
@@ -191,19 +228,23 @@ jobs:
           REPEAT_INVALID_ONCE: ${{ vars.JOBSIFT_REPEAT_INVALID_ONCE }}
           JOBSIFT_REPEAT_INVALID_BUDGET: ${{ vars.JOBSIFT_REPEAT_INVALID_BUDGET }}
           JOBSIFT_PILOT_WORKABLE_ENABLED: ${{ vars.JOBSIFT_WORKABLE_CANARY_ENABLED }}
+          INCREMENTAL_FUNNEL_ENABLED: ${{ vars.JOBSIFT_INCREMENTAL_FUNNEL_ENABLED }}
         run: |
-          defer_args=()
-          if [ "$REFRESH_MODE" = scheduled ]; then
-            defer_args+=(--defer-recent-hpe-failure)
-            if [ -n "$REPEAT_INVALID_ONCE" ]; then
-              defer_args+=(--repeat-invalid-pilot-spec "$REPEAT_INVALID_ONCE")
-            else
-              defer_args+=(--scheduled-priority-greenhouse)
-            fi
+          defer_args=(--defer-recent-hpe-failure)
+          if [ "$GITHUB_REF" = refs/heads/main ] && [ "${INCREMENTAL_FUNNEL_ENABLED:-false}" = true ]; then
+            defer_args+=(--incremental-checkpoint refresh-plan/incremental-checkpoint.json)
+          fi
+          if [ "$REFRESH_MODE" = scheduled ] && [ -n "$REPEAT_INVALID_ONCE" ]; then
+            defer_args+=(--repeat-invalid-pilot-spec "$REPEAT_INVALID_ONCE")
           elif [ "$REFRESH_MODE" = manual ] && [ "$CYPHER_RANKED" = true ]; then
             test "$GITHUB_REF" = refs/heads/main
             defer_args+=(--cypher-ranked)
+          else
+            defer_args+=(--scheduled-priority-greenhouse)
           fi
+          public_summary_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$public_summary_dir"' EXIT
+          status=0
           python -m job_scout.inventory_refresh plan "${defer_args[@]}" \
             --registry config/source_registries/production_active_v1.json \
             --database "$JOBSIFT_DATABASE" \
@@ -214,7 +255,10 @@ jobs:
             --workday-detail-concurrency "$WORKDAY_DETAIL_CONCURRENCY" \
             --fast-provider-coverage-cohorts "$FAST_PROVIDER_COVERAGE_COHORTS" \
             --yield-extra-budget "$YIELD_EXTRA_BUDGET" \
-            --output-dir refresh-plan
+            --output-dir refresh-plan \
+            --public-summary-file "$public_summary_dir/summary.json" >/dev/null 2>&1 || status=$?
+          python -m job_scout.public_log_summary inventory_plan "$public_summary_dir/summary.json" "$status" 2>/dev/null || true
+          exit "$status"
 
       - name: Export worker matrix
         id: matrix
@@ -263,6 +307,9 @@ jobs:
       - name: Collect ${{ matrix.shard_id }}
         run: |
           mkdir -p shard-output
+          public_summary_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$public_summary_dir"' EXIT
+          status=0
           python -m job_scout.inventory_refresh collect \
             --registry refresh-plan/registry.json \
             --manifest refresh-plan/manifest.json \
@@ -270,7 +317,10 @@ jobs:
             --shard-id "${{ matrix.shard_id }}" \
             --repo-root . \
             --output "shard-output/${{ matrix.shard_id }}.json" \
-            --pilot-budget-output "pilot-budget/${{ matrix.shard_id }}.json"
+            --pilot-budget-output "pilot-budget/${{ matrix.shard_id }}.json" \
+            --public-summary-file "$public_summary_dir/summary.json" >/dev/null 2>&1 || status=$?
+          python -m job_scout.public_log_summary inventory_shard "$public_summary_dir/summary.json" "$status" 2>/dev/null || true
+          exit "$status"
 
       - uses: actions/upload-artifact@v4
         if: ${{ always() && hashFiles('pilot-budget/*.json') != '' }}
@@ -305,9 +355,19 @@ jobs:
       JOBSIFT_INVENTORY_RETENTION_HOURS: "72"
       JOBSIFT_PERSISTENCE_BACKEND: postgres
       NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+      JOBSIFT_NEON_TRANSFER_GUARD: ${{ vars.JOBSIFT_NEON_TRANSFER_GUARD || 'false' }}
       GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
 
     steps:
+      - name: Hold unadmitted Neon work
+        id: legacy_neon_admission
+        shell: bash
+        run: |
+          case "$JOBSIFT_NEON_TRANSFER_GUARD" in
+            false) ;;
+            *) echo 'Protected transfer admission held.' >&2; exit 2 ;;
+          esac
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
@@ -338,7 +398,7 @@ jobs:
 
       - name: Validate single-run request receipts
         if: ${{ hashFiles('refresh-plan/repeat-invalid-pilot.json') != '' }}
-        run: python -m job_scout.repeat_invalid_pilot --plan-dir refresh-plan --receipts pilot-budget --shards shard-artifacts
+        run: python -m job_scout.repeat_invalid_pilot --plan-dir refresh-plan --receipts pilot-budget --shards shard-artifacts > /dev/null 2>/dev/null || { rc=$?; echo "Single-run request receipt validation failed." >&2; exit "$rc"; }
 
       - name: Validate persistent runtime
         run: |
@@ -353,14 +413,27 @@ jobs:
             --repo-root .
 
       - name: Persist shared inventory
+        id: persist_inventory
         env:
           REFRESH_MODE: ${{ needs.plan.outputs.mode }}
+          LOGICAL_COHORT: ${{ needs.plan.outputs.cohort }}
+          BACKUP_SLOT: ${{ needs.plan.outputs.backup_slot }}
+          BACKUP_REQUESTED: ${{ inputs.timer_backup || false }}
+          BACKUP_ENABLED: ${{ vars.JOBSIFT_BACKUP_TIMER_ENABLED }}
+          BACKUP_ACTOR_ID: ${{ vars.JOBSIFT_BACKUP_TIMER_ACTOR_ID }}
+          INCREMENTAL_FUNNEL_ENABLED: ${{ vars.JOBSIFT_INCREMENTAL_FUNNEL_ENABLED }}
+          JOBSIFT_HEADCOUNTLABS_ENABLED: ${{ vars.JOBSIFT_HEADCOUNTLABS_ENABLED }}
         run: |
           mkdir -p refresh-result
           started=$SECONDS
           defer_args=()
+          if [ "$GITHUB_REF" = refs/heads/main ] && [ "${INCREMENTAL_FUNNEL_ENABLED:-false}" = true ]; then
+            test -f refresh-plan/incremental-checkpoint.json
+            defer_args+=(--incremental-checkpoint refresh-plan/incremental-checkpoint.json)
+          fi
           if [ "$REFRESH_MODE" = scheduled ]; then
-            defer_args+=(--allow-hpe-deferral)
+            defer_args+=(--allow-hpe-deferral --scheduled-cohort "$LOGICAL_COHORT"
+              --schedule-completion-output refresh-result/schedule-complete.json)
           fi
           python -m job_scout.inventory_refresh fan-in "${defer_args[@]}" \
             --registry refresh-plan/registry.json \
@@ -374,17 +447,21 @@ jobs:
             --output refresh-result/report.json
           echo "Persist shared inventory: $((SECONDS - started))s" >> "$GITHUB_STEP_SUMMARY"
 
-      # A successful inventory cohort stays complete even if Sheets is
-      # unavailable. Delivery retries reuse the existing profile batch journal
-      # instead of rerunning that same collection.
-      - name: Mark scheduled cohort complete
-        if: ${{ needs.plan.outputs.mode == 'scheduled' }}
-        run: |
-          python -m job_scout.inventory_refresh schedule-complete \
-            --database "$JOBSIFT_DATABASE" \
-            --cohort "${{ needs.plan.outputs.cohort }}" \
-            --fan-in-report refresh-result/report.json \
-            --output refresh-result/schedule-complete.json
+      - name: Save committed incremental employer checkpoint
+        continue-on-error: true
+        id: save_incremental_checkpoint
+        if: ${{ steps.persist_inventory.outcome == 'success' && github.ref == 'refs/heads/main' && vars.JOBSIFT_INCREMENTAL_FUNNEL_ENABLED == 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: refresh-plan/incremental-checkpoint.json
+          key: jobsift-incremental-main-v1-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Report checkpoint cache failure
+        if: ${{ steps.save_incremental_checkpoint.outcome == 'failure' }}
+        run: echo '::warning::Incremental checkpoint not cached; next eligible refresh will bootstrap missing state.'
+
+      # Inventory and scheduled completion committed together before delivery.
+      # Delivery retries use the existing profile batch journal.
 
       # The optional board never affects authoritative core fan-in or writes
       # to Sheets. Only a newly completed, healthy native cohort can run it.
@@ -424,7 +501,7 @@ jobs:
       # A cleanup failure is surfaced by this run and retried on a later mutation run
       # without replaying an already-completed logical cohort.
       - name: Prune stale inventory
-        if: ${{ always() }}
+        if: ${{ always() && steps.legacy_neon_admission.outcome == 'success' }}
         run: |
           python -m job_scout.inventory_refresh prune \
             --database "$JOBSIFT_DATABASE" \
@@ -440,6 +517,52 @@ jobs:
           retention-days: 7
 
 
+  consume-prepared-auto-proof:
+    # When the native hour is already complete, the protected publication
+    # feature may have prepared an independent exact receipt since that run.
+    # Consume only the signaled receipt; never run collection or matching.
+    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.should_run == 'false' && needs.plan.outputs.proof_receipt_due == 'true' && needs.plan.outputs.mode == 'scheduled' && github.event_name == 'schedule' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && vars.JOBSIFT_SCHEDULED_PUBLICATION_ENABLED == 'true' }}
+    needs: [plan]
+    concurrency:
+      group: jobsift-client-delivery-mutation
+      queue: max
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      JOBSIFT_DATABASE: /tmp/jobsift-idle-proof.sqlite3
+      JOBSIFT_PERSISTENCE_BACKEND: postgres
+      JOBSIFT_IDLE_PROOF_AUTHORIZED: "true"
+      NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+      JOBSIFT_NEON_TRANSFER_GUARD: ${{ vars.JOBSIFT_NEON_TRANSFER_GUARD || 'false' }}
+      GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+    steps:
+      - name: Hold unadmitted Neon work
+        id: legacy_neon_admission
+        shell: bash
+        run: |
+          case "$JOBSIFT_NEON_TRANSFER_GUARD" in
+            false) ;;
+            *) echo 'Protected transfer admission held.' >&2; exit 2 ;;
+          esac
+
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install JobSift
+        run: python -m pip install -e '.[sheets,postgres]'
+      - name: Consume exact previously prepared automatic proof receipts
+        run: |
+          test -n "$NEON_DATABASE_URL" || { echo "Missing NEON_DATABASE_URL secret"; exit 1; }
+          test -n "$GOOGLE_SERVICE_ACCOUNT_JSON" || { echo "Missing GOOGLE_SERVICE_ACCOUNT_JSON secret"; exit 1; }
+          printf '%s' "$GOOGLE_SERVICE_ACCOUNT_JSON" > "$RUNNER_TEMP/google-service-account.json"
+          chmod 600 "$RUNNER_TEMP/google-service-account.json"
+          export GOOGLE_APPLICATION_CREDENTIALS="$RUNNER_TEMP/google-service-account.json"
+          trap 'rm -f "$GOOGLE_APPLICATION_CREDENTIALS"' EXIT
+          python -m job_scout.pending_auto_proofs --database "$JOBSIFT_DATABASE"
+
   operator-snapshot:
     # A snapshot is useful only when planning succeeded and selected real work.
     # Still run after persist/delivery failures so partial mutations remain visible.
@@ -447,16 +570,30 @@ jobs:
     needs:
       - plan
       - persist-and-deliver
+    concurrency:
+      group: jobsift-client-delivery-mutation
+      queue: max
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
       JOBSIFT_DATABASE: /tmp/jobsift-operator-state.sqlite3
       JOBSIFT_PERSISTENCE_BACKEND: postgres
       NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+      JOBSIFT_NEON_TRANSFER_GUARD: ${{ vars.JOBSIFT_NEON_TRANSFER_GUARD || 'false' }}
       JOBSIFT_CONTROL_REQUEST_ID: ${{ needs.plan.outputs.mode == 'manual' && inputs.control_request_id || '' }}
       JOBSIFT_PROVISIONING_KEY: ${{ secrets.JOBSIFT_PROVISIONING_KEY }}
 
     steps:
+      - name: Hold unadmitted Neon work
+        id: legacy_neon_admission
+        shell: bash
+        run: |
+          case "$JOBSIFT_NEON_TRANSFER_GUARD" in
+            false) ;;
+            *) echo 'Protected transfer admission held.' >&2; exit 2 ;;
+          esac
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
@@ -472,3 +609,120 @@ jobs:
           test -n "$NEON_DATABASE_URL" || { echo "Missing NEON_DATABASE_URL secret"; exit 1; }
           python -m job_scout.operator_snapshot
 
+
+  standing_source:
+    if: ${{ (vars.JOBSIFT_SCHEDULED_DELIVERY != 'true' || inputs.standing_source_only == true) && vars.JOBSIFT_RECURRING_INDEX_JOURNAL_ENABLED == 'true' && vars.JOBSIFT_NEON_TRANSFER_GUARD == 'true' && github.repository_id == '1356268330' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && !inputs.cypher_ranked && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.standing_source_only == true || inputs.timer_backup == true))) }}
+    environment: jobsift-standing-source-runtime
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify exact approved standing runtime checkout
+        env:
+          JOBSIFT_INDEX_HCL_SELF_SERVICE_HEAD: ${{ vars.JOBSIFT_INDEX_HCL_RUNTIME_HEAD }}
+        run: |
+          set -euo pipefail
+          test "$JOBSIFT_INDEX_HCL_SELF_SERVICE_HEAD" = "$GITHUB_SHA"
+          git show "$GITHUB_SHA:job_scout/headcount_source_checkout.py" | python -I -S - --approved-checkout
+          python -I -m pip install .
+      - name: Run the one counted source-only hour (no Neon or Sheet)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          JOBSIFT_NEON_TRANSFER_GUARD: ${{ vars.JOBSIFT_NEON_TRANSFER_GUARD }}
+          JOBSIFT_RECURRING_INDEX_JOURNAL_ENABLED: ${{ vars.JOBSIFT_RECURRING_INDEX_JOURNAL_ENABLED }}
+          JOBSIFT_INDEX_HCL_SELF_SERVICE_HEAD: ${{ vars.JOBSIFT_INDEX_HCL_RUNTIME_HEAD }}
+          JOBSIFT_INDEX_BACKUP_REQUESTED: ${{ inputs.timer_backup || false }}
+          JOBSIFT_INDEX_BACKUP_SLOT: ${{ inputs.timer_slot || '' }}
+          JOBSIFT_INDEX_MANUAL_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.standing_source_only == true && !inputs.timer_backup }}
+          JOBSIFT_BACKUP_TIMER_ENABLED: ${{ vars.JOBSIFT_BACKUP_TIMER_ENABLED }}
+          JOBSIFT_BACKUP_TIMER_ACTOR_ID: ${{ vars.JOBSIFT_BACKUP_TIMER_ACTOR_ID }}
+          JOBSIFT_INDEX_HCL_RUNTIME_BINDING_RECEIPT: ${{ secrets.JOBSIFT_INDEX_HCL_RUNTIME_BINDING_RECEIPT }}
+          JOBSIFT_INDEX_HCL_RUNTIME_BINDING_SHA: ${{ vars.JOBSIFT_INDEX_HCL_RUNTIME_BINDING_SHA }}
+          JOBSIFT_INDEX_HCL_RUNTIME_ORIGINAL_SETUP: ${{ secrets.JOBSIFT_INDEX_HCL_RUNTIME_ORIGINAL_SETUP }}
+          JOBSIFT_INDEX_HCL_RUNTIME_ORIGINAL_SETUP_SHA: ${{ vars.JOBSIFT_INDEX_HCL_RUNTIME_ORIGINAL_SETUP_SHA }}
+          JOBSIFT_INDEX_HCL_RUNTIME_RECIPIENT: ${{ vars.JOBSIFT_INDEX_HCL_RUNTIME_RECIPIENT }}
+          JOBSIFT_INDEX_HCL_RUNTIME_SOURCE_CONFIG_SHA: ${{ vars.JOBSIFT_INDEX_HCL_RUNTIME_SOURCE_CONFIG_SHA }}
+          JOBSIFT_INDEX_HCL_CONTINUATION_MANAGED_BRIEF: ${{ secrets.JOBSIFT_INDEX_HCL_CONTINUATION_MANAGED_BRIEF }}
+          JOBSIFT_INDEX_JOURNAL_AEAD_KEY: ${{ secrets.JOBSIFT_INDEX_JOURNAL_AEAD_KEY }}
+          JOBSIFT_INDEX_WRITER_APP_PEM: ${{ secrets.JOBSIFT_INDEX_WRITER_APP_PEM }}
+          HEADCOUNTLABS_API_KEY: ${{ secrets.HEADCOUNTLABS_API_KEY }}
+        run: python -I -m job_scout.headcount_standing_runtime_runner
+      - name: Upload aggregate source status only
+        uses: actions/upload-artifact@v4
+        with:
+          name: jobsift-standing-source-receipt-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/jobsift-source-receipt.json
+          if-no-files-found: error
+          retention-days: 2
+      - name: Upload only encrypted verified links if available
+        uses: actions/upload-artifact@v4
+        with:
+          name: jobsift-standing-source-private-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/jobsift-source-verified-private.enc
+          if-no-files-found: ignore
+          retention-days: 1
+
+  scheduled-delivery:
+    if: ${{ vars.JOBSIFT_SCHEDULED_DELIVERY == 'true' && vars.JOBSIFT_RECURRING_INDEX_JOURNAL_ENABLED == 'true' && vars.JOBSIFT_NEON_TRANSFER_GUARD == 'true' && github.repository_id == '1356268330' && github.ref == 'refs/heads/main' && github.event_name == 'schedule' && github.run_attempt == 1 && github.sha == vars.JOBSIFT_DELIVERY_HEAD }}
+    environment: jobsift-standing-delivery
+    permissions:
+      contents: read
+      actions: read
+    concurrency:
+      group: jobsift-client-delivery-mutation
+      queue: max
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify pinned checkout before loading delivery credentials
+        env:
+          JOBSIFT_INDEX_HCL_SELF_SERVICE_HEAD: ${{ vars.JOBSIFT_DELIVERY_HEAD }}
+        run: |
+          set -euo pipefail
+          test "$JOBSIFT_INDEX_HCL_SELF_SERVICE_HEAD" = "$GITHUB_SHA"
+          git show "$GITHUB_SHA:job_scout/headcount_source_checkout.py" | python -I -S - --approved-checkout
+          python -I -m pip install '.[postgres,sheets]'
+      - name: Verify standing policy and run one counted registered delivery
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          JOBSIFT_SCHEDULED_DELIVERY: ${{ vars.JOBSIFT_SCHEDULED_DELIVERY }}
+          JOBSIFT_RECURRING_INDEX_JOURNAL_ENABLED: ${{ vars.JOBSIFT_RECURRING_INDEX_JOURNAL_ENABLED }}
+          JOBSIFT_NEON_TRANSFER_GUARD: ${{ vars.JOBSIFT_NEON_TRANSFER_GUARD }}
+          JOBSIFT_DELIVERY_HEAD: ${{ vars.JOBSIFT_DELIVERY_HEAD }}
+          JOBSIFT_DELIVERY_OWNER_PUBLIC_KEY: ${{ vars.JOBSIFT_DELIVERY_OWNER_PUBLIC_KEY }}
+          JOBSIFT_DELIVERY_POLICY: ${{ secrets.JOBSIFT_DELIVERY_POLICY }}
+          JOBSIFT_DELIVERY_SIGNATURE: ${{ secrets.JOBSIFT_DELIVERY_SIGNATURE }}
+          JOBSIFT_STRICT_DELIVERY_BINDING: ${{ secrets.JOBSIFT_STRICT_DELIVERY_BINDING }}
+          JOBSIFT_INDEX_WRITER_APP_PEM: ${{ secrets.JOBSIFT_INDEX_WRITER_APP_PEM }}
+          JOBSIFT_DELIVERY_DB_HOST: ${{ secrets.JOBSIFT_DELIVERY_DB_HOST }}
+          JOBSIFT_DELIVERY_UPSTREAM_IP: ${{ secrets.JOBSIFT_DELIVERY_UPSTREAM_IP }}
+          JOBSIFT_DELIVERY_GOOGLE_JSON: ${{ secrets.JOBSIFT_DELIVERY_GOOGLE_JSON }}
+          JOBSIFT_DELIVERY_DSN: ${{ secrets.JOBSIFT_DELIVERY_DSN }}
+          JOBSIFT_DELIVERY_METER_KEY: ${{ secrets.JOBSIFT_DELIVERY_METER_KEY }}
+        # The native verifier also imports reviewed validation modules outside the wheel.
+        run: |
+          python -I - <<'PYTHON'
+          import os, runpy, sys
+          from job_scout.headcount_source_checkout import verify_source_checkout
+          env = dict(os.environ, JOBSIFT_INDEX_HCL_SELF_SERVICE_HEAD=os.environ["JOBSIFT_DELIVERY_HEAD"])
+          verify_source_checkout(env, at_approved_checkout=True, before_install=False)
+          sys.path.append(os.environ["GITHUB_WORKSPACE"])
+          runpy.run_module("job_scout.scheduled_delivery", run_name="__main__")
+          PYTHON

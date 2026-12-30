@@ -341,3 +341,110 @@ def test_reviewed_first_probe_rechecks_local_clock_after_earlier_urgent_probe(
     assert result["health"]["expired_reviewed_before_probe"] == 1
     assert result["health"]["newly_admitted"] == 0
     assert _row(repo, "greenhouse:caylent")["latest_health_checked_at"] is None
+
+
+@pytest.mark.parametrize("first_response", [429, 503, "network_error"])
+def test_reviewed_retry_cannot_send_after_authority_expires(tmp_path, monkeypatch, first_response):
+    database = tmp_path / "reviewed.sqlite"
+    repo = SQLiteRepository(database)
+    store = SourceDiscoveryStore(repo)
+    registry = tmp_path / "baseline.json"
+    registry.write_text(_registry().model_dump_json())
+    deadline = NOW + timedelta(hours=48)
+    clock = [deadline - timedelta(seconds=1)]
+    source_discovery._queue_reviewed_greenhouse(
+        store, base_target_identities=set(), current=NOW
+    )
+    calls = []
+    original_client = httpx.Client
+
+    def respond(request):
+        calls.append(str(request.url))
+        if len(calls) == 1:
+            clock[0] = deadline
+            if first_response == "network_error":
+                raise httpx.ConnectError("mock uncertainty", request=request)
+            return httpx.Response(first_response)
+        return httpx.Response(200, json={"jobs": [{"id": 123456}]})
+
+    monkeypatch.setattr(source_discovery, "create_repository", lambda _path: repo)
+    monkeypatch.setattr(source_discovery, "utc_now", lambda: clock[0])
+    monkeypatch.setattr(source_discovery.httpx, "Client", lambda **kwargs: original_client(
+        transport=httpx.MockTransport(respond), **kwargs
+    ))
+
+    result = source_discovery.run_once(
+        database=database,
+        base_registry_path=registry,
+        output=tmp_path / "report.json",
+        max_health_checks=1, health_delay_seconds=0, skip_discovery=True,
+    )
+    assert calls == ["https://boards-api.greenhouse.io/v1/boards/caylent/jobs?content=false"]
+    assert result["health"]["checked"] == 0
+    assert result["health"]["local_authorization_holds"] == {"claim_burned_or_unknown": 1}
+    assert result["health"]["newly_admitted"] == 0
+    assert _row(repo, "greenhouse:caylent")["latest_health_checked_at"] is None
+
+
+@pytest.mark.parametrize(
+    ("ordinary", "fixed_now", "retry", "cross_deadline"),
+    [
+        (False, False, False, True),  # authorized send; response finishes late
+        (False, False, True, False),  # retry while authority remains valid
+        (False, True, True, True),    # explicit fixture time is still fixed
+        (True, False, True, True),    # normal previously admitted board retries
+    ],
+)
+def test_first_probe_guard_preserves_authorized_request_and_normal_retry(
+    tmp_path, monkeypatch, ordinary, fixed_now, retry, cross_deadline,
+):
+    database = tmp_path / "reviewed.sqlite"
+    repo = SQLiteRepository(database)
+    store = SourceDiscoveryStore(repo)
+    registry = tmp_path / "baseline.json"
+    registry.write_text(_registry().model_dump_json())
+    deadline = NOW + timedelta(hours=48)
+    near = deadline - timedelta(seconds=1)
+    clock = [near]
+    if ordinary:
+        slug = "fixture-existing"
+        _known(store, slug, near - timedelta(hours=44))
+        store.record_health(
+            target_identity=f"greenhouse:{slug}", checked_at=near - timedelta(hours=43),
+            result={"classification": "active", "request_count": 1,
+                    "current_postings": 1, "inventory_exact": True},
+        )
+    else:
+        slug = "caylent"
+        source_discovery._queue_reviewed_greenhouse(
+            store, base_target_identities=set(), current=NOW,
+        )
+    calls = []
+    original_client = httpx.Client
+
+    def respond(request):
+        calls.append(str(request.url))
+        if len(calls) == 1 and cross_deadline:
+            clock[0] = deadline
+        if len(calls) == 1 and retry:
+            return httpx.Response(429)
+        return httpx.Response(200, json={"jobs": [{"id": 123456}]})
+
+    monkeypatch.setattr(source_discovery, "create_repository", lambda _path: repo)
+    monkeypatch.setattr(source_discovery, "utc_now", lambda: clock[0])
+    monkeypatch.setattr(source_discovery.httpx, "Client", lambda **kwargs: original_client(
+        transport=httpx.MockTransport(respond), **kwargs,
+    ))
+    result = source_discovery.run_once(
+        database=database, base_registry_path=registry, output=tmp_path / "report.json",
+        max_health_checks=1, health_delay_seconds=0, skip_discovery=True,
+        now=near if fixed_now else None,
+    )
+    assert calls == [f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=false"] * (
+        2 if retry else 1
+    )
+    assert result["health"]["checked"] == 1
+    assert result["health"]["classifications"] == {"active": 1}
+    assert not result["health"].get("local_authorization_holds")
+    assert _row(repo, f"greenhouse:{slug}")["latest_health_classification"] == "active"
+    assert {target.target_identity for target in store.admitted_targets(now=deadline)} == {f"greenhouse:{slug}"}

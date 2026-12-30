@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sqlite3
 import time
 from collections import Counter
@@ -26,6 +27,7 @@ from job_scout.incremental_collection import (
     IncrementalTargetState,
     snapshot_incremental_target_state,
 )
+from job_scout.incremental_funnel import CONDITIONAL_BOARD_SOURCES, IncrementalCheckpointStore
 from job_scout.production_registry import (
     PROVIDERS,
     CollectionShardManifest,
@@ -40,9 +42,9 @@ from job_scout.shard_collection import (
     collect_shard,
     default_collector_factory,
 )
-from job_scout.shard_fanin import persist_shard_artifacts
+from job_scout.shard_fanin import FanInReport, persist_shard_artifacts
 from job_scout.source_discovery import overlay_admitted_targets
-from job_scout.storage.factory import create_repository
+from job_scout.storage.factory import create_repository, selected_backend
 from job_scout.storage.inventory_runs import (
     HPE_TARGET_ID,
     InventoryRunStore,
@@ -666,14 +668,27 @@ def load_target_selection_state(
         for target_identity in approved
     }
     with repository.connect() as connection:
-        observed_rows = connection.execute(
-            "SELECT target_identity,last_observed_at "
-            "FROM inventory_target_coverage_state"
-        ).fetchall()
-        discovered_rows = connection.execute(
-            "SELECT target_identity,first_discovered_at "
-            "FROM source_discovery_targets"
-        ).fetchall()
+        # Only exact currently approved identities affect fairness. Join both
+        # indexed timestamp tables once per bounded group, rather than sending
+        # the ever-growing historical/inactive registry back to the planner.
+        identities = tuple(sorted(approved))
+        for offset in range(0, len(identities), 500):
+            chunk = identities[offset:offset + 500]
+            values = ",".join("(CAST(? AS TEXT))" for _ in chunk)
+            rows = connection.execute(
+                f"WITH approved(target_identity) AS (VALUES {values}) "
+                "SELECT a.target_identity,o.last_observed_at,d.first_discovered_at "
+                "FROM approved a "
+                "LEFT JOIN inventory_target_coverage_state o ON a.target_identity=o.target_identity "
+                "LEFT JOIN source_discovery_targets d ON a.target_identity=d.target_identity "
+                "WHERE o.target_identity IS NOT NULL OR d.target_identity IS NOT NULL",
+                chunk,
+            ).fetchall()
+            for row in rows:
+                state[row["target_identity"]].update(
+                    last_observed_at=row["last_observed_at"],
+                    first_discovered_at=row["first_discovered_at"],
+                )
 
         if defer_repeated_invalid_targets:
             trial_approved = approved
@@ -698,16 +713,6 @@ def load_target_selection_state(
                 if timedelta(0) <= age < timedelta(hours=1):
                     state[HPE_TARGET_ID]["retry_deferred"] = "yes"
 
-    for row in observed_rows:
-        target_identity = row["target_identity"]
-        if target_identity in state:
-            state[target_identity]["last_observed_at"] = row["last_observed_at"]
-    for row in discovered_rows:
-        target_identity = row["target_identity"]
-        if target_identity in state:
-            state[target_identity]["first_discovered_at"] = row[
-                "first_discovered_at"
-            ]
     return state
 
 
@@ -1056,18 +1061,44 @@ def prepare_scheduled_cohort(
     repository: SQLiteRepository,
     max_lag_hours: int = 24,
     now: datetime | None = None,
+    check_auto_proof_receipts: bool = False,
 ) -> dict[str, object]:
-    """Recover obsolete schedule slots and resolve the next cohort in one process."""
+    """Recover obsolete slots and optionally signal a narrow idle proof receipt."""
     store = InventoryRefreshScheduleStore(repository)
     recovery = store.recover_stale_backlog(max_lag_hours=max_lag_hours, now=now)
     decision = store.next_due(now=now)
+    proof_due = False
+    if check_auto_proof_receipts and not decision.should_run:
+        from job_scout.pending_auto_proofs import has_pending_auto_proofs
+
+        proof_due = has_pending_auto_proofs(repository)
     return {
+        **({"proof_receipt_due": proof_due} if check_auto_proof_receipts else {}),
         "should_run": decision.should_run,
         "cohort": decision.cohort,
         "current_cohort": decision.current_cohort,
         "last_completed_cohort": decision.last_completed_cohort,
         "recovery": recovery,
     }
+
+def _scheduled_fan_in_mode(env) -> bool:
+    """Reuse the plan job's accepted trigger; do not recheck the timer's wall clock."""
+    if env.get("REFRESH_MODE") != "scheduled" or env.get("GITHUB_REF") != "refs/heads/main":
+        return False
+    if env.get("GITHUB_EVENT_NAME") == "schedule":
+        return True
+    return (
+        env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+        and env.get("BACKUP_REQUESTED") == "true"
+        and env.get("BACKUP_ENABLED") == "true"
+        and bool(re.fullmatch(r"[1-9][0-9]*", env.get("BACKUP_ACTOR_ID", "")))
+        and env.get("GITHUB_ACTOR_ID") == env.get("BACKUP_ACTOR_ID")
+        and bool(env.get("GITHUB_ACTOR"))
+        and env.get("GITHUB_TRIGGERING_ACTOR") == env.get("GITHUB_ACTOR")
+        and env.get("GITHUB_RUN_ATTEMPT") == "1"
+        and bool(re.fullmatch(r"timer-[0-9]{8}T[0-9]{2}(25|55)Z", env.get("BACKUP_SLOT", "")))
+    )
+
 
 def complete_scheduled_cohort(
     *,
@@ -1089,13 +1120,6 @@ def complete_scheduled_cohort(
         fan_in_status == "partial" and isinstance(fan_in, dict)
         and fan_in.get("hpe_deferred") is True
     )
-    if hpe_deferred:
-        run = InventoryRunStore(repository).get(fan_in.get("run_id", ""))
-        if (
-            run is None or run.status != "partial" or run.completed_at is None
-            or run.plan_id.rsplit("-", 2)[-2:-1] != [str(cohort)]
-        ):
-            raise ValueError("deferred cohort has no committed partial inventory receipt")
     if fan_in_status != "success" and not hpe_deferred:
         return {
             "cohort": cohort,
@@ -1103,6 +1127,25 @@ def complete_scheduled_cohort(
             "fan_in_status": fan_in_status,
             "reason": "fan-in is not complete; logical cohort remains due for retry",
         }
+    try:
+        receipt = FanInReport.model_validate(fan_in)
+    except ValueError:
+        raise ValueError("scheduled completion requires a native fan-in report") from None
+    if receipt.retained_membership_gaps or (receipt.replayed and receipt.hpe_deferred):
+        return {
+            "cohort": cohort, "marked_completed": False, "fan_in_status": fan_in_status,
+            "reason": "retained inventory coverage is incomplete or unconfirmed",
+        }
+    run = InventoryRunStore(repository).get(receipt.run_id)
+    if (
+        run is None or run.status != receipt.status or run.completed_at is None
+        or run.plan_id != receipt.inventory_plan_id or run.plan_id != receipt.registry_id
+        or run.started_at != receipt.collection_started_at
+        or run.completed_at != receipt.persisted_at
+        or receipt.hpe_deferred != hpe_deferred
+        or not re.fullmatch(rf".+-refresh-{cohort}-[0-9a-f]{{16}}", run.plan_id)
+    ):
+        raise ValueError("scheduled completion has no matching committed same-cohort inventory receipt")
     store = InventoryRefreshScheduleStore(repository)
     changed = store.mark_completed(cohort=cohort)
     return {
@@ -1246,26 +1289,28 @@ def build_refresh_plan(
         registry_keys = {
             (target.source, target.source_target().board_id.strip())
             for target in registry.targets
-            if target.source in INCREMENTAL_SOURCES
+            if target.source in (INCREMENTAL_SOURCES | CONDITIONAL_BOARD_SOURCES)
         }
         selected_keys = {
             (target.source, target.source_target().board_id.strip())
             for target in subset.targets
-            if target.source in INCREMENTAL_SOURCES
+            if target.source in (INCREMENTAL_SOURCES | CONDITIONAL_BOARD_SOURCES)
         }
         states_by_key: dict[tuple[str, str], IncrementalTargetState] = {}
         for state in incremental_target_state:
             key = (state.source, state.board_id)
             if key not in registry_keys:
                 raise ValueError("incremental target state is outside production registry")
+            if state.source in CONDITIONAL_BOARD_SOURCES and state.board_etag is None:
+                raise ValueError("conditional board state requires a validator")
             if key in states_by_key:
                 raise ValueError("duplicate incremental target state")
             states_by_key[key] = state
-        missing = selected_keys.difference(states_by_key)
+        missing = {key for key in selected_keys if key[0] in INCREMENTAL_SOURCES}.difference(states_by_key)
         if missing:
             raise ValueError("incremental target state is missing a selected target")
         planned_incremental_state = [
-            states_by_key[key] for key in sorted(selected_keys)
+            states_by_key[key] for key in sorted(selected_keys & states_by_key.keys())
         ]
 
     matrix = {
@@ -1336,7 +1381,13 @@ def _refresh_collector_factory(
         return collector
     if incremental_target_state is not None and source == "smartrecruiters":
         return SmartRecruitersCollector(incremental_states=incremental_target_state)
-    return default_collector_factory(source)
+    collector = default_collector_factory(source)
+    if incremental_target_state is not None and source in CONDITIONAL_BOARD_SOURCES:
+        collector.board_etags = {
+            state.board_id: state.board_etag for state in incremental_target_state
+            if state.source == source and state.board_etag
+        }
+    return collector
 
 
 def collect_refresh_shard(
@@ -1423,7 +1474,7 @@ def _retained_workday_invalidation_identities(
     )
 
 
-def main() -> None:
+def main(*, guarded_schedule_authority=None) -> None:
     parser = argparse.ArgumentParser(prog="python -m job_scout.inventory_refresh")
     commands = parser.add_subparsers(dest="command", required=True)
 
@@ -1431,6 +1482,8 @@ def main() -> None:
     plan.add_argument("--registry", type=Path, required=True)
     plan.add_argument("--cohort", type=int, required=True)
     plan.add_argument("--output-dir", type=Path, required=True)
+    plan.add_argument("--public-summary-file", type=Path)
+    plan.add_argument("--incremental-checkpoint", type=Path)
     plan.add_argument("--database", type=Path, required=True)
     plan.add_argument("--plan-dir", type=Path, default=Path("config/sourcing_plans"))
     plan.add_argument("--repo-root", type=Path, default=Path("."))
@@ -1496,6 +1549,7 @@ def main() -> None:
     collect.add_argument("--refresh-plan", type=Path, required=True)
     collect.add_argument("--shard-id", required=True)
     collect.add_argument("--output", type=Path, required=True)
+    collect.add_argument("--public-summary-file", type=Path)
     collect.add_argument("--repo-root", type=Path, default=Path("."))
     collect.add_argument("--pilot-budget-output", type=Path)
 
@@ -1507,9 +1561,12 @@ def main() -> None:
     fan_in.add_argument("--artifacts-dir", type=Path, required=True)
     fan_in.add_argument("--database", type=Path, required=True)
     fan_in.add_argument("--output", type=Path, required=True)
+    fan_in.add_argument("--incremental-checkpoint", type=Path)
     fan_in.add_argument("--retention-hours", type=int, default=72)
     fan_in.add_argument("--skip-retention", action="store_true")
     fan_in.add_argument("--allow-hpe-deferral", action="store_true")
+    fan_in.add_argument("--scheduled-cohort", type=int)
+    fan_in.add_argument("--schedule-completion-output", type=Path)
 
     verify_profiles = commands.add_parser("verify-profile-snapshot")
     verify_profiles.add_argument("--refresh-plan", type=Path, required=True)
@@ -1534,6 +1591,7 @@ def main() -> None:
     schedule_prepare.add_argument("--output", type=Path, required=True)
     schedule_prepare.add_argument("--recovery-output", type=Path, required=True)
     schedule_prepare.add_argument("--max-lag-hours", type=int, default=24)
+    schedule_prepare.add_argument("--check-auto-proof-receipts", action="store_true")
 
     schedule_next = commands.add_parser("schedule-next")
     schedule_next.add_argument("--database", type=Path, required=True)
@@ -1547,6 +1605,8 @@ def main() -> None:
 
     args = parser.parse_args()
     try:
+        if guarded_schedule_authority is not None and args.command != "schedule-prepare":
+            raise RuntimeError("schedule transfer admission held")
         if args.command == "schedule-recover":
             args.database.parent.mkdir(parents=True, exist_ok=True)
             repository = create_repository(args.database)
@@ -1559,12 +1619,45 @@ def main() -> None:
 
         if args.command == "schedule-prepare":
             args.database.parent.mkdir(parents=True, exist_ok=True)
-            repository = create_repository(args.database)
+            # The hourly decision only reads/writes schedule state and may
+            # read one pending receipt flag. Legacy delivery-group repair
+            # belongs to the existing inventory/delivery consumers, not this
+            # preflight. Keep PostgreSQL schema/trigger validation and preserve
+            # fresh SQLite initialization for local use.
+            backend = selected_backend()
+            guard_mode = os.getenv("JOBSIFT_NEON_TRANSFER_GUARD")
             try:
-                payload = prepare_scheduled_cohort(
-                    repository=repository,
-                    max_lag_hours=args.max_lag_hours,
-                )
+                if guarded_schedule_authority is not None or (
+                    backend == "postgres" and guard_mode not in {None, "false"}
+                ):
+                    from job_scout.neon_guarded_schedule import guarded_schedule_cli_prepare
+                    from job_scout.storage.factory import postgres_database_url
+
+                    if backend != "postgres":
+                        raise RuntimeError("schedule transfer admission held")
+                    try:
+                        target_url = postgres_database_url()
+                    except ValueError:
+                        raise RuntimeError("schedule transfer admission held") from None
+                    payload = guarded_schedule_cli_prepare(
+                        launcher=guarded_schedule_authority,
+                        database_url=target_url,
+                        max_lag_hours=args.max_lag_hours,
+                        check_auto_proof_receipts=args.check_auto_proof_receipts,
+                        repository_factory=lambda _: create_repository(
+                            args.database, initialized_only=True,
+                        ),
+                    )
+                else:
+                    repository = (
+                        create_repository(args.database, initialized_only=True)
+                        if backend == "postgres" else create_repository(args.database)
+                    )
+                    payload = prepare_scheduled_cohort(
+                        repository=repository,
+                        max_lag_hours=args.max_lag_hours,
+                        check_auto_proof_receipts=args.check_auto_proof_receipts,
+                    )
             except ScheduleRecoveryBlocked as exc:
                 _write_json(args.recovery_output, {
                     "recovered": False,
@@ -1673,10 +1766,20 @@ def main() -> None:
                 repository=planning_repository,
                 briefs=loaded_workday_briefs,
             )
+            checkpoint = None
+            checkpoint_metrics = {}
+            if args.incremental_checkpoint is not None:
+                checkpoint = IncrementalCheckpointStore.load(args.incremental_checkpoint)
             incremental_target_state = snapshot_incremental_target_state(
                 planning_repository,
                 registry,
+                **({"checkpoint": checkpoint, "metrics": checkpoint_metrics}
+                   if checkpoint is not None else {}),
             )
+            if checkpoint is not None:
+                checkpoint.save_atomic(args.incremental_checkpoint)
+                print(json.dumps({"event": "incremental_planning_checkpoint", **checkpoint_metrics}),
+                      flush=True)
             selection_state = load_target_selection_state(
                 planning_repository,
                 registry,
@@ -1871,7 +1974,12 @@ def main() -> None:
                     ],
                 },
             )
-            print(json.dumps(refresh.model_dump(mode="json"), sort_keys=True))
+            if args.public_summary_file is not None:
+                from job_scout.public_log_summary import plan_projection, write_sidecar
+
+                write_sidecar(args.public_summary_file, plan_projection(refresh))
+            else:
+                print(json.dumps(refresh.model_dump(mode="json"), sort_keys=True))
             return
 
         if args.command == "verify-profile-snapshot":
@@ -1954,7 +2062,12 @@ def main() -> None:
                     raise ValueError("pilot shard exhausted its request budget")
                 _write_json(args.output, artifact)
                 completed = True
-                print(json.dumps(artifact.model_dump(mode="json"), sort_keys=True))
+                if args.public_summary_file is not None:
+                    from job_scout.public_log_summary import shard_projection, write_sidecar
+
+                    write_sidecar(args.public_summary_file, shard_projection(artifact))
+                else:
+                    print(json.dumps(artifact.model_dump(mode="json"), sort_keys=True))
             finally:
                 if meter is not None:
                     receipt = meter.receipt(proof, args.shard_id)
@@ -2012,6 +2125,15 @@ def main() -> None:
         elif index_first_used:
             raise ValueError("index-first fan-in requires --refresh-plan")
 
+        if (args.scheduled_cohort is None) != (args.schedule_completion_output is None):
+            raise ValueError("scheduled completion requires both cohort and receipt path")
+        if args.scheduled_cohort is not None and (
+            refresh_plan is None or args.scheduled_cohort < 0
+            or not re.fullmatch(rf".+-refresh-{args.scheduled_cohort}-[0-9a-f]{{16}}", registry.registry_id)
+            or not _scheduled_fan_in_mode(os.environ)
+        ):
+            raise ValueError("scheduled completion requires matching scheduled main refresh plan")
+
         print(
             json.dumps(
                 {
@@ -2047,8 +2169,20 @@ def main() -> None:
             payload_retention_hours=args.retention_hours,
             invalidated_identities=invalidated_identities,
             allow_hpe_deferral=args.allow_hpe_deferral,
+            **({"scheduled_cohort": args.scheduled_cohort} if args.scheduled_cohort is not None else {}),
+            **({"checkpoint_path": args.incremental_checkpoint}
+               if args.incremental_checkpoint is not None else {}),
         )
         fan_in_seconds = time.perf_counter() - fan_in_started
+        if args.schedule_completion_output is not None:
+            marked_completed = report.atomically_completed_cohort == args.scheduled_cohort
+            _write_json(args.schedule_completion_output, {
+                "cohort": args.scheduled_cohort,
+                "marked_completed": marked_completed,
+                "fan_in_status": report.status,
+                "hpe_deferred": report.hpe_deferred,
+                "last_completed_cohort": args.scheduled_cohort if marked_completed else None,
+            })
         print(
             json.dumps(
                 {
@@ -2140,5 +2274,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    from job_scout.service.sentry_errors import run_cli
+
+    run_cli("inventory_refresh", main)
 

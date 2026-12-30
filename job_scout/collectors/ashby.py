@@ -9,7 +9,15 @@ from typing import Any
 from urllib.parse import quote, urlsplit
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, StrictBool, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    HttpUrl,
+    StrictBool,
+    ValidationError,
+    field_validator,
+)
 
 from job_scout.domain.models import (
     CollectionResult,
@@ -19,6 +27,7 @@ from job_scout.domain.models import (
     RemoteStatus,
     SourceTarget,
 )
+from job_scout.incremental_funnel import matches_board_not_modified, strong_board_etag
 from job_scout.normalization.core import canonicalize_url, classify_remote, html_to_text
 from job_scout.normalization.location import normalize_location
 
@@ -63,6 +72,20 @@ class _AshbyJob(BaseModel):
     employmentType: str | None = None
     jobUrl: HttpUrl
     applyUrl: HttpUrl | None = None
+
+    @field_validator("publishedAt", mode="before")
+    @classmethod
+    def _aware_publication(cls, value: object) -> datetime | None:
+        # The public API specifies an ISO DateTime string. Do not let the
+        # decoder turn an undocumented numeric epoch into freshness proof.
+        # Invalid or offsetless dates leave the exact posting identifiable.
+        if not isinstance(value, str):
+            return None
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+        return parsed if parsed.utcoffset() is not None else None
 
 
 class _Payload(BaseModel):
@@ -162,11 +185,17 @@ def _identity(item: _AshbyJob, board: str) -> tuple[str, str]:
     if isinstance(item.id, str) and re.fullmatch(
         r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}", item.id.strip()
     ):
+        hosted = _hosted_posting_route(item.jobUrl, application=False)
+        if hosted is not None and hosted[0].casefold() != board.casefold():
+            raise ValueError("Ashby hosted vacancy board contradicts requested board")
         identifier = item.id.strip()
         try:
             identifier = str(uuid.UUID(identifier))
         except ValueError:
-            pass
+            pass  # An opaque provider token cannot be compared to a URL UUID.
+        else:
+            if hosted is not None and hosted[1] != identifier:
+                raise ValueError("Ashby hosted vacancy UUID contradicts provider posting ID")
         return identifier, "provider_id"
     parts = urlsplit(str(item.jobUrl))
     segments = parts.path.strip("/").split("/")
@@ -180,6 +209,42 @@ def _identity(item: _AshbyJob, board: str) -> tuple[str, str]:
     )
 
 
+def _hosted_posting_route(
+    value: HttpUrl, *, application: bool, board_token: str | None = None
+) -> tuple[str, str] | None:
+    parts = urlsplit(str(value))
+    if (
+        parts.scheme != "https" or parts.hostname != "jobs.ashbyhq.com"
+        or parts.port not in {None, 443} or parts.username is not None
+        or parts.password is not None
+    ):
+        return None
+    # The saved public endpoint pairs /<board>/<UUID> with /application
+    # on that same posting. Never derive an application URL from this shape.
+    route_suffix = "/application" if application else ""
+    board_pattern = re.escape(board_token) if board_token else r"[A-Za-z0-9][A-Za-z0-9._-]*"
+    found = re.fullmatch(
+        rf"/({board_pattern})/([a-fA-F0-9-]{{36}}){route_suffix}/?", parts.path
+    )
+    if found is None:
+        return None
+    try:
+        posting_id = str(uuid.UUID(found[2]))
+    except ValueError:
+        return None
+    return (found[1], posting_id) if found[2].casefold() == posting_id else None
+
+
+def _bound_application_url(item: _AshbyJob, board: str, source_id: str) -> str | None:
+    if (
+        item.applyUrl is None
+        or _hosted_posting_route(item.jobUrl, application=False, board_token=board) != (board, source_id)
+        or _hosted_posting_route(item.applyUrl, application=True, board_token=board) != (board, source_id)
+    ):
+        return None
+    return canonicalize_url(str(item.applyUrl))
+
+
 class AshbyCollector:
     source = "ashby"
     base_url = "https://api.ashbyhq.com/posting-api/job-board"
@@ -190,18 +255,26 @@ class AshbyCollector:
             headers={"User-Agent": "JobSift/0.1 (+https://github.com/NicoCipher/JobSift)"},
             transport=httpx.HTTPTransport(retries=2),
         )
-        self.last_counts: dict[str, int] = {}
+        self.last_counts: dict[str, int | str] = {}
+        self.board_etags: dict[str, str] = {}
 
     def collect(self, target: SourceTarget) -> CollectionResult:
         self.last_counts = {"received": 0, "skipped_unlisted": 0, "normalized": 0, "quarantined": 0}
         if not target.board_id.strip():
             return self._failure(target, CollectionStatus.INVALID_TARGET, "board name is blank")
         try:
+            etag = strong_board_etag(self.board_etags.get(target.board_id))
+            url = f"{self.base_url}/{quote(target.board_id, safe='')}"
+            query = {"includeCompensation": "false"}
             response = self.client.get(
-                f"{self.base_url}/{quote(target.board_id, safe='')}",
-                params={"includeCompensation": "false"},
+                url, params=query, follow_redirects=False,
+                **({"headers": {"If-None-Match": etag}} if etag is not None else {}),
             )
             status = response.status_code
+            self.last_counts.update(http_requests=1, http_body_bytes=len(response.content))
+            if matches_board_not_modified(response, httpx.URL(url, params=query), etag):
+                self.last_counts["board_not_modified_etag"] = etag
+                return CollectionResult(source=self.source, target=target, status=CollectionStatus.SUCCESS, raw_postings_received=0)
             failures = {
                 404: CollectionStatus.INVALID_TARGET,
                 429: CollectionStatus.RATE_LIMITED,
@@ -219,6 +292,8 @@ class AshbyCollector:
                     "HTTP 403",
                 )
             response.raise_for_status()
+            if status != 200:
+                return self._failure(target, CollectionStatus.PROVIDER_ERROR, f"HTTP {status}")
             payload = _Payload.model_validate(response.json())
             self.last_counts["received"] = len(payload.jobs)
             jobs = []
@@ -239,6 +314,12 @@ class AshbyCollector:
                 except ValueError as exc:
                     errors.append(f"job[{index}] rejected: {exc}")
             self.last_counts.update(normalized=len(jobs), quarantined=len(errors))
+            current = strong_board_etag(response.headers.get("etag"))
+            if (
+                current and not errors and not response.history and response.url == httpx.URL(url, params=query)
+                and len({j.source_job_id for j in jobs}) == len(payload.jobs)
+            ):
+                self.last_counts["full_board_etag"] = current
             return CollectionResult(
                 source=self.source,
                 target=target,
@@ -286,7 +367,7 @@ class AshbyCollector:
             remote = RemoteStatus.UNKNOWN
         postal = item.address.postal() if item.address else None
         job_url = canonicalize_url(str(item.jobUrl))
-        apply_url = canonicalize_url(str(item.applyUrl)) if item.applyUrl else None
+        apply_url = _bound_application_url(item, target.board_id, source_id)
         evidence = item.model_dump(
             mode="json", exclude={"descriptionPlain", "descriptionHtml", "id"}
         )

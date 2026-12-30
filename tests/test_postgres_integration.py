@@ -8,6 +8,7 @@ import pytest
 from pydantic import ValidationError
 from test_daily_batch import CLIENT, finalize, history, posting, prepare, request, seed
 from test_discovery_renewal_budget_runtime import exercise_renewal_selector
+from test_health_candidate_read_limits import exercise_health_read_limits
 
 from job_scout.delivery_destinations import ClientSheetDestinationStore
 from job_scout.delivery_profiles import ClientDeliveryProfileStore, delivery_profile_control_id
@@ -537,7 +538,7 @@ def test_postgres_run_matching_projects_only_unused_payload_fields(migration_dat
         assert projected[jobs[1].id] == raw[jobs[1].id]
         assert "description_html" in json.loads(raw[jobs[0].id])
         assert "description_html" not in json.loads(projected[jobs[0].id])
-        assert json.loads(projected[jobs[0].id])["raw_metadata"] == jobs[0].raw_metadata
+        assert "raw_metadata" not in json.loads(projected[jobs[0].id])
         raw_bytes = sum(len(payload.encode()) for payload in raw.values())
         projected_bytes = sum(len(payload.encode()) for payload in projected.values())
         print(f"Run matcher PostgreSQL result payloads: {raw_bytes:,} to {projected_bytes:,} B")
@@ -1550,9 +1551,406 @@ def test_postgres_discovery_renewal_budget_is_identical_to_sqlite(migration_data
 
 @pytest.mark.skipif(
     POSTGRES_URL != "postgresql://postgres:postgres@127.0.0.1:5432/postgres",
+    reason="requires the standard disposable PostgreSQL CI service",
+)
+def test_postgres_discovery_health_read_limits(migration_database, monkeypatch):
+    measurements = exercise_health_read_limits(
+        SourceDiscoveryStore(PostgresRepository(migration_database)), monkeypatch, size=30,
+    )
+    assert measurements["urgent_full"][0:2] == (90, 31)
+
+
+@pytest.mark.skipif(
+    POSTGRES_URL != "postgresql://postgres:postgres@127.0.0.1:5432/postgres",
     reason="requires the standard dedicated disposable PostgreSQL CI service",
 )
 def test_postgres_reviewed_claim_is_durable_but_does_not_fence_legacy_writers(migration_database):
     from validation.reviewed_greenhouse_claim_v1.exercise import exercise_durable_claim
 
     exercise_durable_claim(migration_database)
+
+
+def test_real_fanin_repeat_transfers_no_full_job_payloads(migration_database, monkeypatch):
+    from test_shard_fanin import NOW, _artifact, _registry
+
+    from job_scout.production_registry import build_shard_manifest
+    from job_scout.shard_fanin import persist_shard_artifacts
+
+    repo = PostgresRepository(migration_database)
+    registry = _registry()
+    manifest = build_shard_manifest(registry, shard_counts_by_source={"greenhouse": 2})
+    writes = []
+    original = PostgresConnection.executemany
+
+    def record(connection, statement, parameters):
+        values = list(parameters)
+        if statement.startswith(("INSERT INTO jobs ", "UPDATE jobs SET canonical_url=")):
+            writes.append((statement, values))
+        return original(connection, statement, values)
+
+    monkeypatch.setattr(PostgresConnection, "executemany", record)
+
+    def run(observed):
+        return persist_shard_artifacts(
+            repository=repo, registry=registry, manifest=manifest,
+            artifacts=[_artifact(registry, manifest, shard.shard_id, observed_at=observed)
+                       for shard in manifest.shards], now=lambda: observed + timedelta(minutes=1),
+        )
+
+    first = run(NOW)
+    assert first.status == "success"
+    assert len(writes) == 1 and writes[0][0].startswith("INSERT INTO jobs ")
+    assert len(writes[0][1]) == 2
+    first_bytes = sum(len(str(v).encode()) for row in writes[0][1] for v in row)
+    writes.clear()
+    latest = NOW + timedelta(hours=1)
+    second = run(latest)
+    assert second.status == "success" and second.run_id != first.run_id
+    assert second.metrics.inventory_memberships == first.metrics.inventory_memberships == 2
+    assert len(writes) == 1 and writes[0][0].startswith("UPDATE jobs SET canonical_url=")
+    assert len(writes[0][1]) == 2
+    repeat_bytes = sum(len(str(v).encode()) for row in writes[0][1] for v in row)
+    assert repeat_bytes < first_bytes
+    with repo.connect() as connection:
+        rows = connection.execute("SELECT id,last_seen_at,payload_json FROM jobs ORDER BY id").fetchall()
+        assert len(rows) == 2
+        assert all(datetime.fromisoformat(row["last_seen_at"]) == latest for row in rows)
+        assert all(Job.model_validate_json(row["payload_json"]).description_text for row in rows)
+
+
+def test_headcount_direct_job_and_fanin_share_postgres_observation_guard(migration_database, monkeypatch):
+    import httpx
+    from test_headcountlabs_verify import NOW, US_BRIEF, _hcl_record
+    from test_shard_fanin import _artifact, _registry
+
+    from job_scout.headcountlabs import extract_headcountlabs_lead
+    from job_scout.headcountlabs_verify import persist_admitted_verified_leads
+    from job_scout.production_registry import build_shard_manifest
+    from job_scout.shard_fanin import persist_shard_artifacts
+
+    monkeypatch.setenv("JOBSIFT_HEADCOUNTLABS_ENABLED", "true")
+    repo = PostgresRepository(migration_database)
+    registry = _registry()
+    manifest = build_shard_manifest(registry, shard_counts_by_source={"greenhouse": 1})
+    url = "https://job-boards.greenhouse.io/a/jobs/123"
+    lead = extract_headcountlabs_lead(
+        _hcl_record("direct", url, "greenhouse"),
+        region="us", allowed_countries={"US"}, brief=US_BRIEF,
+    )
+    def handler(request):
+        assert request.url.path == "/v1/boards/a/jobs/123"
+        return httpx.Response(200, json={
+            "id": 123, "title": "Software Engineer", "absolute_url": url,
+            "location": {"name": "Remote, United States"},
+            "content": "<p>Remote US software engineer role.</p>",
+            "first_published": (NOW - timedelta(hours=6)).isoformat(),
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        def direct():
+            return persist_admitted_verified_leads(
+                [lead], repository=repo, brief=US_BRIEF, now=NOW, client=client,
+                approved_companies={"greenhouse:a": "Alpha"},
+            )
+        assert direct()["persisted_jobs"] == 1
+        older = [_artifact(registry, manifest, manifest.shards[0].shard_id,
+                           observed_at=NOW - timedelta(hours=1), empty_board="a")]
+        persist_shard_artifacts(
+            repository=repo, registry=registry, manifest=manifest, artifacts=older,
+            now=lambda: NOW+timedelta(minutes=3),
+            invalidated_identities=[("greenhouse", "a", "123")],
+        )
+        with repo.connect() as connection:
+            row = connection.execute("SELECT lifecycle FROM jobs WHERE source_job_id='123'").fetchone()
+            assert row["lifecycle"] != "closed"
+            connection.execute("BEGIN IMMEDIATE")
+            repo._compact_invalidated_identities_in_connection(
+                connection, [("greenhouse", "a", "123")],
+                invalidated_at=NOW + timedelta(minutes=1),
+            )
+        assert direct()["persisted_jobs"] == 0
+        with repo.connect() as connection:
+            row = connection.execute("SELECT lifecycle FROM jobs WHERE source_job_id='123'").fetchone()
+            assert row["lifecycle"] == "closed"
+
+
+def test_postgres_retained_board_observation_updates_scalars_without_reopening(migration_database):
+    repo = PostgresRepository(migration_database)
+    store = InventoryRunStore(repo)
+    start = datetime(2026, 12, 23, 9, 0, tzinfo=UTC)
+    refreshed = start + timedelta(minutes=20)
+    jobs = [
+        Job(
+            id=f"retained-{pid}", source="greenhouse", source_board_id="compact-board",
+            source_job_id=pid, title="Software Engineer", company="Example",
+            job_url=f"https://boards.greenhouse.io/compact-board/jobs/{pid}",
+            canonical_url=f"https://boards.greenhouse.io/compact-board/jobs/{pid}",
+            description_text="Software Engineering" * 200,
+            posted_at=start, discovered_at=start, last_seen_at=start, content_fingerprint=f"fp-{pid}",
+        )
+        for pid in ("101", "102")
+    ]
+    repo.upsert_jobs(jobs)
+    with repo.connect() as c:
+        c.execute("UPDATE jobs SET lifecycle='closed',last_verified_at=? WHERE id=?", (
+            (refreshed + timedelta(minutes=1)).isoformat(), "retained-102",
+        ))
+        old = c.execute("SELECT payload_json FROM jobs WHERE id='retained-101'").fetchone()["payload_json"]
+    assert store.create_if_absent(run_id="retained-run", plan_id="retained-plan", started_at=start)
+    gaps = set()
+    store.persist_jobs_and_finish(
+        run_id="retained-run", jobs=[], memberships=[],
+        retained_memberships=[
+            ("greenhouse:compact-board", "greenhouse", "compact-board", pid, refreshed)
+            for pid in ("101", "102", "103")
+        ],
+        retained_gaps=gaps, status="success", completed_at=refreshed,
+    )
+    assert gaps == {("greenhouse", "compact-board")}
+    assert store.get("retained-run").status == "partial"
+    assert store.job_ids("retained-run") == ("retained-101",)
+    with repo.connect() as c:
+        live = c.execute("SELECT payload_json,last_seen_at FROM jobs WHERE id='retained-101'").fetchone()
+        closed = c.execute("SELECT lifecycle,last_verified_at FROM jobs WHERE id='retained-102'").fetchone()
+    assert live["payload_json"] == old
+    assert datetime.fromisoformat(live["last_seen_at"]) == refreshed
+    assert closed["lifecycle"] == "closed"
+    assert datetime.fromisoformat(closed["last_verified_at"]) > refreshed
+
+
+@pytest.mark.skipif(
+    POSTGRES_URL != "postgresql://postgres:postgres@127.0.0.1:5432/postgres",
+    reason="requires native disposable GitHub PostgreSQL",
+)
+@pytest.mark.parametrize("already_appended", [False, True])
+def test_native_greenhouse_invalid_old_link_cannot_fresh_append(migration_database, monkeypatch, already_appended):
+    from test_daily_batch import (
+        test_greenhouse_old_prepared_unsafe_link_never_fresh_appends_but_confirmed_recovery_stays_exact,
+    )
+
+    repo = PostgresRepository(migration_database, initialized_only=True)
+    test_greenhouse_old_prepared_unsafe_link_never_fresh_appends_but_confirmed_recovery_stays_exact(
+        repo, monkeypatch, already_appended,
+    )
+
+
+@pytest.mark.skipif(
+    POSTGRES_URL != "postgresql://postgres:postgres@127.0.0.1:5432/postgres",
+    reason="requires native disposable GitHub PostgreSQL",
+)
+@pytest.mark.parametrize("exercise", ["collision", "sticky_and_final", "delivered_group_witness", "confirmed_sheet_recovery", "group_witness_hold", "late_group_witness_hold"])
+def test_postgres_greenhouse_exact_pair_hold_parity(migration_database, tmp_path, exercise):
+    import test_greenhouse_pair_hold as cases
+
+    repo = PostgresRepository(migration_database)
+    function = getattr(cases, "exercise_" + exercise)
+    if exercise in {"confirmed_sheet_recovery", "late_group_witness_hold"}:
+        function(repo)
+    else:
+        function(repo, tmp_path)
+
+
+
+def test_postgres_operator_delivered_count_projects_only_frozen_link(migration_database):
+    from test_operator_snapshot import exercise_delivered_today_projection
+
+    exercise_delivered_today_projection(PostgresRepository(migration_database))
+
+
+def test_postgres_warm_destination_observations(migration_database, monkeypatch):
+    from test_warm_destination_observations import exercise_warm_destination_observations
+
+    exercise_warm_destination_observations(PostgresRepository(migration_database), monkeypatch)
+
+
+def test_postgres_concurrent_destination_observations(migration_database):
+    from test_warm_destination_observations import exercise_concurrent_destination_observations
+
+    exercise_concurrent_destination_observations(PostgresRepository(migration_database))
+
+
+def test_postgres_matcher_projection_retains_exact_lever_attendance_and_saved_receipt(migration_database, tmp_path):
+    from test_lever_public_requirements_review import _NOW
+    from test_matcher_projection_attendance import (
+        _brief_with_signal,
+        _evaluate_and_prepare,
+        _fixture_jobs,
+    )
+    from test_yield_scheduling import _small_greenhouse_registry
+
+    from job_scout.matching.attendance import LEVER_PUBLIC_ATTENDANCE_KEY
+    from job_scout.production_registry import ProductionTarget
+    from job_scout.sourcing_plan import load_recent_inventory_snapshot
+    from job_scout.yield_scheduling import _POSTGRES_YIELD_PAYLOAD_SQL, load_target_yield_state
+
+    jobs = _fixture_jobs()
+    brief = _brief_with_signal()
+    target = ProductionTarget(source="lever", target_identity="lever:global:fixturecompany",
+                              coordinates={"instance": "global", "site": "fixturecompany"}, company_hint="Synthetic Example")
+    registry = _small_greenhouse_registry(1).model_copy(update={"targets": [target], "target_counts_by_source": {"lever": 1}})
+    outcomes = []
+    run_id = "attendance-projection-run"
+    for label, repo in (("sqlite", SQLiteRepository(tmp_path / "attendance.sqlite3")), ("pg", PostgresRepository(migration_database))):
+        store = InventoryRunStore(repo)
+        store.create(run_id=run_id, plan_id="fixture", started_at=_NOW)
+        store.persist_jobs_and_finish(
+            run_id=run_id, jobs=jobs, memberships=[(target.target_identity, job) for job in jobs],
+            target_observations=[(target.target_identity, target.source, "success", _NOW, _NOW, 100, len(jobs), len(jobs), len(jobs), 1)],
+            status="success", completed_at=_NOW,
+        )
+        recent = load_recent_inventory_snapshot(repository=repo, evaluated_at=_NOW)
+        batch = _evaluate_and_prepare(repo, brief, recent, _NOW, tmp_path, label)
+        run = evaluate_inventory_run(repository=repo, run_id=run_id, brief=brief, retention_hours=72,
+                                     evaluated_at=_NOW, match_scope_id="attendance-run")
+        with repo.connect() as connection:
+            matches = [tuple(row) for row in connection.execute(
+                "SELECT * FROM scoped_job_matches WHERE match_scope_id=? ORDER BY job_id", ("attendance-run",),
+            ).fetchall()]
+        signals = load_target_yield_state(repo, registry, [brief], now=_NOW)
+        outcomes.append((batch, run.model_dump(), matches, signals))
+        if label == "pg":
+            assert next(job for job in recent.jobs if job.id == jobs[0].id).raw_metadata == {LEVER_PUBLIC_ATTENDANCE_KEY: True}
+            assert all("unused_provider_payload" not in job.raw_metadata for job in recent.jobs)
+            with repo.connect() as connection:
+                # Compare the former run-scoped HTML-only projection against
+                # the new query's actual result bytes in disposable PG.
+                old = connection.execute(
+                    "SELECT (j.payload_json::jsonb - 'description_html')::text AS payload_json FROM jobs j "
+                    "JOIN (SELECT DISTINCT job_id FROM inventory_run_jobs WHERE run_id=?) r ON r.job_id=j.id ORDER BY j.id", (run_id,),
+                ).fetchall()
+                lean = connection.execute(_POSTGRES_RUN_MATCH_INVENTORY_SQL, (run_id,)).fetchall()
+                yielded = connection.execute(_POSTGRES_YIELD_PAYLOAD_SQL, ((_NOW-timedelta(hours=72)).isoformat(),)).fetchall()
+                old_bytes = sum(len(row["payload_json"].encode()) for row in old)
+                lean_bytes = sum(len(row["payload_json"].encode()) for row in lean)
+                print(f"Actual disposable PostgreSQL matcher payload bytes: {old_bytes:,} -> {lean_bytes:,}")
+                assert lean_bytes < old_bytes / 5
+                assert next(json.loads(row["payload_json"]) for row in yielded if row["id"] == jobs[0].id)["raw_metadata"] == {LEVER_PUBLIC_ATTENDANCE_KEY: True}
+                assert all("unused_provider_payload" not in row["payload_json"] for row in yielded)
+    assert outcomes[0] == outcomes[1]
+    assert outcomes[1][0][1] == tuple(sorted(job.id for job in jobs[1:]))
+    assert len(outcomes[1][0][-1]) == 2
+    assert outcomes[1][-1][target.target_identity].eligible_fresh_jobs == 2
+
+
+def test_postgres_health_admission_observations_are_monotonic(migration_database):
+    from test_source_discovery import exercise_monotonic_health
+
+    exercise_monotonic_health(SourceDiscoveryStore(PostgresRepository(migration_database)))
+
+
+def test_postgres_frozen_row_projection_preserves_lost_append_receipt(migration_database, monkeypatch):
+    from test_daily_batch import FakeSheets
+    from test_frozen_row_projection import RecordedRows, logical_bytes, prepare_fixture, read_kind
+
+    from job_scout.orchestration.daily_batch import finalize_daily_batch
+
+    repository = PostgresRepository(migration_database)
+    batch = prepare_fixture(repository, size=25)
+    trace = []
+    original = PostgresConnection.execute
+
+    def record(connection, statement, parameters=()):
+        cursor = original(connection, statement, parameters)
+        kind = read_kind(statement)
+        if kind is None:
+            return cursor
+        values = cursor.fetchall()
+        trace.append((kind, len(values), logical_bytes(values), values))
+        return RecordedRows(values)
+
+    monkeypatch.setattr(PostgresConnection, "execute", record)
+    gateway = FakeSheets()
+    gateway.uncertain = True
+    failed = finalize_daily_batch(repository=repository, batch_id=batch.batch_id, sheets_gateway=gateway)
+    assert failed.status == "failed" and gateway.append_calls == 1
+    assert [entry[:2] for entry in trace] == [("capture", 25), ("projected", 25)]
+    assert trace[1][2] < trace[0][2] // 10
+    import hashlib
+
+    assert [
+        (*tuple(row)[:5], hashlib.sha256(row[5].encode("utf-8")).hexdigest())
+        for row in trace[0][3]
+    ] == [tuple(row) for row in trace[1][3]]
+    journal = DailyBatchStore(repository).export_journal(batch.batch_id)
+    image = [row.copy() for row in gateway.values]
+    trace.clear()
+    recovered = finalize_daily_batch(repository=repository, batch_id=batch.batch_id, sheets_gateway=gateway)
+    assert recovered.status == "delivered" and gateway.append_calls == 1
+    assert gateway.values == image
+    assert DailyBatchStore(repository).export_journal(batch.batch_id) == journal
+    assert [entry[:2] for entry in trace] == [("full", 25)]
+
+
+def test_verified_destination_rebind_holds_unresolved_append(migration_database):
+    from test_unresolved_destination_rebind import FakeSheets, register, setup
+
+    from job_scout.delivery_destinations import ClientSheetDestinationStore
+    from job_scout.domain.daily_batch import BatchConflict
+    from job_scout.orchestration.daily_batch import finalize_daily_batch
+    from job_scout.storage.daily_batches import DailyBatchStore
+
+    repo = PostgresRepository(migration_database)
+    gateway = FakeSheets()
+    old, batch, journal = setup(repo, gateway)
+    with pytest.raises(BatchConflict, match="reconcile the unresolved"):
+        register(repo, gateway, "newfixture")
+    assert ClientSheetDestinationStore(repo).get(old.client_id, old.destination_id) == old
+    assert DailyBatchStore(repo).export_journal(batch.batch_id) == journal
+    assert finalize_daily_batch(repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway).status == "delivered"
+    assert gateway.appends == ["oldfixture"]
+    assert register(repo, gateway, "newfixture").config_sha256 != old.config_sha256
+
+
+def test_postgres_compact_core_marker_survives_projection_and_ordinary_upsert(migration_database):
+    from test_lever_public_requirements_review import _NOW
+    from test_matcher_projection_attendance import _brief_with_signal, _fixture_jobs
+
+    from job_scout.compact_core_proof import MARKER, compact_observation, requires_compact_proof
+    from job_scout.domain.models import MatchDecision
+    from job_scout.matching.matcher import match_job
+    from job_scout.sourcing_plan import load_recent_inventory_snapshot
+
+    repo = PostgresRepository(migration_database)
+    _, original, ordinary = _fixture_jobs()
+    brief = _brief_with_signal()
+    previous_ordinary = match_job(ordinary, brief).decision
+    compact = compact_observation(original, "fixture-compact")
+    repo.upsert_jobs([compact, ordinary])
+    snapshot = load_recent_inventory_snapshot(repository=repo, evaluated_at=_NOW)
+    projected = {job.id: job for job in snapshot.jobs}
+    assert projected[compact.id].raw_metadata == {MARKER: True}
+    assert match_job(projected[compact.id], brief).decision is MatchDecision.REJECT
+    assert match_job(projected[ordinary.id], brief).decision is previous_ordinary
+    assert repo.select_deliveries([original], brief.client_id, "fixture") == []
+    repo.upsert_jobs([original])
+    with repo.connect() as c:
+        retained = Job.model_validate_json(c.execute(
+            "SELECT payload_json FROM jobs WHERE id=?", (compact.id,),
+        ).fetchone()[0])
+    assert requires_compact_proof(retained) and retained.description_text is None
+    assert match_job(retained, brief).decision is MatchDecision.REJECT
+
+
+def test_postgres_equivalent_file_plan_update_is_exact_and_idempotent(migration_database):
+    from test_delivery_profiles import register
+
+    repo = PostgresRepository(migration_database)
+    destination = register(repo, client="fixture-cap-client")
+    profiles = ClientDeliveryProfileStore(repo)
+    profile = profiles.upsert(
+        client_id=destination.client_id, destination_id=destination.destination_id,
+        sourcing_plan_id="fixture-v2", daily_quota=100, status="active",
+        delivery_mode="auto", timezone="UTC",
+    )
+    prepared = ClientDeliveryProfileStore(
+        PostgresRepository(migration_database, initialized_only=True)
+    )
+    after = prepared.update_equivalent_file_plan(profile, new_plan_id="fixture-v4")
+    assert after.sourcing_plan_id == "fixture-v4"
+    assert prepared.get(profile.client_id, profile.destination_id) == after
+    assert after.model_dump(exclude={"sourcing_plan_id", "updated_at"}) == profile.model_dump(
+        exclude={"sourcing_plan_id", "updated_at"}
+    )
+    assert prepared.update_equivalent_file_plan(after, new_plan_id="fixture-v4") == after
+    with pytest.raises(BatchConflict, match="changed"):
+        prepared.update_equivalent_file_plan(profile, new_plan_id="fixture-v3")

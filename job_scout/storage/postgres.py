@@ -8,18 +8,22 @@ storage factory when NEON_DATABASE_URL is configured.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
+from collections import Counter
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
 from job_scout.dedupe.resolver import delivery_keys
 from job_scout.domain.models import Job, JobLifecycle
+from job_scout.domain.review_preview import REVIEW_CLIENTS, REVIEW_PROVIDERS
 from job_scout.incremental_collection import INCREMENTAL_SOURCES
+from job_scout.storage.postgres_connect import connect_postgres
 from job_scout.storage.sqlite import SQLiteRepository
 
 POSTGRES_SCHEMA_VERSION = "postgres-v1"
@@ -371,8 +375,16 @@ class PostgresRepository(SQLiteRepository):
         for chunk in _chunks(identities):
             placeholders = ",".join("(?,?,?)" for _ in chunk)
             rows = connection.execute(
-                "SELECT id,source,source_board_id,source_job_id,content_fingerprint "
-                "FROM jobs WHERE (source,source_board_id,source_job_id) IN "
+                "SELECT id,source,source_board_id,source_job_id,content_fingerprint,"
+                "encode(sha256(convert_to(payload_json,'UTF8')),'hex') AS payload_sha256 "
+                + (",CASE WHEN source IN ('workable','ashby') THEN payload_json::jsonb->'raw_metadata'->>'employer_publication_required' "
+                   "ELSE NULL END AS proof_required " if any(identity[0] in {"workable", "ashby"} for identity in chunk) else "")
+                + (",CASE WHEN source='greenhouse' THEN payload_json::jsonb->'raw_metadata'->>'greenhouse_parent_pair_sha256' END AS greenhouse_pair, "
+                   "CASE WHEN source='greenhouse' THEN payload_json::jsonb->'raw_metadata'->>'greenhouse_parent_pair_conflict' END AS greenhouse_conflict " if any(identity[0] == "greenhouse" for identity in chunk) else "")
+                + (",CASE WHEN source IN ('lever','smartrecruiters') THEN payload_json::jsonb->'raw_metadata'->'scoped_compact_core_v1' IS NOT NULL ELSE false END AS compact_required,"
+                   "CASE WHEN source IN ('lever','smartrecruiters') THEN payload_json::jsonb->'raw_metadata'->'scoped_compact_core_v1'->>'dedupe_sha256' END AS compact_key "
+                   if any(identity[0] in {"lever", "smartrecruiters"} for identity in chunk) else "")
+                + "FROM jobs WHERE (source,source_board_id,source_job_id) IN "
                 f"({placeholders})",
                 [value for identity in chunk for value in identity],
             ).fetchall()
@@ -499,15 +511,6 @@ class PostgresRepository(SQLiteRepository):
             existing_job_groups.update(
                 {row["job_id"]: row["group_id"] for row in group_rows}
             )
-            key_rows = connection.execute(
-                "SELECT job_id,kind,value FROM delivery_keys "
-                f"WHERE job_id IN ({placeholders})",
-                chunk,
-            ).fetchall()
-            for row in key_rows:
-                old_keys_by_job[row["job_id"]].add(
-                    (row["kind"], row["value"])
-                )
 
         relevant_keys = sorted(
             {
@@ -529,9 +532,15 @@ class PostgresRepository(SQLiteRepository):
                 [value for key in chunk for value in key],
             ).fetchall()
             for row in rows:
-                holders_by_key.setdefault(
-                    (row["kind"], row["value"]), {}
-                )[row["job_id"]] = row["group_id"]
+                key = (row["kind"], row["value"])
+                holder = row["job_id"]
+                holders_by_key.setdefault(key, {})[holder] = row["group_id"]
+                # Only incoming relevant keys can affect the sequential
+                # resolver. Recover their old memberships from this same
+                # holder read; unrelated old keys cannot appear in it and
+                # are still deleted by job ID after the merge.
+                if holder in old_keys_by_job:
+                    old_keys_by_job[holder].add(key)
 
         parent: dict[str, str] = {}
 
@@ -657,17 +666,42 @@ class PostgresRepository(SQLiteRepository):
         if not values:
             return {}
 
+        from job_scout.compact_core_proof import (
+            SOURCES,
+            carried_compact_hold,
+            compact_dedupe_key,
+            requires_compact_proof,
+        )
+        from job_scout.greenhouse_pair import CONFLICT, PAIR, preserve_pair
+
         known = self._existing_jobs_in_connection(connection, values)
         states: dict[str, JobLifecycle] = {}
         rows = []
+        seen_updates = []
+        occurrences = Counter((job.source, job.source_board_id, job.source_job_id) for job in values)
         for job in values:
             identity = (job.source, job.source_board_id, job.source_job_id)
             previous = known.get(identity)
+            if job.source in SOURCES and previous is not None and (
+                "compact_required" in set(previous.keys()) and previous["compact_required"] in (True, 1, "true")
+            ):
+                carried_compact_hold(job, previous_key=previous["compact_key"], same_content=previous["content_fingerprint"] == job.content_fingerprint)
+            if job.source in {"workable", "ashby"} and previous is not None and (
+                "proof_required" in set(previous.keys()) and previous["proof_required"] in ("true", True, 1)
+            ):
+                job.raw_metadata = {**job.raw_metadata, "employer_publication_required": True}
+            if job.source == "greenhouse" and previous is not None:
+                preserve_pair(job, previous["greenhouse_pair"], previous["greenhouse_conflict"])
             if previous is None:
                 state = JobLifecycle.NEW
                 known[identity] = {
                     "id": job.id,
                     "content_fingerprint": job.content_fingerprint,
+                    "proof_required": job.source in {"workable", "ashby"} and job.raw_metadata.get("employer_publication_required") is True,
+                    "compact_required": requires_compact_proof(job),
+                    "compact_key": compact_dedupe_key(job),
+                    "greenhouse_pair": job.raw_metadata.get(PAIR),
+                    "greenhouse_conflict": job.raw_metadata.get(CONFLICT),
                 }
             else:
                 job.id = previous["id"]
@@ -679,8 +713,35 @@ class PostgresRepository(SQLiteRepository):
                 known[identity] = {
                     "id": job.id,
                     "content_fingerprint": job.content_fingerprint,
+                    "proof_required": job.source in {"workable", "ashby"} and job.raw_metadata.get("employer_publication_required") is True,
+                    "compact_required": requires_compact_proof(job),
+                    "compact_key": compact_dedupe_key(job),
+                    "greenhouse_pair": job.raw_metadata.get(PAIR),
+                    "greenhouse_conflict": job.raw_metadata.get(CONFLICT),
                 }
             states[job.id] = state
+            payload = json.dumps(
+                {
+                    key: value
+                    for key, value in json.loads(job.model_dump_json()).items()
+                    if key not in {"discovered_at", "last_seen_at"}
+                },
+                separators=(",", ":"),
+                sort_keys=True,
+            )
+            # Compare the exact persisted payload, not just the title/description
+            # fingerprint. Edits, date corrections, changed remote evidence, and
+            # republished postings must still take the full write path. A repeated
+            # identity within one batch keeps its original sequential write order.
+            if (
+                previous is not None
+                and state is JobLifecycle.SEEN
+                and occurrences[identity] == 1
+                and "payload_sha256" in set(previous.keys())
+                and previous["payload_sha256"] == hashlib.sha256(payload.encode("utf-8")).hexdigest()
+            ):
+                seen_updates.append((str(job.canonical_url), job.last_seen_at.isoformat(), now, state.value, job.id))
+                continue
             rows.append(
                 (
                     job.id,
@@ -693,39 +754,37 @@ class PostgresRepository(SQLiteRepository):
                     job.last_seen_at.isoformat(),
                     now,
                     state.value,
-                    json.dumps(
-                        {
-                            key: value
-                            for key, value in json.loads(job.model_dump_json()).items()
-                            if key not in {"discovered_at", "last_seen_at"}
-                        },
-                        separators=(",", ":"),
-                        sort_keys=True,
-                    ),
+                    payload,
                 )
             )
 
-        connection.executemany(
-            "INSERT INTO jobs "
-            "(id,source,source_job_id,source_board_id,canonical_url,"
-            "content_fingerprint,first_seen_at,last_seen_at,last_verified_at,"
-            "lifecycle,payload_json) VALUES (?,?,?,?,?,?,?,?,?,?,?) "
-            "ON CONFLICT(source,source_board_id,source_job_id) DO UPDATE SET "
-            "canonical_url=excluded.canonical_url,"
-            "content_fingerprint=excluded.content_fingerprint,"
-            "last_seen_at=excluded.last_seen_at,"
-            "last_verified_at=excluded.last_verified_at,"
-            "lifecycle=excluded.lifecycle,"
-            "payload_json=CASE "
-            "WHEN (jobs.payload_json::jsonb - 'discovered_at' - 'last_seen_at') "
-            "IS DISTINCT FROM excluded.payload_json::jsonb "
-            "THEN excluded.payload_json "
-            "WHEN jsonb_exists_any(jobs.payload_json::jsonb, "
-            "ARRAY['discovered_at','last_seen_at']) "
-            "THEN (jobs.payload_json::jsonb - 'discovered_at' - 'last_seen_at')::text "
-            "ELSE jobs.payload_json END",
-            rows,
-        )
+        if seen_updates:
+            connection.executemany(
+                "UPDATE jobs SET canonical_url=?,last_seen_at=?,last_verified_at=?,lifecycle=? WHERE id=?",
+                seen_updates,
+            )
+        if rows:
+            connection.executemany(
+                "INSERT INTO jobs "
+                "(id,source,source_job_id,source_board_id,canonical_url,"
+                "content_fingerprint,first_seen_at,last_seen_at,last_verified_at,"
+                "lifecycle,payload_json) VALUES (?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(source,source_board_id,source_job_id) DO UPDATE SET "
+                "canonical_url=excluded.canonical_url,"
+                "content_fingerprint=excluded.content_fingerprint,"
+                "last_seen_at=excluded.last_seen_at,"
+                "last_verified_at=excluded.last_verified_at,"
+                "lifecycle=excluded.lifecycle,"
+                "payload_json=CASE "
+                "WHEN (jobs.payload_json::jsonb - 'discovered_at' - 'last_seen_at') "
+                "IS DISTINCT FROM excluded.payload_json::jsonb "
+                "THEN excluded.payload_json "
+                "WHEN jsonb_exists_any(jobs.payload_json::jsonb, "
+                "ARRAY['discovered_at','last_seen_at']) "
+                "THEN (jobs.payload_json::jsonb - 'discovered_at' - 'last_seen_at')::text "
+                "ELSE jobs.payload_json END",
+                rows,
+            )
 
         job_ids = sorted({job.id for job in values})
         for chunk in _chunks(job_ids):
@@ -787,6 +846,23 @@ class PostgresRepository(SQLiteRepository):
                     j.first_seen_at,
                     j.last_seen_at,
                     j.payload_json,
+                    NULLIF(e.posted_at,'') AS retention_posted_at,
+                    CASE WHEN NULLIF(j.payload_json::jsonb->>'posted_at','')
+                        ~ '(Z|[+-][0-9][0-9]:[0-9][0-9])$'
+                        THEN (j.payload_json::jsonb->>'posted_at')::timestamptz
+                        ELSE NULL END AS review_posted_at,
+                    j.payload_json::jsonb->'raw_metadata'->>'date_precision' AS date_precision,
+                    COALESCE(j.source='ashby' AND
+                        j.payload_json::jsonb->'raw_metadata'->>'employer_publication_required'='true',
+                        FALSE) AS ashby_proof_required,
+                    COALESCE(j.source='greenhouse' AND (
+                        j.payload_json::jsonb->'raw_metadata'->>'greenhouse_parent_pair_conflict'='true' OR
+                        (j.payload_json::jsonb->'raw_metadata'->>'greenhouse_parent_pair_sha256' IS NOT NULL AND EXISTS (
+                        SELECT 1 FROM posting_delivery_groups g WHERE g.job_id=j.id AND (
+                            EXISTS (SELECT 1 FROM group_deliveries d WHERE d.group_id=g.group_id) OR
+                            EXISTS (SELECT 1 FROM daily_batch_items i JOIN daily_batches b ON b.batch_id=i.batch_id
+                                    WHERE i.delivery_group_id=g.group_id AND b.export_after_sha256 IS NOT NULL)
+                        )))), FALSE) AS greenhouse_pair_exposure,
                     EXISTS (
                         SELECT 1
                         FROM daily_batches b
@@ -831,11 +907,11 @@ class PostgresRepository(SQLiteRepository):
                     COUNT(*) FILTER (WHERE unresolved) AS skipped_unresolved,
                     COUNT(*) FILTER (
                         WHERE NOT unresolved
-                          AND (selected_batch OR candidate_batch OR delivered OR exported)
+                          AND (selected_batch OR candidate_batch OR delivered OR exported OR ashby_proof_required OR greenhouse_pair_exposure)
                     ) AS compacted_jobs,
                     COUNT(*) FILTER (
                         WHERE NOT unresolved
-                          AND NOT (selected_batch OR candidate_batch OR delivered OR exported)
+                          AND NOT (selected_batch OR candidate_batch OR delivered OR exported OR ashby_proof_required OR greenhouse_pair_exposure)
                     ) AS deleted_jobs
                 FROM jobsift_prune_candidates
                 """
@@ -846,8 +922,11 @@ class PostgresRepository(SQLiteRepository):
                 counts["deleted_jobs"] = int(summary["deleted_jobs"])
 
             # Keep the first descriptive snapshot; only promote the delivered bit.
+            # Additional Review-only retention is restricted to a dated stale
+            # deletion with a paired confirmed match, not every seen or rejected row.
+            review_provider_params = ",".join("?" for _ in REVIEW_PROVIDERS)
             connection.execute(
-                """
+                f"""
                 INSERT INTO job_identity_ledger (
                     source,source_board_id,source_job_id,canonical_url,employer_id,
                     company,first_seen_at,last_seen_at,pruned_at,was_delivered
@@ -865,7 +944,41 @@ class PostgresRepository(SQLiteRepository):
                     CASE WHEN delivered OR exported THEN 1 ELSE 0 END
                 FROM jobsift_prune_candidates
                 WHERE NOT unresolved
-                  AND payload_json::jsonb->>'source' IN (?,?)
+                  AND (
+                    payload_json::jsonb->>'source' IN (?,?)
+                    OR (
+                        NOT (selected_batch OR candidate_batch OR delivered OR exported)
+                        AND payload_json::jsonb->>'source' IN ({review_provider_params})
+                        AND review_posted_at IS NOT NULL
+                        AND (retention_posted_at IS NULL OR CASE
+                            WHEN retention_posted_at ~ '(Z|[+-][0-9][0-9]:[0-9][0-9])$'
+                            THEN retention_posted_at::timestamptz = review_posted_at
+                            ELSE FALSE END)
+                        AND CASE
+                            WHEN date_precision='utc_day'
+                                THEN review_posted_at::time='00:00:00'
+                                     AND review_posted_at + INTERVAL '24 hours' <= ?
+                            WHEN date_precision='instant' THEN review_posted_at < ?
+                            WHEN payload_json::jsonb->>'source'='workable' THEN FALSE
+                            WHEN date_precision IN ('day','date_only','civil_day')
+                              OR (date_precision IS NULL AND review_posted_at::time='00:00:00')
+                                THEN review_posted_at::time='00:00:00'
+                                     AND review_posted_at + INTERVAL '36 hours' <= ?
+                            ELSE date_precision IS NULL AND review_posted_at < ?
+                        END
+                        AND (
+                            EXISTS (
+                                SELECT 1 FROM job_matches m
+                                WHERE m.job_id=jobsift_prune_candidates.id AND m.client_id IN (?,?)
+                                AND m.decision IN ('strong_match','possible_match')
+                            ) OR EXISTS (
+                                SELECT 1 FROM scoped_job_matches m
+                                WHERE m.job_id=jobsift_prune_candidates.id AND m.client_id IN (?,?)
+                                AND m.decision IN ('strong_match','possible_match')
+                            )
+                        )
+                    )
+                  )
                 ON CONFLICT (source,source_board_id,source_job_id) DO UPDATE SET
                     was_delivered=GREATEST(
                         job_identity_ledger.was_delivered,
@@ -873,7 +986,11 @@ class PostgresRepository(SQLiteRepository):
                     )
                 WHERE job_identity_ledger.was_delivered < excluded.was_delivered
                 """,
-                (current.isoformat(), *sorted(INCREMENTAL_SOURCES)),
+                (
+                    current.isoformat(), *sorted(INCREMENTAL_SOURCES), *sorted(REVIEW_PROVIDERS),
+                    *((current - timedelta(hours=72)).isoformat(),) * 4,
+                    *sorted(REVIEW_CLIENTS), *sorted(REVIEW_CLIENTS),
+                ),
             )
 
             connection.execute(
@@ -892,7 +1009,15 @@ class PostgresRepository(SQLiteRepository):
                     payload_json::jsonb || jsonb_build_object(
                         'description_text',NULL,
                         'description_html',NULL,
-                        'raw_metadata','{}'::jsonb,
+                        'raw_metadata',CASE WHEN source IN ('workable','ashby') AND
+                            payload_json::jsonb->'raw_metadata'->>'employer_publication_required'='true'
+                            THEN '{"employer_publication_required":true}'::jsonb
+                            WHEN source IN ('lever','smartrecruiters') AND payload_json::jsonb->'raw_metadata'->'scoped_compact_core_v1' IS NOT NULL
+                            THEN jsonb_build_object('scoped_compact_core_v1',jsonb_build_object('scope',NULL,'dedupe_sha256',payload_json::jsonb->'raw_metadata'->'scoped_compact_core_v1'->'dedupe_sha256'))
+                            WHEN source='greenhouse' THEN jsonb_strip_nulls(jsonb_build_object(
+                                'greenhouse_parent_pair_sha256',payload_json::jsonb->'raw_metadata'->'greenhouse_parent_pair_sha256',
+                                'greenhouse_parent_pair_conflict',payload_json::jsonb->'raw_metadata'->'greenhouse_parent_pair_conflict'))
+                            ELSE '{}'::jsonb END,
                         'offices','[]'::jsonb
                     )
                 )::text,
@@ -901,7 +1026,7 @@ class PostgresRepository(SQLiteRepository):
                     SELECT id
                     FROM jobsift_prune_candidates
                     WHERE NOT unresolved
-                      AND (selected_batch OR candidate_batch OR delivered OR exported)
+                      AND (selected_batch OR candidate_batch OR delivered OR exported OR ashby_proof_required OR greenhouse_pair_exposure)
                 )
                 """,
                 (JobLifecycle.CLOSED.value,),
@@ -915,7 +1040,7 @@ class PostgresRepository(SQLiteRepository):
                 JOIN jobsift_prune_candidates t ON t.id=p.job_id
                 WHERE NOT t.unresolved
                   AND NOT (
-                      t.selected_batch OR t.candidate_batch OR t.delivered OR t.exported
+                      t.selected_batch OR t.candidate_batch OR t.delivered OR t.exported OR t.ashby_proof_required OR t.greenhouse_pair_exposure
                   )
                 """
             )
@@ -923,19 +1048,19 @@ class PostgresRepository(SQLiteRepository):
                 "DELETE FROM delivery_keys WHERE job_id IN ("
                 "SELECT id FROM jobsift_prune_candidates "
                 "WHERE NOT unresolved AND NOT "
-                "(selected_batch OR candidate_batch OR delivered OR exported))"
+                "(selected_batch OR candidate_batch OR delivered OR exported OR ashby_proof_required OR greenhouse_pair_exposure))"
             )
             connection.execute(
                 "DELETE FROM posting_delivery_groups WHERE job_id IN ("
                 "SELECT id FROM jobsift_prune_candidates "
                 "WHERE NOT unresolved AND NOT "
-                "(selected_batch OR candidate_batch OR delivered OR exported))"
+                "(selected_batch OR candidate_batch OR delivered OR exported OR ashby_proof_required OR greenhouse_pair_exposure))"
             )
             connection.execute(
                 "DELETE FROM jobs WHERE id IN ("
                 "SELECT id FROM jobsift_prune_candidates "
                 "WHERE NOT unresolved AND NOT "
-                "(selected_batch OR candidate_batch OR delivered OR exported))"
+                "(selected_batch OR candidate_batch OR delivered OR exported OR ashby_proof_required OR greenhouse_pair_exposure))"
             )
             connection.execute(
                 """
@@ -968,8 +1093,8 @@ class PostgresRepository(SQLiteRepository):
 
         raw = None
         try:
-            raw = psycopg.connect(
-                self.database_url,
+            raw = connect_postgres(
+                "repository", self.database_url,
                 row_factory=dict_row,
                 autocommit=False,
                 connect_timeout=5,

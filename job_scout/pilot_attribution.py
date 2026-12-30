@@ -16,6 +16,7 @@ from job_scout.production_registry import CollectionShardManifest, load_producti
 from job_scout.repeat_invalid_pilot import RESULT_CAP, allocations, budget_ok, check_receipts
 from job_scout.shard_collection import ShardCollectionArtifact, validate_complete_artifact_set
 from job_scout.shard_fanin import FanInReport, _artifact_set_sha
+from job_scout.storage.postgres_connect import connect_postgres
 
 MAX_CANDIDATES = 500
 
@@ -214,11 +215,10 @@ def main():
                 if not any(k == x["job_id"] or str(j.canonical_url) == x["canonical_url"]
                            for x in held)}
         if jobs and len(jobs) <= MAX_CANDIDATES:
-            import psycopg
             from psycopg.rows import dict_row
 
             from job_scout.storage.postgres import PostgresConnection
-            with psycopg.connect(os.environ["NEON_DATABASE_URL"], row_factory=dict_row,
+            with connect_postgres("pilot_attribution", os.environ["NEON_DATABASE_URL"], row_factory=dict_row,
                                  connect_timeout=5) as raw:
                 raw.execute("SET TRANSACTION READ ONLY")
                 raw.execute("SET LOCAL statement_timeout = '10s'")

@@ -7,12 +7,17 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import NAMESPACE_URL, uuid5
 
 from job_scout.dedupe.resolver import delivery_keys, representative_key
 from job_scout.domain.models import Job, JobLifecycle, JobMatch
+from job_scout.domain.review_preview import REVIEW_CLIENTS, REVIEW_PROVIDERS
 from job_scout.incremental_collection import INCREMENTAL_SOURCES
-from job_scout.retention import retention_basis
+from job_scout.retention import retention_basis, review_publication_known_stale
+
+if TYPE_CHECKING:
+    from job_scout.delivery_destinations import ClientSheetDestination
 
 
 class CompatibleRow:
@@ -249,9 +254,30 @@ class SQLiteRepository:
     def _upsert_job_in_connection(
         self, connection: sqlite3.Connection, job: Job, now: str
     ) -> JobLifecycle:
+        marker_column = ""
+        if job.source in {"workable", "ashby"}:
+            marker_column = (
+                ", payload_json::jsonb->'raw_metadata'->>'employer_publication_required' AS proof_required"
+                if getattr(connection, "is_postgres", False) else
+                ", json_extract(payload_json,'$.raw_metadata.employer_publication_required') AS proof_required"
+            )
+        from job_scout.compact_core_proof import SOURCES, carried_compact_hold
+        from job_scout.greenhouse_pair import CONFLICT, PAIR, field, preserve_pair
+
+        if job.source in SOURCES:
+            marker_column += (
+                ", payload_json::jsonb->'raw_metadata'->'scoped_compact_core_v1' IS NOT NULL AS compact_required,"
+                " payload_json::jsonb->'raw_metadata'->'scoped_compact_core_v1'->>'dedupe_sha256' AS compact_key"
+                if getattr(connection, "is_postgres", False) else
+                ", json_type(payload_json,'$.raw_metadata.scoped_compact_core_v1') IS NOT NULL AS compact_required,"
+                " json_extract(payload_json,'$.raw_metadata.scoped_compact_core_v1.dedupe_sha256') AS compact_key"
+            )
+
+        if job.source == "greenhouse":
+            marker_column += f", {field(connection, 'jobs', PAIR)} AS greenhouse_pair, {field(connection, 'jobs', CONFLICT)} AS greenhouse_conflict"
         row = connection.execute(
-            "SELECT id, content_fingerprint FROM jobs "
-            "WHERE source=? AND source_board_id=? AND source_job_id=?",
+            "SELECT id, content_fingerprint" + marker_column
+            + " FROM jobs WHERE source=? AND source_board_id=? AND source_job_id=?",
             (job.source, job.source_board_id, job.source_job_id),
         ).fetchone()
         if row is None:
@@ -283,6 +309,12 @@ class SQLiteRepository:
             else JobLifecycle.SEEN
         )
         job.id = row["id"]
+        if job.source == "greenhouse":
+            preserve_pair(job, row["greenhouse_pair"], row["greenhouse_conflict"])
+        if job.source in SOURCES and row["compact_required"] in (True, 1, "true"):
+            carried_compact_hold(job, previous_key=row["compact_key"], same_content=row["content_fingerprint"] == job.content_fingerprint)
+        if job.source in {"workable", "ashby"} and row["proof_required"] in (1, "true"):
+            job.raw_metadata = {**job.raw_metadata, "employer_publication_required": True}
         connection.execute(
             "UPDATE jobs SET canonical_url=?, content_fingerprint=?, last_seen_at=?, "
             "last_verified_at=?, lifecycle=?, payload_json=? WHERE id=?",
@@ -426,6 +458,8 @@ class SQLiteRepository:
         invalidated_at: datetime,
     ) -> int:
         """Close retained payloads without keeping full descriptions past invalidation."""
+        from job_scout.greenhouse_pair import compact_metadata
+
         current = self._aware(invalidated_at).isoformat()
         count = 0
         for source, board_id, source_job_id in dict.fromkeys(identities):
@@ -483,7 +517,7 @@ class SQLiteRepository:
                 update={
                     "description_text": None,
                     "description_html": None,
-                    "raw_metadata": {},
+                    "raw_metadata": compact_metadata(job),
                     "offices": [],
                 }
             )
@@ -529,6 +563,8 @@ class SQLiteRepository:
         now: datetime | None = None,
     ) -> dict[str, int]:
         """Purge stale active payloads while retaining minimal delivery identity."""
+        from job_scout.greenhouse_pair import compact_metadata, pair_group_exposure
+
         if retention_hours < 1:
             raise ValueError("retention_hours must be at least 1")
         current = self._aware(now or datetime.now(UTC))
@@ -619,7 +655,32 @@ class SQLiteRepository:
                     for value in (selected_batch, candidate_batch, delivered, exported)
                 )
 
-                if job.source in INCREMENTAL_SOURCES:
+                # A successful typed Ashby stage may not have reached a
+                # prepared receipt. Keep its compact identity marker anyway;
+                # deleting it would reopen the legacy delivery bypass.
+                keep_identity_row |= (
+                    job.source == "ashby" and job.raw_metadata.get("employer_publication_required") is True
+                )
+
+                keep_identity_row |= pair_group_exposure(connection, job, has_batches=has_batches)
+
+                # Keep only exact stale, relevant Review identities beyond full
+                # payload retention. This is independent of incremental planning
+                # and does not retain rejected/undated/merely seen vacancies.
+                retain_review_identity = (
+                    not keep_identity_row and job.source in REVIEW_PROVIDERS
+                    and review_publication_known_stale(
+                        job=job, retention_posted_at=retention_posted_at, now=current,
+                    )
+                    and connection.execute(
+                        "SELECT 1 FROM job_matches WHERE job_id=? AND client_id IN (?,?) "
+                        "AND decision IN ('strong_match','possible_match') UNION ALL "
+                        "SELECT 1 FROM scoped_job_matches WHERE job_id=? AND client_id IN (?,?) "
+                        "AND decision IN ('strong_match','possible_match') LIMIT 1",
+                        (job.id, *sorted(REVIEW_CLIENTS), job.id, *sorted(REVIEW_CLIENTS)),
+                    ).fetchone() is not None
+                )
+                if job.source in INCREMENTAL_SOURCES or retain_review_identity:
                     connection.execute(
                         "INSERT INTO job_identity_ledger "
                         "(source,source_board_id,source_job_id,canonical_url,employer_id,company,"
@@ -651,7 +712,7 @@ class SQLiteRepository:
                         update={
                             "description_text": None,
                             "description_html": None,
-                            "raw_metadata": {},
+                            "raw_metadata": compact_metadata(job),
                             "offices": [],
                         }
                     )
@@ -734,9 +795,46 @@ class SQLiteRepository:
             return row[0]
 
     def select_deliveries(self, jobs: list[Job], client_id: str, destination: str) -> list[Job]:
+        from job_scout.greenhouse_pair import pair_holds
+        from job_scout.posting_freshness import (
+            MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS,
+            requires_staged_employer_proof,
+        )
+        from job_scout.provider_delivery_policy import greenhouse_export_link_held
+
         representatives: dict[str, Job] = {}
         with self.connect() as connection:
+            greenhouse_held = pair_holds(connection, jobs)
+            from job_scout.compact_core_proof import SOURCES, requires_compact_proof
+
+            core = sorted({job.id for job in jobs if job.source in SOURCES})
+            compact_held = set()
+            marker = ("payload_json::jsonb->'raw_metadata'->'scoped_compact_core_v1' IS NOT NULL"
+                      if getattr(connection, "is_postgres", False) else
+                      "json_type(payload_json,'$.raw_metadata.scoped_compact_core_v1') IS NOT NULL")
+            for offset in range(0, len(core), 400):
+                chunk = core[offset:offset+400]
+                q = ",".join("?" for _ in chunk)
+                compact_held.update(row[0] for row in connection.execute(
+                    f"SELECT id FROM jobs WHERE id IN ({q}) AND {marker}", chunk,
+                ))
             for job in sorted(jobs, key=representative_key):
+                if job.id in greenhouse_held:
+                    continue
+                # The old unjournaled CSV path carries no typed authority.
+                # Check stored proof-stage markers too, not just stale caller data.
+                if job.source in MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS or greenhouse_export_link_held(job):
+                    continue
+                if job.id in compact_held or requires_compact_proof(job):
+                    continue
+                if job.source in {"workable", "ashby"}:
+                    pg = getattr(connection, "is_postgres", False)
+                    marker = ("payload_json::jsonb->'raw_metadata'->>'employer_publication_required'='true'"
+                              if pg else "json_extract(payload_json,'$.raw_metadata.employer_publication_required')=1")
+                    if requires_staged_employer_proof(job) or connection.execute(
+                        f"SELECT 1 FROM jobs WHERE id=? AND {marker}", (job.id,),
+                    ).fetchone():
+                        continue
                 group = connection.execute(
                     "SELECT group_id FROM posting_delivery_groups WHERE job_id=?", (job.id,)
                 ).fetchone()[0]
@@ -886,8 +984,17 @@ class SQLiteRepository:
         destination: str,
         links: Iterable[str],
         before_import: Callable[[object], None] | None = None,
+        legacy_registration: ClientSheetDestination | None = None,
     ) -> tuple[int, int]:
         """Persist links already visible in a client destination as prior surfacing."""
+        from job_scout.delivery_destinations import (
+            ClientSheetDestination,
+            ClientSheetDestinationStore,
+            paired_legacy_destination,
+            reject_preview_target,
+            require_no_unresolved_legacy_append,
+        )
+        from job_scout.domain.daily_batch import BatchConflict
         from job_scout.history import source_identity
         from job_scout.normalization.core import canonicalize_url
 
@@ -907,24 +1014,85 @@ class SQLiteRepository:
         inserted = 0
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            reject_preview_target(connection, client_id, destination)
             if before_import is not None:
                 before_import(connection)
-            for normalized, identity in sorted(unique.items()):
-                source, board, job_id = identity
-                inserted += connection.execute(
-                    "INSERT OR IGNORE INTO destination_observed_links "
-                    "(client_id,destination,normalized_url,source,source_board_id,"
-                    "source_job_id,first_observed_at) VALUES (?,?,?,?,?,?,?)",
-                    (
-                        client_id,
-                        destination,
-                        normalized,
-                        source,
-                        board,
-                        job_id,
-                        now,
-                    ),
-                ).rowcount
+            destinations = (destination,)
+            confirmed_legacy = set()
+            if legacy_registration is not None:
+                # A caller must present the exact verified registry image from
+                # the Sheet read. Recheck it under the existing writer lock;
+                # neither a raw alias string nor a changed binding is authority.
+                if (type(legacy_registration) is not ClientSheetDestination
+                        or legacy_registration.logical_uri != destination):
+                    raise BatchConflict("legacy observation requires the exact registered Sheet")
+                alias = paired_legacy_destination(client_id, legacy_registration)
+                current = connection.execute(
+                    "SELECT * FROM client_sheet_destinations WHERE client_id=? AND destination_id=?",
+                    (client_id, legacy_registration.destination_id),
+                ).fetchone()
+                if (alias is None or current is None
+                        or ClientSheetDestinationStore._from_row(current) != legacy_registration):
+                    raise BatchConflict("legacy observation requires the unchanged registered Sheet")
+                if connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_batches'"
+                ).fetchone() is not None:
+                    require_no_unresolved_legacy_append(connection, client_id, alias)
+                    from job_scout.delivery_profiles import confirmed_legacy_candidates
+
+                    confirmed_legacy = confirmed_legacy_candidates(
+                        connection, client_id=client_id, legacy_destination=alias,
+                        candidates=set(unique),
+                    )
+                destinations += (alias,)
+            # A warm reconciliation may repeatedly see thousands of old Sheet
+            # links. Send the exact normalized URLs in bounded chunks, returning
+            # only missing ordinals instead of a full copy of stored history.
+            # The existing writer lock protects membership and insertion together.
+            ordered = sorted(unique.items())
+            # The first import has no existing membership to subtract. Avoid
+            # sending every URL twice on that cold path.
+            membership = "destination=?" if len(destinations) == 1 else "destination IN (?,?)"
+            has_history = connection.execute(
+                "SELECT 1 FROM destination_observed_links WHERE client_id=? "
+                "AND " + membership + " LIMIT 1",
+                (client_id, *destinations),
+            ).fetchone() is not None
+            for start in range(0, len(ordered), 200):
+                chunk = ordered[start:start + 200]
+                if has_history:
+                    values = ",".join(f"({ordinal},?)" for ordinal in range(len(chunk)))
+                    missing = connection.execute(
+                        "WITH observed_candidate(ordinal,normalized_url) AS (VALUES "
+                        + values + ") "
+                        "SELECT c.ordinal FROM observed_candidate c WHERE NOT EXISTS ("
+                        "SELECT 1 FROM destination_observed_links d "
+                        "WHERE d.client_id=? AND d." + membership + " "
+                        "AND d.normalized_url=c.normalized_url) ORDER BY c.ordinal",
+                        (*[normalized for normalized, _ in chunk], client_id, *destinations),
+                    ).fetchall()
+                    ordinals = [row[0] for row in missing]
+                else:
+                    ordinals = range(len(chunk))
+                for ordinal in ordinals:
+                    normalized, identity = chunk[ordinal]
+                    if normalized in confirmed_legacy:
+                        continue
+                    source, board, job_id = identity
+                    inserted += connection.execute(
+                        "INSERT OR IGNORE INTO destination_observed_links "
+                        "(client_id,destination,normalized_url,source,source_board_id,"
+                        "source_job_id,first_observed_at) VALUES (?,?,?,?,?,?,?)",
+                        (
+                            client_id,
+                            destination,
+                            normalized,
+                            source,
+                            board,
+                            job_id,
+                            now,
+                        ),
+                    ).rowcount
         return inserted, len(unique)
 
     @staticmethod

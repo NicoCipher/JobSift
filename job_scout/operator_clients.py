@@ -95,6 +95,11 @@ def provisioning_payload_sha256(payload: dict[str, object]) -> str:
     return _sha(payload)
 
 
+def sheet_binding_sha256(profile_id: str, config_sha256: str, updated_at: str, status: str) -> str:
+    """Opaque optimistic-concurrency witness for an existing registered Sheet."""
+    return _sha(["operator-sheet-binding-v1", profile_id, config_sha256, updated_at, status])
+
+
 def brief_sha256(brief: SearchBrief) -> str:
     return _sha(brief.model_dump(mode="json"))
 
@@ -415,10 +420,16 @@ class OperatorProvisioningStore:
             )
             if updated.rowcount != 1:
                 raise ValueError("provisioning request state changed")
-        value = self.get(request_id)
-        if value is None:
-            raise RuntimeError("claimed provisioning request disappeared")
-        return value
+            # Return exactly our lease, while the shared writer lock still owns
+            # the updated row. A later get() could read a successor's reclaimed
+            # lease and accidentally transfer its authority to this worker.
+            claimed = connection.execute(
+                "SELECT * FROM operator_provisioning_requests WHERE request_id=?",
+                (request_id.casefold(),),
+            ).fetchone()
+            if claimed is None:
+                raise RuntimeError("claimed provisioning request disappeared")
+            return self._from_row(claimed)
 
     def complete(
         self,

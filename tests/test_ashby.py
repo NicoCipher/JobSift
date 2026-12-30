@@ -7,16 +7,22 @@ from pathlib import Path
 
 import httpx
 import pytest
+from pydantic import HttpUrl
+from test_client_sheet_destinations import FakeClientSheet, prepared, register
 
 from job_scout import cli
 from job_scout.collectors.ashby import AshbyCollector
 from job_scout.collectors.greenhouse import GreenhouseCollector
 from job_scout.domain.models import JobLifecycle, SearchBrief, SourceTarget
+from job_scout.export.csv_exporter import export_row
+from job_scout.orchestration.daily_batch import finalize_daily_batch
 from job_scout.orchestration.pipeline import run_pipeline
+from job_scout.storage.daily_batches import DailyBatchStore
 from job_scout.storage.sqlite import SQLiteRepository
 
 TARGET = SourceTarget(board_id="acme", company="Acme", employer_id="acme")
 PROVIDER_ID = "af12c78b-61dd-4e30-8ca7-5d8b34bfc253"
+VACANCY = f"https://jobs.ashbyhq.com/acme/{PROVIDER_ID}"
 
 
 def raw_job(**changes):
@@ -77,7 +83,131 @@ def test_valid_public_board_and_identity():
     assert job.raw_metadata["team"] == "Customer Engineering"
     assert job.posted_at.isoformat() == "2026-09-03T12:00:00+00:00"
     assert job.updated_at is None
+    assert str(job.apply_url) == VACANCY + "/application"
 
+
+
+@pytest.mark.parametrize(("published", "known"), [
+    ("2026-12-22", False),
+    ("2026-12-22T00:00:00", False),
+    ("2026-12-22T00:00:00Z", True),
+    ("2026-12-22T01:00:00+01:00", True),
+    # The same instant encoded as epoch seconds/milliseconds is not the
+    # documented ISO string, even though Pydantic would otherwise coerce it.
+    (1797897600, False),
+    (1797897600000, False),
+    (1797897600.0, False),
+    ("1797897600", False),
+    ("1797897600000", False),
+    (True, False),
+    (False, False),
+    ({}, False),
+    ([], False),
+    ("invalid", False),
+    (None, False),
+])
+def test_publication_requires_aware_timestamp_preserving_identity(published, known):
+    from datetime import UTC, datetime
+
+    from job_scout.domain.models import UnknownEligibilityPolicy
+    from job_scout.posting_freshness import delivery_posting_freshness_disposition
+
+    result = collector([raw_job(publishedAt=published)]).collect(TARGET)
+    assert result.status == "success" and not result.errors
+    job, = result.jobs
+    assert job.source_job_id == PROVIDER_ID and str(job.canonical_url) == VACANCY
+    assert str(job.apply_url) == VACANCY + "/application"
+    assert job.raw_metadata["isListed"] is True
+    assert job.posted_at == (datetime(2026, 12, 22, tzinfo=UTC) if known else None)
+    assert delivery_posting_freshness_disposition(
+        job=job, proof=None, require_original_proof=False, max_age_hours=72,
+        unknown_policy=UnknownEligibilityPolicy.REJECT,
+        evaluated_at=datetime(2026, 12, 24, tzinfo=UTC),
+    ) == (None if known else "posting_age_unknown")
+
+
+def test_unknown_publication_stays_unknown_on_conditional_runtime(tmp_path, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    from job_scout import inventory_refresh
+    from job_scout.domain.models import Job, UnknownEligibilityPolicy
+    from job_scout.incremental_collection import snapshot_incremental_target_state
+    from job_scout.incremental_funnel import IncrementalCheckpointStore
+    from job_scout.posting_freshness import delivery_posting_freshness_disposition
+    from job_scout.production_registry import build_production_registry
+    from job_scout.shard_fanin import persist_shard_artifacts
+
+    stamp = datetime.now(UTC) - timedelta(hours=48)
+    target_id = "ashby:acme"
+    registry = build_production_registry(
+        universe={"target_records": [{
+            "target_identity": target_id, "source": "ashby", "coordinates": {"board": "acme"},
+            "company_hint": "Acme",
+        }]},
+        health={"manifest_sha256": "a" * 64, "updated_at": stamp.isoformat(), "results": [{
+            "target_identity": target_id, "source": "ashby", "classification": "active",
+            "current_postings": 1, "inventory_exact": True, "manifest_sha256": "a" * 64,
+        }]},
+        target_universe_git_blob_sha="b" * 40, registry_id="ashby-unknown-publication-runtime",
+    )
+    repo = SQLiteRepository(tmp_path / "runtime.sqlite3")
+    checkpoint_path = tmp_path / "checkpoint.json"
+    payload = raw_job(publishedAt=stamp.replace(tzinfo=None).isoformat())
+    tag = '"fixture-naive"'
+    calls = []
+
+    def handler(request):
+        status = 304 if request.headers.get("if-none-match") == tag else 200
+        calls.append(status)
+        return (httpx.Response(304, headers={"ETag": tag}) if status == 304 else
+                httpx.Response(200, json={"jobs": [payload]}, headers={"ETag": tag}))
+
+    def factory(source):
+        assert source == "ashby"
+        return AshbyCollector(httpx.Client(transport=httpx.MockTransport(handler)))
+
+    monkeypatch.setattr(inventory_refresh, "default_collector_factory", factory)
+
+    def run():
+        checkpoint = IncrementalCheckpointStore.load(checkpoint_path)
+        states = snapshot_incremental_target_state(repo, registry, checkpoint=checkpoint)
+        checkpoint.save_atomic(checkpoint_path)
+        plan, subset, manifest = inventory_refresh.build_refresh_plan(
+            registry=registry, cohort=0, incremental_target_state=states,
+        )
+        artifacts = [inventory_refresh.collect_refresh_shard(
+            registry=subset, manifest=manifest, plan=plan, shard_id=shard.shard_id,
+        ) for shard in manifest.shards]
+        report = persist_shard_artifacts(
+            repository=repo, registry=subset, manifest=manifest, artifacts=artifacts,
+            checkpoint_path=checkpoint_path,
+        )
+        assert report.status == "success" and report.metrics.inventory_memberships == 1
+        checkpoint = IncrementalCheckpointStore.load(checkpoint_path).get("ashby", "acme")
+        with repo.connect() as c:
+            row = c.execute("SELECT payload_json,lifecycle FROM jobs WHERE source_job_id=?", (PROVIDER_ID,)).fetchone()
+        assert row["lifecycle"] != "closed"
+        job = Job.model_validate_json(row["payload_json"])
+        assert job.source_job_id == PROVIDER_ID and str(job.canonical_url) == VACANCY
+        return job, checkpoint.postings[PROVIDER_ID].pub, report.metrics.normalized_job_records
+
+    for normalized_count in (1, 0):
+        job, publication, count = run()
+        assert job.posted_at is publication is None and count == normalized_count
+        assert delivery_posting_freshness_disposition(
+            job=job, proof=None, require_original_proof=False, max_age_hours=72,
+            unknown_policy=UnknownEligibilityPolicy.REJECT, evaluated_at=datetime.now(UTC),
+        ) == "posting_age_unknown"
+    payload["publishedAt"] = stamp.isoformat()
+    tag = '"fixture-aware"'
+    for normalized_count in (1, 0):
+        job, publication, count = run()
+        assert job.posted_at == stamp and publication == stamp.isoformat() and count == normalized_count
+        assert delivery_posting_freshness_disposition(
+            job=job, proof=None, require_original_proof=False, max_age_hours=72,
+            unknown_policy=UnknownEligibilityPolicy.REJECT, evaluated_at=datetime.now(UTC),
+        ) is None
+    assert calls == [200, 304, 200, 304]
 
 @pytest.mark.parametrize("provider_id", [None, "", "  ", {}, False])
 def test_job_url_identity_fallback(provider_id):
@@ -244,7 +374,7 @@ def test_unlisted_skipped_without_schema_failure_and_counts_reset():
     for _ in range(2):
         result = source.collect(TARGET)
         assert result.status == "success" and len(result.jobs) == 1
-        assert source.last_counts == {
+        assert {key: value for key, value in source.last_counts.items() if not key.startswith("http_")} == {
             "received": 2,
             "skipped_unlisted": 1,
             "normalized": 1,
@@ -415,6 +545,7 @@ def test_preserved_audit_examples_ingest():
         )
         result = source.collect(SourceTarget(board_id=example["board"], company=example["board"]))
         assert result.status == "success" and len(result.jobs) == 1
+        assert result.jobs[0].apply_url is not None
     assert result.jobs[0].remote_status == "hybrid"
 
 
@@ -499,13 +630,112 @@ def test_cli_routes_workday_with_explicit_coordinates(tmp_path, monkeypatch, cap
 
 
 def test_frozen_matcher_dedupe_and_brief_bytes_unchanged():
-    # Preserve the accepted e20787a dedupe and brief baseline. The matcher pin
-    # specifically includes the independently tested, default-off attendance rule.
+    # Preserve the accepted behavior and e20787a brief baseline. The matcher pin
+    # includes the independently tested, default-off attendance rule and
+    # the Europe-only Secrets Manager correction plus configured ISO-code
+    # compatibility (no saved-profile rewrite or fallback from ambiguous evidence).
+    # The opt-in exact Lever public Requirements negative marker is also tested.
+    # Keyword matching reuses folded text; order and decisions are unchanged.
+    # Named-country and existing US behavior have dedicated regression tests.
+    # Scoped compact observations reject generic rematching and retain their
+    # independently established full-content dedupe key; ordinary jobs are unchanged.
     expected = {
-        "job_scout/matching/matcher.py": "2d4879f71a38b06cc04b3a58572ed095ba7ad22c",
-        "job_scout/dedupe/resolver.py": "42068e1657b3bf73e7516f1101867d20ee47268d",
+        "job_scout/matching/matcher.py": "149a3c9d3e1558feba28d58202e3fa22084017a7",
+        "job_scout/dedupe/resolver.py": "681bfdf900fa9864dc179a3296556d7c636f4d5d",
         "config/search_briefs/taiwo_operator_sourcing_v1.json": "5ea6ba5ea8d5dbabf85dd1d9b35e40896dc5edf8",
     }
     for name, expected_hash in expected.items():
         data = Path(name).read_bytes()
         assert hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest() == expected_hash
+
+
+@pytest.mark.parametrize("apply_url", [
+    None,
+    "https://jobs.ashbyhq.com/acme",
+    VACANCY,
+    VACANCY + "/nondocumented-application",
+    "https://jobs.ashbyhq.com/acme/af12-c78b61dd-4e30-8ca7-5d8b34bfc253/application",
+    "https://jobs.ashbyhq.com/acme/c616dcc4-db26-430d-9c47-3b6b776e4fa3/application",
+    f"https://jobs.ashbyhq.com/other/{PROVIDER_ID}/application",
+    f"https://example.org/acme/{PROVIDER_ID}/application",
+    f"https://jobs.ashbyhq.com:444/acme/{PROVIDER_ID}/application",
+    f"https://name@jobs.ashbyhq.com/acme/{PROVIDER_ID}/application",
+    f"http://jobs.ashbyhq.com/acme/{PROVIDER_ID}/application",
+])
+def test_unbound_application_falls_back_to_exact_provider_vacancy(apply_url):
+    job = normalized(applyUrl=apply_url)
+    assert job.apply_url is None
+    assert job.canonical_url == HttpUrl(VACANCY)
+    assert export_row(job)["Job Link"] == VACANCY
+    assert job.posted_at.isoformat() == "2026-09-03T12:00:00+00:00"
+
+
+def test_application_is_bound_to_official_vacancy_and_current_source_identity():
+    job = normalized(jobUrl=VACANCY + "/?utm_source=fixture",
+                     applyUrl=VACANCY + "/application/?ref=fixture")
+    assert str(job.apply_url) == VACANCY + "/application"
+    assert normalized(
+        id="opaque-provider-id",
+        applyUrl=VACANCY + "/application",
+    ).apply_url is None
+    assert normalized(jobUrl="https://example.org/vacancy/1").apply_url is None
+
+
+@pytest.mark.parametrize("legacy_frozen", [None, "apply", "vacancy"])
+def test_ashby_sheet_link_fallback_and_exact_lost_append_recovery(tmp_path, legacy_frozen):
+    synthetic_wrong_link = f"https://jobs.ashbyhq.com/other/{PROVIDER_ID}/application"
+    posting = normalized(applyUrl=synthetic_wrong_link)
+    stored, expected = posting, VACANCY
+    if legacy_frozen == "apply":
+        stored = posting.model_copy(update={"apply_url": HttpUrl(synthetic_wrong_link)})
+        expected = synthetic_wrong_link
+    elif legacy_frozen == "vacancy":
+        expected = f"https://jobs.ashbyhq.com/other/{PROVIDER_ID}"
+        # Reconstruct a row frozen before native vacancy conflicts were quarantined.
+        stored = posting.model_copy(update={
+            "job_url": HttpUrl(expected), "canonical_url": HttpUrl(expected),
+        })
+    repo = SQLiteRepository(tmp_path / "ashby-sheet.sqlite")
+    sheet = FakeClientSheet()
+    destination = register(repo, sheet)
+    batch = prepared(repo, destination, posting=stored)
+    assert batch.selected_count == 1
+    frozen = DailyBatchStore(repo).export_rows(batch.batch_id)
+    assert frozen[0]["Job Link"] == expected
+
+    sheet.uncertain = True
+    args = {"repository": repo, "batch_id": batch.batch_id, "sheets_gateway": sheet}
+    assert finalize_daily_batch(**args).status == "failed"
+    if legacy_frozen:
+        repo.upsert_job(posting)
+    assert finalize_daily_batch(**args, reconcile_only=True).status == "delivered"
+    assert finalize_daily_batch(**args).status == "delivered"
+    assert DailyBatchStore(repo).export_rows(batch.batch_id) == frozen
+    assert sheet.append_calls == 1
+    assert sheet.values[1][sheet.values[0].index("URL")] == expected
+
+
+@pytest.mark.parametrize("conflict", ["board", "uuid"])
+def test_native_ashby_feed_quarantines_conflicting_hosted_vacancy(conflict):
+    examples = json.loads(
+        (Path(__file__).parent / "fixtures/ashby_audit_examples.json").read_text()
+    )
+    original, other = examples[:2]
+    good = original["job"]
+    if conflict == "board":
+        wrong_url = f"https://jobs.ashbyhq.com/{other['board']}/{good['id']}"
+    else:
+        wrong_url = f"https://jobs.ashbyhq.com/{original['board']}/{other['job']['id']}"
+    bad = {**good, "jobUrl": wrong_url}
+    source = AshbyCollector(httpx.Client(transport=httpx.MockTransport(
+        lambda request: httpx.Response(
+            200, json={"jobs": [good, bad]}, headers={"etag": '"complete-etag"'}
+        )
+    )))
+    result = source.collect(SourceTarget(board_id=original["board"], company=original["board"]))
+    assert result.status == "partial" and result.raw_postings_received == 2
+    assert "full_board_etag" not in source.last_counts
+    assert len(result.jobs) == len(result.errors) == 1
+    assert "contradicts" in result.errors[0] and wrong_url not in result.errors[0]
+    assert export_row(result.jobs[0])["Job Link"] == good["applyUrl"]
+    assert str(result.jobs[0].canonical_url) == good["jobUrl"]

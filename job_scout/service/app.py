@@ -36,6 +36,7 @@ from job_scout.service.schemas import (
     Scope,
     Session,
 )
+from job_scout.service.sentry_errors import BoundaryErrorReporter
 from job_scout.service.snapshots import Snapshots
 
 
@@ -55,6 +56,7 @@ def create_app(config: ServiceConfig | None = None):
     store = ReadStore(catalog)
     snapshots = Snapshots()
     admission = Admission(config)
+    reporter = BoundaryErrorReporter.from_environment()
     app = FastAPI(
         title="JobSift operator service V1",
         version="1.0.0",
@@ -83,7 +85,8 @@ def create_app(config: ServiceConfig | None = None):
             response = await call_next(request)
         except ServiceError as e:
             response = error_response(request, e.code)
-        except Exception:  # noqa: BLE001 -- public boundary must redact unexpected failures.
+        except Exception as error:  # noqa: BLE001 -- public boundary must redact unexpected failures.
+            reporter.capture(error)
             response = error_response(request, "INTERNAL_ERROR")
         finally:
             if entered:
@@ -164,7 +167,7 @@ def create_app(config: ServiceConfig | None = None):
             unit = "postings" if q["representation"] == "postings" else "groups"
         elif route == "history":
             catalog.destination(client, q.get("destination_id"))
-            data = store.history(client)
+            data = store.history(client, query=q)
             details = {"history:" + p.history_entry_id: p for p in data}
             unit = "history_entries"
         else:
@@ -296,7 +299,7 @@ def create_app(config: ServiceConfig | None = None):
                 posts, groups = store.jobs(client, destination)
                 item = (posts if kind == "posting" else groups).get(id)
             elif kind == "history":
-                item = next((v for v in store.history(client) if v.history_entry_id == id), None)
+                item = next((v for v in store.history(client, entry_id=id) if v.history_entry_id == id), None)
             else:
                 item = catalog.briefs.get(id)
                 if item and item.client_id != client:

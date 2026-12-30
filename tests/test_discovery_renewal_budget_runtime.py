@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
+import httpx
 import pytest
 
 from job_scout import source_discovery as runner
@@ -77,6 +78,9 @@ def exercise_renewal_selector(store):
     )
     # An ordinary current-protected fresh row is missing: change nothing.
     assert store.health_candidates(now=NOW, limit=300, renewal_budget=proof) == baseline
+    assert store.health_candidates(
+        now=NOW, limit=300, renewal_budget=proof, rotate_saturated_ordinary=True,
+    ) == baseline
     with store.repository.connect() as connection:
         connection.execute(
             "DELETE FROM source_discovery_targets WHERE target_identity=?", (key("old-299"),),
@@ -92,6 +96,9 @@ def exercise_renewal_selector(store):
     assert selected[1:281] == baseline[:280]
     assert selected[296:] == baseline[280:284]
     assert store.health_candidates(now=NOW, limit=300) == baseline
+    assert store.health_candidates(
+        now=NOW, limit=300, renewal_budget=proof, rotate_saturated_ordinary=True,
+    ) == selected
 
     for invalid in (
         replace(proof, current=opportunity(unused=299)),
@@ -109,6 +116,9 @@ def exercise_renewal_selector(store):
         replace(proof, deferrable_overdue=()),
     ):
         assert store.health_candidates(now=NOW, limit=300, renewal_budget=invalid) == baseline
+        assert store.health_candidates(
+            now=NOW, limit=300, renewal_budget=invalid, rotate_saturated_ordinary=True,
+        ) == baseline
 
 
 def test_selector_replaces_only_fifteen_strictly_overdue_choices(store):
@@ -190,7 +200,9 @@ def test_runtime_exercises_real_selector_without_provider_or_workflow(
         )
     probed = []
 
-    def fake_probe(self, candidate):
+    def fake_probe(self, candidate, *, request_guard=None):
+        if request_guard is not None:
+            assert request_guard()
         probed.append(candidate["target_identity"])
         assert candidate["source"] == "greenhouse"
         return {"classification": "valid_empty", "current_postings": 0}
@@ -225,3 +237,60 @@ def test_runtime_exercises_real_selector_without_provider_or_workflow(
     assert result["health"]["selection_reasons"].get("budget_first_probe", 0) == expected_new
     assert result["health"].get("expired_reviewed_before_probe", 0) == expected_review_holds
     assert result["health"]["newly_admitted"] == 0
+
+
+def test_promoted_probe_cannot_retry_after_renewal_slot_closes(monkeypatch, store, tmp_path):
+    seed(store, "fresh", NOW - AGE + timedelta(minutes=15))
+    for index in range(19):
+        seed(store, f"old-{index:03}", NOW - AGE - timedelta(hours=1))
+    seed(store, "new")
+    # This test uses the actual admission probe, so use canonical coordinates.
+    with store.repository.connect() as connection:
+        for row in connection.execute("SELECT target_identity FROM source_discovery_targets").fetchall():
+            identity = row["target_identity"]
+            connection.execute(
+                "UPDATE source_discovery_targets SET coordinates_json=? WHERE target_identity=?",
+                (json.dumps({"board": identity.split(":")[1]}), identity),
+            )
+    proof = RenewalBudgetEvidence(NOW, opportunity(unused=20), (), (key("old-018"),))
+    clock = [NOW]
+    probed = []
+    original_client = httpx.Client
+
+    def respond(request):
+        board = request.url.path.split("/")[-2]
+        probed.append(board)
+        if board == key("new").split(":")[1] and probed.count(board) == 1:
+            clock[0] = proof.current.complete_by
+            return httpx.Response(429)
+        return httpx.Response(200, json={"jobs": []})
+
+    monkeypatch.setattr(runner, "utc_now", lambda: clock[0])
+    monkeypatch.setattr(runner.httpx, "Client", lambda **kwargs: original_client(
+        transport=httpx.MockTransport(respond), **kwargs,
+    ))
+    monkeypatch.setattr(runner, "create_repository", lambda _path: store.repository)
+    monkeypatch.setattr(runner, "load_production_registry", lambda _: runner.ProductionSourceRegistry(
+        registry_id="fixture",
+        target_universe_git_blob_sha="a" * 40,
+        health_manifest_sha256="b" * 64,
+        health_evidence_updated_at=NOW.isoformat(),
+        target_counts_by_source={}, targets=[],
+    ))
+    # Baseline selection uses 19 normal targets and one valid promoted probe.
+    result = runner.run_once(
+        database=tmp_path / "unused.db", base_registry_path=tmp_path / "not-needed",
+        output=tmp_path / "report.json", max_health_checks=20,
+        health_delay_seconds=0, skip_discovery=True, now=NOW, renewal_budget=proof,
+    )
+    assert len(probed) == 20
+    assert probed.count(key("new").split(":")[1]) == 1
+    assert key("old-018").split(":")[1] not in probed
+    assert result["health"]["checked"] == 19
+    assert result["health"]["local_authorization_holds"] == {"claim_burned_or_unknown": 1}
+    with store.repository.connect() as connection:
+        row = connection.execute(
+            "SELECT latest_health_checked_at FROM source_discovery_targets WHERE target_identity=?",
+            (key("new"),),
+        ).fetchone()
+    assert row["latest_health_checked_at"] is None

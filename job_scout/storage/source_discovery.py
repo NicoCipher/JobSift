@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from uuid import UUID
 
 from job_scout.production_registry import ProductionTarget
 from job_scout.reviewed_greenhouse_seeds import (
@@ -18,6 +20,11 @@ from job_scout.storage.discovery_renewal_budget import (
     verified_first_probe_lane,
 )
 from job_scout.storage.sqlite import SQLiteRepository
+
+PUBLICATION_GRANT_SOURCE = "publication-grant-v1"
+SHARED_INDEX_QUOTA_SOURCE = "shared-index-quota-v1"
+MAX_HEALTH_CHECKS = 300
+MAX_ADMISSION_HEALTH_AGE_HOURS = 48
 
 SOURCE_DISCOVERY_SCHEMA = """
 CREATE TABLE IF NOT EXISTS source_discovery_targets (
@@ -169,7 +176,11 @@ class SourceDiscoveryStore:
             ).rowcount
             counts["deleted_health_evidence"] = connection.execute(
                 "DELETE FROM source_discovery_health_evidence AS old "
-                "WHERE old.checked_at < ? AND EXISTS ("
+                "WHERE old.checked_at < ? AND NOT EXISTS ("
+                "SELECT 1 FROM source_discovery_targets AS target "
+                "WHERE target.target_identity=old.target_identity "
+                "AND target.latest_health_evidence_sha256=old.evidence_sha256"
+                ") AND EXISTS ("
                 "SELECT 1 FROM source_discovery_health_evidence AS newer "
                 "WHERE newer.target_identity=old.target_identity "
                 "AND (newer.checked_at>old.checked_at OR "
@@ -246,6 +257,37 @@ class SourceDiscoveryStore:
             "updated_at": row["updated_at"],
         }
 
+    def claim_publication_grant(
+        self, *, grant_id: str, policy_sha256: str, expires_at: datetime,
+        max_requests: int, now: datetime,
+    ) -> bool:
+        """Charge the whole explicit grant once, never refund on an uncertain exit."""
+        identity = UUID(grant_id)
+        if (
+            str(identity) != grant_id or identity.version != 4
+            or not re.fullmatch(r"[0-9a-f]{64}", policy_sha256)
+            or now.utcoffset() is None or expires_at.utcoffset() is None
+            or not now < expires_at <= now + timedelta(hours=6)
+            or type(max_requests) is not int or not 2 <= max_requests <= 15
+        ):
+            raise ValueError("invalid publication reservation")
+        with self.repository.connect() as connection:
+            if self.repository.remote_url and not getattr(connection, "is_postgres", False):
+                # A replicated local file cannot prove one claim across hosts.
+                raise ValueError("publication reservation requires authoritative storage")
+            _begin_write(connection)
+            result = connection.execute(
+                "INSERT INTO source_discovery_cursors "
+                "(discovery_source,query_id,crawl_id,page,pages,updated_at) "
+                "VALUES (?,?,?,?,?,?) ON CONFLICT(discovery_source,query_id) DO NOTHING",
+                (PUBLICATION_GRANT_SOURCE, grant_id, _canonical({
+                    "policy_sha256": policy_sha256, "expires_at": _aware(expires_at).isoformat(),
+                    "reserved_requests": max_requests,
+                }), 0, 1, _aware(now).isoformat()),
+            )
+            won = result.rowcount == 1
+        return won
+
     def set_cursor(
         self,
         *,
@@ -256,6 +298,10 @@ class SourceDiscoveryStore:
         pages: int,
         updated_at: datetime,
     ) -> None:
+        if discovery_source == PUBLICATION_GRANT_SOURCE:
+            raise ValueError("publication grant reservations are immutable")
+        if discovery_source == SHARED_INDEX_QUOTA_SOURCE:
+            raise ValueError("shared index quota requires its atomic writer")
         if page < 0 or pages < 1 or page >= pages:
             raise ValueError("invalid source-discovery cursor")
         with self.repository.connect() as connection:
@@ -457,19 +503,21 @@ class SourceDiscoveryStore:
         reviewed_authority_as_of: datetime | None = None,
         reviewed_baseline_matches: set[str] | None = None,
         renewal_budget: RenewalBudgetEvidence | None = None,
+        rotate_saturated_ordinary: bool = False,
     ) -> list[dict[str, Any]]:
-        """Select due health work without starving either admission or rechecks.
+        """Select due checks, allowing a bounded ordinary first-probe share.
 
-        Previously admitted active targets that are close to aging out of the
-        admission window always win. Outside that guard window, half of a
-        multi-target batch is reserved for never-checked discovery candidates;
-        routine rechecks and retries consume the other half, then either side
-        may use spare capacity.
+        At full expiry-guard saturation, ordinary selection may defer up to
+        one twentieth of urgent work (one at limits >=3) to permit first
+        probes. Deferred boards may expire; admission still requires current
+        active evidence. The verified renewal-proof path is unchanged.
+        Outside saturation, the existing reserve and spare-capacity rules apply.
         """
-        if limit < 1:
-            raise ValueError("health candidate limit must be positive")
-        if admission_max_age_hours < 1:
-            raise ValueError("admission health age must be positive")
+        if type(limit) is not int or not 1 <= limit <= MAX_HEALTH_CHECKS:
+            raise ValueError(f"health candidate limit must be between 1 and {MAX_HEALTH_CHECKS}")
+        if (type(admission_max_age_hours) is not int
+                or not 1 <= admission_max_age_hours <= MAX_ADMISSION_HEALTH_AGE_HOURS):
+            raise ValueError(f"admission health age must be between 1 and {MAX_ADMISSION_HEALTH_AGE_HOURS} hours")
         if expiry_guard_hours < 0:
             raise ValueError("health expiry guard cannot be negative")
 
@@ -534,6 +582,18 @@ class SourceDiscoveryStore:
                 "ORDER BY latest_health_checked_at,target_identity LIMIT ?",
                 (current, urgent_cutoff, limit),
             ).fetchall()
+            # Full ordinary saturation may read a small first-probe lane.
+            # Proof-enabled selection retains the existing full lookahead.
+            remaining_after_urgent = max(0, limit - len(urgent))
+            rotation_slots = (
+                max(1, limit // 20)
+                if (rotate_saturated_ordinary is True and renewal_budget is None
+                    and budget is None and remaining_after_urgent == 0 and limit >= 3)
+                else 0
+            )
+            unchecked_limit = (
+                limit if budget is not None else max(remaining_after_urgent, rotation_slots)
+            )
             unchecked = connection.execute(
                 select_columns
                 + due_clause
@@ -541,8 +601,10 @@ class SourceDiscoveryStore:
                 + reviewed_eligibility
                 + "ORDER BY first_discovered_at,target_identity LIMIT ?",
                 (current, REVIEWED_GREENHOUSE_DISCOVERY_SOURCE, reviewed_cutoff,
-                 *baseline_matches, limit),
-            ).fetchall()
+                 *baseline_matches, unchecked_limit),
+            ).fetchall() if unchecked_limit else []
+            reserved_unchecked = min(remaining_after_urgent, limit // 2, len(unchecked))
+            routine_limit = limit if budget is not None else remaining_after_urgent - reserved_unchecked
             routine = connection.execute(
                 select_columns
                 + due_clause
@@ -555,8 +617,8 @@ class SourceDiscoveryStore:
                 "ORDER BY "
                 "CASE WHEN admitted=1 OR admitted_at IS NOT NULL THEN 0 ELSE 1 END,"
                 "COALESCE(next_health_check_at,''),target_identity LIMIT ?",
-                (current, urgent_cutoff, limit),
-            ).fetchall()
+                (current, urgent_cutoff, routine_limit),
+            ).fetchall() if routine_limit else []
             if budget is not None:
                 previously_active = connection.execute(
                     "SELECT target_identity,latest_health_checked_at,"
@@ -566,7 +628,8 @@ class SourceDiscoveryStore:
                 ).fetchall()
 
         selected: list[tuple[Any, str]] = [
-            (row, "expiry_guard") for row in urgent[:limit]
+            (row, "expiry_guard")
+            for row in urgent[:limit - min(rotation_slots, len(unchecked))]
         ]
         remaining = limit - len(selected)
         reserve = min(remaining, limit // 2, len(unchecked))
@@ -613,17 +676,9 @@ class SourceDiscoveryStore:
         ]
 
     @staticmethod
-    def _record_health_one(
-        connection,
-        *,
-        target_identity: str,
-        checked_at: datetime,
-        result: dict[str, Any],
-    ) -> None:
-        checked = _aware(checked_at)
-        classification = str(result["classification"])
-        admitted = classification == "active"
-        next_check = checked + _health_interval(classification)
+    def _insert_health_evidence(
+        connection, *, target_identity: str, checked: datetime, result: dict[str, Any],
+    ) -> str:
         evidence_payload = {
             "target_identity": target_identity,
             "checked_at": checked.isoformat(),
@@ -631,12 +686,6 @@ class SourceDiscoveryStore:
         }
         evidence_json = _canonical(evidence_payload)
         evidence_sha = hashlib.sha256(evidence_json.encode()).hexdigest()
-
-        if connection.execute(
-            "SELECT 1 FROM source_discovery_targets WHERE target_identity=?",
-            (target_identity,),
-        ).fetchone() is None:
-            raise ValueError("cannot health-check an unknown discovered target")
 
         connection.execute(
             "INSERT OR IGNORE INTO source_discovery_health_evidence "
@@ -647,12 +696,12 @@ class SourceDiscoveryStore:
                 evidence_sha,
                 target_identity,
                 checked.isoformat(),
-                classification,
+                str(result["classification"]),
                 result.get("current_postings"),
                 (
                     None
                     if result.get("inventory_exact") is None
-                    else int(bool(result.get("inventory_exact")))
+                    else int(bool(result["inventory_exact"]))
                 ),
                 result.get("http_status"),
                 int(result.get("request_count") or 0),
@@ -661,13 +710,68 @@ class SourceDiscoveryStore:
                 evidence_sha,
             ),
         )
+        return evidence_sha
+
+    @staticmethod
+    def _record_health_one(
+        connection,
+        *,
+        target_identity: str,
+        checked_at: datetime,
+        result: dict[str, Any],
+        initial_state: tuple[bool, str | None, bool] | None,
+    ) -> tuple[bool, str | None, bool]:
+        checked = _aware(checked_at)
+        current = connection.execute(
+            "SELECT latest_health_checked_at,latest_health_evidence_sha256,admitted,admitted_at "
+            "FROM source_discovery_targets WHERE target_identity=?",
+            (target_identity,),
+        ).fetchone()
+        if current is None:
+            raise ValueError("cannot health-check an unknown discovered target")
+
+        was_admitted = bool(current["admitted"])
+        before, initial_admitted_at, _ = (
+            initial_state if initial_state is not None
+            else (was_admitted, current["admitted_at"], was_admitted)
+        )
+        evidence_sha = SourceDiscoveryStore._insert_health_evidence(
+            connection, target_identity=target_identity, checked=checked, result=result,
+        )
+        # The writer lock serializes commits, not the preceding HTTP calls.
+        # Keep historical evidence, but never let an older observation
+        # replace a newer admission decision or postpone its next check.
+        if current["latest_health_checked_at"] is not None:
+            previous = _aware(datetime.fromisoformat(current["latest_health_checked_at"]))
+            if checked < previous:
+                return before, initial_admitted_at, was_admitted
+            if checked == previous:
+                if current["latest_health_evidence_sha256"] == evidence_sha:
+                    return before, initial_admitted_at, was_admitted
+                # Conflicting observations at the same instant have no
+                # authoritative ordering. Keep both facts and a deterministic
+                # zero-request local hold until a strictly later probe.
+                result = {
+                    "classification": "transient_failure",
+                    "current_postings": None,
+                    "inventory_exact": None,
+                    "http_status": None,
+                    "request_count": 0,
+                    "error": "conflicting health observations at same check time",
+                }
+                evidence_sha = SourceDiscoveryStore._insert_health_evidence(
+                    connection, target_identity=target_identity, checked=checked, result=result,
+                )
+        classification = str(result["classification"])
+        admitted = classification == "active"
+        next_check = checked + _health_interval(classification)
+
         connection.execute(
             "UPDATE source_discovery_targets SET "
             "latest_health_classification=?,latest_health_checked_at=?,"
             "latest_health_evidence_sha256=?,health_current_postings=?,"
             "health_inventory_exact=?,health_error=?,"
-            "admitted=?,admitted_at=CASE WHEN ?=1 THEN COALESCE(admitted_at,?) "
-            "ELSE admitted_at END,next_health_check_at=? "
+            "admitted=?,admitted_at=?,next_health_check_at=? "
             "WHERE target_identity=?",
             (
                 classification,
@@ -681,29 +785,42 @@ class SourceDiscoveryStore:
                 ),
                 result.get("error"),
                 int(admitted),
-                int(admitted),
-                checked.isoformat(),
+                (
+                    checked.isoformat() if admitted and initial_admitted_at is None
+                    else initial_admitted_at
+                ),
                 next_check.isoformat(),
                 target_identity,
             ),
         )
+        return before, initial_admitted_at, admitted
 
     def record_health_batch(
         self,
         values: list[tuple[str, datetime, dict[str, Any]]],
-    ) -> None:
-        """Persist one bounded health batch atomically with one remote sync."""
+    ) -> list[tuple[str, str]]:
+        """Persist a bounded batch and report only committed admission transitions."""
+        states: dict[str, tuple[bool, str | None, bool]] = {}
         if not values:
-            return
+            return []
         with self.repository.connect() as connection:
             _begin_write(connection)
             for target_identity, checked_at, result in values:
-                self._record_health_one(
+                # Preserve the first committed admission timestamp until the
+                # batch commits. An intermediate active state that ends held
+                # was never admitted and cannot create historical admission.
+                states[target_identity] = self._record_health_one(
                     connection,
                     target_identity=target_identity,
                     checked_at=checked_at,
                     result=result,
+                    initial_state=states.get(target_identity),
                 )
+        return [
+            (identity, "reactivated" if initial is not None else "newly_admitted")
+            for identity, (before, initial, after) in states.items()
+            if not before and after
+        ]
 
     def record_health(
         self,
@@ -720,8 +837,9 @@ class SourceDiscoveryStore:
         now: datetime,
         max_health_age_hours: int = 48,
     ) -> tuple[list[ProductionTarget], list[dict[str, Any]]]:
-        if max_health_age_hours < 1:
-            raise ValueError("admission health age must be positive")
+        if (type(max_health_age_hours) is not int
+                or not 1 <= max_health_age_hours <= MAX_ADMISSION_HEALTH_AGE_HOURS):
+            raise ValueError(f"admission health age must be between 1 and {MAX_ADMISSION_HEALTH_AGE_HOURS} hours")
         cutoff = (_aware(now) - timedelta(hours=max_health_age_hours)).isoformat()
         with self.repository.connect() as connection:
             rows = connection.execute(
@@ -780,6 +898,16 @@ class SourceDiscoveryStore:
             now=now,
             max_health_age_hours=max_health_age_hours,
         )
+        return self._summary_for_admitted_snapshot(now=now, admitted=admitted)
+
+    def _summary_for_admitted_snapshot(
+        self, *, now: datetime, admitted: list[ProductionTarget],
+    ) -> dict[str, Any]:
+        """Report the already-validated runtime snapshot used by the caller.
+
+        Only report aggregation lives here; it does not admit targets. Standalone
+        summary() still loads and validates authoritative admission evidence.
+        """
         current = _aware(now).isoformat()
         with self.repository.connect() as connection:
             total = connection.execute(

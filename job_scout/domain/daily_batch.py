@@ -15,8 +15,14 @@ from pydantic import (
     model_validator,
 )
 
+from job_scout.compact_core_proof import CoreCompactPublicationProof
 from job_scout.domain.models import UnknownEligibilityPolicy
-from job_scout.posting_freshness import OriginalPublicationProof
+from job_scout.posting_freshness import (
+    MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS,
+    AshbyPublicationProof,
+    EmployerPublicationProof,
+    OriginalPublicationProof,
+)
 
 
 class BatchConflict(ValueError):
@@ -57,15 +63,33 @@ class DailyBatchRequest(BatchModel):
     source_failures: tuple[str, ...] = ()
     # None is legacy/off. An explicit empty tuple holds all unproved candidates.
     original_publication_proofs: tuple[OriginalPublicationProof, ...] | None = None
+    # Separate authority, scope and wire field: latest employer publication is
+    # not original publication and must not impose a new rule on other ATSs.
+    ashby_publication_proofs: tuple[AshbyPublicationProof, ...] | None = None
+    employer_publication_proofs: tuple[EmployerPublicationProof, ...] | None = None
+    # Explicit automatic-profile proof preparation authority; omission preserves
+    # historical review-only receipt serialization.
+    managed_proof_delivery_mode: Literal["auto"] | None = None
+    # Exact static file-profile preparation; old managed/ordinary receipts
+    # cannot be treated as a protected automatic static append.
+    static_auto_prepared: Literal["static-auto-v1"] | None = None
 
     @model_serializer(mode="wrap")
     def preserve_legacy_serialization(self, handler):
         serialized = handler(self)
         if self.original_publication_proofs is None:
             serialized.pop("original_publication_proofs", None)
+        if self.ashby_publication_proofs is None:
+            serialized.pop("ashby_publication_proofs", None)
+        if self.employer_publication_proofs is None:
+            serialized.pop("employer_publication_proofs", None)
+        if self.managed_proof_delivery_mode is None:
+            serialized.pop("managed_proof_delivery_mode", None)
+        if self.static_auto_prepared is None:
+            serialized.pop("static_auto_prepared", None)
         return serialized
 
-    @field_validator("original_publication_proofs")
+    @field_validator("original_publication_proofs", "ashby_publication_proofs", "employer_publication_proofs")
     @classmethod
     def canonical_proofs(cls, values):
         if values is None:
@@ -78,6 +102,37 @@ class DailyBatchRequest(BatchModel):
         proofs = self.original_publication_proofs or ()
         index = bisect_left(proofs, job_id, key=lambda proof: proof.job_id)
         return proofs[index] if index < len(proofs) and proofs[index].job_id == job_id else None
+
+    @property
+    def uses_bound_publication_proof(self) -> bool:
+        return any(proofs is not None for proofs in (
+            self.original_publication_proofs, self.ashby_publication_proofs, self.employer_publication_proofs,
+        ))
+
+    def requires_publication_proof(self, source: str) -> bool:
+        return source in MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS or any(
+            proof.source == source for proof in self.employer_publication_proofs or ()
+        ) or self.original_publication_proofs is not None or (
+            source == "ashby" and self.ashby_publication_proofs is not None
+        )
+
+    def requires_strong_posting_proof(self, source: str) -> bool:
+        return source in MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS or any(
+            proof.source == source for proof in self.employer_publication_proofs or ()
+        ) or (
+            source == "ashby" and self.ashby_publication_proofs is not None
+        )
+
+    def publication_proof_for(self, job_id: str, source: str) -> OriginalPublicationProof | AshbyPublicationProof | EmployerPublicationProof | None:
+        employer_proof = next((proof for proof in self.employer_publication_proofs or ()
+                               if proof.source == source and proof.job_id == job_id), None)
+        if source in MANDATORY_EMPLOYER_PUBLICATION_PROVIDERS or employer_proof is not None:
+            return employer_proof
+        if source == "ashby" and self.ashby_publication_proofs is not None:
+            proofs = self.ashby_publication_proofs
+            index = bisect_left(proofs, job_id, key=lambda proof: proof.job_id)
+            return proofs[index] if index < len(proofs) and proofs[index].job_id == job_id else None
+        return self.original_publication_proof_for(job_id)
 
     @field_validator(
         "client_id", "destination", "idempotency_key", "evidence_scope_id", "evaluation_id"
@@ -120,6 +175,55 @@ class DailyBatchRequest(BatchModel):
             <= set(self.candidate_job_ids)
         ):
             raise ValueError("original publication proof requires evaluated candidate scope")
+        if self.ashby_publication_proofs is not None and (
+            self.freshness_evaluated_at is None
+            or self.freshness_evaluated_at.utcoffset() is None
+            or not {proof.job_id for proof in self.ashby_publication_proofs} <= set(self.candidate_job_ids)
+        ):
+            raise ValueError("Ashby publication proof requires strict evaluated candidate scope")
+        if self.employer_publication_proofs is not None and (
+            self.freshness_evaluated_at is None
+            or self.freshness_evaluated_at.utcoffset() is None
+            or not {proof.job_id for proof in self.employer_publication_proofs} <= set(self.candidate_job_ids)
+        ):
+            raise ValueError("employer publication proof requires strict evaluated candidate scope")
+        compact = [p for p in self.employer_publication_proofs or () if isinstance(p, CoreCompactPublicationProof)]
+        if compact and (len(compact) != 1 or len(self.employer_publication_proofs) != 1
+                or self.candidate_job_ids != (compact[0].job_id,) or self.requested_quota != 1
+                or self.include_needs_review or self.managed_proof_delivery_mode is not None
+                or not self.destination.startswith("client-sheet://")
+                or not (self.brief_revision_id or "").startswith("operator-r")
+                or self.evidence_scope_id != compact[0].match_scope_id
+                or self.match_scope_id != compact[0].match_scope_id
+                or self.client_id != compact[0].client_id or self.brief_sha256 != compact[0].brief_sha256
+                or self.destination_config_sha256 != compact[0].destination_sha256
+                or self.observation_expires_at != compact[0].expires_at):
+            raise ValueError("compact observation requires exact managed scope")
+        if self.managed_proof_delivery_mode is not None and (
+            self.include_needs_review or not self.destination.startswith("client-sheet://")
+            or not self.destination_id or not self.destination_config_sha256
+            or not (self.brief_revision_id or "").startswith("operator-r")
+            or self.ashby_publication_proofs is None and self.employer_publication_proofs is None
+            or set(self.candidate_job_ids) != {
+                proof.job_id for proof in (*(self.ashby_publication_proofs or ()), *(self.employer_publication_proofs or ()))
+            }
+        ):
+            raise ValueError("automatic managed publication requires exact verified-only proof scope")
+        if self.static_auto_prepared is not None and (
+            (self.client_id, self.destination_id, self.destination) !=
+            ("nicocipher", "primary-jobs", "client-sheet://primary-jobs")
+            or self.include_needs_review or self.requested_quota != 1
+            or self.managed_proof_delivery_mode is not None or compact
+            or self.original_publication_proofs is not None
+            or not self.destination_config_sha256 or not self.brief_revision_id
+            or self.brief_revision_id.startswith("operator-r")
+            or not self.brief_sha256 or self.match_scope_id != self.brief_sha256
+            or len(self.candidate_job_ids) != 1
+            or tuple(proof.job_id for proof in (
+                *(self.ashby_publication_proofs or ()), *(self.employer_publication_proofs or ()),
+            )) != self.candidate_job_ids
+        ):
+            raise ValueError("static automatic preparation requires exact native file scope")
         if self.observation_expires_at is not None and (
             self.observation_expires_at.utcoffset() is None
             or self.completeness != "partial"
@@ -153,6 +257,7 @@ class DailyBatchCounts(BatchModel):
     unknown_age_suppressed_groups: int = Field(default=0, ge=0)
     invalid_time_suppressed_groups: int = Field(default=0, ge=0)
     provider_paused_suppressed_groups: int = Field(default=0, ge=0)
+    closed_posting_suppressed_groups: int = Field(default=0, ge=0)
     company_cap_suppressed_groups: int = Field(default=0, ge=0)
     selected_groups: int = Field(ge=0)
 
@@ -190,6 +295,7 @@ class DailyBatchCounts(BatchModel):
                 + self.unknown_age_suppressed_groups
                 + self.invalid_time_suppressed_groups
                 + self.provider_paused_suppressed_groups
+                + self.closed_posting_suppressed_groups
                 + self.company_cap_suppressed_groups
                 > self.fresh_eligible_groups
             )

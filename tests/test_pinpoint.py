@@ -33,17 +33,19 @@ DETAIL = {
 }
 
 
-def collect(rows=None, details=None, detail_status=200, budget=12, link=None):
+def collect(rows=None, details=None, detail_status=200, budget=12, link=None, *,
+            feed_status=200, detail_headers=None):
     calls = []
 
     def route(request):
         calls.append(str(request.url))
         if request.url.path == "/postings.json":
-            return httpx.Response(200, json={"data": [ROW] if rows is None else rows})
+            return httpx.Response(feed_status, json={"data": [ROW] if rows is None else rows})
         value = DETAIL if details is None else details
         target = request.url.path + "/applications/new" if link is None else link
         return httpx.Response(
             detail_status,
+            headers=detail_headers,
             text=f'<script type="application/ld+json">{json.dumps(value)}</script>'
             f'<a href="{target}">Apply</a>',
         )
@@ -69,7 +71,10 @@ def test_exact_posting_and_country_evidence():
     assert str(job.apply_url) == ORIGIN + PATH + "/applications/new"
 
 
-@pytest.mark.parametrize("stamp", ["2026-12-11", "2026-12-13T01:00:00Z", None])
+@pytest.mark.parametrize("stamp", [
+    "2026-12-11", "2026-12-13T01:00:00Z", None,
+    "0001-01-01T00:00:00+23:59", "9999-12-31T23:59:59-23:59",
+])
 def test_deadline_and_ambiguous_dates_do_not_establish_freshness(stamp):
     result, _ = collect(details={**DETAIL, "datePosted": stamp})
     assert result.jobs[0].posted_at is None
@@ -115,3 +120,24 @@ def test_publisher_not_contacted_and_production_registry_stays_closed():
     assert result.status is CollectionStatus.PARTIAL
     with pytest.raises(ValidationError):
         ProductionTarget(source="pinpoint", board_id="example", company="Example")
+
+
+@pytest.mark.parametrize("status", [201, 206, 302])
+def test_partial_responses_do_not_verify_pinpoint_feed_or_detail(status):
+    board, calls = collect(feed_status=status)
+    assert board.status is CollectionStatus.PROVIDER_ERROR
+    assert not board.jobs and len(calls) == 1
+    detail, calls = collect(detail_status=status)
+    assert detail.status is CollectionStatus.PARTIAL
+    assert detail.jobs[0].apply_url is None and len(calls) == 2
+
+
+def test_pinpoint_honors_retry_after_without_other_detail_requests():
+    path = PATH[:-1] + "b"
+    result, calls = collect(
+        rows=[ROW, {**ROW, "path": path, "url": ORIGIN + path}],
+        detail_status=503, detail_headers={"Retry-After": "90"},
+    )
+    assert len(calls) == 2
+    assert result.status is CollectionStatus.PARTIAL
+    assert all(j.apply_url is None for j in result.jobs)

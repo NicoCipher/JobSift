@@ -1,7 +1,8 @@
 """Authoritative, non-identifying operator state projection.
 
 This module reads durable JobSift state and prints a bounded snapshot that the
-operator frontend can safely consume through private GitHub Actions logs.
+operator frontend can consume through public GitHub Actions logs. Review
+items and Sheet identifiers are encrypted before output.
 """
 
 from __future__ import annotations
@@ -24,13 +25,47 @@ from job_scout.delivery_profiles import (
     ClientDeliveryProfile,
     ClientDeliveryProfileStore,
     delivery_profile_control_id,
+    frozen_delivered_links,
 )
-from job_scout.normalization.core import canonicalize_url
+from job_scout.operator_clients import sheet_binding_sha256
+from job_scout.operator_transport import seal_evidence, transport_key
 from job_scout.storage.daily_batches import DailyBatchStore
 from job_scout.storage.factory import create_repository
 
 MAX_PROFILE_SNAPSHOTS = 100
 MAX_BATCH_PREVIEW_ITEMS = 50
+
+_PENDING_PREVIEW_ROWS_SQL = (
+    "SELECT ordinal,export_row_json FROM daily_batch_items "
+    "WHERE batch_id=? ORDER BY ordinal LIMIT ?"
+)
+# The private preview consumes only these four canonical frozen export fields.
+# Missing keys use the existing empty-string default; preserve the entire row
+# if any present preview field is not a JSON string or decoding is unsafe.
+# Python's existing coercion/errors still govern these unusual legacy values.
+_POSTGRES_PENDING_PREVIEW_ROWS_SQL = """
+SELECT i.ordinal, CASE
+    WHEN jsonb_typeof(decoded.payload) = 'object'
+      AND COALESCE(jsonb_typeof(decoded.payload->'Job Title'), 'string') = 'string'
+      AND COALESCE(jsonb_typeof(decoded.payload->'Company Name'), 'string') = 'string'
+      AND COALESCE(jsonb_typeof(decoded.payload->'Job Link'), 'string') = 'string'
+      AND COALESCE(jsonb_typeof(decoded.payload->'Job Platform'), 'string') = 'string'
+    THEN jsonb_build_object(
+        'Job Title', COALESCE(decoded.payload->'Job Title', '""'::jsonb),
+        'Company Name', COALESCE(decoded.payload->'Company Name', '""'::jsonb),
+        'Job Link', COALESCE(decoded.payload->'Job Link', '""'::jsonb),
+        'Job Platform', COALESCE(decoded.payload->'Job Platform', '""'::jsonb)
+    )::text
+    ELSE i.export_row_json
+END AS export_row_json
+FROM daily_batch_items i
+CROSS JOIN LATERAL (
+    SELECT CASE WHEN pg_input_is_valid(i.export_row_json, 'jsonb')
+        THEN i.export_row_json::jsonb END AS payload
+    OFFSET 0
+) decoded
+WHERE i.batch_id=? ORDER BY i.ordinal LIMIT ?
+"""
 
 
 def _b64url(value: bytes) -> str:
@@ -42,6 +77,9 @@ def _sheet_ciphertext(
     profile_id: str,
     spreadsheet_id: str,
     sheet_id: int,
+    binding_sha256: str,
+    client_name: str,
+    destination_name: str,
 ) -> str | None:
     raw_key = os.getenv("JOBSIFT_PROVISIONING_KEY", "").strip()
     if not raw_key:
@@ -60,7 +98,10 @@ def _sheet_ciphertext(
         f"{spreadsheet_id}/edit#gid={sheet_id}"
     )
     payload = json.dumps(
-        {"profile_id": profile_id, "sheet_url": url},
+        {
+            "profile_id": profile_id, "sheet_url": url, "binding_sha256": binding_sha256,
+            "client_name": client_name, "destination_name": destination_name,
+        },
         sort_keys=True,
         separators=(",", ":"),
     ).encode()
@@ -116,30 +157,15 @@ def _delivered_today(
             ),
         ).fetchall()
     }
-    for row in connection.execute(
-        "SELECT i.export_row_json FROM daily_batch_items i "
-        "JOIN daily_batches b ON b.batch_id=i.batch_id "
-        "WHERE b.client_id=? AND b.destination=? "
-        "AND b.status='delivered' "
-        "AND b.delivered_at>=? AND b.delivered_at<?",
-        (
-            profile.client_id,
-            destination,
-            start.isoformat(),
-            end.isoformat(),
-        ),
-    ).fetchall():
-        export = json.loads(row["export_row_json"])
-        link = str(export.get("Job Link", "")).strip()
-        if link:
-            links.add(canonicalize_url(link))
+    links.update(frozen_delivered_links(connection, client_id=profile.client_id,
+                                        destination=destination, start=start, end=end))
     return len(links)
 
 
-def _pending_batch(connection, *, client_id: str, destination: str):
+def _pending_batch(connection, *, client_id: str, destination: str, profile_id: str):
     row = connection.execute(
         "SELECT batch_id,status,assembled_at,requested_quota,selected_count,"
-        "shortfall,counts_json,error,export_before_sha256,export_after_sha256 "
+        "shortfall,counts_json,export_before_sha256,export_after_sha256 "
         "FROM daily_batches WHERE client_id=? AND destination=? "
         "AND status!='delivered' AND (status='prepared' "
         "OR export_before_sha256 IS NOT NULL OR export_after_sha256 IS NOT NULL) "
@@ -150,23 +176,33 @@ def _pending_batch(connection, *, client_id: str, destination: str):
         return None
 
     counts = json.loads(row["counts_json"])
-    item_rows = connection.execute(
-        "SELECT ordinal,export_row_json FROM daily_batch_items "
-        "WHERE batch_id=? ORDER BY ordinal LIMIT ?",
-        (row["batch_id"], MAX_BATCH_PREVIEW_ITEMS),
-    ).fetchall()
-    preview = []
-    for item in item_rows:
-        export = json.loads(item["export_row_json"])
-        preview.append(
-            {
-                "ordinal": item["ordinal"],
-                "title": str(export.get("Job Title", "")).strip(),
-                "company": str(export.get("Company Name", "")).strip(),
-                "link": str(export.get("Job Link", "")).strip(),
-                "platform": str(export.get("Job Platform", "")).strip(),
-            }
-        )
+    key = transport_key(os.getenv("JOBSIFT_PROVISIONING_KEY", "").strip())
+    sealed_preview, preview_count = None, 0
+    if key is not None and row["selected_count"] > 0:
+        item_rows = connection.execute(
+            _POSTGRES_PENDING_PREVIEW_ROWS_SQL
+            if getattr(connection, "is_postgres", False) else _PENDING_PREVIEW_ROWS_SQL,
+            (row["batch_id"], MAX_BATCH_PREVIEW_ITEMS),
+        ).fetchall()
+        preview = []
+        for item in item_rows:
+            export = json.loads(item["export_row_json"])
+            link = str(export.get("Job Link", "")).strip()
+            preview.append(
+                {
+                    "ordinal": item["ordinal"],
+                    "title": str(export.get("Job Title", "")).strip()[:240],
+                    "company": str(export.get("Company Name", "")).strip()[:240],
+                    "link": link if len(link) <= 2048 else None,
+                    "platform": str(export.get("Job Platform", "")).strip()[:80],
+                }
+            )
+        if preview:
+            encoded = json.dumps(preview, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            sealed_preview = seal_evidence(
+                key, encoded, context=f"jobsift-operator-preview-v1:{profile_id}:{row['batch_id']}",
+            )
+            preview_count = len(preview)
 
     allowed_counts = {
         key: counts.get(key)
@@ -196,13 +232,12 @@ def _pending_batch(connection, *, client_id: str, destination: str):
         "selected_count": row["selected_count"],
         "shortfall": row["shortfall"],
         "counts": allowed_counts,
-        "preview": preview,
-        "preview_truncated": row["selected_count"] > len(preview),
+        "preview_ciphertext": sealed_preview,
+        "preview_truncated": row["selected_count"] > preview_count,
         "recovery_required": (
             row["export_before_sha256"] is not None
             or row["export_after_sha256"] is not None
         ),
-        "error": row["error"],
     }
 
 
@@ -262,7 +297,7 @@ def snapshot(repository) -> dict[str, object]:
         for profile_row in profile_rows[:MAX_PROFILE_SNAPSHOTS]:
             profile = _profile_from_row(profile_row)
             destination_row = connection.execute(
-                "SELECT status,spreadsheet_id,sheet_id FROM client_sheet_destinations "
+                "SELECT status,spreadsheet_id,sheet_id,config_sha256,updated_at FROM client_sheet_destinations "
                 "WHERE client_id=? AND destination_id=?",
                 (profile.client_id, profile.destination_id),
             ).fetchone()
@@ -270,6 +305,7 @@ def snapshot(repository) -> dict[str, object]:
                 raise RuntimeError("delivery profile destination is missing")
 
             destination = logical_destination(profile.destination_id)
+            profile_id = delivery_profile_control_id(profile.client_id, profile.destination_id)
             operator_row = (
                 connection.execute(
                     "SELECT display_name,destination_name FROM operator_clients "
@@ -281,29 +317,29 @@ def snapshot(repository) -> dict[str, object]:
             )
             rows.append(
                 {
-                    "profile_id": delivery_profile_control_id(
-                        profile.client_id, profile.destination_id
-                    ),
+                    "profile_id": profile_id,
                     "profile_status": profile.status,
                     "delivery_mode": profile.delivery_mode,
                     "daily_quota": profile.daily_quota,
                     "timezone": profile.timezone,
                     "sheet_status": destination_row["status"],
                     "operator_managed": operator_row is not None,
-                    "client_name": (
-                        operator_row["display_name"] if operator_row is not None else None
-                    ),
-                    "destination_name": (
-                        operator_row["destination_name"] if operator_row is not None else None
-                    ),
+                    "private_labels": operator_row is not None,
+                    # GitHub workflow logs may be public. Both managed names
+                    # travel only in the existing owner-private AEAD envelope.
+                    "client_name": None,
+                    "destination_name": None,
                     "sheet_ciphertext": (
                         _sheet_ciphertext(
-                            profile_id=delivery_profile_control_id(
-                                profile.client_id,
-                                profile.destination_id,
-                            ),
+                            profile_id=profile_id,
                             spreadsheet_id=destination_row["spreadsheet_id"],
                             sheet_id=destination_row["sheet_id"],
+                            client_name=operator_row["display_name"],
+                            destination_name=operator_row["destination_name"],
+                            binding_sha256=sheet_binding_sha256(
+                                profile_id, destination_row["config_sha256"],
+                                destination_row["updated_at"], destination_row["status"],
+                            ),
                         )
                         if operator_row is not None
                         else None
@@ -318,6 +354,7 @@ def snapshot(repository) -> dict[str, object]:
                         connection,
                         client_id=profile.client_id,
                         destination=destination,
+                        profile_id=profile_id,
                     ),
                 }
             )
@@ -335,11 +372,12 @@ def snapshot(repository) -> dict[str, object]:
 
 def main() -> None:
     database_path = Path(os.getenv("JOBSIFT_DATABASE", "/tmp/jobsift.sqlite3"))
-    repository = create_repository(database_path)
-    print(
-        "JOBSIFT_OPERATOR_STATE="
-        + json.dumps(snapshot(repository), sort_keys=True, separators=(",", ":"))
-    )
+    try:
+        repository = create_repository(database_path)
+        payload = json.dumps(snapshot(repository), sort_keys=True, separators=(",", ":"))
+    except Exception:  # noqa: BLE001 - do not echo private backend errors to a public log
+        raise SystemExit("JobSift could not read and protect operator state.") from None
+    print("JOBSIFT_OPERATOR_STATE=" + payload)
 
 
 if __name__ == "__main__":

@@ -60,3 +60,15 @@ def test_reviewed_pilot_summary_keeps_queue_admission_and_delivery_separate():
     assert "Active in final overlay: 1" in summary
     assert "No job was verified or delivered" in summary
     assert "Reviewed Greenhouse pilot" not in discovery_summary(report("success"))
+
+def test_headcount_status_does_not_publish_arbitrary_report_strings():
+    data = report("success")
+    data["headcountlabs"] = {"status": "SYNTHETIC_PRIVATE_TARGET_CANARY"}
+    summary = discovery_summary(data)
+    assert "Headcount Labs discovery: unknown" in summary
+    assert "SYNTHETIC_PRIVATE_TARGET_CANARY" not in summary
+    for status in ("success", "partial", "failed", "skipped", "stopped", "cooldown"):
+        data["headcountlabs"]["status"] = status
+        assert f"Headcount Labs discovery: {status}" in discovery_summary(data)
+    data["headcountlabs"]["status"] = "disabled"
+    assert "Headcount Labs discovery:" not in discovery_summary(data)

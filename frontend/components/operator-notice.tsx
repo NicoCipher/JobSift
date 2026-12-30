@@ -1,5 +1,7 @@
 import type { ReactNode } from "react";
 import { UiIcon } from "@/components/ui-icon";
+import { ExternalLink } from "@/components/external-link";
+import { controlTraceMessage, readControlTrace } from "@/lib/operator-response";
 
 export type FeedbackTone = "error" | "warning" | "success" | "info";
 
@@ -77,5 +79,17 @@ export function OperatorFeedback({
         </OperatorNotice>
       ) : null}
     </div>
+  );
+}
+
+
+export function OperatorTraceNotice({ trace, existingMessage }: { trace: unknown; existingMessage?: string }) {
+  const exact = readControlTrace(trace);
+  if (!exact) return null;
+  return (
+    <p className="metadata">
+      {controlTraceMessage(exact) !== existingMessage ? controlTraceMessage(exact) + " " : null}
+      <ExternalLink href={exact.url}>Run #{exact.run_number} (attempt {exact.run_attempt})</ExternalLink>.
+    </p>
   );
 }

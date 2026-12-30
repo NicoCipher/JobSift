@@ -191,12 +191,12 @@ test("operations control fails closed without server command credentials", async
   // Technical controls stay hidden during normal use; open them explicitly
   // for legacy backend-control regression coverage.
   await page.locator("#manual-controls > summary").click();
-  await expect(page.getByRole("heading", { name: "Operations" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Search", exact: true })).toBeVisible();
   await expect(page.locator(".operator-driving-home")).toBeVisible();
   await expect(page.getByRole("heading", { name: "Find Jobs" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Clients & Sheets" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "System Status" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Run sourcing now" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Run inventory refresh" })).toBeDisabled();
 
   await page.getByText("Advanced sourcing controls", { exact: true }).click();
   await expect(
@@ -259,6 +259,7 @@ test("operator profile catalogue rejects unlisted production controls", () => {
 
 test("control API rejects unconfigured, invalid, and cross-origin mutations", async ({ request }) => {
   const unconfigured = await request.post("/api/control/dispatch", {
+    headers: { Origin: "http://127.0.0.1:3000" },
     data: {
       command: "inventory-refresh",
       workday_targets: "1",
@@ -268,6 +269,7 @@ test("control API rejects unconfigured, invalid, and cross-origin mutations", as
   expect(unconfigured.status()).toBe(503);
 
   const invalidYieldBudget = await request.post("/api/control/dispatch", {
+    headers: { Origin: "http://127.0.0.1:3000" },
     data: {
       command: "inventory-refresh",
       workday_targets: "1",
@@ -278,6 +280,7 @@ test("control API rejects unconfigured, invalid, and cross-origin mutations", as
   expect(invalidYieldBudget.status()).toBe(400);
 
   const invalidProfile = await request.post("/api/control/dispatch", {
+    headers: { Origin: "http://127.0.0.1:3000" },
     data: {
       command: "client-control",
       operation: "pause",
@@ -287,6 +290,7 @@ test("control API rejects unconfigured, invalid, and cross-origin mutations", as
   expect(invalidProfile.status()).toBe(400);
 
   const maliciousTimezone = await request.post("/api/control/dispatch", {
+    headers: { Origin: "http://127.0.0.1:3000" },
     data: {
       command: "client-control",
       operation: "set-timezone",
@@ -297,6 +301,7 @@ test("control API rejects unconfigured, invalid, and cross-origin mutations", as
   expect(maliciousTimezone.status()).toBe(403);
 
   const maliciousBatch = await request.post("/api/control/dispatch", {
+    headers: { Origin: "http://127.0.0.1:3000" },
     data: {
       command: "client-control",
       operation: "release-batch",
@@ -575,7 +580,7 @@ test("unverified latest operator state locks state-dependent controls", async ({
       body: JSON.stringify({
         data: {
           accepted: true,
-          control_request_id: "33333333-3333-4333-8333-333333333333",
+          control_request_id: route.request().postDataJSON().control_request_id,
         },
       }),
     });
@@ -630,7 +635,7 @@ test("unverified latest operator state locks state-dependent controls", async ({
     page.locator(".operator-command-center").getByRole("alert"),
   ).toContainText("Client state could not be verified");
   await expect(page.getByText(/No review batch is blocking/)).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Run sourcing now" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Run inventory refresh" })).toBeDisabled();
   await expect(page.getByRole("button", { name: "Check Sheet", exact: true }).last()).toBeDisabled();
   await expect(page.getByLabel("What do you want to do?")).toBeDisabled();
 
@@ -727,7 +732,7 @@ test("failed status refresh locks actions from the previous verified snapshot", 
 });
 
 test("a newer authoritative snapshot can prove a dispatched command was superseded", async ({ page }) => {
-  const requestedId = "11111111-1111-4111-8111-111111111111";
+  let requestedId = "";
   const newerId = "22222222-2222-4222-8222-222222222222";
   let commandAccepted = false;
 
@@ -757,6 +762,10 @@ test("a newer authoritative snapshot can prove a dispatched command was supersed
               : "2026-10-06T20:00:00Z",
             control_request_id: commandAccepted ? newerId : null,
             confirmed_control_request_id: commandAccepted ? requestedId : null,
+            confirmed_run: commandAccepted ? {
+              status: "completed", conclusion: "success",
+              run_number: 1, url: "https://github.com/NicoCipher/JobSift/actions/runs/1",
+            } : null,
             state_error: null,
             run: {
               id: commandAccepted ? 2 : 1,
@@ -780,6 +789,7 @@ test("a newer authoritative snapshot can prove a dispatched command was supersed
 
   await page.route("**/api/control/dispatch", async (route) => {
     commandAccepted = true;
+    requestedId = route.request().postDataJSON().control_request_id;
     await route.fulfill({
       status: 202,
       contentType: "application/json",
@@ -796,7 +806,7 @@ test("a newer authoritative snapshot can prove a dispatched command was supersed
   // Technical controls stay hidden during normal use; open them explicitly
   // for legacy backend-control regression coverage.
   await page.locator("#manual-controls > summary").click();
-  const runNow = page.getByRole("button", { name: "Run sourcing now" });
+  const runNow = page.getByRole("button", { name: "Run inventory refresh" });
   await expect(runNow).toBeEnabled();
   await runNow.click();
   await expect(runNow).toBeDisabled();
@@ -912,14 +922,14 @@ test("yield-aware scheduling is visible and dispatches guarded bonus capacity", 
   await expect(statusSection.getByText(/72-hour evidence window/)).toBeVisible();
   await expect(statusSection.getByText(/100 bonus targets/)).toBeVisible();
 
-  const findJobsSection = page
+  const searchOptionsSection = page
     .locator("section")
-    .filter({ has: page.getByRole("heading", { name: "Find Jobs" }) });
-  await findJobsSection.getByText("Advanced sourcing controls", { exact: true }).click();
-  await findJobsSection
+    .filter({ has: page.getByRole("heading", { name: "Search options" }) });
+  await searchOptionsSection.getByText("Advanced sourcing controls", { exact: true }).click();
+  await searchOptionsSection
     .getByRole("combobox", { name: "Yield-aware bonus targets" })
     .selectOption("50");
-  await findJobsSection.getByRole("button", { name: "Run custom sourcing" }).click();
+  await searchOptionsSection.getByRole("button", { name: "Run custom sourcing" }).click();
 
   await expect.poll(() => dispatched.length).toBe(1);
   expect(dispatched[0]).toMatchObject({
@@ -978,8 +988,7 @@ test("client Sheet controls keep listed and manual targets explicit", async ({ p
   await page.route("**/api/control/dispatch", async (route) => {
     dispatched.push(route.request().postDataJSON() as Record<string, unknown>);
     stateVersion += 1;
-    lastControlRequestId =
-      `00000000-0000-4000-8000-${String(stateVersion).padStart(12, "0")}`;
+    lastControlRequestId = route.request().postDataJSON().control_request_id;
     await route.fulfill({
       status: 202,
       contentType: "application/json",
@@ -1396,13 +1405,13 @@ test("Clients page shows operator state without exposing opaque identifiers", as
   });
 
   await page.goto("/clients");
-  await expect(page.getByRole("heading", { name: "Clients", level: 1 })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Sheets", level: 1 })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Example client" })).toBeVisible();
   await expect(page.getByText("Active", { exact: true })).toBeVisible();
   await page.locator(".client-card").getByText("Delivery details", { exact: true }).click();
-  await expect(page.locator(".client-card").getByText("Review first", { exact: true })).toBeVisible();
+  await expect(page.locator(".client-card-details").getByText("Review first", { exact: true })).toBeVisible();
   await expect(page.getByText("17", { exact: true })).toBeVisible();
-  await expect(page.getByText("Connected", { exact: true })).toBeVisible();
+  await expect(page.getByText("Sheet ready", { exact: true })).toBeVisible();
   await expect(page.getByText("63 jobs", { exact: true })).toBeVisible();
   await expect(page.getByRole("link", { name: "Review 2 jobs" })).toBeVisible();
   await expect(page.getByText("ad763a0336d92204")).toHaveCount(0);
@@ -1533,7 +1542,7 @@ test("Review shows authoritative evidence and sends only kept jobs", async ({ pa
       body: JSON.stringify({
         data: {
           accepted: true,
-          control_request_id: "22222222-2222-4222-8222-222222222222",
+          control_request_id: route.request().postDataJSON().control_request_id,
         },
       }),
     });
@@ -1700,7 +1709,7 @@ test("Review locks unsafe kept evidence until the operator removes it", async ({
   await expect(send).toBeDisabled();
   await expect(page.getByText(/At least one kept job is no longer safe/)).toBeVisible();
 
-  await page.getByRole("button", { name: "Approve all eligible" }).click();
+  await page.getByRole("button", { name: "Exclude held jobs" }).click();
   await expect(
     page.getByRole("button", { name: "Send 1 job to Example client's Sheet" }),
   ).toBeEnabled();
@@ -1776,8 +1785,16 @@ test("Add Client wizard inspects Sheet and creates a client without internal IDs
 }) => {
   let operation = "";
   let createPayload: Record<string, unknown> | null = null;
+  const inspectRequestId = "33333333-3333-4333-8333-333333333333";
+  const createRequestId = "44444444-4444-4444-8444-444444444444";
 
-  await page.route("**/api/onboarding**", async (route) => {
+  // The capability check is read-only and deliberately unavailable in this fixture.
+  // It must never be mistaken for an onboarding operation or receipt poll.
+  await page.route("**/api/onboarding/google", async (route) => {
+    expect(route.request().method()).toBe("GET");
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ available: false }) });
+  });
+  await page.route(/\/api\/onboarding(?:\?.*)?$/, async (route) => {
     const url = new URL(route.request().url());
     if (route.request().method() === "POST") {
       const body = route.request().postDataJSON() as {
@@ -1792,6 +1809,7 @@ test("Add Client wizard inspects Sheet and creates a client without internal IDs
         body: JSON.stringify({
           data: {
             state: "queued",
+            request_id: operation === "inspect_sheet" ? inspectRequestId : createRequestId,
             control_request_id:
               operation === "inspect_sheet"
                 ? "11111111-1111-4111-8111-111111111111"
@@ -1801,7 +1819,10 @@ test("Add Client wizard inspects Sheet and creates a client without internal IDs
       });
       return;
     }
-    expect(url.searchParams.get("control_request_id")).toBeTruthy();
+    expect(route.request().method()).toBe("GET");
+    expect(url.searchParams.get("control_request_id")).toBe(
+      operation === "inspect_sheet" ? "11111111-1111-4111-8111-111111111111" : "22222222-2222-4222-8222-222222222222",
+    );
     if (operation === "inspect_sheet") {
       await route.fulfill({
         status: 200,
@@ -1809,6 +1830,8 @@ test("Add Client wizard inspects Sheet and creates a client without internal IDs
         body: JSON.stringify({
           data: {
             state: "ready",
+            operation, request_id: inspectRequestId,
+            control_request_id: "11111111-1111-4111-8111-111111111111",
             result: {
               tabs: ["Jobs", "Archive"],
               selected_tab: "Jobs",
@@ -1832,6 +1855,8 @@ test("Add Client wizard inspects Sheet and creates a client without internal IDs
       body: JSON.stringify({
         data: {
           state: "ready",
+          operation, request_id: createRequestId,
+          control_request_id: "22222222-2222-4222-8222-222222222222",
           result: {
             client_name: "Acme Software",
             destination_name: "Acme Software Jobs",
@@ -1847,6 +1872,21 @@ test("Add Client wizard inspects Sheet and creates a client without internal IDs
 
   await page.goto("/clients/new");
   await page.getByLabel("Client name").fill("Acme Software");
+  await expect(page.getByRole("button", { name: "Continue" })).toBeDisabled();
+  await page.getByLabel("Google Sheet URL").fill("https://docs.google.com/spreadsheets/d/sheet123456/edit");
+  await page.getByRole("button", { name: "Inspect Sheet" }).click();
+  await expect(page.getByText("Sheet tab found · 4 headers")).toBeVisible();
+  await page.getByRole("button", { name: "Customize columns" }).click();
+  await expect(page.getByLabel("Job title *")).toHaveValue("Role");
+  await expect(page.getByLabel("Company *")).toHaveValue("Company");
+  await expect(page.getByLabel("Application link *")).toHaveValue("URL");
+  // Editing the selected Sheet invalidates a previously successful receipt.
+  await page.getByLabel("Google Sheet URL").fill("https://docs.google.com/spreadsheets/d/otherfixture/edit");
+  await expect(page.getByRole("button", { name: "Continue" })).toBeDisabled();
+  await expect(page.getByText("Sheet tab found · 4 headers")).toHaveCount(0);
+  await page.getByLabel("Google Sheet URL").fill("https://docs.google.com/spreadsheets/d/sheet123456/edit");
+  await page.getByRole("button", { name: "Inspect Sheet" }).click();
+  await expect(page.getByText(/Required columns recognized/)).toBeVisible();
   await page.getByRole("button", { name: "Continue" }).click();
 
   await page.getByLabel("Role titles").fill("Software Engineer\nBackend Developer");
@@ -1861,23 +1901,12 @@ test("Add Client wizard inspects Sheet and creates a client without internal IDs
   await expect(page.getByText("Review first", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Continue" }).click();
 
-  await page
-    .getByLabel("Google Sheet URL")
-    .fill("https://docs.google.com/spreadsheets/d/sheet123456/edit");
-  await page.getByLabel("Tab").fill("Jobs");
-  await page.getByRole("button", { name: "Inspect Sheet" }).click();
-  await expect(page.getByText("Sheet tab found · 4 headers")).toBeVisible();
-  await expect(page.getByLabel("Job title *")).toHaveValue("Role");
-  await expect(page.getByLabel("Company *")).toHaveValue("Company");
-  await expect(page.getByLabel("Application link *")).toHaveValue("URL");
-  await page.getByRole("button", { name: "Continue" }).click();
-
   await expect(page.getByText("Software Engineer, Backend Developer")).toBeVisible();
   await expect(page.getByText("Last 72 hours · undated jobs excluded")).toBeVisible();
   await page.getByRole("button", { name: "Create client" }).click();
 
   await expect(page.getByRole("heading", { name: "Acme Software is ready" })).toBeVisible();
-  await expect(page.getByRole("link", { name: "View clients", exact: true })).toHaveAttribute(
+  await expect(page.getByRole("link", { name: "View sheets", exact: true })).toHaveAttribute(
     "href",
     "/clients",
   );
@@ -1908,19 +1937,20 @@ test("Add Client wizard stays usable at 320px", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 800 });
   await page.goto("/clients/new");
   await page.getByLabel("Client name").fill("Mobile Client");
-  await page.getByRole("button", { name: "Continue" }).click();
+  await expect(page.getByRole("button", { name: "Continue" })).toBeDisabled();
+  await expect(page.getByLabel("Google Sheet URL")).toBeVisible();
 
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
   );
   expect(overflow).toBeLessThanOrEqual(1);
-  await expect(page.getByRole("heading", { name: "What jobs should JobSift find?" })).toBeVisible();
-  await expect(page.getByLabel("Role titles")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Connect a Google Sheet" })).toBeVisible();
 });
 
 
 test("onboarding backend control reports worker health with a trace reference", async ({ page }) => {
   const controlRequestId = "44444444-4444-4444-8444-444444444444";
+  const requestId = "66666666-6666-4666-8666-666666666666";
 
   await page.route("**/api/onboarding/health", async (route) => {
     await route.fulfill({
@@ -1946,7 +1976,7 @@ test("onboarding backend control reports worker health with a trace reference", 
       status: 202,
       contentType: "application/json",
       body: JSON.stringify({
-        data: { state: "queued", control_request_id: controlRequestId },
+        data: { state: "queued", request_id: requestId, control_request_id: controlRequestId },
         meta: { trace_id: controlRequestId },
       }),
     });
@@ -1958,6 +1988,7 @@ test("onboarding backend control reports worker health with a trace reference", 
       body: JSON.stringify({
         data: {
           state: "ready",
+          request_id: requestId, operation: "health_check",
           control_request_id: controlRequestId,
           result: {
             database_status: "connected",
@@ -1976,4 +2007,74 @@ test("onboarding backend control reports worker health with a trace reference", 
     page.getByText("Backend verified: database and Google authentication are working."),
   ).toBeVisible();
   await expect(page.getByText(controlRequestId)).toBeVisible();
+});
+
+for (const staleContainsTarget of [false, true]) {
+  test(`one confirmed paused registration displays once with stale target: ${staleContainsTarget}`, async ({ page }) => {
+    await page.route("**/api/control/status*", async route => route.fulfill({ json: {
+      data: { control_ready: false, inventory: { state: "active" },
+        targeted_paused_registration: { kind: "targeted_paused_registration",
+          request_id: "01234567-89ab-4cde-8fab-0123456789ab", catalogue_complete: false, controls_available: false,
+          profile: { profile_id: "0123456789abcdef", client_name: "Synthetic newly registered client",
+            destination_name: "Synthetic Sheet", profile_status: "paused", delivery_mode: "review",
+            daily_quota: 1, sheet_status: "ready" },
+        },
+        operator_snapshot: { complete: false, observed_at: null, confirmed_control_request_id: null,
+          state_error: "Full client state not verified", run: null,
+          profiles: staleContainsTarget ? [
+            { profile_id: "0123456789abcdef", operator_managed: true,
+              client_name: "Synthetic newly registered client", destination_name: "Stale Sheet",
+              profile_status: "active", delivery_mode: "review", daily_quota: 1, sheet_status: "ready" },
+            { profile_id: "fedcba9876543210", operator_managed: true,
+              client_name: "Synthetic other client", destination_name: "Other Sheet",
+              profile_status: "paused", delivery_mode: "review", daily_quota: 1, sheet_status: "ready" },
+          ] : [], truncated: staleContainsTarget },
+      },
+    }}));
+    await page.goto("/clients");
+    const targeted = page.getByRole("region", { name: "Confirmed paused registration" });
+    await expect(targeted.getByRole("heading", { name: "Synthetic newly registered client" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Synthetic newly registered client", exact: true })).toHaveCount(1);
+    await expect(page.getByText("Stale Sheet", { exact: true })).toHaveCount(0);
+    if (staleContainsTarget) {
+      await expect(page.getByRole("heading", { name: "Synthetic other client", exact: true })).toBeVisible();
+    }
+    await expect(targeted.getByText("Paused", { exact: true })).toBeVisible();
+    await expect(page.getByText("A saved registration is confirmed below. This is historical evidence, not current delivery activity; live actions remain locked.", { exact: true })).toBeVisible();
+    await expect(page.getByText(/active JobSift operation finishes/)).toHaveCount(0);
+    await expect(targeted.getByText(/Registration confirmed · Paused at registration · Review first/)).toBeVisible();
+    await expect(targeted.getByText(/full client list and controls are still unverified/)).toBeVisible();
+    await expect(targeted.getByRole("button")).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: "Connected Sheets (total unverified)" })).toBeVisible();
+    await page.getByText("Manual sourcing", { exact: true }).click();
+    await expect(page.getByRole("button", { name: "Find jobs now" })).toBeDisabled();
+    await expect(page.getByText("0123456789abcdef")).toHaveCount(0);
+  });
+}
+
+test("canonical stored client remains read-only and no paused diagnostic is merged", async ({ page }) => {
+  await page.route("**/api/control/status*", async route => route.fulfill({ json: {
+    data: { control_ready: false, canonical_display_only: true, inventory: { state: "unverified" },
+      canonical_profile_display: { kind: "canonical_profile_display", catalogue_complete: false, controls_available: false,
+        observed_at: "2026-12-27T00:00:00Z", profile: { profile_id: "0123456789abcdef",
+          client_name: "Synthetic canonical client", destination_name: "Synthetic original Sheet", profile_status: "active",
+          delivery_mode: "review", daily_quota: 1, sheet_status: "ready" }},
+      operator_snapshot: { complete: false, observed_at: null, confirmed_control_request_id: null,
+        state_error: "Full client state not verified", run: null, profiles: [
+          { profile_id: "fedcba9876543210", operator_managed: true, client_name: "Stale diagnostic", destination_name: "Stale Sheet" },
+        ], truncated: true },
+    },
+  }}));
+  await page.goto("/clients");
+  const stored = page.getByRole("region", { name: "Confirmed stored profile" });
+  await expect(stored.getByRole("heading", { name: "Synthetic canonical client" })).toBeVisible();
+  await expect(stored.getByText("Read-only", { exact: true })).toBeVisible();
+  await expect(page.getByText("A stored client configuration is confirmed below. It is read-only; live actions require verified current client state.", { exact: true })).toBeVisible();
+  await expect(page.getByText(/active JobSift operation finishes/)).toHaveCount(0);
+  await expect(stored.getByText(/not confirmation that sourcing or delivery is running/)).toBeVisible();
+  await expect(stored.getByRole("button")).toHaveCount(0);
+  await expect(page.getByText("Stale diagnostic", { exact: true })).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Connected Sheets (total unverified)" })).toBeVisible();
+  await page.getByText("Manual sourcing", { exact: true }).click();
+  await expect(page.getByRole("button", { name: "Find jobs now" })).toBeDisabled();
 });

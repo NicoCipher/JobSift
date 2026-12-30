@@ -24,6 +24,11 @@ from job_scout.export.batch_sheets import (
     sheet_destination,
 )
 from job_scout.orchestration.daily_batch import finalize_daily_batch, prepare_daily_batch
+from job_scout.posting_freshness import (
+    EMPLOYER_PUBLICATION_PROOF_TYPES,
+    AshbyPublicationProof,
+    EmployerPublicationProof,
+)
 from job_scout.search_brief import load_search_brief
 from job_scout.shard_fanin import FanInReport
 from job_scout.sourcing_plan import (
@@ -94,6 +99,8 @@ class LiveRunnerConfig:
     degraded_refresh: FanInReport | None = None
     include_delivered_selected_jobs: bool = True
     priority_greenhouse_evidence: tuple[FanInReport, dict] | None = None
+    # Internal producer only. Must not release any batch during acquisition.
+    prepare_for_auto_profile: bool = False
 
     def __post_init__(self) -> None:
         if self.degraded_refresh is not None and (
@@ -440,7 +447,30 @@ def run_once(
     brief_sha256_override: str | None = None,
     recent_inventory_snapshot: RecentInventorySnapshot | None = None,
     recent_inventory_snapshot_loader: Callable[[], RecentInventorySnapshot] | None = None,
+    ashby_publication_proofs: tuple[AshbyPublicationProof, ...] | None = None,
+    employer_publication_proofs: tuple[EmployerPublicationProof, ...] | None = None,
 ) -> dict[str, object]:
+    # Explicit trusted producer handoff only; never deserialize an authority
+    # from arbitrary Job.raw_metadata or an environment variable. Existing
+    # scheduled/discovery callers supply None. Preparation and release are
+    # separate so a new intake cannot accidentally release an older batch.
+    if ashby_publication_proofs is not None and (
+        config.source_before_delivery or config.auto_release or config.manual_export or config.discard_prepared
+        or any(not isinstance(proof, AshbyPublicationProof) for proof in ashby_publication_proofs)
+    ):
+        raise ValueError("Ashby publication proofs require explicit preparation-only shared inventory scope")
+    if employer_publication_proofs is not None and (
+        config.source_before_delivery or config.auto_release or config.manual_export or config.discard_prepared
+        or any(not isinstance(proof, EMPLOYER_PUBLICATION_PROOF_TYPES) for proof in employer_publication_proofs)
+    ):
+        raise ValueError("Employer publication proofs require explicit preparation-only shared inventory scope")
+    if config.prepare_for_auto_profile and (
+        ashby_publication_proofs is None and employer_publication_proofs is None
+        or not config.profile_managed or not config.run_once or config.validation_only
+        or config.auto_release or config.manual_export or config.discard_prepared
+        or config.source_before_delivery or config.degraded_refresh is not None
+    ):
+        raise ValueError("automatic profile proof producer requires explicit preparation-only authority")
     config.database_path.parent.mkdir(parents=True, exist_ok=True)
     config.csv_path.parent.mkdir(parents=True, exist_ok=True)
     config.reports_dir.mkdir(parents=True, exist_ok=True)
@@ -448,6 +478,32 @@ def run_once(
     from job_scout.strict_release_guard import active_binding, binding_files, guard_before_mutation
 
     binding = active_binding()
+    static_auto_preparation = bool(
+        config.prepare_for_auto_profile and binding is not None and binding.authority == "file"
+    )
+    if static_auto_preparation:
+        from job_scout.compact_core_proof import CoreCompactPublicationProof
+
+        # The original registered file-profile uses the same preparation and
+        # duplicate-safe writer, not a managed Review receipt. Only the
+        # trusted counted producer can supply the actual form proofs/snapshot.
+        # The file binding and current destination are rechecked under the
+        # existing preparation lock. The protected caller still must authorize
+        # both source and counted transport; this is not an authority issuer.
+        proofs = (*(ashby_publication_proofs or ()), *(employer_publication_proofs or ()))
+        if (
+            (binding.client_id, binding.destination_id) != ("nicocipher", "primary-jobs")
+            or config.destination_id != binding.destination_id
+            or config.max_profile_batch_size != 1
+            or brief_override is not None
+            or recent_inventory_snapshot is None
+            or len(recent_inventory_snapshot.jobs) != 1
+            or len(proofs) != 1
+            or isinstance(proofs[0], CoreCompactPublicationProof)
+            or proofs[0].job_id != recent_inventory_snapshot.jobs[0].id
+            or not (recent_inventory_snapshot.jobs[0].description_text or "").strip()
+        ):
+            raise ValueError("static automatic preparation requires one exact full native form proof")
     plan: SourcingPlan | None = None
     brief_path: Path | None = None
     if brief_override is not None:
@@ -488,17 +544,27 @@ def run_once(
             brief = load_search_brief(brief_path)
         plan_id = plan.plan_id
         brief_revision_id = brief_path.stem
+    if static_auto_preparation and (
+        brief.client_id != binding.client_id or plan_id != binding.plan_id
+        or brief_revision_id != binding.revision or brief_sha != binding.digest
+    ):
+        return {"action": "strict_pending_scope_hold"}
     strict_bound = (
         binding is not None and not config.validation_only and not config.manual_export
         and (brief.client_id == binding.client_id or plan_id == binding.plan_id)
         and config.destination_id in {None, binding.destination_id}
     )
     if strict_bound:
+        from job_scout.storage.postgres import PostgresRepository
+
         preflight = guard_before_mutation(
             config.database_path,
             binding,
             plan_path=config.plan_path if brief_override is None else None,
-            reconciliation_allowed=not config.discard_prepared,
+            reconciliation_allowed=(not config.discard_prepared and ashby_publication_proofs is None
+                                    and employer_publication_proofs is None),
+            **({"bound_repository": repository} if static_auto_preparation
+               and type(repository) is PostgresRepository else {}),
         )
         if preflight is not None:
             return preflight
@@ -592,6 +658,23 @@ def run_once(
                 raise ValueError("max_profile_batch_size must be at least 1")
             effective_quota = min(effective_quota, config.max_profile_batch_size)
         profile_auto_release = profile.delivery_mode == "auto"
+        if static_auto_preparation:
+            from job_scout.manual_yield import _US_TAB
+
+            if (profile.status != "active" or not profile_auto_release
+                    or destination_record.purpose != "verified"
+                    or not destination_record.column_mapping.get("Job Description")
+                    or sha256(f"{destination_record.spreadsheet_id}:{destination_record.sheet_id}".encode()).hexdigest()
+                    != _US_TAB):
+                return {"action": "strict_pending_scope_hold"}
+        if config.prepare_for_auto_profile:
+            if not profile_auto_release:
+                raise ValueError("automatic proof preparation scope requires active automatic profile mode")
+            # Acquisition is preparation only; the independently authorized
+            # ordinary managed delivery runner recovers this exact receipt.
+            profile_auto_release = False
+        elif (ashby_publication_proofs is not None or employer_publication_proofs is not None) and profile_auto_release:
+            raise ValueError("Ashby publication proof intake requires a Review-mode profile")
     degraded = config.degraded_refresh
     observation_expires_at = None
     if degraded is not None:
@@ -616,6 +699,12 @@ def run_once(
         repository, client_id=brief.client_id, destination=destination
     )
 
+    if ashby_publication_proofs is not None and unresolved is not None:
+        # Explicit source preparation never reconciles or releases an older
+        # batch even if it also carries Ashby proof; that is a separate action.
+        return {"action": "ashby_publication_scope_hold", "batch_id": unresolved.batch_id}
+    if employer_publication_proofs is not None and unresolved is not None:
+        return {"action": "employer_publication_scope_hold", "batch_id": unresolved.batch_id}
     if degraded is not None and unresolved is not None:
         # Reconcile-only when the append already landed. Never allow a degraded
         # run to publish an older pending batch outside its observed job set.
@@ -1009,6 +1098,15 @@ def run_once(
     evaluation_id = (
         f"{scope}:{brief.client_id}:{evaluation.evaluated_at.astimezone(UTC).isoformat()}"
     )
+    candidate_id_set = set(candidate_ids)
+    scoped_ashby_proofs = (
+        tuple(proof for proof in ashby_publication_proofs if proof.job_id in candidate_id_set)
+        if ashby_publication_proofs is not None else None
+    )
+    scoped_employer_proofs = (
+        tuple(proof for proof in employer_publication_proofs if proof.job_id in candidate_id_set)
+        if employer_publication_proofs is not None else None
+    )
     request = DailyBatchRequest(
         client_id=brief.client_id,
         destination=destination,
@@ -1027,7 +1125,8 @@ def run_once(
         unknown_posting_age_policy=brief.posting_freshness.unknown_policy,
         freshness_evaluated_at=(
             evaluation.evaluated_at
-            if brief.posting_freshness.max_age_hours is not None
+            if brief.posting_freshness.max_age_hours is not None or scoped_ashby_proofs is not None
+            or scoped_employer_proofs is not None
             else None
         ),
         observation_expires_at=observation_expires_at,
@@ -1040,6 +1139,12 @@ def run_once(
         brief_sha256=brief_sha,
         completeness=completeness,
         source_failures=failures,
+        ashby_publication_proofs=scoped_ashby_proofs,
+        employer_publication_proofs=scoped_employer_proofs,
+        managed_proof_delivery_mode=(
+            "auto" if config.prepare_for_auto_profile and not static_auto_preparation else None
+        ),
+        static_auto_prepared="static-auto-v1" if static_auto_preparation else None,
     )
     batch = prepare_daily_batch(repository=repository, request=request)
     if config.manual_export:
@@ -1063,7 +1168,7 @@ def run_once(
     if (
         profile is not None
         and not config.validation_only
-        and profile.delivery_mode == "review"
+        and (profile.delivery_mode == "review" or config.prepare_for_auto_profile)
         and batch.selected_count == 0
     ):
         empty_payload = _batch_payload(
@@ -1256,4 +1361,6 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    from job_scout.service.sentry_errors import run_cli
+
+    run_cli("live_runner", main)

@@ -27,9 +27,19 @@ from job_scout.export.batch_sheets import (
     parse_sheet_destination,
 )
 from job_scout.export.csv_exporter import export_row
-from job_scout.posting_freshness import delivery_posting_freshness_disposition
-from job_scout.provider_delivery_policy import source_publish_allowed
-from job_scout.storage.daily_batches import DailyBatchStore
+from job_scout.posting_freshness import (
+    delivery_posting_freshness_disposition,
+    requires_staged_employer_proof,
+)
+from job_scout.provider_delivery_policy import (
+    greenhouse_export_link_held,
+    known_duplicate_or_stale_posting,
+    source_publish_allowed,
+)
+from job_scout.storage.daily_batches import (
+    DailyBatchStore,
+    require_paired_registered_sheet,
+)
 from job_scout.storage.sqlite import SQLiteRepository
 
 
@@ -56,12 +66,32 @@ def _delivery_priority_key(candidate):
 
 
 def _freshness_disposition(request, candidate) -> str | None:
-    if not source_publish_allowed(candidate.job.source, request):
+    job = candidate.job
+    from job_scout.compact_core_proof import CoreCompactPublicationProof, requires_compact_proof
+
+    mandatory_only = False
+    if requires_compact_proof(job):
+        proof = request.publication_proof_for(job.id, job.source)
+        if not isinstance(proof, CoreCompactPublicationProof) or not proof.matches_request_match(request, candidate.match):
+            return "provider_publication_paused"
+        mandatory_only = proof.mandatory_only_verified is not None
+    if candidate.lifecycle_blocks_publication:
+        return "posting_closed"
+    if candidate.greenhouse_pair_held:
+        return "provider_publication_paused"
+    if (
+        (request.requires_strong_posting_proof(job.source) or requires_staged_employer_proof(job))
+        and candidate.match.decision is not MatchDecision.STRONG_MATCH and not mandatory_only
+    ):
+        return "provider_publication_paused"
+    if greenhouse_export_link_held(job) or not source_publish_allowed(job.source, request) or known_duplicate_or_stale_posting(
+        job.source, job.source_board_id, job.source_job_id,
+    ):
         return "provider_publication_paused"
     return delivery_posting_freshness_disposition(
         job=candidate.job,
-        proof=request.original_publication_proof_for(candidate.job.id),
-        require_original_proof=request.original_publication_proofs is not None,
+        proof=request.publication_proof_for(candidate.job.id, candidate.job.source),
+        require_original_proof=request.requires_publication_proof(candidate.job.source),
         max_age_hours=request.max_posting_age_hours,
         unknown_policy=request.unknown_posting_age_policy,
         evaluated_at=request.freshness_evaluated_at,
@@ -103,9 +133,14 @@ def _assemble(request, candidates):
         if qualified_members[group]:
             continue
         reasons = {candidate_freshness[v.job.id] for v in members}
+        # An already closed alias should not hide why another alias is held.
+        if len(reasons) > 1:
+            reasons.discard("posting_closed")
         suppressed_reason[group] = (
             "provider_publication_paused"
             if reasons == {"provider_publication_paused"}
+            else "posting_closed"
+            if reasons == {"posting_closed"}
             else "posting_time_invalid"
             if "posting_time_invalid" in reasons
             else "posting_age_unknown"
@@ -221,27 +256,13 @@ def _assemble(request, candidates):
         provider_paused_suppressed_groups=sum(
             reason == "provider_publication_paused" for reason in suppressed_reason.values()
         ),
+        closed_posting_suppressed_groups=sum(
+            reason == "posting_closed" for reason in suppressed_reason.values()
+        ),
         company_cap_suppressed_groups=len(company_cap_groups),
         selected_groups=len(selected),
     )
     return counts, selected, dispositions, [export_row(v.job) for v in selected]
-
-
-def _require_three_slot_history_guard(request: DailyBatchRequest) -> None:
-    """The opt-in policy cannot run against pre-vacancy-history code."""
-    cap = request.max_jobs_per_employer_per_batch
-    if cap is None or cap < 3:
-        return
-    from job_scout.storage.daily_batches import BatchCandidate
-
-    try:
-        from job_scout.greenhouse_identity import bind_greenhouse_posting
-    except ImportError as error:
-        raise BatchConflict("three-slot policy requires the vacancy-history upgrade") from error
-    if not callable(bind_greenhouse_posting) or not {
-        "vacancy_identity_held", "employer_cap_one",
-    }.issubset(BatchCandidate.__dataclass_fields__):
-        raise BatchConflict("three-slot policy requires the vacancy-history upgrade")
 
 
 def prepare_daily_batch(
@@ -249,7 +270,6 @@ def prepare_daily_batch(
     repository: SQLiteRepository,
     request: DailyBatchRequest,
 ) -> DailyBatchResult:
-    _require_three_slot_history_guard(request)
     # CSV paths resolve as in run_pipeline; Sheets destinations have stable URI identity.
     destination = request.destination
     if destination.startswith("gsheet:"):
@@ -284,13 +304,20 @@ def finalize_daily_batch(
     expected_generation_id: str | None = None,
     reconcile_only: bool = False,
     confirmed_existing_only: bool = False,
+    expected_profile_control_sha256: str | None = None,
+    static_auto_control=None,
 ) -> DailyBatchResult:
     if confirmed_existing_only and (not reconcile_only or expected_generation_id is None):
         raise ValueError("confirmed-only recovery requires an exact generation and reconcile-only mode")
     from job_scout.strict_release_guard import active_binding
 
     binding = active_binding()
-    initialized_only = confirmed_existing_only or binding is not None
+    if static_auto_control is not None and (
+        binding is None or binding.authority != "file" or expected_generation_id is None
+        or reconcile_only or confirmed_existing_only or expected_profile_control_sha256 is not None
+    ):
+        raise ValueError("static automatic commitment requires exact file-authorized fresh append")
+    initialized_only = confirmed_existing_only or binding is not None or static_auto_control is not None
     store = (
         DailyBatchStore(repository, initialize=False)
         if initialized_only else DailyBatchStore(repository)
@@ -299,11 +326,17 @@ def finalize_daily_batch(
     generation_id = DailyBatchStore._require_generation(
         result, expected_generation_id
     )
+    if static_auto_control is not None and not result.request.destination.startswith("client-sheet:"):
+        raise ValueError("static automatic commitment requires registered Sheet")
     if result.status == "delivered":
         return result
-    if not reconcile_only:
-        _require_three_slot_history_guard(result.request)
-    require_original_proof = result.request.original_publication_proofs is not None
+    require_paired_registered_sheet(result.request.client_id, result.request.destination)
+    require_original_proof = result.request.uses_bound_publication_proof
+    if expected_profile_control_sha256 is not None and (
+        reconcile_only or not result.request.destination.startswith("client-sheet:")
+        or result.request.managed_proof_delivery_mode != "auto"
+    ):
+        raise ValueError("automatic control commitment requires an automatic registered fresh append")
     if reconcile_only and not result.request.destination.startswith("client-sheet:"):
         raise ValueError("reconcile-only is supported for registered client Sheets")
     if result.request.destination.startswith("gsheet:"):
@@ -315,7 +348,7 @@ def finalize_daily_batch(
                 publisher.inspect,
                 publisher.publish,
                 expected_generation_id=generation_id,
-                **({"publish_checked": publisher.publish} if require_original_proof else {}),
+                publish_checked=publisher.publish,
             )
         except BatchConflict as error:
             if str(error).startswith("prepared posting is no longer fresh at delivery:"):
@@ -351,11 +384,13 @@ def finalize_daily_batch(
                 publisher.publish,
                 expected_generation_id=generation_id,
                 reconcile_only=reconcile_only,
-                **(
-                    {"publish_checked": publisher.publish}
-                    if binding is not None or require_original_proof else {}
-                ),
+                publish_checked=publisher.publish,
                 **({"confirmed_existing_only": True} if confirmed_existing_only else {}),
+                **({"expected_profile_control_sha256": expected_profile_control_sha256}
+                   if expected_profile_control_sha256 is not None else {}),
+                **({"static_auto_control": static_auto_control} if static_auto_control is not None else {}),
+                **({"after_commit": publisher.project_confirmed_dates}
+                   if not reconcile_only and publisher.project_date else {}),
             )
         except RetryableDestinationConflict:
             raise

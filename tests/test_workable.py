@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 
 import httpx
 import pytest
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, HttpUrl, ValidationError
 from test_client_sheet_destinations import CLIENT, FakeClientSheet, register
 
 from job_scout import inventory_refresh, shard_fanin
@@ -10,6 +10,8 @@ from job_scout.ats_canary import persist_workable_canary
 from job_scout.collectors.workable import WorkableCollector
 from job_scout.domain.daily_batch import DailyBatchRequest
 from job_scout.domain.models import CollectionStatus, RemoteStatus, SearchBrief, SourceTarget
+from job_scout.export.batch_sheets import SHEET_COLUMNS
+from job_scout.export.csv_exporter import export_row
 from job_scout.orchestration.daily_batch import finalize_daily_batch, prepare_daily_batch
 from job_scout.production_registry import ProductionSourceRegistry, ProductionTarget
 from job_scout.shard_fanin import persist_shard_artifacts
@@ -23,6 +25,7 @@ from job_scout.workable_canary_runner import collect_workable_canary, core_cohor
 NOW = datetime(2026, 12, 12, 19, tzinfo=UTC)
 TARGET = SourceTarget(board_id="Flosum", company="Flosum")
 CODE = "AABBCCDDEE"
+VACANCY = f"https://apply.workable.com/flosum/j/{CODE}"
 ROW = {
     "shortcode": CODE,
     "title": "Software Engineer",
@@ -91,8 +94,23 @@ def test_first_publication_needs_three_independent_fields_and_exact_detail():
     assert job.posted_at == datetime(2026, 12, 12, tzinfo=UTC)
     assert job.remote_status == RemoteStatus.REMOTE
     assert job.eligible_countries == {"United States"}
-    assert str(job.apply_url) == f"https://apply.workable.com/flosum/j/{CODE}/apply"
+    assert job.apply_url is None
+    assert str(job.canonical_url) == export_row(job)["Job Link"] == VACANCY
     assert job.id == collect()[0].jobs[0].id
+
+
+def test_undocumented_fields_cannot_supply_a_direct_apply_url():
+    result, reqs = collect(
+        rows=[ROW | {"url": VACANCY + "/apply"}],
+        detail=DETAIL | {
+            "application_url": VACANCY + "/apply",
+            "applyUrl": "https://example.invalid/not-the-vacancy",
+        },
+    )
+    assert result.status is CollectionStatus.SUCCESS
+    assert len(reqs) == 2
+    assert result.jobs[0].apply_url is None
+    assert export_row(result.jobs[0])["Job Link"] == VACANCY
 
 
 @pytest.mark.parametrize(
@@ -316,8 +334,9 @@ def _workable_canary_registry():
     )
 
 
+@pytest.mark.parametrize("legacy_frozen_link", [False, True])
 def test_workable_real_shard_fanin_and_sheet_retry(
-    tmp_path, monkeypatch, align_workable_fixture_clocks
+    tmp_path, monkeypatch, align_workable_fixture_clocks, legacy_frozen_link
 ):
     registry = _workable_canary_registry()
     plan, selected, manifest = inventory_refresh.build_refresh_plan(registry=registry, cohort=10)
@@ -357,6 +376,11 @@ def test_workable_real_shard_fanin_and_sheet_retry(
     assert run.metrics.postings_with_trustworthy_timestamps == 1
     ids = InventoryRunStore(repo).job_ids(run.run_id)
     assert len(ids) == 2
+    vacancy_job = next(job for job in artifact.targets[0].jobs if job.posted_at is not None)
+    if legacy_frozen_link:
+        # Synthetic pre-upgrade payload, with the former guessed apply path.
+        repo.upsert_job(vacancy_job.model_copy(update={"apply_url": HttpUrl(VACANCY + "/apply")}))
+    frozen_link = VACANCY + "/apply" if legacy_frozen_link else VACANCY
     brief = SearchBrief(client_id=CLIENT, target_roles=[ROLE_NAME])
     evaluate_inventory_run(
         repository=repo, run_id=run.run_id, brief=brief, retention_hours=72, evaluated_at=NOW
@@ -386,17 +410,26 @@ def test_workable_real_shard_fanin_and_sheet_retry(
     batch = prepare_daily_batch(repository=repo, request=request)
     assert batch.selected_count == 1
     assert batch.counts.unknown_age_suppressed_groups == 1
+    assert DailyBatchStore(repo).export_rows(batch.batch_id)[0]["Job Link"] == frozen_link
     sheet.uncertain = True
     args = {"repository": repo, "batch_id": batch.batch_id, "sheets_gateway": sheet}
     assert finalize_daily_batch(**args).status == "failed"
     assert sheet.append_calls == 1
+    if legacy_frozen_link:
+        # Recollection after an uncertain append must not rewrite the old journal.
+        repo.upsert_job(vacancy_job)
     monkeypatch.setenv("JOBSIFT_WORKABLE_CANARY_ENABLED", "false")
     assert finalize_daily_batch(**args).status == "delivered"
     assert sheet.append_calls == 1
     assert len(sheet.values) == 2
+    assert sheet.values[1][SHEET_COLUMNS.index("Job Link")] == frozen_link
+    assert DailyBatchStore(repo).export_rows(batch.batch_id)[0]["Job Link"] == frozen_link
     assert (
         prepare_daily_batch(
-            repository=repo, request=request.model_copy(update={"idempotency_key": "next-canary"})
+            repository=repo, request=request.model_copy(update={
+                "idempotency_key": "next-canary",
+                "evidence_sha256": DailyBatchStore(repo).evidence_digest(brief.client_id, ids),
+            })
         ).selected_count
         == 0
     )

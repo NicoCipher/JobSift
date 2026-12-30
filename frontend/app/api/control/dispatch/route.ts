@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { ownerApiGuard } from "../../../../lib/owner-auth";
+import { isOwner, ownerApiGuard, ownerAuthConfigured, validOwnerLoginOrigin } from "../../../../lib/owner-auth";
 import { NextRequest, NextResponse } from "next/server";
 import { canonicalTimeZone, validBatchId, validGenerationId, validRemovedOrdinals } from "../../../../lib/control-validation";
-import { verifyOperatorCapability } from "../../../../lib/operator-capability";
+import { verifyOperatorCapability, operatorCapabilityKey } from "../../../../lib/operator-capability";
+import { standingSourceDispatchAdmission } from "../../../../lib/standing-source-server";
 import { configuredOperatorProfilesRaw, isOperatorProfileAllowed } from "../../../../lib/operator-profiles";
 
 export const dynamic = "force-dynamic";
@@ -34,12 +35,6 @@ const deliveryOperations = new Set([
 
 function clean(value: unknown, max = 160): string {
   return typeof value === "string" ? value.trim().slice(0, max) : "";
-}
-
-function sameOrigin(request: NextRequest): boolean {
-  const origin = request.headers.get("origin");
-  const site = request.headers.get("sec-fetch-site");
-  return (!origin || origin === request.nextUrl.origin) && (!site || site === "same-origin");
 }
 
 function invalid(message: string) {
@@ -100,50 +95,76 @@ async function setWorkflowState(enabled: boolean) {
   );
 }
 
-async function dispatch(workflow: string, inputs: Record<string, string>) {
+function dispatchError(controlRequestId: string, uncertain: boolean, status: number) {
+  return NextResponse.json(
+    {
+      error: {
+        code: uncertain ? "CONTROL_DISPATCH_UNCONFIRMED" : "CONTROL_DISPATCH_FAILED",
+        message: uncertain
+          ? "JobSift could not confirm whether the command was accepted. Check status before trying again."
+          : "GitHub did not accept the JobSift command.",
+        stage: "workflow_dispatch",
+        control_request_id: controlRequestId,
+        retryable: false,
+      },
+    },
+    { status, headers: { "Cache-Control": "no-store", "X-Request-ID": controlRequestId } },
+  );
+}
+
+const CONTROL_REQUEST_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+async function dispatch(workflow: string, inputs: Record<string, string>, requestedId?: unknown) {
   const token = githubToken();
   if (!token) return controlUnavailable();
-  const controlRequestId = randomUUID();
-  const response = await fetch(
-    `https://api.github.com/repos/${owner}/${repo}/actions/workflows/${encodeURIComponent(workflow)}/dispatches`,
-    {
-      method: "POST",
-      headers: {
-        Accept: "application/vnd.github+json",
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-        "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "JobSift-operator-control",
-      },
-      body: JSON.stringify({
-        ref: "main",
-        inputs: { ...inputs, control_request_id: controlRequestId },
-      }),
-      cache: "no-store",
-      signal: AbortSignal.timeout(10000),
-    },
-  );
-  if (response.status !== 204) {
-    return NextResponse.json(
+  if (requestedId !== undefined &&
+      (typeof requestedId !== "string" || !CONTROL_REQUEST_ID.test(requestedId))) {
+    return invalid("Invalid control request correlation ID.");
+  }
+  const controlRequestId = typeof requestedId === "string" ? requestedId.toLowerCase() : randomUUID();
+  let response: Response;
+  try {
+    response = await fetch(
+      `https://api.github.com/repos/${owner}/${repo}/actions/workflows/${encodeURIComponent(workflow)}/dispatches`,
       {
-        error: {
-          code: "CONTROL_DISPATCH_FAILED",
-          message: "GitHub did not accept the JobSift command.",
+        method: "POST",
+        headers: {
+          Accept: "application/vnd.github+json",
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+          "X-GitHub-Api-Version": "2022-11-28",
+          "User-Agent": "JobSift-operator-control",
         },
+        body: JSON.stringify({
+          ref: "main",
+          inputs: { ...inputs, control_request_id: controlRequestId },
+        }),
+        cache: "no-store",
+        signal: AbortSignal.timeout(10000),
       },
-      { status: 502, headers: { "Cache-Control": "no-store" } },
     );
+  } catch (error) {
+    // A transport failure may happen AFTER GitHub received the dispatch. Never
+    // repeat it or claim rejection: the original request ID still identifies it.
+    return dispatchError(controlRequestId, true,
+      error instanceof Error && error.name === "TimeoutError" ? 504 : 502);
+  }
+  if (response.status !== 204) {
+    // A definitive 4xx rejection is different from a timeout, gateway failure,
+    // or undocumented response. Do not turn ambiguous acceptance into a retry.
+    const uncertain = response.status < 400 || response.status >= 500 || response.status === 408;
+    return dispatchError(controlRequestId, uncertain, 502);
   }
   return NextResponse.json(
     { data: { accepted: true, workflow, control_request_id: controlRequestId } },
-    { status: 202, headers: { "Cache-Control": "no-store" } },
+    { status: 202, headers: { "Cache-Control": "no-store", "X-Request-ID": controlRequestId } },
   );
 }
 
 export async function POST(request: NextRequest) {
   const ownerDenied = ownerApiGuard(request);
   if (ownerDenied) return ownerDenied;
-  if (!sameOrigin(request)) {
+  if (!validOwnerLoginOrigin(request)) {
     return NextResponse.json(
       { error: { code: "FORBIDDEN", message: "Cross-origin control requests are not allowed." } },
       { status: 403, headers: { "Cache-Control": "no-store" } },
@@ -161,6 +182,29 @@ export async function POST(request: NextRequest) {
   }
 
   const command = clean(body.command, 40);
+  // Explicit source-only intent may never fall back to an uncounted inventory
+  // job. It is independent of client display/control state and is freshly
+  // admitted via actual GitHub runtime metadata before dispatch.
+  if (command === "source-now") {
+    if (!ownerAuthConfigured() || !isOwner(request)) return NextResponse.json({ error: { code: "FORBIDDEN",
+      message: "A verified owner session is required for standing sourcing." } }, { status: 403, headers: { "Cache-Control": "no-store" } });
+    const admission=await standingSourceDispatchAdmission(githubToken());
+    if (admission==="existing") return NextResponse.json({ error: { code: "SOURCE_HOUR_ALREADY_STARTED",
+      message: "A source run already exists this hour. Check its activity; no new search was requested." } },
+      { status: 409, headers: { "Cache-Control": "no-store" } });
+    if (admission!=="ready") {
+      return NextResponse.json({ error: { code: "SOURCE_ADMISSION_HELD",
+        message: "Standing sourcing is not ready. No search was requested." } },
+        { status: 503, headers: { "Cache-Control": "no-store" } });
+    }
+    return dispatch(inventoryWorkflow, { standing_source_only: "true" }, body.control_request_id);
+  }
+  if (process.env.JOBSIFT_CANONICAL_PROFILE_DISPLAY_PIN?.trim()) {
+    return NextResponse.json({ error: { code: "CONTROL_ADMISSION_HELD",
+      message: "Read-only canonical client display is active. Live controls stay locked." } },
+      { status: 503, headers: { "Cache-Control": "no-store" } });
+  }
+
   if (command === "inventory-schedule-pause") return setWorkflowState(false);
   if (command === "inventory-schedule-resume") return setWorkflowState(true);
 
@@ -178,7 +222,7 @@ export async function POST(request: NextRequest) {
       workday_targets: targets,
       workday_detail_concurrency: concurrency,
       yield_extra_budget: yieldExtraBudget,
-    });
+    }, body.control_request_id);
   }
 
   if (command === "client-control") {
@@ -204,7 +248,7 @@ export async function POST(request: NextRequest) {
         profileId,
       ) &&
       !verifyOperatorCapability(
-        githubToken(),
+        operatorCapabilityKey(),
         profileId,
         profileCapability,
       )
@@ -261,7 +305,7 @@ export async function POST(request: NextRequest) {
       batch_id: batchId,
       removed_ordinals: removedOrdinals,
       expected_generation_id: expectedGenerationId,
-    });
+    }, body.control_request_id);
   }
 
   return invalid("Unsupported JobSift control command.");

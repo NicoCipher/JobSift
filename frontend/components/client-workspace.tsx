@@ -2,10 +2,13 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { operatorMode } from "@/lib/api/client";
 import type { ManagedProfile } from "@/components/operations-control";
 import { UiIcon } from "@/components/ui-icon";
-import { readOperatorJson } from "@/lib/operator-response";
-import { OperatorFeedback, OperatorNotice } from "@/components/operator-notice";
+import { ControlDispatchUnconfirmed, noEffectControlResult, readOperatorJson, sendWorkflowCommand } from "@/lib/operator-response";
+import { clearUnconfirmedDispatch, readUnconfirmedDispatch, UNCONFIRMED_DISPATCH_PREFIX } from "@/lib/unconfirmed-control";
+import { OperatorFeedback, OperatorNotice, OperatorTraceNotice } from "@/components/operator-notice";
+import { DeferredReview } from "@/components/deferred-review";
 import { ExternalLink } from "@/components/external-link";
 import { useOperatorConfirmation } from "@/components/operator-confirmation";
 
@@ -58,6 +61,7 @@ type OperatorSnapshot = {
     url: string;
   } | null;
   state_error: string | null;
+  control_trace?: unknown;
   run: {
     run_number: number;
     status: string;
@@ -73,6 +77,20 @@ type ControlStatus = {
   control_ready: boolean;
   inventory: { state: string };
   operator_snapshot: OperatorSnapshot;
+  canonical_display_only?: boolean;
+  canonical_profile_display?: {
+    kind: "canonical_profile_display"; catalogue_complete: false; controls_available: false;
+    observed_at: string; profile: { profile_id: string; client_name: string; destination_name: string;
+      profile_status: "paused" | "active"; delivery_mode: "review" | "auto"; daily_quota: number; sheet_status: "ready" | "disabled" };
+  };
+  targeted_paused_registration?: {
+    kind: "targeted_paused_registration";
+    observed_at?: string;
+    catalogue_complete: false;
+    controls_available: false;
+    profile: { profile_id: string; client_name: string; destination_name: string;
+      profile_status: "paused"; delivery_mode: "review"; daily_quota: 1; sheet_status: "ready" };
+  };
 };
 
 type ReviewItem = {
@@ -166,7 +184,9 @@ function reasonText(reason: string) {
 export function ClientWorkspace({
   profiles,
   surface,
+  showDeferredReview = false,
 }: {
+  showDeferredReview?: boolean;
   profiles: ManagedProfile[];
   surface: "clients" | "review";
 }) {
@@ -179,7 +199,24 @@ export function ClientWorkspace({
   const [awaitingFreshState, setAwaitingFreshState] = useState(false);
   const [reviews, setReviews] = useState<Record<string, ReviewLoad>>({});
   const [removed, setRemoved] = useState<Record<string, number[]>>({});
+  const [reviewFilter, setReviewFilter] = useState<"all" | "ready" | "held">("all");
+  const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
+
+  async function copyJobLink(url: string) {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedUrl(url);
+      window.setTimeout(() => {
+        setCopiedUrl((current) => (current === url ? null : current));
+      }, 1800);
+    } catch {
+      setMessageTone("warning");
+      setMessage("Could not copy automatically. Use Open job to copy the official URL from your browser.");
+    }
+  }
   const pendingControlRequestId = useRef<string | null>(null);
+  const uncertainRequestId = useRef<string | null>(null);
+  const uncorrelatedHold = useRef(false);
   const statePollTimer = useRef<number | null>(null);
   const reviewPollTimer = useRef<number | null>(null);
   const mutationContext = useRef<{
@@ -190,14 +227,20 @@ export function ClientWorkspace({
   } | null>(null);
 
   const latestSnapshot = status?.operator_snapshot;
+  const targeted = status?.targeted_paused_registration;
+  const canonical = status?.canonical_profile_display;
+  const canonicalOnly = status?.canonical_display_only === true;
+  const targetedProfileId = canonical?.profile.profile_id ?? targeted?.profile.profile_id;
   const stateVerified =
     status !== null &&
     !statusError &&
     !awaitingFreshState &&
+    !targeted && !canonicalOnly && !canonical &&
     latestSnapshot?.complete === true &&
     latestSnapshot?.truncated !== true;
 
   const configured = useMemo(() => {
+    if (canonicalOnly) return [];
     const catalogue = new Map(
       profiles.map((profile) => [profile.profile_id, profile] as const),
     );
@@ -215,14 +258,14 @@ export function ClientWorkspace({
         });
       }
     }
-    return [...catalogue.values()].map((profile) => ({
+    return [...catalogue.values()].filter((profile) => profile.profile_id !== targetedProfileId).map((profile) => ({
       config: profile,
       state:
         latestSnapshot?.profiles.find(
           (snapshot) => snapshot.profile_id === profile.profile_id,
         ) ?? null,
     }));
-  }, [profiles, latestSnapshot]);
+  }, [profiles, latestSnapshot, targetedProfileId, canonicalOnly]);
 
   const pending = stateVerified
     ? configured.filter(
@@ -232,6 +275,14 @@ export function ClientWorkspace({
 
   const loadStatus = useCallback(async () => {
     try {
+      const stored = readUnconfirmedDispatch();
+      if (!pendingControlRequestId.current && stored) {
+        pendingControlRequestId.current = stored;
+        uncertainRequestId.current = stored;
+        setAwaitingFreshState(true);
+        setMessageTone("warning");
+        setMessage(new ControlDispatchUnconfirmed(stored).message);
+      }
       const requestId = pendingControlRequestId.current;
       const url = requestId
         ? `/api/control/status?control_request_id=${encodeURIComponent(requestId)}`
@@ -240,14 +291,33 @@ export function ClientWorkspace({
       const body = (await readJson(response)) as { data: ControlStatus };
       setStatus(body.data);
       setStatusError("");
-      if (
-        requestId &&
+      const noEffect = requestId === pendingControlRequestId.current
+        ? noEffectControlResult(body.data.operator_snapshot.control_trace, requestId) : null;
+      if (noEffect && requestId) {
+        clearUnconfirmedDispatch(requestId);
+        pendingControlRequestId.current = readUnconfirmedDispatch();
+        uncertainRequestId.current = pendingControlRequestId.current;
+        setAwaitingFreshState(uncorrelatedHold.current || Boolean(pendingControlRequestId.current));
+        mutationContext.current = null;
+        setMessageTone(noEffect.tone);
+        setMessage(noEffect.message);
+        if (pendingControlRequestId.current || uncorrelatedHold.current) {
+          setMessageTone("warning");
+          setMessage(new ControlDispatchUnconfirmed(pendingControlRequestId.current).message);
+        }
+      } else if (
+        requestId && pendingControlRequestId.current === requestId &&
+        (uncertainRequestId.current !== requestId ||
+          (body.data.operator_snapshot.confirmed_run?.status === "completed" &&
+            Boolean(body.data.operator_snapshot.confirmed_run.conclusion))) &&
         body.data.operator_snapshot.complete === true &&
         !body.data.operator_snapshot.truncated &&
         body.data.operator_snapshot.confirmed_control_request_id === requestId
       ) {
-        pendingControlRequestId.current = null;
-        setAwaitingFreshState(false);
+        clearUnconfirmedDispatch(requestId);
+        pendingControlRequestId.current = readUnconfirmedDispatch();
+        uncertainRequestId.current = pendingControlRequestId.current;
+        setAwaitingFreshState(uncorrelatedHold.current || Boolean(pendingControlRequestId.current));
         const context = mutationContext.current;
         mutationContext.current = null;
         const run = body.data.operator_snapshot.confirmed_run;
@@ -278,6 +348,10 @@ export function ClientWorkspace({
           setMessageTone("success");
           setMessage("JobSift confirmed the updated client state.");
         }
+        if (pendingControlRequestId.current || uncorrelatedHold.current) {
+          setMessageTone("warning");
+          setMessage(new ControlDispatchUnconfirmed(pendingControlRequestId.current).message);
+        }
       }
       return body.data;
     } catch (error) {
@@ -288,24 +362,48 @@ export function ClientWorkspace({
     }
   }, []);
 
+  const pollForFreshState = useCallback((attempt = 0) => {
+    function schedule(index: number) {
+      if (statePollTimer.current !== null) window.clearTimeout(statePollTimer.current);
+      const delay = index < 8 ? 1500 : 5000;
+      statePollTimer.current = window.setTimeout(async () => {
+        await loadStatus();
+        if (pendingControlRequestId.current && index < 60) {
+          schedule(index + 1);
+        }
+      }, delay);
+    }
+    schedule(attempt);
+  }, [loadStatus]);
+
   useEffect(() => {
-    void loadStatus();
+    let cancelled = false;
+    function refresh() {
+      void loadStatus().then(() => {
+        if (!cancelled && pendingControlRequestId.current) pollForFreshState();
+      });
+    }
+    function onStorage(event: StorageEvent) {
+      if (!event.key?.startsWith(UNCONFIRMED_DISPATCH_PREFIX)) return;
+      if (event.newValue === "rejected" &&
+          event.key === UNCONFIRMED_DISPATCH_PREFIX + pendingControlRequestId.current) {
+        pendingControlRequestId.current = null;
+        uncertainRequestId.current = null;
+        setAwaitingFreshState(uncorrelatedHold.current);
+        setMessageTone("warning");
+        setMessage("The command was not accepted. Check the current state before trying again.");
+      }
+      refresh();
+    }
+    refresh();
+    window.addEventListener("storage", onStorage);
     return () => {
+      cancelled = true;
+      window.removeEventListener("storage", onStorage);
       if (statePollTimer.current !== null) window.clearTimeout(statePollTimer.current);
       if (reviewPollTimer.current !== null) window.clearTimeout(reviewPollTimer.current);
     };
-  }, [loadStatus]);
-
-  function pollForFreshState(attempt = 0) {
-    if (statePollTimer.current !== null) window.clearTimeout(statePollTimer.current);
-    const delay = attempt < 8 ? 1500 : 5000;
-    statePollTimer.current = window.setTimeout(async () => {
-      await loadStatus();
-      if (pendingControlRequestId.current && attempt < 60) {
-        pollForFreshState(attempt + 1);
-      }
-    }, delay);
-  }
+  }, [loadStatus, pollForFreshState]);
 
   async function mutate(
     payload: Record<string, string>,
@@ -316,6 +414,18 @@ export function ClientWorkspace({
       clientName?: string;
     },
   ) {
+    const unresolved = readUnconfirmedDispatch();
+    if (unresolved) {
+      if (!pendingControlRequestId.current) {
+        pendingControlRequestId.current = unresolved;
+        uncertainRequestId.current = unresolved;
+      }
+      setAwaitingFreshState(true);
+      setMessageTone("warning");
+      setMessage(new ControlDispatchUnconfirmed(unresolved).message);
+      pollForFreshState();
+      return;
+    }
     if (!stateVerified) {
       setMessageTone("error");
       setMessage(
@@ -327,16 +437,12 @@ export function ClientWorkspace({
     setMessageTone("info");
     setMessage("");
     try {
-      const response = await fetch("/api/control/dispatch", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      const body = (await readJson(response)) as {
+      const body = (await sendWorkflowCommand(payload)) as {
         data?: { control_request_id?: unknown };
       };
       const requestId = body.data?.control_request_id;
       if (!validControlRequestId(requestId)) {
+        uncorrelatedHold.current = true;
         setMessageTone("warning");
         setMessage(
           "Command accepted, but JobSift could not correlate the confirmation. Controls remain locked until you reload after it finishes.",
@@ -346,12 +452,24 @@ export function ClientWorkspace({
       }
       mutationContext.current = context ?? null;
       pendingControlRequestId.current = requestId.toLowerCase();
+      uncertainRequestId.current = pendingControlRequestId.current;
       setAwaitingFreshState(true);
       setMessage("JobSift is applying the change…");
       pollForFreshState();
     } catch (error) {
-      setMessageTone("error");
-      setMessage(error instanceof Error ? error.message : "The JobSift command failed.");
+      if (error instanceof ControlDispatchUnconfirmed) {
+        mutationContext.current = context ?? null;
+        pendingControlRequestId.current = error.controlRequestId;
+        uncertainRequestId.current = error.controlRequestId;
+        if (!error.controlRequestId) uncorrelatedHold.current = true;
+        setAwaitingFreshState(true);
+        setMessageTone("warning");
+        setMessage(error.message);
+        if (error.controlRequestId) pollForFreshState();
+      } else {
+        setMessageTone("error");
+        setMessage(error instanceof Error ? error.message : "The JobSift command failed.");
+      }
     } finally {
       setBusy(false);
     }
@@ -360,7 +478,8 @@ export function ClientWorkspace({
   async function clientAction(
     config: ManagedProfile,
     state: ProfileSnapshot,
-    operation: "pause" | "resume" | "sheet-check" | "sheet-enable" | "run-now",
+    operation: "pause" | "resume" | "sheet-check" | "sheet-enable" | "sheet-disable" | "run-now" | "set-quota" | "set-mode" | "set-timezone",
+    value?: string,
   ) {
     if (
       operation === "pause" &&
@@ -374,14 +493,19 @@ export function ClientWorkspace({
     ) {
       return;
     }
+    if (operation === "sheet-disable" && !(await ask({ title: "Disable this Google Sheet?", description: `New deliveries to ${config.client_name} will stop. Existing rows remain in the Sheet.`, confirmLabel: "Disable Sheet", tone: "danger" }))) return;
+    if (operation === "set-quota" && (!value || !/^\d+$/.test(value) || Number(value) < 1 || Number(value) > 2000)) return;
+    if (operation === "set-mode" && value !== "review" && value !== "auto") return;
+    if (operation === "set-timezone" && !value?.trim()) return;
+    if (operation === "set-mode" && value === "auto" && !(await ask({title:"Enable automatic delivery?",description:`Eligible verified jobs may be sent to ${config.client_name} without another manual review, within the existing delivery guards.`,confirmLabel:"Enable automatic delivery"}))) return;
     await mutate({
       command: "client-control",
       operation,
       profile_id: state.profile_id,
       profile_capability: state.control_capability ?? "",
-      daily_quota: String(state.daily_quota ?? 100),
-      delivery_mode: state.delivery_mode ?? "review",
-      timezone: "Africa/Lagos",
+      daily_quota: operation === "set-quota" ? value! : String(state.daily_quota ?? 100),
+      delivery_mode: operation === "set-mode" ? value! : state.delivery_mode ?? "review",
+      timezone: operation === "set-timezone" ? value!.trim() : "Africa/Lagos",
       batch_id: "",
     });
   }
@@ -578,46 +702,121 @@ export function ClientWorkspace({
   }
 
   if (surface === "clients") {
+    const totalSent =
+      stateVerified &&
+      configured.length > 0 &&
+      configured.every(({ state }) => typeof state?.delivered_today === "number")
+        ? configured.reduce((sum, { state }) => sum + (state?.delivered_today ?? 0), 0)
+        : null;
+    const totalQuota =
+      stateVerified &&
+      configured.length > 0 &&
+      configured.every(({ state }) => typeof state?.daily_quota === "number")
+        ? configured.reduce((sum, { state }) => sum + (state?.daily_quota ?? 0), 0)
+        : null;
+    const totalWaiting =
+      stateVerified &&
+      configured.length > 0 &&
+      configured.every(({ state }) => !state?.batch_id || typeof state.selected_count === "number")
+        ? configured.reduce(
+            (sum, { state }) =>
+              sum + (state?.batch_id && state.delivery_mode === "review" ? state.selected_count ?? 0 : 0),
+            0,
+          )
+        : null;
+    const autoCount = stateVerified
+      ? configured.filter(({ state }) => state?.delivery_mode === "auto").length
+      : null;
+
     return (
       <div className="operator-workspace">
         {confirmationDialog}
-        <section className="section-block client-page-head">
-          <div>
-            <h2><UiIcon name="users" size={23}/> Clients</h2>
-            <p>
-              See what&apos;s been sent, what needs review, and whether each Google Sheet is connected.
-            </p>
-          </div>
-          <div className="client-page-actions">
-            <Link href="/clients/new" className="secondary-link"><UiIcon name="users" size={18} /> Add a client</Link>
-            <details className="client-extra-tools">
-              <summary>Manual sourcing</summary>
-              <p className="metadata">Only use this when needed. A sourcing run may consume Neon and GitHub Actions allowance.</p>
-              <button
-                type="button"
-                disabled={busy || !status?.control_ready || !stateVerified}
-                onClick={() => void findJobs()}
-              >
-                {busy ? "Starting…" : "Find jobs now"}
-              </button>
-            </details>
-          </div>
-        </section>
+        <div className="js-sheets-summary-wrap">
+          <dl className="operator-driving-metrics js-sheets-metrics" aria-label="Sheets summary">
+            <div>
+              <dt><UiIcon name="send" size={12} /> Sent today</dt>
+              <dd>{totalSent === null ? "—" : totalSent.toLocaleString()}{totalQuota !== null ? <span className="js-metric-denom">/{totalQuota.toLocaleString()}</span> : null}</dd>
+            </div>
+            <div>
+              <dt><UiIcon name="clock" size={12} /> Jobs waiting</dt>
+              <dd>{count(totalWaiting)}</dd>
+            </div>
+            <div>
+              <dt><UiIcon name="bolt" size={12} /> Auto mode</dt>
+              <dd>{count(autoCount)}</dd>
+            </div>
+          </dl>
+          <p className="js-scope-note">
+            {canonicalOnly ? "Full connected-Sheet totals are not verified." : targeted ? "One registration is confirmed below. Full connected-Sheet totals are not verified." :
+              <>Totals across all {configured.length} connected sheet{configured.length === 1 ? "" : "s"} (including paused).</>}
+          </p>
+        </div>
 
-        {status && !status.control_ready ? (
+        <div className="js-sheets-toolbar">
+          <h2>Connected Sheets ({targeted || canonicalOnly ? "total unverified" : configured.length})</h2>
+          <Link href="/clients/new" className="js-add-sheet-btn">
+            <UiIcon name="plus" size={16} />
+            <span>Add a sheet</span>
+          </Link>
+        </div>
+
+        {status && !status.control_ready && !canonical && !targeted && !canonicalOnly ? (
           <div className="notice" role="status">
-            Client controls are unavailable. Return Home to check what&apos;s happening before making changes.
+            Client controls are unavailable. {operatorMode ? <Link href="/settings#client-state-recovery">Check connection settings</Link> : <Link href="/operations">Check Search</Link>} before making changes.
           </div>
         ) : null}
         <OperatorFeedback error={statusError} message={message} messageTone={messageTone} onRetry={() => void loadStatus()} />
+        <OperatorTraceNotice trace={latestSnapshot?.control_trace} existingMessage={message} />
         {!stateVerified && status ? (
-          <div className="notice">
-            Current client state is not fully verified. Actions stay locked until the
-            active JobSift operation finishes.
+          <div className="notice" role="status">
+            {canonical ? "A stored client configuration is confirmed below. It is read-only; live actions require verified current client state."
+              : targeted ? "A saved registration is confirmed below. This is historical evidence, not current delivery activity; live actions remain locked."
+              : canonicalOnly ? "Read-only mode is active, but no confirmed client record is available. The full list and live controls are unverified."
+              : awaitingFreshState ? "A previous command is awaiting confirmation. Actions remain locked until its result and current client state are verified."
+              : "Current client state is not confirmed. Actions stay locked until it is verified."}
           </div>
         ) : null}
 
-        <section className="client-grid" aria-label="JobSift clients">
+        {canonical ? (
+          <section className="client-grid js-sheets-list" aria-label="Confirmed stored profile">
+            <article className="client-card js-sheet-row">
+              <div className="client-card-head">
+                <div className="client-card-title">
+                  <span className="js-sheet-dot" data-tone="amber" aria-hidden="true" />
+                  <div style={{ minWidth: 0 }}>
+                    <h3>{canonical.profile.client_name}</h3>
+                    <p>{canonical.profile.destination_name}</p>
+                  </div>
+                </div>
+                <span className="client-state paused">Read-only</span>
+              </div>
+              <p className="js-sheet-meta-line">Stored profile {canonical.profile.profile_status} · {canonical.profile.delivery_mode === "review" ? "Review first" : "Automatic preference"} · {canonical.profile.daily_quota} daily cap</p>
+              <p className="metadata">This is a confirmed stored configuration, not confirmation that sourcing or delivery is running. Full client state and controls remain unverified.</p>
+            </article>
+          </section>
+        ) : null}
+
+        {targeted ? (
+          <section className="client-grid js-sheets-list" aria-label="Confirmed paused registration">
+            <article className="client-card js-sheet-row">
+              <div className="client-card-head">
+                <div className="client-card-title">
+                  <span className="js-sheet-dot" data-tone="amber" aria-hidden="true" />
+                  <div style={{ minWidth: 0 }}>
+                    <h3>{targeted.profile.client_name}</h3>
+                    <p>{targeted.profile.destination_name}</p>
+                  </div>
+                </div>
+                <span className="client-state paused">{canonicalOnly ? "Read-only" : "Paused"}</span>
+              </div>
+              {canonicalOnly ? <p className="metadata">Separate historical registration, not the canonical client catalogue.</p> : null}
+              <p className="js-sheet-meta-line">Registration confirmed · Paused at registration · Review first · 1 daily cap</p>
+              <p className="metadata">{targeted.observed_at && !Number.isNaN(Date.parse(targeted.observed_at)) ? `Last verified registration: ${new Date(targeted.observed_at).toLocaleString()}. ` : ""}This proves the saved registration, not current delivery activity. The full client list and controls are still unverified.</p>
+            </article>
+          </section>
+        ) : null}
+
+        <section className="client-grid js-sheets-list" aria-label="JobSift clients">
           {configured.length ? (
             configured.map(({ config, state }) => {
               const waiting = !stateVerified || !state
@@ -629,16 +828,36 @@ export function ClientWorkspace({
               const lastResult =
                 funnel?.overall?.confirmed_matches_0_24h ??
                 funnel?.overall?.other_rules_survived_0_24h;
+              const quotaRatio =
+                stateVerified &&
+                typeof state?.delivered_today === "number" &&
+                typeof state?.daily_quota === "number" &&
+                state.daily_quota > 0
+                  ? Math.min(100, Math.round((state.delivered_today / state.daily_quota) * 100))
+                  : null;
+              const dotTone =
+                !stateVerified || state?.profile_status === "paused" || state?.sheet_status !== "ready"
+                  ? "amber"
+                  : waiting !== null && waiting > 0
+                    ? "cyan"
+                    : "emerald";
+              const sheetStatusLabel = !stateVerified
+                ? "Unverified"
+                : state?.sheet_status === "ready"
+                  ? "Sheet ready"
+                  : state?.sheet_status === "disabled"
+                    ? "Sheet disabled"
+                    : "Sheet unknown";
               return (
                 <article
-                  className="client-card"
+                  className="client-card js-sheet-row"
                   id={clientAnchor(config)}
                   key={config.profile_id}
                 >
                   <div className="client-card-head">
                     <div className="client-card-title">
-                      <span className="client-avatar"><UiIcon name="briefcase" size={24} /></span>
-                      <div>
+                      <span className="js-sheet-dot" data-tone={dotTone} aria-hidden="true" />
+                      <div style={{ minWidth: 0 }}>
                         <h3>{config.client_name}</h3>
                         <p>{config.destination_name}</p>
                       </div>
@@ -654,19 +873,25 @@ export function ClientWorkspace({
                     </span>
                   </div>
 
-                  <div className="client-facts">
-                    <div><span><UiIcon name="send" size={15} /> Jobs sent today</span><strong>{count(stateVerified ? state?.delivered_today : null)}</strong></div>
-                    <div><span><UiIcon name="clock" size={15} /> Waiting for you</span><strong>{count(waiting)}</strong></div>
-                    <div><span><UiIcon name="sheet" size={15} /> Google Sheet</span><strong>{!stateVerified ? "Not verified" : state?.sheet_status === "ready" ? "Connected" : state?.sheet_status === "disabled" ? "Needs attention" : "Unknown"}</strong></div>
-                  </div>
-                  <details className="client-card-details">
-                    <summary>Delivery details</summary>
-                    <div className="client-facts">
-                      <div><span>Delivery mode</span><strong>{!stateVerified ? "—" : state?.delivery_mode === "auto" ? "Automatic" : state?.delivery_mode === "review" ? "Review first" : "—"}</strong></div>
-                      <div><span>Daily job limit</span><strong>{count(stateVerified ? state?.daily_quota : null)}</strong></div>
-                      <div><span>Last matching result</span><strong>{!stateVerified || lastResult === undefined ? "Not verified" : `${lastResult.toLocaleString()} jobs`}</strong></div>
+                  {quotaRatio !== null ? (
+                    <div className="js-meter-block" style={{ gap: 6 }}>
+                      <div className="js-sheet-cap-row">
+                        <span>{state?.delivery_mode === "auto" ? "Auto delivery" : "Review first"}</span>
+                        <span className="js-sheet-cap-nums">{count(state?.delivered_today)} / {count(state?.daily_quota)} daily cap</span>
+                      </div>
+                      <div className="js-track">
+                        <div className="js-fill" data-tone={state?.profile_status === "paused" ? "amber" : quotaRatio >= 90 ? "amber" : "emerald"} style={{ width: `${quotaRatio}%` }} />
+                      </div>
                     </div>
-                  </details>
+                  ) : null}
+
+                  <p className="js-sheet-meta-line">
+                    <span><strong>{count(stateVerified ? state?.delivered_today : null)}</strong> sent today</span>
+                    <span aria-hidden="true">·</span>
+                    <span><strong>{count(waiting)}</strong> waiting</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{sheetStatusLabel}</span>
+                  </p>
 
                   {state?.recovery_required ? (
                     <div className="error">
@@ -677,10 +902,10 @@ export function ClientWorkspace({
                     <div className="notice">This client cannot receive new jobs until the Sheet is ready.</div>
                   ) : null}
 
-                  <div className="client-actions">
+                  <div className="client-actions js-sheet-actions">
                     {stateVerified && state?.recovery_required ? (
-                      <Link className="client-primary-action" href="/operations#review-queue">
-                        <UiIcon name="shield" size={17} /> Check safe delivery recovery
+                      <Link className="client-primary-action" href={operatorMode ? "/dashboard#review-queue" : "/operations#review-queue"}>
+                        <UiIcon name="shield" size={16} /> Check safe delivery recovery
                       </Link>
                     ) : stateVerified && state && state.sheet_status !== "ready" ? (
                       <button
@@ -689,7 +914,7 @@ export function ClientWorkspace({
                         disabled={busy || !state}
                         onClick={() => state ? void clientAction(config, state, state.sheet_status === "disabled" ? "sheet-enable" : "sheet-check") : undefined}
                       >
-                        <UiIcon name="sheet" size={17}/> {state?.sheet_status === "disabled" ? "Verify and re-enable Sheet" : "Check Google Sheet"}
+                        <UiIcon name="sheet" size={16}/> {state?.sheet_status === "disabled" ? "Verify and re-enable Sheet" : "Check Google Sheet"}
                       </button>
                     ) : stateVerified && state?.profile_status === "paused" ? (
                       <button
@@ -698,18 +923,45 @@ export function ClientWorkspace({
                         disabled={busy || !state}
                         onClick={() => state ? void clientAction(config, state, "resume") : undefined}
                       >
-                        <UiIcon name="play" size={17}/> Resume deliveries
+                        <UiIcon name="play" size={16}/> Resume deliveries
                       </button>
                     ) : waiting !== null && waiting > 0 ? (
                       <Link className="client-primary-action" href={`/review#${clientAnchor(config)}`}>
-                        <UiIcon name="review" size={17}/> Review {waiting.toLocaleString()} job{waiting === 1 ? "" : "s"}
+                        <UiIcon name="review" size={16}/> Review {waiting.toLocaleString()} job{waiting === 1 ? "" : "s"}
                       </Link>
                     ) : (
                       <span className="client-action-note">
-                        <UiIcon name={waiting === null ? "clock" : "check"} size={17} /> {waiting === null ? "Waiting for a verified update" : "No action needed right now"}
+                        <UiIcon name={waiting === null ? "clock" : "check"} size={15} /> {waiting === null ? "Awaiting verified update" : "No action needed"}
                       </span>
                     )}
-                    <details className="client-card-details client-more-actions">
+                  </div>
+
+                  <div className="js-sheet-disclosures">
+                    <details className="client-card-details js-quiet-disclosure">
+                      <summary>Delivery details</summary>
+                      <div className="client-facts js-inline-facts">
+                        <div><span>Delivery mode</span><strong>{!stateVerified ? "—" : state?.delivery_mode === "auto" ? "Automatic" : state?.delivery_mode === "review" ? "Review first" : "—"}</strong></div>
+                        <div><span>Daily job limit</span><strong>{count(stateVerified ? state?.daily_quota : null)}</strong></div>
+                        <div><span>Last matching result</span><strong>{!stateVerified || lastResult === undefined ? "Not verified" : `${lastResult.toLocaleString()} jobs`}</strong></div>
+                      </div>
+                    </details>
+                    {operatorMode && state ? <details className="client-card-details js-client-settings js-quiet-disclosure">
+                      <summary>Client settings</summary>
+                      <form className="js-client-setting-form" onSubmit={event => { event.preventDefault(); void clientAction(config, state, "set-quota", String(new FormData(event.currentTarget).get("quota") ?? "")); }}>
+                        <label>Daily job limit <input name="quota" type="number" min="1" max="2000" required key={`quota-${state.daily_quota}-${stateVerified}`} defaultValue={stateVerified && state.daily_quota !== null ? state.daily_quota : undefined} disabled={busy || !stateVerified || !status?.control_ready} /></label>
+                        <button type="submit" className="secondary-action" disabled={busy || !stateVerified || !status?.control_ready}>Save limit</button>
+                      </form>
+                      <form className="js-client-setting-form" onSubmit={event => { event.preventDefault(); void clientAction(config, state, "set-mode", String(new FormData(event.currentTarget).get("mode") ?? "")); }}>
+                        <label>Delivery mode <select name="mode" key={`mode-${state.delivery_mode}-${stateVerified}`} defaultValue={stateVerified && state.delivery_mode ? state.delivery_mode : ""} required disabled={busy || !stateVerified || !status?.control_ready}><option value="" disabled>Choose a mode</option><option value="review">Review first</option><option value="auto">Automatic</option></select></label>
+                        <button type="submit" className="secondary-action" disabled={busy || !stateVerified || !status?.control_ready}>Save mode</button>
+                      </form>
+                      <form className="js-client-setting-form" onSubmit={event => { event.preventDefault(); void clientAction(config, state, "set-timezone", String(new FormData(event.currentTarget).get("timezone") ?? "")); }}>
+                        <label>Set delivery timezone <input name="timezone" placeholder="Africa/Lagos" required disabled={busy || !stateVerified || !status?.control_ready} /></label>
+                        <button type="submit" className="secondary-action" disabled={busy || !stateVerified || !status?.control_ready}>Save timezone</button>
+                      </form>
+                      <p className="metadata">Changes apply only to this client and need a confirmed update.</p>
+                    </details> : null}
+                    <details className="client-card-details client-more-actions js-quiet-disclosure">
                       <summary>More actions</summary>
                       <div className="client-extra-actions">
                         {state?.profile_status === "active" ? (
@@ -721,6 +973,7 @@ export function ClientWorkspace({
                             Pause deliveries
                           </button>
                         ) : null}
+                        {operatorMode && state?.sheet_status === "ready" ? <button type="button" disabled={busy || !stateVerified || !status?.control_ready} onClick={() => void clientAction(config,state,"sheet-disable")}>Disable Sheet</button> : null}
                         {state?.sheet_status === "ready" ? (
                           <button
                             type="button"
@@ -754,12 +1007,27 @@ export function ClientWorkspace({
             })
           ) : (
             <div className="empty">
-              <h3>{stateVerified ? "No clients added yet" : "Client details are not verified"}</h3>
+              <h3>{stateVerified ? "No clients added yet" : canonical || targeted ? "Other client records are not confirmed" : "Client details are not verified"}</h3>
               <p>{stateVerified ? "Add your first client to set up job delivery." : "Check your connection before assuming no clients exist."}</p>
-              {stateVerified ? <Link href="/clients/new">Add your first client</Link> : null}
+              {stateVerified ? <Link href="/clients/new">Add your first client</Link> : operatorMode ? <Link href="/settings#client-state-recovery">Check client connection</Link> : null}
             </div>
           )}
         </section>
+
+        <details className="client-extra-tools js-sheets-manual">
+          <summary>Manual sourcing</summary>
+          <div className="js-details-body" style={{ paddingTop: 12 }}>
+            <p className="metadata">Only use this when needed. A sourcing run may consume Neon and GitHub Actions allowance.</p>
+            <button
+              type="button"
+              className="secondary-action"
+              disabled={busy || !status?.control_ready || !stateVerified}
+              onClick={() => void findJobs()}
+            >
+              {busy ? "Starting…" : "Find jobs now"}
+            </button>
+          </div>
+        </details>
       </div>
     );
   }
@@ -767,23 +1035,31 @@ export function ClientWorkspace({
   return (
     <div className="operator-workspace">
       {confirmationDialog}
-      <section className="section-block client-page-head">
-        <div>
-          <h2><UiIcon name="review" size={23}/> Review jobs</h2>
-          <p>
-            Check the jobs waiting for your approval before anything is sent to a client&apos;s Google Sheet.
-          </p>
-        </div>
-        <button type="button" disabled={busy} onClick={() => void loadStatus()}>
-          <UiIcon name="refresh" size={17}/> Refresh
+      <div className="js-review-topbar js-review-topbar-slim">
+        <button type="button" className="secondary-action js-refresh-btn" disabled={busy} onClick={() => void loadStatus()}>
+          <UiIcon name="refresh" size={16} />
+          <span>Refresh</span>
         </button>
-      </section>
+      </div>
 
       <OperatorFeedback error={statusError} message={message} messageTone={messageTone} onRetry={() => void loadStatus()} />
+        <OperatorTraceNotice trace={latestSnapshot?.control_trace} existingMessage={message} />
       {!stateVerified && status ? (
         <div className="notice">
           Review actions are locked until JobSift verifies the latest client state.
         </div>
+      ) : null}
+
+      {showDeferredReview && stateVerified ? (
+        <section aria-label="Needs Review" className="review-batches">
+          <h3>Needs Review</h3>
+          {configured.filter(({ state }) => state?.operator_managed && state.profile_status === "active").map(({ config, state }) => (
+            <div key={config.profile_id}>
+              <h4>{config.client_name}</h4>
+              <DeferredReview profile={config.profile_id} capability={state?.control_capability ?? ""} />
+            </div>
+          ))}
+        </section>
       ) : null}
 
       {pending.length ? (
@@ -817,13 +1093,13 @@ export function ClientWorkspace({
                       {state.selected_count === 1 ? "" : "s"} waiting · {config.destination_name}
                     </p>
                   </div>
-                  <Link className="operator-text-link" href={`/clients#${clientAnchor(config)}`}><UiIcon name="arrow-right" size={16}/> Back to client</Link>
+                  <Link className="operator-text-link js-back-link" href={`/clients#${clientAnchor(config)}`}><UiIcon name="arrow-left" size={15}/> Back to sheets</Link>
                 </div>
 
                 {state.recovery_required ? (
                   <OperatorNotice tone="error" title="Delivery needs safe recovery">
                     <p>The last Sheet write is uncertain. Sending again is locked to prevent duplicates.</p>
-                    <Link href="/operations#review-queue">Open safe recovery</Link>
+                    <Link href={operatorMode ? "/dashboard#review-queue" : "/operations#review-queue"}>Open safe recovery</Link>
                   </OperatorNotice>
                 ) : load.state === "idle" ? (
                   <button
@@ -842,150 +1118,252 @@ export function ClientWorkspace({
                   </OperatorNotice>
                 ) : review ? (
                   <>
-                    <div className="review-summary">
-                      <div><span>Prepared</span><strong>{review.selected_count.toLocaleString()}</strong></div>
-                      <div><span>Kept</span><strong>{keptCount.toLocaleString()}</strong></div>
-                      <div><span>Removed</span><strong>{removedOrdinals.length.toLocaleString()}</strong></div>
-                      <div><span>Freshness limit</span><strong>{review.freshness_limit_hours ? `${review.freshness_limit_hours}h` : "Not set"}</strong></div>
+                    <div className="review-summary js-review-strip" aria-label="Review batch summary">
+                      <div><strong>{review.selected_count.toLocaleString()}</strong><span>prepared</span></div>
+                      <div><strong>{keptCount.toLocaleString()}</strong><span>kept</span></div>
+                      <div><strong>{removedOrdinals.length.toLocaleString()}</strong><span>removed</span></div>
+                      <div><strong>{review.freshness_limit_hours ? `${review.freshness_limit_hours}h` : "—"}</strong><span>max age</span></div>
                     </div>
 
-                    <div className="review-toolbar">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setRemoved((current) => ({
-                            ...current,
-                            [batchId]: review.items
-                              .filter((item) => !item.release_ready)
-                              .map((item) => item.ordinal),
-                          }))
-                        }
-                      >
-                        Approve all eligible
-                      </button>
-                      <span>
-                        Every kept job is re-checked again immediately before Sheet delivery.
-                      </span>
-                    </div>
+                    {(() => {
+                      const readyItems = review.items.filter((item) => item.release_ready);
+                      const heldItems = review.items.filter((item) => !item.release_ready);
+                      const readyCount = readyItems.length;
+                      const heldCount = heldItems.length;
+                      const visibleItems = review.items.filter((item) =>
+                        reviewFilter === "ready"
+                          ? item.release_ready
+                          : reviewFilter === "held"
+                            ? !item.release_ready
+                            : true,
+                      );
+                      const remainingAllowance =
+                        typeof state.daily_quota === "number" && typeof state.delivered_today === "number"
+                          ? Math.max(0, state.daily_quota - state.delivered_today)
+                          : null;
 
-                    <div className="review-list">
-                      {review.items.map((item) => {
+                      const renderReviewItem = (item: (typeof review.items)[number]) => {
                         const isRemoved = removedOrdinals.includes(item.ordinal);
+                        const isCopied = item.application_link !== null && copiedUrl === item.application_link;
+                        const hasHoldInfo = item.review_reasons.length > 0 || item.warnings.length > 0;
+                        const isHeld = !item.release_ready;
+                        const remoteLabel =
+                          item.remote_status === "remote"
+                            ? "Remote"
+                            : item.remote_status === "hybrid"
+                              ? "Hybrid"
+                              : item.remote_status === "onsite"
+                                ? "On-site"
+                                : "Work mode unclear";
+                        const locationMentionsRemote =
+                          item.remote_status === "remote" &&
+                          Boolean(item.location && /remote/i.test(item.location));
                         return (
                           <article
-                            className={`review-job${isRemoved ? " removed" : ""}`}
+                            className={`review-job js-review-row${isHeld ? " is-held" : ""}${isRemoved ? " removed" : ""}`}
                             key={item.ordinal}
                           >
-                            <div className="review-job-main">
-                              <div>
-                                <div className="review-job-title">
-                                  <h4>{item.title || "Untitled job"}</h4>
-                                  <span className={`status ${item.decision}`}>
-                                    {humanDecision(item.decision)}
-                                  </span>
-                                </div>
+                            <div className="review-job-head">
+                              <div className="review-job-title-block">
+                                <h4>{item.title || "Untitled job"}</h4>
                                 <p className="review-company">{item.company || "Unknown company"}</p>
-                                <div className="review-evidence">
-                                  <span>{postingAge(item)}</span>
-                                  <span>{item.source || "Unknown source"}</span>
-                                  <span>{item.remote_status === "remote" ? "Remote" : item.remote_status === "hybrid" ? "Hybrid" : item.remote_status === "onsite" ? "On-site" : "Work mode unclear"}</span>
-                                  {item.location ? <span>{item.location}</span> : null}
-                                </div>
                               </div>
-                              <div className="review-job-actions">
-                                {item.application_link ? (
-                                  <ExternalLink href={item.application_link}>Open job</ExternalLink>
-                                ) : null}
-                                <button
-                                  type="button"
-                                  aria-pressed={isRemoved}
-                                  onClick={() =>
-                                    setRemoved((current) => {
-                                      const values = new Set(current[batchId] ?? []);
-                                      if (values.has(item.ordinal)) values.delete(item.ordinal);
-                                      else values.add(item.ordinal);
-                                      return { ...current, [batchId]: [...values].sort((a, b) => a - b) };
-                                    })
-                                  }
-                                >
-                                  {isRemoved ? "Keep" : "Remove"}
-                                </button>
-                              </div>
+                              <span className={`status ${item.decision}`}>
+                                {humanDecision(item.decision)}
+                              </span>
                             </div>
 
-                            {item.matched_reasons.length ? (
-                              <div className="review-why">
-                                <strong>Why it matched</strong>
-                                <ul>
-                                  {item.matched_reasons.map((reason) => (
-                                    <li key={reason}>{reasonText(reason)}</li>
-                                  ))}
-                                </ul>
-                              </div>
-                            ) : null}
-                            {item.review_reasons.length ? (
-                              <div className="review-warning">
-                                <strong>Needs attention</strong>
-                                <ul>
-                                  {item.review_reasons.map((reason) => (
-                                    <li key={reason}>{reasonText(reason)}</li>
-                                  ))}
-                                </ul>
-                              </div>
-                            ) : null}
-                            {item.warnings.length ? (
-                              <div className="review-warning" role="status">
+                            <div className="review-evidence">
+                              <span>{postingAge(item)}</span>
+                              <span>{item.source || "Unknown source"}</span>
+                              {!locationMentionsRemote ? <span>{remoteLabel}</span> : null}
+                              {item.location ? <span>{item.location}</span> : null}
+                            </div>
+
+                            {hasHoldInfo ? (
+                              <div className="review-warning js-hold-panel" role="status">
+                                <strong>Held from auto-delivery</strong>
+                                {item.review_reasons.length ? (
+                                  <ul>
+                                    {item.review_reasons.map((reason) => (
+                                      <li key={reason}>{reasonText(reason)}</li>
+                                    ))}
+                                  </ul>
+                                ) : null}
                                 {item.warnings.map((warning) => (
                                   <p key={warning}>{warning}</p>
                                 ))}
                               </div>
                             ) : null}
-                            {isRemoved ? <div className="review-removed-label">Will not be sent</div> : null}
+
+                            {item.matched_reasons.length ? (
+                              <div className={`review-why${isHeld ? " is-muted" : ""}`}>
+                                <span className="js-why-label">Matched</span>
+                                <span className="js-why-inline">
+                                  {item.matched_reasons.map((reason) => (
+                                    <span key={reason}>{reasonText(reason)}</span>
+                                  ))}
+                                </span>
+                              </div>
+                            ) : null}
+
+                            <div className="review-job-actions-grid">
+                              {item.application_link ? (
+                                <>
+                                  <ExternalLink
+                                    href={item.application_link}
+                                    className={isHeld ? "secondary-action js-held-link" : "secondary-action"}
+                                  >
+                                    Open job
+                                  </ExternalLink>
+                                  <button
+                                    type="button"
+                                    className={`secondary-action${isHeld ? " js-held-link" : ""}`}
+                                    onClick={() => void copyJobLink(item.application_link!)}
+                                  >
+                                    <UiIcon name={isCopied ? "check" : "copy"} size={14} />
+                                    <span>{isCopied ? "Copied" : "Copy link"}</span>
+                                  </button>
+                                </>
+                              ) : null}
+                              <button
+                                type="button"
+                                className={isRemoved ? "js-toggle-keep" : "secondary-action js-toggle-remove"}
+                                aria-pressed={isRemoved}
+                                onClick={() =>
+                                  setRemoved((current) => {
+                                    const values = new Set(current[batchId] ?? []);
+                                    if (values.has(item.ordinal)) values.delete(item.ordinal);
+                                    else values.add(item.ordinal);
+                                    return { ...current, [batchId]: [...values].sort((a, b) => a - b) };
+                                  })
+                                }
+                              >
+                                {isRemoved ? "Keep" : "Remove"}
+                              </button>
+                            </div>
+                            {isRemoved ? <div className="review-removed-label">Excluded — will not be sent</div> : null}
                           </article>
                         );
-                      })}
-                    </div>
+                      };
 
-                    <div className="review-send">
-                      {keptUnsafe ? (
-                        <div className="notice">
-                          At least one kept job is no longer safe to release. Remove the warned
-                          job before sending.
-                        </div>
-                      ) : null}
-                      {state.profile_status !== "active" ? (
-                        <div className="notice">
-                          This client is paused. Resume the client before sending reviewed jobs.
-                        </div>
-                      ) : state.sheet_status !== "ready" ? (
-                        <div className="notice">
-                          The client Sheet is not ready. Fix the Sheet connection before sending.
-                        </div>
-                      ) : null}
-                      <button
-                        type="button"
-                        disabled={
-                          busy ||
-                          !stateVerified ||
-                          state.recovery_required ||
-                          !keptCount ||
-                          keptUnsafe ||
-                          state.profile_status !== "active" ||
-                          state.sheet_status !== "ready"
-                        }
-                        onClick={() => void sendSelection(config, state, review)}
-                      >
-                        Send {keptCount.toLocaleString()} job{keptCount === 1 ? "" : "s"} to {config.client_name}&apos;s Sheet
-                      </button>
-                      <button
-                        type="button"
-                        className="secondary-action"
-                        disabled={busy || !stateVerified || state.recovery_required}
-                        onClick={() => void discardBatch(config, state)}
-                      >
-                        Discard all
-                      </button>
-                    </div>
+                      return (
+                        <>
+                          <div className="js-tab-strip js-tab-strip-3" role="group" aria-label="Filter review jobs">
+                            <button
+                              type="button"
+                              className="js-tab-btn"
+                              aria-pressed={reviewFilter === "all"}
+                              onClick={() => setReviewFilter("all")}
+                            >
+                              All ({review.items.length})
+                            </button>
+                            <button
+                              type="button"
+                              className="js-tab-btn"
+                              aria-pressed={reviewFilter === "ready"}
+                              onClick={() => setReviewFilter("ready")}
+                            >
+                              Ready ({readyCount})
+                            </button>
+                            <button
+                              type="button"
+                              className="js-tab-btn"
+                              aria-pressed={reviewFilter === "held"}
+                              onClick={() => setReviewFilter("held")}
+                            >
+                              Held ({heldCount})
+                            </button>
+                          </div>
+
+                          <div className="review-toolbar">
+                            <button
+                              type="button"
+                              className="secondary-action js-exclude-held-btn"
+                              disabled={heldCount === 0}
+                              onClick={() =>
+                                setRemoved((current) => ({
+                                  ...current,
+                                  [batchId]: review.items
+                                    .filter((item) => !item.release_ready)
+                                    .map((item) => item.ordinal),
+                                }))
+                              }
+                            >
+                              Exclude held jobs
+                            </button>
+                            <span>
+                              Selection only — nothing is sent until you confirm below. Kept jobs are re-checked immediately before delivery.
+                            </span>
+                          </div>
+
+                          <div className="review-list js-review-list">
+                            {reviewFilter === "all" && readyCount > 0 && heldCount > 0 ? (
+                              <>
+                                <p className="js-review-group-label" data-tone="emerald">Ready to send ({readyCount})</p>
+                                {readyItems.map(renderReviewItem)}
+                                <p className="js-review-group-label" data-tone="amber">Held — needs inspection ({heldCount})</p>
+                                {heldItems.map(renderReviewItem)}
+                              </>
+                            ) : visibleItems.length ? (
+                              visibleItems.map(renderReviewItem)
+                            ) : (
+                              <p className="metadata">No jobs in this filter view.</p>
+                            )}
+                          </div>
+
+                          <div className="review-send">
+                            <div style={{ display: "flex", flexDirection: "column", gap: 2, width: "100%", marginBottom: 4 }}>
+                              <span className="operator-eyebrow">AUTHORIZED DESTINATION</span>
+                              <p className="metadata">
+                                <strong>{config.destination_name}</strong>
+                                {remainingAllowance !== null
+                                  ? ` · ${remainingAllowance.toLocaleString()} remaining in today's allowance`
+                                  : " · Remaining allowance unknown"}
+                              </p>
+                            </div>
+                            {keptUnsafe ? (
+                              <div className="notice" style={{ width: "100%" }}>
+                                At least one kept job is no longer safe to release. Remove the warned
+                                job before sending.
+                              </div>
+                            ) : null}
+                            {state.profile_status !== "active" ? (
+                              <div className="notice" style={{ width: "100%" }}>
+                                This client is paused. Resume the client before sending reviewed jobs.
+                              </div>
+                            ) : state.sheet_status !== "ready" ? (
+                              <div className="notice" style={{ width: "100%" }}>
+                                The client Sheet is not ready. Fix the Sheet connection before sending.
+                              </div>
+                            ) : null}
+                            <button
+                              type="button"
+                              disabled={
+                                busy ||
+                                !stateVerified ||
+                                state.recovery_required ||
+                                !keptCount ||
+                                keptUnsafe ||
+                                state.profile_status !== "active" ||
+                                state.sheet_status !== "ready"
+                              }
+                              onClick={() => void sendSelection(config, state, review)}
+                            >
+                              Send {keptCount.toLocaleString()} job{keptCount === 1 ? "" : "s"} to {config.client_name}&apos;s Sheet
+                            </button>
+                            <button
+                              type="button"
+                              className="secondary-action"
+                              disabled={busy || !stateVerified || state.recovery_required}
+                              onClick={() => void discardBatch(config, state)}
+                            >
+                              Discard all
+                            </button>
+                          </div>
+                        </>
+                      );
+                    })()}
                   </>
                 ) : null}
               </section>
@@ -996,9 +1374,35 @@ export function ClientWorkspace({
         <section className="empty">
           <h3>{stateVerified ? "Nothing needs your approval right now" : "JobSift cannot confirm review status yet"}</h3>
           <p>{stateVerified ? "When jobs are ready for your review, they'll appear here." : "The client update is incomplete. Check status again before taking action."}</p>
-          <Link href="/operations">Back to Home</Link>
+          <Link href="/operations" className="secondary-link">Back to Search</Link>
         </section>
       )}
+
+      {stateVerified && configured.some(({ state }) => Boolean(state?.client_funnel)) ? (
+        <details>
+          <summary>Already delivered, rejected &amp; duplicates (reported counts)</summary>
+          <div className="js-details-body" style={{ paddingTop: 12 }}>
+            <p className="metadata">
+              Individual past-delivery and rejected rows are not returned by the current review endpoint. These are the latest authoritative summary counts per client.
+            </p>
+            {configured.map(({ config, state }) => {
+              const funnel = state?.client_funnel;
+              if (!funnel) return null;
+              return (
+                <div key={config.profile_id} style={{ paddingTop: 8, borderTop: "1px solid var(--border)" }}>
+                  <h4 style={{ fontSize: "0.875rem", marginBottom: 8 }}>{config.client_name}</h4>
+                  <div className="operator-mini-grid">
+                    <span>Previously delivered <strong>{count(funnel.delivery.previously_delivered_groups)}</strong></span>
+                    <span>Duplicates collapsed <strong>{count(funnel.delivery.duplicate_postings_collapsed)}</strong></span>
+                    <span>History suppressed <strong>{count(funnel.delivery.historically_suppressed_groups)}</strong></span>
+                    <span>Rejected (retained) <strong>{count(funnel.overall.retained_rejected)}</strong></span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </details>
+      ) : null}
     </div>
   );
 }

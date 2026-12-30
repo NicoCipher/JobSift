@@ -121,6 +121,11 @@ def main() -> None:
     )
     destination_register_file.add_argument("--database", default="jobs.sqlite3")
     destination_register_file.add_argument(
+        "--existing-only",
+        action="store_true",
+        help="Verify an existing worksheet and headers without creating or seeding them",
+    )
+    destination_register_file.add_argument(
         "--registration-file",
         required=True,
         type=Path,
@@ -206,6 +211,11 @@ def main() -> None:
     delivery_profile_timezone.add_argument("--database", default="jobs.sqlite3")
     delivery_profile_timezone.add_argument("--profile-id", required=True)
     delivery_profile_timezone.add_argument("--timezone", required=True)
+
+    delivery_profile_employer_cap = delivery_profile_commands.add_parser("set-employer-cap")
+    delivery_profile_employer_cap.add_argument("--database", default="jobs.sqlite3")
+    delivery_profile_employer_cap.add_argument("--profile-id", required=True)
+    delivery_profile_employer_cap.add_argument("--employer-cap", type=int, choices=(1, 2, 3), required=True)
 
     for name in ("release-batch", "release-selection", "discard-batch"):
         command = delivery_profile_commands.add_parser(name)
@@ -330,7 +340,7 @@ def main() -> None:
                     if source not in DELIVERY_FIELDS:
                         parser.error(f"unsupported JobSift field in mapping: {source}")
                 gateway = GoogleSheetsGateway()
-                if hasattr(gateway, "ensure_client_sheet"):
+                if not args.existing_only and hasattr(gateway, "ensure_client_sheet"):
                     gateway.ensure_client_sheet(
                         spreadsheet_id_from_value(registration.spreadsheet),
                         registration.tab,
@@ -464,7 +474,7 @@ def main() -> None:
                     return
             repository = (
                 create_repository(args.database, initialized_only=True)
-                if strict_release or strict_observation else create_repository(args.database)
+                if strict_release or strict_observation or command == "set-employer-cap" else create_repository(args.database)
             )
             store = ClientDeliveryProfileStore(repository)
             mutating_profile_command = (
@@ -519,6 +529,54 @@ def main() -> None:
                     changes["timezone"] = args.timezone
                 value = store.update_controls(current, **changes)
                 print(json.dumps(_public(value), sort_keys=True))
+            elif command == "set-employer-cap":
+                from job_scout.profile_delivery_runner import resolve_plan
+
+                if strict_target:
+                    raise BatchConflict("an active strict binding requires an independently updated file plan")
+                profile = _profile_for_control_id()
+                plan_dir = Path(os.getenv("JOBSIFT_PLAN_DIR", "config/sourcing_plans"))
+                old_path = resolve_plan(plan_dir, profile.sourcing_plan_id)
+                old_plan = load_sourcing_plan(old_path)
+                old_brief = load_search_brief(old_path.parent / old_plan.search_brief)
+                if old_brief.client_id != profile.client_id:
+                    raise BatchConflict("registered file plan does not match the delivery profile")
+                expected_policy = old_brief.delivery_policy.model_copy(update={
+                    "max_jobs_per_employer_per_batch": args.employer_cap
+                })
+                # Notes are descriptive only, but permit only the exact known
+                # employer-cap sentence to differ alongside the numeric policy.
+                cap_note = {
+                    1: "Delivery allows at most one job per employer per batch.",
+                    2: "Delivery allows at most two distinct verified jobs per employer per batch.",
+                    3: "Delivery allows at most three distinct verified jobs per employer per batch.",
+                }
+                def without_cap_note(notes):
+                    if notes is None:
+                        return None
+                    for sentence in cap_note.values():
+                        if notes.endswith(sentence):
+                            return notes[:-len(sentence)]
+                    return notes
+                matches = []
+                for path in sorted(plan_dir.glob("*.json")):
+                    plan = load_sourcing_plan(path)
+                    if plan.model_dump(exclude={"plan_id", "search_brief"}) != old_plan.model_dump(
+                        exclude={"plan_id", "search_brief"}
+                    ):
+                        continue
+                    brief = load_search_brief(path.parent / plan.search_brief)
+                    if (
+                        brief.model_dump(exclude={"delivery_policy", "notes"}) == old_brief.model_dump(
+                            exclude={"delivery_policy", "notes"}
+                        ) and without_cap_note(brief.notes) == without_cap_note(old_brief.notes)
+                        and brief.delivery_policy == expected_policy
+                    ):
+                        matches.append(plan.plan_id)
+                if len(matches) != 1:
+                    raise BatchConflict("expected one equivalent committed file plan for this employer cap")
+                value = store.update_equivalent_file_plan(profile, new_plan_id=matches[0])
+                print(json.dumps({**_public(value), "employer_cap": args.employer_cap}, sort_keys=True))
             elif command == "sheet-check":
                 profile = _profile_for_control_id()
                 reconciliation = store.reconcile_destination_sheet(

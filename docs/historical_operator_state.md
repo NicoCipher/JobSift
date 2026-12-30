@@ -12,4 +12,4 @@ python -m job_scout history import --client taiwo --workbook /path/to/operator-h
 
 The same workbook checksum and client combination is idempotent. Operator statuses are provenance, not matching decisions or a company blacklist.
 
-An explicitly named blacklist sheet is imported into a separate provenance table. It does not affect matching or delivery until a separately approved blacklist policy exists.
+Only explicitly named blacklist sheets (`Blacklist`, `Blacklisted`, or the archived V1 name `Blacklisted!!!!`, ignoring case and surrounding whitespace) are imported into a separate provenance table. Draft, backup, exclusion, negated and other ambiguous sheet labels are not explicit evidence; the original sheet name and row remain preserved for imported entries. This does not revise earlier imported records. Imported text and its legacy `kind` label are not proof of a canonical employer identity or an approved ban, and cannot affect matching or delivery until a separately approved blacklist policy exists.

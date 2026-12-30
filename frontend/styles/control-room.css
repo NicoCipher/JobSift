@@ -1,0 +1,74 @@
+/* Structured owner workspace. Existing semantic tokens and guards remain authoritative. */
+html[data-jobsift-operator="true"] {
+  --sidebar-w: 220px;
+  --topbar-h: 64px;
+  --gutter: clamp(16px, 3vw, 44px);
+}
+html[data-jobsift-operator="true"] .section-content { max-width: 1160px; margin-inline: auto; }
+html[data-jobsift-operator="true"] .js-control-page-head {
+  border: 0; background: transparent; padding: 8px 0 20px; margin-bottom: 8px;
+}
+html[data-jobsift-operator="true"] .js-control-page-head h1 {
+  font-size: clamp(2rem, 4vw, 3rem); line-height: 1.05; font-weight: 650; letter-spacing: -.047em;
+}
+html[data-jobsift-operator="true"] .js-control-page-head .scope-line { margin-top: 9px; font-size: .96rem; max-width: 65ch; }
+html[data-jobsift-operator="true"] .js-control-page-head .page-eyebrow { color: var(--emerald-bright); letter-spacing: .13em; margin-bottom: 9px; }
+html[data-jobsift-operator="true"] .sidebar-foot strong { display: flex; gap: 6px; align-items: center; color: var(--secondary); font-size: .78rem; }
+html[data-jobsift-operator="true"] .js-control-overview { gap: 22px; align-items: start; }
+html[data-jobsift-operator="true"] .js-control-overview .operator-driving-home { border-radius: 20px; padding: clamp(20px, 3vw, 32px); }
+html[data-jobsift-operator="true"] .js-control-overview .operator-driving-home h2#driving-home-title { font-size: clamp(1.45rem, 2.7vw, 2.25rem); line-height: 1.15; letter-spacing: -.035em; }
+html[data-jobsift-operator="true"] .js-workspace-shortcuts { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; margin: 12px 0 26px; }
+html[data-jobsift-operator="true"] .js-workspace-shortcut { color: var(--text); text-decoration: none; display: flex; align-items: center; gap: 14px; border: 1px solid var(--border); background: var(--base); padding: 16px; border-radius: 12px; min-height: 90px; }
+html[data-jobsift-operator="true"] .js-workspace-shortcut:hover { border-color: var(--border-strong); background: var(--hover); }
+html[data-jobsift-operator="true"] .js-workspace-shortcut > svg:last-child { flex: 0 0 20px; margin-left: auto; color: var(--muted); }
+html[data-jobsift-operator="true"] .js-shortcut-icon { display: grid; place-items: center; width: 42px; height: 42px; flex: 0 0 42px; border-radius: 12px; background: var(--selected); color: var(--accent); }
+html[data-jobsift-operator="true"] .js-workspace-shortcut strong { display: block; font-weight: 600; font-size: .95rem; }
+html[data-jobsift-operator="true"] .js-workspace-shortcut small { display: block; margin-top: 3px; color: var(--muted); line-height: 1.4; font-size: .8rem; }
+html[data-jobsift-operator="true"] .js-workspace-status { display: grid; grid-template-columns: 38px minmax(0,1fr) auto; gap: 13px; align-items: center; padding: 16px 18px; margin-bottom: 18px; border: 1px solid var(--border); border-radius: 12px; background: var(--base); }
+html[data-jobsift-operator="true"] .js-workspace-status > .js-workspace-status-icon { width: 38px; height: 38px; display: grid; place-items: center; border-radius: 10px; background: var(--subtle); color: var(--secondary); }
+html[data-jobsift-operator="true"] .js-workspace-status[data-tone="caution"] > .js-workspace-status-icon { background: var(--warning-bg); color: var(--warning); }
+html[data-jobsift-operator="true"] .js-workspace-status p { margin: 4px 0 0; color: var(--muted); font-size: .86rem; line-height: 1.45; }
+html[data-jobsift-operator="true"] .js-workspace-status strong { font-weight: 600; }
+html[data-jobsift-operator="true"] .js-workspace-status > button { min-height: 44px; white-space: nowrap; }
+html[data-jobsift-operator="true"] .js-workspace-status > :nth-child(n+4) { grid-column: 1/-1; }
+html[data-jobsift-operator="true"] .js-control-workspace { display: grid; gap: 16px; grid-template-columns: minmax(0,1fr); }
+html[data-jobsift-operator="true"] .js-control-workspace > section { margin: 0; min-width: 0; border-radius: 15px; padding: clamp(18px,2.5vw,28px); }
+html[data-jobsift-operator="true"] .js-control-workspace h2, html[data-jobsift-operator="true"] .js-settings-preferences h2 { font-size: 1.25rem; letter-spacing: -.02em; font-weight: 650; }
+html[data-jobsift-operator="true"] .js-search-start { background: var(--base); border: 1px solid var(--border-strong); }
+html[data-jobsift-operator="true"] .js-search-start .operations-primary-action,
+html[data-jobsift-operator="true"] .js-protected-search-action { margin-top: 18px; padding-top: 18px; border-top: 1px solid var(--border); }
+html[data-jobsift-operator="true"] .js-search-start .operations-primary-action > button { min-height: 48px; padding-inline: 22px; width: fit-content; }
+.js-protected-search-action { margin: 16px 0; }
+html[data-jobsift-operator="true"] .js-protected-search-link { display: inline-flex; align-items: center; min-height: 44px; margin-top: 10px; padding: 8px 12px; }
+html[data-jobsift-operator="true"] .js-settings-nav { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 18px; padding: 0 0 10px; border-bottom: 1px solid var(--border); }
+html[data-jobsift-operator="true"] .js-settings-nav a { display: inline-flex; align-items: center; padding: 8px 12px; min-height: 44px; border-radius: 8px; color: var(--secondary); text-decoration: none; font-size: .88rem; font-weight: 550; }
+html[data-jobsift-operator="true"] .js-settings-nav a:hover, html[data-jobsift-operator="true"] .js-settings-nav a:focus-visible { background: var(--selected); color: var(--text); }
+html[data-jobsift-operator="true"] .js-control-workspace [id], html[data-jobsift-operator="true"] .js-settings-preferences { scroll-margin-top: calc(var(--topbar-h) + 18px); }
+html[data-jobsift-operator="true"] .js-setting-state { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 10px 0 14px; }
+html[data-jobsift-operator="true"] .js-setting-state > span:last-child { color: var(--muted); font-size: .84rem; }
+html[data-jobsift-operator="true"] .js-state-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); }
+html[data-jobsift-operator="true"] .js-state-dot[data-on="true"] { background: var(--emerald); }
+html[data-jobsift-operator="true"] .js-settings-preferences { margin-top: 16px; }
+@media (max-width: 640px) {
+  html[data-jobsift-operator="true"] { --topbar-h: 56px; --gutter: 14px; }
+  html[data-jobsift-operator="true"] .js-workspace-shortcuts { grid-template-columns: 1fr; }
+  html[data-jobsift-operator="true"] .js-workspace-shortcut { min-height: 70px; padding: 13px; }
+  html[data-jobsift-operator="true"] .js-workspace-status { grid-template-columns: 34px minmax(0,1fr); padding: 13px; }
+  html[data-jobsift-operator="true"] .js-workspace-status > button { grid-column: 1/-1; width: 100%; }
+  html[data-jobsift-operator="true"] .js-control-page-head { padding-bottom: 12px; }
+  html[data-jobsift-operator="true"] .js-search-start .operations-primary-action > button { width: 100%; }
+  html[data-jobsift-operator="true"] .js-protected-search-link { width: 100%; justify-content: space-between; box-sizing: border-box; }
+  html[data-jobsift-operator="true"] .mobile-dock a { min-width: 0; padding-inline: 4px; }
+}
+@media (prefers-reduced-motion: reduce) { html[data-jobsift-operator="true"] .js-workspace-shortcut { transition: none; } }
+html[data-jobsift-operator="true"] .js-client-settings { flex: 1 0 100%; }
+html[data-jobsift-operator="true"] .js-client-setting-form { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: end; gap: 10px; padding: 12px 0; border-bottom: 1px solid var(--border); }
+html[data-jobsift-operator="true"] .js-client-setting-form label { display: grid; gap: 5px; font-size: .85rem; color: var(--secondary); }
+html[data-jobsift-operator="true"] .js-client-setting-form input, html[data-jobsift-operator="true"] .js-client-setting-form select { min-height: 44px; width: 100%; }
+html[data-jobsift-operator="true"] .js-client-setting-form button { min-height: 44px; }
+@media (max-width: 400px) { html[data-jobsift-operator="true"] .js-client-setting-form { grid-template-columns: 1fr; } }
+html[data-jobsift-operator="true"] .js-empty-state { display: flex; align-items: flex-start; gap: 12px; padding: 14px; border-radius: 10px; background: var(--subtle); color: var(--secondary); }
+html[data-jobsift-operator="true"] .js-empty-state svg { flex: 0 0 20px; color: var(--muted); }
+html[data-jobsift-operator="true"] .js-empty-state p { margin: 5px 0; font-size: .87rem; line-height: 1.5; }
+html[data-jobsift-operator="true"] .js-empty-state a, html[data-jobsift-operator="true"] .js-readiness-link { display: inline-flex; min-height: 44px; align-items: center; gap: 8px; font-size: .88rem; }
+html[data-jobsift-operator="true"] .js-readiness-section { display: grid; gap: 16px; }

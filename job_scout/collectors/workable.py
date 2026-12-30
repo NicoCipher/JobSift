@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import uuid
 from collections.abc import Callable
+from copy import deepcopy
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 
 import httpx
@@ -58,6 +61,26 @@ def _original_day(row: dict) -> date | None:
     )
 
 
+@dataclass(frozen=True)
+class WorkableCollectedObservation:
+    """In-process, already-requested employer widget/detail data for one posting."""
+    target: SourceTarget
+    widget_response_url: str
+    widget_row: dict
+    detail_response: httpx.Response
+    widget_observed_at: datetime
+    detail_observed_at: datetime
+
+
+def _unique_object(pairs):
+    items = {}
+    for key, value in pairs:
+        if key in items:
+            raise ValueError("ambiguous Workable publication observation")
+        items[key] = value
+    return items
+
+
 class WorkableCollector:
     """Bounded collector for explicitly approved public Workable boards."""
 
@@ -94,13 +117,21 @@ class WorkableCollector:
             raw_postings_received=raw,
         )
 
-    def collect(self, target: SourceTarget) -> CollectionResult:
+    def collect(
+        self, target: SourceTarget, *,
+        publication_observer: Callable[[WorkableCollectedObservation], None] | None = None,
+    ) -> CollectionResult:
         self.detail_budget_exhausted = False
         board = target.board_id.strip().casefold()
         if _BOARD.fullmatch(board) is None or board.endswith("-"):
             return self._result(
                 target, CollectionStatus.INVALID_TARGET, error="invalid Workable board"
             )
+        if publication_observer is not None:
+            from job_scout.production_registry import WORKABLE_ALLOWED_BOARDS
+            if target.board_id != board or board not in WORKABLE_ALLOWED_BOARDS:
+                return self._result(target, CollectionStatus.INVALID_TARGET, error="unapproved proof board")
+        capture_widgets = False
         try:
             response = self.client.get(
                 f"{_ORIGIN}/api/v1/widget/accounts/{board}", follow_redirects=False
@@ -111,7 +142,7 @@ class WorkableCollector:
                 403: CollectionStatus.FORBIDDEN,
                 429: CollectionStatus.RATE_LIMITED,
             }
-            if not response.is_success:
+            if response.status_code != 200:
                 status = statuses.get(response.status_code, CollectionStatus.PROVIDER_ERROR)
                 if response.status_code == 403 and "retry-after" in response.headers:
                     status = CollectionStatus.RATE_LIMITED
@@ -119,6 +150,20 @@ class WorkableCollector:
                     target, status, error=f"Workable board HTTP {response.status_code}"
                 )
             data = response.json()
+            if publication_observer is not None:
+                # Existing native collection may proceed without proof capture,
+                # but only a bounded exact JSON employer response can be retained.
+                try:
+                    capture_widgets = (
+                        not response.history
+                        and str(response.url) == f"{_ORIGIN}/api/v1/widget/accounts/{board}"
+                        and response.headers.get("content-type", "").split(";")[0].strip().lower() == "application/json"
+                        and "content-range" not in response.headers
+                        and len(response.content) <= 2 * 1024 * 1024
+                        and json.loads(response.content, object_pairs_hook=_unique_object) == data
+                    )
+                except (TypeError, ValueError, UnicodeError):
+                    capture_widgets = False
         except httpx.RequestError:
             return self._result(
                 target, CollectionStatus.NETWORK_FAILURE, error="Workable board request failed"
@@ -137,6 +182,7 @@ class WorkableCollector:
         failures = 0
         calls = 0
         now = self.clock()
+        widget_observed_at = now
         throttled = False
         for row in rows:
             if not isinstance(row, dict):
@@ -152,7 +198,29 @@ class WorkableCollector:
                 failures += 1
                 continue
             grouped.setdefault(code, []).append(row)
-        for code, group in grouped.items():
+        # Reserve one first attempt per potentially fresh shortcode. Only a
+        # spare request may be used to recover a transient gateway error.
+        fresh = {
+            code: day
+            for code, group in grouped.items()
+            if (day := _original_day(group[0])) is not None
+            and now - timedelta(hours=72) <= datetime.combine(day, time.min, UTC) <= now
+        }
+        # The legacy normalizer deliberately stores a conservative midnight
+        # publication bound. A scoped proof consumer instead has permission
+        # to read and use the exact detail instant within the same cutoff day.
+        # Only one unique, exact widget row is eligible; ordinary fresh reads
+        # retain their existing order and retry budget.
+        cutoff = now - timedelta(hours=72)
+        cutoff_day = {
+            code: day
+            for code, group in grouped.items()
+            if capture_widgets and len(group) == 1 and code not in fresh
+            and (day := _original_day(group[0])) is not None
+            and day == cutoff.astimezone(UTC).date()
+        }
+        retried = False
+        for code, group in sorted(grouped.items(), key=lambda entry: entry[0] in cutoff_day):
             row = group[0].copy()
             title = row["title"].strip()
             # The widget repeats one shortcode for each advertised location.
@@ -168,12 +236,14 @@ class WorkableCollector:
                 if isinstance(candidate.get("locations"), list)
                 for location in candidate["locations"]
             ]
-            original = _original_day(row)
+            original = fresh.pop(code, None)
+            # An optional cutoff-day probe cannot consume a slot intended for
+            # an ordinary eligible detail. If the native limit is already met,
+            # retain only the ordinary thin listing and prepare no proof.
+            if original is None and calls < self.detail_budget and not throttled:
+                original = cutoff_day.get(code)
             detail = None
-            if (
-                original is not None
-                and now - timedelta(hours=72) <= datetime.combine(original, time.min, UTC) <= now
-            ):
+            if original is not None:
                 if throttled:
                     failures += 1
                 elif calls >= self.detail_budget:
@@ -182,12 +252,24 @@ class WorkableCollector:
                 else:
                     calls += 1
                     try:
-                        result = self.client.get(
-                            f"{_ORIGIN}/api/v2/accounts/{board}/jobs/{code}", follow_redirects=False
-                        )
-                        if result.status_code in {403, 429}:
-                            throttled = True
-                        result.raise_for_status()
+                        url = f"{_ORIGIN}/api/v2/accounts/{board}/jobs/{code}"
+                        result = self.client.get(url, follow_redirects=False)
+                        if (
+                            result.status_code in {502, 504}
+                            and "retry-after" not in result.headers
+                            and not retried
+                            and not failures
+                            and calls + len(fresh) < self.detail_budget
+                        ):
+                            retried = True
+                            calls += 1
+                            result = self.client.get(url, follow_redirects=False)
+                        if result.status_code != 200:
+                            throttled = (
+                                result.status_code in {403, 429}
+                                or "retry-after" in result.headers
+                            )
+                            raise ValueError("incomplete Workable detail response")
                         payload = result.json()
                         if not isinstance(payload, dict) or payload.get("shortcode") != code:
                             raise ValueError("uncorrelated Workable detail")
@@ -202,6 +284,15 @@ class WorkableCollector:
                         ):
                             raise ValueError("listing detail not explicitly public")
                         detail = payload
+                        # Only unique actual rows are a publication handoff; the
+                        # ordinary merged multi-location widget stays unchanged.
+                        if publication_observer is not None and capture_widgets and len(group) == 1:
+                            publication_observer(WorkableCollectedObservation(
+                                target=target, widget_response_url=str(response.url),
+                                widget_row=deepcopy(group[0]), detail_response=result,
+                                widget_observed_at=widget_observed_at,
+                                detail_observed_at=self.clock(),
+                            ))
                     except (httpx.HTTPError, ValueError):
                         failures += 1
             jobs.append(self._normalize(target, board, code, title, row, detail, original, now))
@@ -218,7 +309,8 @@ class WorkableCollector:
             raw=len(rows),
         )
 
-    def _normalize(self, target, board, code, title, row, detail, original, now) -> Job:
+    @classmethod
+    def _normalize(cls, target, board, code, title, row, detail, original, now) -> Job:
         detail = detail or {}
         content = "\n".join(
             v
@@ -305,7 +397,7 @@ class WorkableCollector:
         ).hexdigest()
         return Job(
             id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"workable:{board}:{code}")),
-            source=self.source,
+            source=cls.source,
             source_board_id=board,
             source_job_id=code,
             title=title,
@@ -314,7 +406,8 @@ class WorkableCollector:
             description_html=content or None,
             description_text=description,
             job_url=url,
-            apply_url=url + "/apply" if detail else None,
+            # The widget/detail responses prove the vacancy, not a direct
+            # application URL. Export can fall back to the exact vacancy.
             canonical_url=url,
             location_text=location,
             eligible_countries=countries,

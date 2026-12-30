@@ -8,7 +8,6 @@ import pytest
 from test_shard_fanin import PERSISTED, _artifact, _registry
 
 from job_scout import inventory_refresh
-from job_scout.production_registry import build_shard_manifest
 from job_scout.shard_fanin import persist_shard_artifacts
 from job_scout.storage.refresh_schedule import InventoryRefreshScheduleStore
 from job_scout.storage.sqlite import SQLiteRepository
@@ -178,15 +177,16 @@ def test_lost_reply_keeps_shared_slot_consumed_without_another_provider(lose_rep
 @pytest.mark.parametrize("requested", [WORKABLE, BREEZY], ids=["workable", "breezy-fixture"])
 @pytest.mark.parametrize("partial", [False, True], ids=["authoritative", "partial"])
 def test_native_disposable_fan_in_gates_the_dormant_pure_contract(tmp_path, requested, partial):
-    registry = _registry()
-    manifest = build_shard_manifest(registry, shard_counts_by_source={"greenhouse": 2})
+    repository = SQLiteRepository(tmp_path / "synthetic-core.sqlite3")
+    schedule = InventoryRefreshScheduleStore(repository)
+    cohort = schedule.next_due(now=PERSISTED).cohort
+    _, registry, manifest = inventory_refresh.build_refresh_plan(
+        registry=_registry(), cohort=cohort, shards={"greenhouse": 2},
+    )
     artifacts = [
         _artifact(registry, manifest, "greenhouse-000", partial_board="a" if partial else None),
         _artifact(registry, manifest, "greenhouse-001", partial_board="a" if partial else None),
     ]
-    repository = SQLiteRepository(tmp_path / "synthetic-core.sqlite3")
-    schedule = InventoryRefreshScheduleStore(repository)
-    cohort = schedule.next_due(now=PERSISTED).cohort
     report = persist_shard_artifacts(
         repository=repository, registry=registry, manifest=manifest,
         artifacts=artifacts, now=lambda: PERSISTED,
@@ -235,8 +235,12 @@ def test_native_workflow_keeps_only_the_standalone_workable_invocation():
     assert workflow.count("python -m job_scout.workable_canary_runner") == 1
     assert "validation.optional_ats_v1" not in workflow
     assert "breezy" not in workflow.casefold()
-    assert workflow.index("- name: Persist shared inventory") < workflow.index(
-        "- name: Mark scheduled cohort complete"
-    ) < workflow.index("- name: Collect one approved Workable board") < workflow.index(
-        "- name: Deliver to active client profiles"
-    )
+    persist = workflow.index("- name: Persist shared inventory")
+    fan_in = workflow.index("python -m job_scout.inventory_refresh fan-in", persist)
+    canary = workflow.index("- name: Collect one approved Workable board")
+    deliver = workflow.index("- name: Deliver to active client profiles")
+    assert persist < fan_in < canary < deliver
+    assert "--schedule-completion-output refresh-result/schedule-complete.json" in workflow[persist:fan_in]
+    assert 'if [ "$REFRESH_MODE" = scheduled ]; then' in workflow[persist:fan_in]
+    assert "--primary-completion refresh-result/schedule-complete.json" in workflow[canary:deliver]
+    assert "inventory_refresh schedule-complete" not in workflow

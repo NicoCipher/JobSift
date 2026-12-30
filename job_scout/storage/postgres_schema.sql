@@ -328,6 +328,10 @@ CREATE TABLE IF NOT EXISTS daily_batches (
   request_json TEXT NOT NULL,
   counts_json TEXT NOT NULL,
   dedupe_version TEXT NOT NULL,
+  purpose TEXT NOT NULL DEFAULT 'verified' CHECK(purpose IN ('verified','needs_review')),
+  preview_key TEXT UNIQUE,
+  CHECK((purpose='verified' AND preview_key IS NULL) OR
+        (purpose='needs_review' AND preview_key IS NOT NULL)),
   export_before_sha256 TEXT,
   export_after_sha256 TEXT,
   error TEXT,
@@ -373,6 +377,10 @@ CREATE TABLE IF NOT EXISTS client_sheet_destinations (
   status TEXT NOT NULL CHECK(status IN ('ready','disabled')),
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
+  purpose TEXT NOT NULL DEFAULT 'verified' CHECK(purpose IN ('verified','needs_review')),
+  preview_of_destination_id TEXT,
+  CHECK((purpose='verified' AND preview_of_destination_id IS NULL) OR
+        (purpose='needs_review' AND preview_of_destination_id IS NOT NULL)),
   PRIMARY KEY(client_id, destination_id)
 );
 CREATE INDEX IF NOT EXISTS ix_client_sheet_destinations_client

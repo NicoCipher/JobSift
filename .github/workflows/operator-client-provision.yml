@@ -15,6 +15,7 @@ on:
         options:
           - inspect_sheet
           - create_client
+          - update_sheet
       payload_ciphertext:
         description: Server-encrypted provisioning payload
         required: true
@@ -33,7 +34,19 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  admission-held:
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Report protected admission hold
+        run: |
+          echo "::error::Hosted provisioning admission is held; no worker or credentials were accessed."
+          exit 1
+
   provision:
+    # No hosted durable authority; flags do not authorize a connection.
+    if: ${{ false }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -43,6 +56,7 @@ jobs:
       GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
       JOBSIFT_PROVISION_REQUEST_ID: ${{ inputs.request_id }}
       JOBSIFT_PROVISION_OPERATION: ${{ inputs.operation }}
+      JOBSIFT_OPERATOR_SHEET_UPDATE_ENABLED: ${{ inputs.operation == 'update_sheet' && vars.JOBSIFT_OPERATOR_SHEET_UPDATE_ENABLED || 'false' }}
       JOBSIFT_PROVISIONING_KEY: ${{ secrets.JOBSIFT_PROVISIONING_KEY }}
       JOBSIFT_PROVISION_PAYLOAD_CIPHERTEXT: ${{ inputs.payload_ciphertext }}
       JOBSIFT_CONTROL_REQUEST_ID: ${{ inputs.control_request_id }}
@@ -109,11 +123,16 @@ jobs:
 
       - name: Process operator provisioning request
         id: operation
-        run: python -m job_scout.operator_provisioning
+        run: |
+          if [ "$JOBSIFT_PROVISION_OPERATION" = update_sheet ]; then
+            export JOBSIFT_NEON_TRANSFER_GUARD=true
+          fi
+          python -m job_scout.operator_provisioning
 
       - name: Emit authoritative operator state
         id: operator_snapshot
-        if: ${{ always() }}
+        # Never run an independent snapshot after the new operation's admission hold.
+        if: ${{ always() && inputs.operation != 'update_sheet' }}
         run: python -m job_scout.operator_snapshot
 
       - name: Emit operation trace

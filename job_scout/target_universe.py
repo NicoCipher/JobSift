@@ -20,6 +20,7 @@ from xml.etree import ElementTree
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from job_scout.domain.models import LeverTargetConfig, WorkdayTargetConfig
+from job_scout.domain.review_preview import REVIEW_DISPOSITION
 
 _NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 _REL_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
@@ -398,12 +399,14 @@ def _xlsx_rows(
     return rows
 
 
-def read_historical_xlsx(path: Path) -> list[HistoricalLink]:
+def read_historical_xlsx(path: Path, *, exclude_review_preview: bool = False) -> list[HistoricalLink]:
     """Read rows from the original operator workbook without an XLSX dependency."""
     links: list[HistoricalLink] = []
     with zipfile.ZipFile(path) as archive:
         shared = _xlsx_shared_strings(archive)
         for sheet, worksheet_path in _xlsx_sheets(archive):
+            if exclude_review_preview and "needs review" in sheet.casefold():
+                continue
             rows = _xlsx_rows(archive, worksheet_path, shared)
             header_row = next(
                 (
@@ -420,6 +423,8 @@ def read_historical_xlsx(path: Path) -> list[HistoricalLink]:
             url_index = fields["links"]
             for row_number, values in rows:
                 if row_number <= number:
+                    continue
+                if exclude_review_preview and REVIEW_DISPOSITION in values.values():
                     continue
                 url = values.get(url_index, "").strip()
                 if not url:
@@ -438,7 +443,7 @@ def read_historical_xlsx(path: Path) -> list[HistoricalLink]:
     return links
 
 
-def read_historical_csv(path: Path) -> list[HistoricalLink]:
+def read_historical_csv(path: Path, *, exclude_review_preview: bool = False) -> list[HistoricalLink]:
     with path.open(encoding="utf-8-sig", newline="") as source:
         reader = csv.DictReader(source)
         return [
@@ -453,14 +458,18 @@ def read_historical_csv(path: Path) -> list[HistoricalLink]:
             )
             for index, row in enumerate(reader, start=2)
             if (row.get("url") or "").strip()
+            and not (exclude_review_preview and (
+                "needs review" in (row.get("sheet") or "").casefold()
+                or REVIEW_DISPOSITION in row.values()
+            ))
         ]
 
 
-def read_historical_links(path: Path) -> list[HistoricalLink]:
+def read_historical_links(path: Path, *, exclude_review_preview: bool = False) -> list[HistoricalLink]:
     if path.suffix.casefold() == ".xlsx":
-        return read_historical_xlsx(path)
+        return read_historical_xlsx(path, exclude_review_preview=exclude_review_preview)
     if path.suffix.casefold() == ".csv":
-        return read_historical_csv(path)
+        return read_historical_csv(path, exclude_review_preview=exclude_review_preview)
     raise ValueError("historical input must be .xlsx or .csv")
 
 

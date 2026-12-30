@@ -22,6 +22,12 @@ def test_public_profile_result_drops_identifying_and_job_detail_fields():
         "batch_id": "batch-123",
         "selected_count": 7,
         "shortfall": 93,
+        "priority_greenhouse_confirmed_new": {
+            "private-employer-key": 1,
+            "https://example.invalid/private-board": 0,
+            "hostile-key-marker": {"nested-private-value": 7},
+        },
+        "priority_greenhouse_confirmed_employers": 1,
         "selected_jobs": [
             {
                 "title": "Software Engineer",
@@ -58,6 +64,13 @@ def test_public_profile_result_drops_identifying_and_job_detail_fields():
 
     assert public["batch_id"] == "batch-123"
     assert public["selected_count"] == 7
+    assert public["priority_greenhouse_confirmed_employers"] == 1
+    assert "priority_greenhouse_confirmed_new" not in public
+    assert "private-employer-key" not in serialized
+    assert "private-board" not in serialized
+    assert "hostile-key-marker" not in serialized
+    assert "nested-private-value" not in serialized
+    assert result["priority_greenhouse_confirmed_new"]["private-employer-key"] == 1
     assert public["delivery_profile"]["remaining_today"] == 86
     assert public["client_funnel"]["overall"]["fresh_0_24h"] == 42
     assert "secret-client" not in serialized

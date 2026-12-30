@@ -18,7 +18,7 @@ NORMAL_ARGV = [
 def read_discovery_step():
     workflow = WORKFLOW.read_text(encoding="utf-8")
     step = workflow.split("- name: Discover and health-gate ATS targets\n", 1)[1]
-    return step.split("\n      - name: Summarize source coverage", 1)[0]
+    return step.split("\n      - name: Authorize private publication mode", 1)[0]
 
 
 def test_workflow_pilot_default_auth_and_existing_concurrency_are_explicit():

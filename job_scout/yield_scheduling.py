@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from job_scout.domain.models import Job, MatchDecision, SearchBrief
 from job_scout.matching.matcher import match_job
+from job_scout.matching.payload_projection import postgres_match_payload
 from job_scout.production_registry import ProductionSourceRegistry, ProductionTarget
 from job_scout.storage.inventory_runs import InventoryRunStore
 
@@ -36,9 +37,9 @@ _FULL_YIELD_PAYLOAD_SQL = "SELECT j.id,j.payload_json " + _YIELD_PAYLOAD_FROM + 
 # Keep unfamiliar timestamps intact for Python's authoritative parsing.
 # Materialize timestamp validation before joining repeated memberships; collapse
 # to one row per job before decoding the payload or choosing description text.
-# Yield matching never consumes raw provider metadata. Omit valid objects only;
-# preserve invalid values so Job validation still fails closed. Delete all
-# omitted keys in a single pass over the decoded payload.
+# Yield matching needs the exact native attendance marker only. Preserve
+# malformed metadata or text for Job validation. Other provider metadata
+# stays in storage, and omitted keys are removed in one projection pass.
 _UTC_STAMP = (
     "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
     "([.][0-9]{1,6}){0,1}(Z|[+]00:00)$"
@@ -62,6 +63,7 @@ WITH validated_observations AS MATERIALIZED (
 SELECT j.id, CASE
     WHEN jsonb_typeof(decoded.payload)='object'
       AND COALESCE(jsonb_typeof(decoded.payload->'description_html'),'null') IN ('null','string')
+      AND COALESCE(jsonb_typeof(decoded.payload->'raw_metadata'),'object')='object'
     THEN (CASE
         WHEN COALESCE(jsonb_typeof(decoded.payload->'description_text'),'null') IN ('null','string')
           AND CASE
@@ -69,14 +71,8 @@ SELECT j.id, CASE
               WHEN posted.stamp ~ '{_UTC_STAMP}' AND pg_input_is_valid(posted.stamp,'timestamptz')
               THEN posted.stamp::timestamptz < retained.earliest - interval '24 hours'
               ELSE false END
-        THEN decoded.payload - CASE
-            WHEN jsonb_typeof(decoded.payload->'raw_metadata')='object'
-            THEN ARRAY['description_html','description_text','raw_metadata']
-            ELSE ARRAY['description_html','description_text'] END
-        ELSE decoded.payload - CASE
-            WHEN jsonb_typeof(decoded.payload->'raw_metadata')='object'
-            THEN ARRAY['description_html','raw_metadata']
-            ELSE ARRAY['description_html'] END
+        THEN {postgres_match_payload("decoded.payload", omit_stale_text=True)}
+        ELSE {postgres_match_payload("decoded.payload")}
         END)::text
     ELSE j.payload_json
 END AS payload_json
@@ -147,18 +143,15 @@ def load_target_yield_state(
     last_eligible: dict[str, datetime] = {}
 
     with repository.connect() as connection:
-        observation_rows = connection.execute(
-            "SELECT run_id,target_identity,source,completed_at "
-            "FROM inventory_target_observations "
-            "WHERE status IN ('success','partial') AND completed_at>=? "
-            "ORDER BY completed_at,target_identity",
-            (cutoff.isoformat(),),
-        ).fetchall()
+        # Each membership already carries its observation coordinates. Preserve
+        # zero-job observations with a LEFT JOIN so the separate observation
+        # read is unnecessary. Actual membership order and payload SQL are
+        # unchanged; null job IDs contribute only to the observation count.
         membership_rows = connection.execute(
             "SELECT o.run_id,o.target_identity,o.source,o.completed_at,"
             "r.job_id "
             "FROM inventory_target_observations o "
-            "JOIN inventory_run_jobs r "
+            "LEFT JOIN inventory_run_jobs r "
             "ON r.run_id=o.run_id AND r.target_identity=o.target_identity "
             "WHERE o.status IN ('success','partial') AND o.completed_at>=? "
             "ORDER BY o.completed_at,o.target_identity,r.job_id",
@@ -178,15 +171,11 @@ def load_target_yield_state(
         for row in payload_rows
     }
 
-    for row in observation_rows:
-        target_identity = row["target_identity"]
-        if approved.get(target_identity) == row["source"]:
-            observations[target_identity].add(row["run_id"])
-
     for row in membership_rows:
         target_identity = row["target_identity"]
         if approved.get(target_identity) != row["source"]:
             continue
+        observations[target_identity].add(row["run_id"])
         job = jobs_by_id.get(row["job_id"])
         if job is None:
             continue

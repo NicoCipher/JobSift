@@ -9,7 +9,7 @@ import time
 import uuid
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, ValidationError
@@ -23,7 +23,15 @@ from job_scout.domain.models import (
     RemoteStatus,
     SourceTarget,
 )
+from job_scout.incremental_funnel import matches_board_not_modified, strong_board_etag
+from job_scout.matching.attendance import (
+    _LEVER_PUBLIC_HOSTS,
+    LEVER_PUBLIC_ATTENDANCE_KEY,
+    exact_lever_public_posting,
+    lever_public_requirements_show_attendance,
+)
 from job_scout.normalization.core import canonicalize_url, html_to_text
+from job_scout.normalization.country_codes import COUNTRY_CODES
 from job_scout.normalization.location import normalize_location
 
 PAGE_LIMIT = 50
@@ -32,16 +40,6 @@ USER_AGENT = "JobSift/0.1 (+https://github.com/NicoCipher/JobSift)"
 _API_HOSTS = {
     "global": "https://api.lever.co",
     "eu": "https://api.eu.lever.co",
-}
-_COUNTRY_CODES = {
-    "AT": "Austria",
-    "CA": "Canada",
-    "DE": "Germany",
-    "GB": "United Kingdom",
-    "IE": "Ireland",
-    "NG": "Nigeria",
-    "SG": "Singapore",
-    "US": "United States",
 }
 _WORKPLACE_TYPES = {
     "remote": RemoteStatus.REMOTE,
@@ -83,6 +81,7 @@ class _LeverJob(BaseModel):
     descriptionBodyPlain: str | None = None
     createdAt: Any = None
     salaryRange: Any = None
+    lists: Any = None
 
 
 class LeverCollector:
@@ -103,6 +102,7 @@ class LeverCollector:
         )
         self.delay = delay
         self.last_counts: dict[str, int | str] = {}
+        self.board_etags: dict[str, str] = {}
 
     def collect(self, target: SourceTarget) -> CollectionResult:
         self.last_counts = {"pages": 0, "received": 0, "normalized": 0, "quarantined": 0}
@@ -116,9 +116,14 @@ class LeverCollector:
         signatures: set[str] = set()
         provider_ids: set[str] = set()
         offset = 0
+        etag = strong_board_etag(self.board_etags.get(config.board_id))
         try:
             while True:
                 response = self._request_page(config, offset)
+                expected_url = httpx.URL(self._base(config), params=self._page_query(offset))
+                if offset == 0 and matches_board_not_modified(response, expected_url, etag):
+                    self.last_counts["board_not_modified_etag"] = etag
+                    return CollectionResult(source=self.source, target=target, status=CollectionStatus.SUCCESS, raw_postings_received=0)
                 if response.status_code == 404:
                     return self._failure(target, CollectionStatus.INVALID_TARGET, "HTTP 404")
                 if response.status_code == 401:
@@ -137,6 +142,8 @@ class LeverCollector:
                 if response.status_code == 429:
                     return self._failure(target, CollectionStatus.RATE_LIMITED, "HTTP 429")
                 response.raise_for_status()
+                if response.status_code != 200:
+                    return self._failure(target, CollectionStatus.PROVIDER_ERROR, f"HTTP {response.status_code}")
                 try:
                     page = response.json()
                 except ValueError as exc:
@@ -165,6 +172,9 @@ class LeverCollector:
                         errors.append(f"offset {offset} job[{index}] rejected: {exc}")
 
                 if len(page) < PAGE_LIMIT:
+                    current = strong_board_etag(response.headers.get("etag"))
+                    if offset == 0 and current and not errors and not response.history and response.url == expected_url:
+                        self.last_counts["full_board_etag"] = current
                     break
                 offset += PAGE_LIMIT
                 self._pause(1)
@@ -197,18 +207,26 @@ class LeverCollector:
     def _base(config: LeverTargetConfig) -> str:
         return f"{_API_HOSTS[config.instance]}/v0/postings/{quote(config.site, safe='')}"
 
+    @staticmethod
+    def _page_query(offset: int) -> dict[str, str | int]:
+        return {"mode": "json", "skip": offset, "limit": PAGE_LIMIT}
+
     def _request_page(self, config: LeverTargetConfig, offset: int) -> httpx.Response:
+        etag = strong_board_etag(self.board_etags.get(config.board_id)) if offset == 0 else None
         for attempt in range(RETRIES + 1):
+            self.last_counts["http_requests"] = int(self.last_counts.get("http_requests", 0)) + 1
             try:
                 response = self.client.get(
                     self._base(config),
-                    params={"mode": "json", "skip": offset, "limit": PAGE_LIMIT},
+                    params=self._page_query(offset), follow_redirects=False,
+                    **({"headers": {"If-None-Match": etag}} if etag is not None else {}),
                 )
             except httpx.RequestError:
                 if attempt == RETRIES:
                     raise
                 self._pause(attempt + 1)
                 continue
+            self.last_counts["http_body_bytes"] = int(self.last_counts.get("http_body_bytes", 0)) + len(response.content)
             if response.status_code == 429 or response.status_code >= 500:
                 if attempt == RETRIES:
                     return response
@@ -227,6 +245,35 @@ class LeverCollector:
             json.dumps(page, sort_keys=True, separators=(",", ":"), default=str).encode()
         ).hexdigest()
 
+    @staticmethod
+    def _hosted_link_matches(url: str, config: LeverTargetConfig, provider_id: str) -> bool | None:
+        """Recognized official UUID coordinates only; opaque employer URLs stay unknown."""
+        try:
+            expected = uuid.UUID(provider_id)
+        except ValueError:
+            return None
+        if not expected.int or str(expected) != provider_id.casefold():
+            return None
+        parsed = urlsplit(url)
+        if parsed.hostname not in _LEVER_PUBLIC_HOSTS.values():
+            return None
+        parts = [unquote(part) for part in parsed.path.strip("/").split("/")]
+        if len(parts) not in {2, 3} or (len(parts) == 3 and parts[2] != "apply"):
+            return None
+        try:
+            actual = uuid.UUID(parts[1])
+        except ValueError:
+            return None
+        if not actual.int or str(actual) != parts[1].casefold():
+            return None
+        if (parsed.hostname != _LEVER_PUBLIC_HOSTS[config.instance]
+            or parts[0] != config.site or actual != expected):
+            return False
+        if (parsed.scheme != "https" or parsed.port not in {None, 443}
+            or parsed.username is not None or parsed.password is not None):
+            return None
+        return True
+
     def _normalize(self, item: _LeverJob, target: SourceTarget, config: LeverTargetConfig) -> Job:
         provider_id = self._provider_id(item.id)
         description = self._description(item)
@@ -238,8 +285,12 @@ class LeverCollector:
         remote_status = _WORKPLACE_TYPES.get(
             (item.workplaceType or "").strip().casefold(), RemoteStatus.UNKNOWN
         )
+        hosted_match = self._hosted_link_matches(str(item.hostedUrl), config, provider_id)
+        apply_match = self._hosted_link_matches(str(item.applyUrl), config, provider_id)
+        if hosted_match is False or (apply_match is False and hosted_match is not True):
+            raise ValueError("Lever URL contradicts the requested posting identity")
         job_url = canonicalize_url(str(item.hostedUrl))
-        apply_url = canonicalize_url(str(item.applyUrl))
+        apply_url = None if apply_match is False else canonicalize_url(str(item.applyUrl))
         raw_metadata = {
             "instance": config.instance,
             "site": config.site,
@@ -259,6 +310,15 @@ class LeverCollector:
             "createdAt": item.createdAt,
             "salaryRange": item.salaryRange,
         }
+        if (
+            exact_lever_public_posting(
+                config.board_id, provider_id, str(item.hostedUrl), str(item.applyUrl)
+            )
+            and lever_public_requirements_show_attendance(item.lists)
+        ):
+            # Keep only a bound negative signal; leave description/matching
+            # features and provider date semantics unchanged.
+            raw_metadata[LEVER_PUBLIC_ATTENDANCE_KEY] = True
         fingerprint = hashlib.sha256(
             json.dumps(
                 {
@@ -340,7 +400,13 @@ class LeverCollector:
     @staticmethod
     def _countries(country: str | None, inferred: set[str] | frozenset[str]) -> set[str]:
         if country and country.strip():
-            mapped = _COUNTRY_CODES.get(country.strip().upper())
+            # Lever's structured field is an ISO alpha-2 country code. Use
+            # the shared table rather than a small historical allowlist;
+            # retain unknown and malformed codes as unknown, and do not
+            # fall back to contradictory unstructured location labels. The
+            # shared UK/USA aliases are not ISO alpha-2 codes.
+            code = country.strip().upper()
+            mapped = COUNTRY_CODES.get(code) if len(code) == 2 and code != "UK" else None
             return {mapped} if mapped else set()
         return set(inferred)
 

@@ -1,5 +1,8 @@
 """Strict query grammar and stable in-memory ordering over bounded authorized evidence."""
 
+import re
+from datetime import UTC, datetime
+
 from job_scout.service.errors import ServiceError
 
 BASE = {"cursor", "snapshot_id", "limit"}
@@ -15,7 +18,41 @@ JOB_RESERVED = {
     "from",
     "before",
 }
-HISTORY = {"q", "outcome", "source", "event_type", "destination_id", "sort"}
+HISTORY = {"q", "outcome", "source", "event_type", "destination_id", "sort", "from", "before"}
+# All recorded history writers use offset-bearing ISO datetimes. Permit a
+# legacy space separator for recorded evidence, never an implicit timezone.
+HISTORY_TIMESTAMP_PATTERN = (
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ]([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]"
+    r"([.][0-9]{1,6}){0,1}(Z|[+-](0[0-9]|1[0-3]):[0-5][0-9]|[+-]14:00)"
+)
+
+
+def history_utc_key(value):
+    """Exact sortable UTC microseconds, or unavailable evidence (not an inferred date)."""
+    if isinstance(value, str):
+        if re.fullmatch(HISTORY_TIMESTAMP_PATTERN, value) is None:
+            return None
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+        return None
+    try:
+        return value.astimezone(UTC).isoformat(timespec="microseconds")
+    except (ValueError, OverflowError):
+        return None
+
+
+def history_in_range(value, query):
+    if "from" not in query and "before" not in query:
+        return True
+    key = history_utc_key(value)
+    if key is None:
+        # An unknown date cannot truthfully disappear from a dated history slice.
+        raise ServiceError("EVIDENCE_SCOPE_UNAVAILABLE")
+    return ("from" not in query or key >= query["from"]) and ("before" not in query or key < query["before"])
+
 SORTS = {
     "jobs": {"first_seen_at", "company", "title", "decision"},
     "history": {"recorded_at"},
@@ -59,6 +96,16 @@ def parse(params, route):
     if "q" in result:
         result["q"] = result["q"].strip()
         if len(result["q"]) > 200:
+            raise ServiceError("VALIDATION_ERROR")
+    if family == "history":
+        for name in ("from", "before"):
+            if name in result:
+                raw = result[name]
+                value = history_utc_key(raw) if "T" in raw else None
+                if value is None:
+                    raise ServiceError("VALIDATION_ERROR")
+                result[name] = value
+        if "from" in result and "before" in result and result["from"] >= result["before"]:
             raise ServiceError("VALIDATION_ERROR")
     if "limit" in result:
         if result["limit"] not in {"20", "40", "80"}:
@@ -118,6 +165,8 @@ def select(data, query, kind):
         if "outcome" in query and p.outcome_summary.value not in query["outcome"]:
             continue
         if "event_type" in query and p.event_type not in query["event_type"]:
+            continue
+        if kind == "history" and not history_in_range(p.imported_at or p.exported_at, query):
             continue
         if (
             kind == "history"
@@ -202,6 +251,8 @@ def openapi_parameters(family):
             schema = {"type": "integer", "enum": [20, 40, 80], "default": 40}
         elif name == "q":
             schema = {"type": "string", "maxLength": 200}
+        elif family == "history" and name in {"from", "before"}:
+            schema = {"type": "string", "format": "date-time"}
         elif name == "representation":
             schema = {"type": "string", "enum": ["groups", "postings"], "default": "groups"}
         elif name == "sort":

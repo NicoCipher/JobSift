@@ -1,5 +1,6 @@
 import type { ApiResponse, BriefRevision, Client, Diagnostics, HistoryEntry, JobGroupDetail, JobGroupSummary, ListResponse, PostingDetail, RunDetail, Session } from "../contracts/service";
 import type { JobSiftApi, JobsQuery } from "./interface";
+import { isServiceErrorBody, ServiceError } from "./service-error";
 
 const root = "/api/operator";
 async function read<T>(path: string, params?: URLSearchParams): Promise<T> {
@@ -9,8 +10,27 @@ async function read<T>(path: string, params?: URLSearchParams): Promise<T> {
   }
   const url = `${base ? `${base}/api/v1` : root}/${path}${params?.size ? `?${params}` : ""}`;
   const response = await fetch(url, { cache: "no-store" });
-  const body = await response.json();
-  if (!response.ok) throw new Error(body?.error?.message ?? "Could not load operator evidence.");
+  // A non-JSON proxy failure must not expose arbitrary response text.
+  let body;
+  try {
+    body = await response.json();
+  } catch {
+    throw new Error("Could not load operator evidence.");
+  }
+  if (!response.ok) {
+    if (isServiceErrorBody(body)) {
+      throw new ServiceError(response.status, body, response.headers.get("Retry-After"));
+    }
+    // The same-origin owner guard has a separate, minimal envelope.
+    // Recognize only its exact public codes, never arbitrary proxy text.
+    if (response.status === 401 && body?.error?.code === "OWNER_AUTH_REQUIRED") {
+      throw new Error("Sign in as the owner to use JobSift.");
+    }
+    if (response.status === 503 && body?.error?.code === "OWNER_AUTH_NOT_CONFIGURED") {
+      throw new Error("Owner authentication is not configured.");
+    }
+    throw new Error("Could not load operator evidence.");
+  }
   return body as T;
 }
 const clientPath = (id: string) => `clients/${encodeURIComponent(id)}`;

@@ -8,6 +8,11 @@ on:
         required: false
         type: boolean
         default: false
+      publication_preparation_v1:
+        description: "Explicitly authorized private single-use publication preparation"
+        required: false
+        type: boolean
+        default: false
   schedule:
     # Three 300-target passes daily to refresh admitted-source health within the 48h freshness window.
     - cron: "43 0,8,16 * * *"
@@ -21,14 +26,29 @@ concurrency:
 
 jobs:
   discover-and-admit:
+    if: ${{ !(github.event_name == 'schedule' && github.repository_id == '1356268330' && github.ref == 'refs/heads/main' && vars.JOBSIFT_NEON_TRANSFER_GUARD == 'true' && vars.JOBSIFT_BOARD_DISCOVERY_HEAD == github.sha && vars.JOBSIFT_SCHEDULED_PUBLICATION_ENABLED != 'true') }}
+    concurrency:
+      group: jobsift-client-delivery-mutation
+      queue: max
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
       JOBSIFT_DATABASE: /tmp/jobsift-source-discovery.sqlite3
       JOBSIFT_PERSISTENCE_BACKEND: postgres
       NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+      JOBSIFT_NEON_TRANSFER_GUARD: ${{ vars.JOBSIFT_NEON_TRANSFER_GUARD || 'false' }}
 
     steps:
+      - name: Hold unadmitted Neon work
+        id: legacy_neon_admission
+        shell: bash
+        run: |
+          case "$JOBSIFT_NEON_TRANSFER_GUARD" in
+            false) ;;
+            *) echo 'Protected transfer admission held.' >&2; exit 2 ;;
+          esac
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
@@ -44,9 +64,12 @@ jobs:
           test -n "$NEON_DATABASE_URL" || { echo "Missing NEON_DATABASE_URL secret"; exit 1; }
 
       - name: Discover and health-gate ATS targets
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.publication_preparation_v1 == true) && !(github.event_name == 'schedule' && vars.JOBSIFT_SCHEDULED_PUBLICATION_ENABLED == 'true') }}
         env:
           REVIEWED_GREENHOUSE_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.reviewed_greenhouse_v1 == true }}
           REVIEWED_GREENHOUSE_AUTHORIZED: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.run_attempt == '1' }}
+          JOBSIFT_HEADCOUNTLABS_ENABLED: ${{ vars.JOBSIFT_HEADCOUNTLABS_ENABLED }}
+          HEADCOUNTLABS_API_KEY: ${{ secrets.HEADCOUNTLABS_API_KEY }}
         run: |
           reviewed_args=()
           if [[ "$REVIEWED_GREENHOUSE_REQUESTED" == true ]]; then
@@ -71,10 +94,67 @@ jobs:
             --base-registry config/source_registries/production_active_v1.json \
             --max-health-checks 300 \
             --admission-max-age-hours 48 \
-            --output source-discovery-result/report.json "${reviewed_args[@]}"
+            --output source-discovery-result/report.json "${reviewed_args[@]}" > /dev/null 2>/dev/null || { rc=$?; echo "Source discovery command failed." >&2; exit "$rc"; }
+
+
+      - name: Authorize private publication mode
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publication_preparation_v1 == true }}
+        env:
+          JOBSIFT_REVIEWED_GREENHOUSE_REQUESTED: ${{ inputs.reviewed_greenhouse_v1 == true }}
+          JOBSIFT_HEADCOUNTLABS_ENABLED: ${{ vars.JOBSIFT_HEADCOUNTLABS_ENABLED }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || "$GITHUB_REF" != refs/heads/main || "$GITHUB_RUN_ATTEMPT" != 1 || "$JOBSIFT_REVIEWED_GREENHOUSE_REQUESTED" != false || "${JOBSIFT_HEADCOUNTLABS_ENABLED,,}" != true ]]; then
+            echo "Private publication mode requires a first manual dispatch on main, no reviewed pilot and enabled Headcount." >&2
+            exit 2
+          fi
+
+      - name: Prepare explicitly authorized publication
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publication_preparation_v1 == true && github.ref == 'refs/heads/main' && github.run_attempt == '1' && inputs.reviewed_greenhouse_v1 != true }}
+        env:
+          JOBSIFT_PUBLICATION_REQUESTED: ${{ inputs.publication_preparation_v1 == true }}
+          JOBSIFT_REVIEWED_GREENHOUSE_REQUESTED: ${{ inputs.reviewed_greenhouse_v1 == true }}
+          JOBSIFT_HEADCOUNTLABS_ENABLED: ${{ vars.JOBSIFT_HEADCOUNTLABS_ENABLED }}
+          HEADCOUNTLABS_API_KEY: ${{ secrets.HEADCOUNTLABS_API_KEY }}
+          JOBSIFT_PROVISIONING_KEY: ${{ secrets.JOBSIFT_PROVISIONING_KEY }}
+          JOBSIFT_WORKABLE_CANARY_ENABLED: ${{ vars.JOBSIFT_WORKABLE_CANARY_ENABLED }}
+          JOBSIFT_WORKABLE_PUBLISH_ENABLED: ${{ vars.JOBSIFT_WORKABLE_PUBLISH_ENABLED }}
+          JOBSIFT_WORKABLE_PUBLISH_CLIENT_ID: ${{ vars.JOBSIFT_WORKABLE_PUBLISH_CLIENT_ID }}
+          JOBSIFT_WORKABLE_PUBLISH_DESTINATION_ID: ${{ vars.JOBSIFT_WORKABLE_PUBLISH_DESTINATION_ID }}
+          JOBSIFT_PUBLICATION_POLICY_B64: ${{ secrets.JOBSIFT_PUBLICATION_POLICY_B64 }}
+          JOBSIFT_PUBLICATION_POLICY_SHA256: ${{ secrets.JOBSIFT_PUBLICATION_POLICY_SHA256 }}
+        run: python -m job_scout.scoped_publication_workflow
+
+      - name: Authorize scheduled private publication mode
+        if: ${{ github.event_name == 'schedule' && vars.JOBSIFT_SCHEDULED_PUBLICATION_ENABLED == 'true' }}
+        env:
+          JOBSIFT_DISCOVERY_CRON: ${{ github.event.schedule }}
+          JOBSIFT_HEADCOUNTLABS_ENABLED: ${{ vars.JOBSIFT_HEADCOUNTLABS_ENABLED }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" != schedule || "$GITHUB_REF" != refs/heads/main || "$GITHUB_RUN_ATTEMPT" != 1 || "$JOBSIFT_DISCOVERY_CRON" != '43 0,8,16 * * *' || "${JOBSIFT_HEADCOUNTLABS_ENABLED,,}" != true ]]; then
+            echo "Scheduled publication mode requires the existing first-attempt main discovery slot and enabled Headcount." >&2
+            exit 2
+          fi
+
+      - name: Prepare scheduled authorized publication
+        if: ${{ github.event_name == 'schedule' && vars.JOBSIFT_SCHEDULED_PUBLICATION_ENABLED == 'true' && github.ref == 'refs/heads/main' && github.run_attempt == '1' }}
+        env:
+          JOBSIFT_PUBLICATION_REQUESTED: "false"
+          JOBSIFT_REVIEWED_GREENHOUSE_REQUESTED: "false"
+          JOBSIFT_DISCOVERY_CRON: ${{ github.event.schedule }}
+          JOBSIFT_SCHEDULED_PUBLICATION_ENABLED: ${{ vars.JOBSIFT_SCHEDULED_PUBLICATION_ENABLED }}
+          JOBSIFT_HEADCOUNTLABS_ENABLED: ${{ vars.JOBSIFT_HEADCOUNTLABS_ENABLED }}
+          HEADCOUNTLABS_API_KEY: ${{ secrets.HEADCOUNTLABS_API_KEY }}
+          JOBSIFT_PROVISIONING_KEY: ${{ secrets.JOBSIFT_PROVISIONING_KEY }}
+          JOBSIFT_WORKABLE_CANARY_ENABLED: ${{ vars.JOBSIFT_WORKABLE_CANARY_ENABLED }}
+          JOBSIFT_WORKABLE_PUBLISH_ENABLED: ${{ vars.JOBSIFT_WORKABLE_PUBLISH_ENABLED }}
+          JOBSIFT_WORKABLE_PUBLISH_CLIENT_ID: ${{ vars.JOBSIFT_WORKABLE_PUBLISH_CLIENT_ID }}
+          JOBSIFT_WORKABLE_PUBLISH_DESTINATION_ID: ${{ vars.JOBSIFT_WORKABLE_PUBLISH_DESTINATION_ID }}
+          JOBSIFT_PUBLICATION_POLICY_B64: ${{ secrets.JOBSIFT_SCHEDULED_PUBLICATION_POLICY_B64 }}
+          JOBSIFT_PUBLICATION_POLICY_SHA256: ${{ secrets.JOBSIFT_SCHEDULED_PUBLICATION_POLICY_SHA256 }}
+        run: python -m job_scout.scoped_publication_workflow
 
       - name: Summarize source coverage
-        if: always()
+        if: ${{ always() && steps.legacy_neon_admission.outcome == 'success' }}
         run: python scripts/source_discovery_run_summary.py source-discovery-result/report.json >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
@@ -84,3 +164,34 @@ jobs:
           path: source-discovery-result/
           if-no-files-found: warn
           retention-days: 14
+
+  public-board-discovery:
+    if: ${{ github.event_name == 'schedule' && github.repository_id == '1356268330' && github.ref == 'refs/heads/main' && vars.JOBSIFT_NEON_TRANSFER_GUARD == 'true' && vars.JOBSIFT_BOARD_DISCOVERY_HEAD == github.sha && vars.JOBSIFT_SCHEDULED_PUBLICATION_ENABLED != 'true' && github.run_attempt == 1 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      JOBSIFT_PERSISTENCE_BACKEND: sqlite
+      JOBSIFT_NEON_TRANSFER_GUARD: 'true'
+      JOBSIFT_HEADCOUNTLABS_ENABLED: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install .
+      - name: Discover public boards without database or index credentials
+        run: python -I -m job_scout.public_board_snapshot
+      - name: Report local board health only
+        if: always()
+        run: python scripts/source_discovery_run_summary.py source-discovery-result/report.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jobsift-public-boards-${{ github.run_id }}
+          path: source-discovery-result/boards.json
+          if-no-files-found: error
+          retention-days: 2

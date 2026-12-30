@@ -6,17 +6,19 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import time
 from collections import Counter
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urlsplit
 
 import httpx
 
-from job_scout.greenhouse_request import GreenhouseAttemptDenied, greenhouse_request
+from job_scout.greenhouse_request import GreenhouseAttemptDenied, LocalHoldPhase, greenhouse_request
 from job_scout.production_registry import (
     ProductionSourceRegistry,
     ProductionTarget,
@@ -33,11 +35,21 @@ from job_scout.reviewed_greenhouse_seeds import (
 )
 from job_scout.storage.discovery_renewal_budget import RenewalBudgetEvidence, validated_evidence
 from job_scout.storage.factory import create_repository
-from job_scout.storage.source_discovery import SourceDiscoveryStore
+from job_scout.storage.source_discovery import (
+    MAX_ADMISSION_HEALTH_AGE_HOURS,
+    MAX_HEALTH_CHECKS,
+    SourceDiscoveryStore,
+)
 from job_scout.target_universe import HistoricalLink, derive_link
 
 # Backward-compatible module attribute for older callers/tests; runtime uses create_repository.
 SQLiteRepository = create_repository
+
+from job_scout.deferred_review_store import PRIVATE_REVIEW_ERRORS, PrivateReviewUnavailable
+
+if TYPE_CHECKING:
+    from job_scout.deferred_review_store import DeferredReviewStore
+
 
 COMMON_CRAWL_COLLECTIONS = "https://index.commoncrawl.org/collinfo.json"
 DISCOVERY_SOURCE = "commoncrawl-cdx"
@@ -163,12 +175,14 @@ class CommonCrawlDiscovery:
         delay_seconds: float = 2.0,
         retries: int = 2,
         queries: tuple[DiscoveryQuery, ...] = DISCOVERY_QUERIES,
+        initial_pass: int = 0,
     ) -> None:
         self.client = client
         self.store = store
         self.delay_seconds = delay_seconds
         self.retries = retries
         self.queries = queries
+        self.initial_pass = initial_pass
 
     def _pause(self, multiplier: int = 1) -> None:
         if self.delay_seconds:
@@ -329,6 +343,11 @@ class CommonCrawlDiscovery:
                         query_id=query.query_id,
                         pages=pages,
                     )
+                    # A fresh disposable store has no prior cursor. Walk the same
+                    # coprime stride as the persistent discovery path.
+                    if self.initial_pass:
+                        stride = self._page_stride(query_id=query.query_id, pages=pages)
+                        page = (page + self.initial_pass * stride) % pages
                 else:
                     pages = int(cursor["pages"])
                     page = int(cursor["page"])
@@ -458,11 +477,25 @@ class SourceAdmissionProbe:
         if self.delay_seconds:
             time.sleep(self.delay_seconds * multiplier)
 
-    def _request(self, method: str, url: str, **kwargs: Any):
+    def _request(
+        self, method: str, url: str, *, request_guard: Callable[[], bool] | None = None,
+        **kwargs: Any,
+    ):
         attempts = 0
         last_error: str | None = None
         response: httpx.Response | None = None
         for attempt in range(1, self.retries + 2):
+            # Selection authority must still be current at each send, including
+            # a retry after provider backoff. A prior attempt may have consumed
+            # the capability; do not invent a new health observation.
+            if request_guard is not None and not request_guard():
+                raise GreenhouseAttemptDenied(
+                    "first-probe authority is no longer current",
+                    phase=(
+                        LocalHoldPhase.CLAIM_BURNED_OR_UNKNOWN if attempts
+                        else LocalHoldPhase.BEFORE_EGRESS
+                    ),
+                )
             attempts = attempt
             try:
                 response = greenhouse_request(
@@ -521,7 +554,9 @@ class SourceAdmissionProbe:
             return True
         return False
 
-    def probe(self, target: dict[str, Any]) -> dict[str, Any]:
+    def probe(
+        self, target: dict[str, Any], *, request_guard: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
         source = target["source"]
         coordinates = target["coordinates"]
         if source == "greenhouse":
@@ -573,7 +608,9 @@ class SourceAdmissionProbe:
         else:
             raise ValueError(f"unsupported live discovery source: {source}")
 
-        response, attempts, error = self._request(method, url, **kwargs)
+        response, attempts, error = self._request(
+            method, url, request_guard=request_guard, **kwargs,
+        )
         result = self._base_result(response, attempts, error)
         if self._http_stop(result, response):
             return result
@@ -701,18 +738,154 @@ def run_once(
     admission_max_age_hours: int = 48,
     skip_discovery: bool = False,
     include_reviewed_greenhouse_v1: bool = False,
+    enable_headcountlabs: bool | None = None,
     now: datetime | None = None,
     renewal_budget: RenewalBudgetEvidence | None = None,
+    discovery_factory: Callable[..., CommonCrawlDiscovery] | None = None,
+    headcountlabs_factory: Callable[..., Any] | None = None,
+    deferred_review_stores: Mapping[str, DeferredReviewStore] | None = None,
+    deferred_review_binding: tuple[str, str, bytes] | None = None,
+    enable_ashby_board_review: bool = False,
+    teamtailor_publication_grant=None,
+    pinpoint_publication_grant=None,
+    publication_preparation_grant=None,
 ) -> dict[str, Any]:
-    if include_reviewed_greenhouse_v1 is True and (
-        not 1 <= max_health_checks <= 300 or not 1 <= admission_max_age_hours <= 48
+    if (
+        type(max_health_checks) is not int or not 1 <= max_health_checks <= MAX_HEALTH_CHECKS
+        or type(admission_max_age_hours) is not int
+        or not 1 <= admission_max_age_hours <= MAX_ADMISSION_HEALTH_AGE_HOURS
     ):
-        raise ValueError("reviewed Greenhouse intake cannot increase health budget or evidence age")
+        raise ValueError("source discovery cannot increase health budget or evidence age, or use nonpositive limits")
+    # Explicit scoped publication must not claim a grant, connect, or fall
+    # through to its independent board collector while shared authority is
+    # held. Ordinary discovery retains its existing Common Crawl/health path.
+    if any(grant is not None for grant in (
+        teamtailor_publication_grant, pinpoint_publication_grant, publication_preparation_grant,
+    )):
+        from job_scout.headcountlabs import shared_index_guard_requested
+
+        if shared_index_guard_requested():
+            raise PrivateReviewUnavailable()
     current = (now or utc_now()).astimezone(UTC)
-    database.parent.mkdir(parents=True, exist_ok=True)
-    repository = create_repository(database)
-    store = SourceDiscoveryStore(repository)
+    try:
+        database.parent.mkdir(parents=True, exist_ok=True)
+        repository = create_repository(database)
+        store = SourceDiscoveryStore(repository)
+    except (*PRIVATE_REVIEW_ERRORS, RuntimeError):
+        if deferred_review_binding is not None:
+            raise PrivateReviewUnavailable() from None
+        raise
+    if deferred_review_binding is not None:
+        from job_scout.deferred_review_store import DeferredReviewStore
+        from job_scout.headcount_europe import load_active_europe_brief
+        from job_scout.headcountlabs import load_us_brief
+        from job_scout.review_evidence import _stable_brief_fingerprint
+
+        if deferred_review_stores or not enable_headcountlabs or skip_discovery or max_health_checks < 4:
+            raise ValueError("private deferred Review requires explicit Headcount discovery")
+        try:
+            scoped_client, scoped_profile, scoped_key = deferred_review_binding
+            private_review = DeferredReviewStore(repository, profile_id=scoped_profile, key=scoped_key)
+            registered_fingerprint = private_review.validate_registration(scoped_client)
+            briefs = (load_us_brief(), load_active_europe_brief(
+                repository, plan_dir=Path(os.getenv("JOBSIFT_PLAN_DIR", "config/sourcing_plans")),
+            ))
+            if not any(
+                brief is not None and brief.client_id == scoped_client
+                and _stable_brief_fingerprint(brief) == registered_fingerprint for brief in briefs
+            ):
+                raise ValueError("private Review brief does not match the authorized discovery profile")
+        except (*PRIVATE_REVIEW_ERRORS, RuntimeError):
+            raise PrivateReviewUnavailable() from None
+        deferred_review_stores = {scoped_client: private_review}
+    if enable_ashby_board_review and (
+        not enable_headcountlabs or skip_discovery or not deferred_review_stores or max_health_checks < 4
+    ):
+        raise ValueError("Ashby board Review requires explicit Headcount and authorized private Review")
+    teamtailor_preparation = None
+    if sum(grant is not None for grant in (
+        teamtailor_publication_grant, pinpoint_publication_grant, publication_preparation_grant,
+    )) > 1:
+        raise PrivateReviewUnavailable()
+    if teamtailor_publication_grant is not None:
+        from job_scout.teamtailor_discovery_preparation import TeamtailorPreparationGrant
+        if type(teamtailor_publication_grant) is not TeamtailorPreparationGrant:
+            raise PrivateReviewUnavailable()
+    if publication_preparation_grant is not None:
+        from job_scout.teamtailor_discovery_preparation import PublicationPreparationGrant
+        if type(publication_preparation_grant) is not PublicationPreparationGrant:
+            raise PrivateReviewUnavailable()
+        teamtailor_publication_grant = publication_preparation_grant
+    if pinpoint_publication_grant is not None:
+        from job_scout.teamtailor_discovery_preparation import PinpointPreparationGrant
+        if type(pinpoint_publication_grant) is not PinpointPreparationGrant:
+            raise PrivateReviewUnavailable()
+        teamtailor_publication_grant = pinpoint_publication_grant
+    if teamtailor_publication_grant is not None:
+        if deferred_review_binding is None or not enable_headcountlabs or skip_discovery:
+            raise PrivateReviewUnavailable()
+        from job_scout.teamtailor_discovery_preparation import TeamtailorDiscoveryPreparation
+
+        try:
+            if (scoped_client, scoped_profile) != (
+                teamtailor_publication_grant.client_id, teamtailor_publication_grant.profile_id,
+            ):
+                raise ValueError("publication grant profile mismatch")
+            teamtailor_preparation = TeamtailorDiscoveryPreparation(
+                repository, teamtailor_publication_grant, private_review, database=database,
+                clock=(lambda: current) if now is not None else utc_now,
+                observation_clock=None if now is not None else utc_now,
+            )
+        except (*PRIVATE_REVIEW_ERRORS, RuntimeError):
+            raise PrivateReviewUnavailable() from None
+
     base = load_production_registry(base_registry_path)
+    base_target_identities = {target.target_identity for target in base.targets}
+    preadmitted = None
+    if teamtailor_preparation is not None and "ashby" in teamtailor_preparation.providers:
+        if not enable_ashby_board_review:
+            raise PrivateReviewUnavailable()
+        # A scoped grant never admits a new board from index evidence. Reject
+        # invalid scope before any employer or index request.
+        preadmitted = store.admitted_targets(now=current, max_health_age_hours=admission_max_age_hours)
+        authorized_ashby = {
+            target.target_identity for target in [*preadmitted, *base.targets]
+        }
+        if not all(f"ashby:{board}" in authorized_ashby
+                   for board in teamtailor_preparation.providers["ashby"]):
+            raise PrivateReviewUnavailable()
+
+    if publication_preparation_grant is not None and (
+        publication_preparation_grant.reservation_id is not None
+        or publication_preparation_grant.reservation_sha256 is not None
+    ):
+        try:
+            grant = publication_preparation_grant
+            if not (
+                grant.reservation_id and grant.reservation_sha256
+                and teamtailor_preparation is not None
+                and teamtailor_preparation.active(private_review.load_registered_brief(grant.client_id))
+                and store.claim_publication_grant(
+                    grant_id=grant.reservation_id, policy_sha256=grant.reservation_sha256,
+                    expires_at=grant.expires_at, max_requests=grant.max_requests,
+                    now=(current if now is not None else utc_now()),
+                )
+            ):
+                raise ValueError("publication grant unavailable")
+        except (*PRIVATE_REVIEW_ERRORS, RuntimeError):
+            raise PrivateReviewUnavailable() from None
+
+    from job_scout.headcountlabs import HeadcountLabsDiscovery
+    from job_scout.headcountlabs import is_enabled as hcl_is_enabled
+
+    headcountlabs_active = hcl_is_enabled(enable_headcountlabs) and not skip_discovery
+    headcountlabs_report: dict[str, Any] | None = None
+    direct_limit = 0
+    direct_requests = 0
+    pending_direct = []
+    private_seen_postings: dict[str, set[tuple[str, str, str]]] = {}
+    direct_verification_state = None
+    private_review_throttled_sources: set[str] = set()
 
     discovery: dict[str, Any]
     with httpx.Client(
@@ -723,14 +896,12 @@ def run_once(
             discovery = {"status": "skipped"}
         else:
             try:
-                discovery = CommonCrawlDiscovery(
+                discovery = (discovery_factory or CommonCrawlDiscovery)(
                     client,
                     store,
                     delay_seconds=discovery_delay_seconds,
                 ).discover(
-                    base_target_identities={
-                        target.target_identity for target in base.targets
-                    },
+                    base_target_identities=base_target_identities,
                     observed_at=current,
                 )
                 discovery["status"] = (
@@ -741,11 +912,270 @@ def run_once(
                 # already persisted admission queue or current health evidence.
                 discovery = {"status": "failed", "error": str(exc)}
 
+        if headcountlabs_active:
+            try:
+                from job_scout.headcount_europe import load_active_europe_brief
+                from job_scout.headcountlabs_verify import (
+                    DirectVerificationRunState,
+                    persist_admitted_verified_leads,
+                )
+
+                direct_verification_state = DirectVerificationRunState()
+                from job_scout.ashby_board_review import AshbyBoardReviewState
+
+                ashby_review_state = AshbyBoardReviewState() if enable_ashby_board_review else None
+                ashby_review_counts: Counter[str] = Counter()
+                board_publication_counts: Counter[str] = Counter()
+
+                # Count direct verification against the existing health-check budget.
+                direct_limit = min(60, max_health_checks // 4)
+                admitted = preadmitted if preadmitted is not None else store.admitted_targets(
+                    now=current, max_health_age_hours=admission_max_age_hours,
+                )
+                approved = {
+                    target.target_identity: target.company_hint
+                    for target in [*admitted, *base.targets]
+                }
+
+                from job_scout.headcountlabs import _lead_resume_key
+                resume_context = sha256_json({
+                    "approved": approved,
+                    "ashby_review_enabled": enable_ashby_board_review,
+                    "review_profiles": {
+                        key: value.profile_id for key, value in (deferred_review_stores or {}).items()
+                    },
+                    **({f"{provider}_publication": {
+                        "profile": teamtailor_publication_grant.profile_id,
+                        "brief": teamtailor_publication_grant.brief_sha256,
+                        "destination": teamtailor_publication_grant.destination_sha256,
+                        "boards": sorted(boards),
+                    } for provider, boards in teamtailor_preparation.providers.items()} if teamtailor_preparation is not None else {}),
+                })
+
+                def handle_leads(leads, brief, observed_at, resume_pending=None):
+                    nonlocal direct_requests
+                    if brief is not None:
+                        pending_direct.extend(
+                            (lead, brief) for lead in leads
+                            if (resume_pending is None or _lead_resume_key(lead) in resume_pending)
+                            and not lead.rejection_reason and lead.ats_candidate
+                            and lead.ats_candidate["target_identity"] not in approved
+                            and lead.ats_candidate["source"] in {"greenhouse", "smartrecruiters", "workday", "lever"}
+                        )
+                    # The board slice is part of the shared direct employer
+                    # allowance, not just the scoped adapter allowance. Core
+                    # indexed ATS checks must not consume it before the board
+                    # gets its one authorized turn.
+                    remaining_direct = max(0, direct_limit - direct_requests)
+                    board_reserve = (
+                        min(remaining_direct, teamtailor_preparation.board_budget)
+                        if teamtailor_preparation is not None and not teamtailor_preparation.board_attempted
+                        and remaining_direct >= 3 else 0
+                    )
+                    result = persist_admitted_verified_leads(
+                        leads, repository=repository, brief=brief,
+                        now=observed_at if now is not None else utc_now(),
+                        client=client, approved_companies=approved,
+                        seen_postings=(
+                            private_seen_postings.setdefault(brief.client_id, set()) if brief else None
+                        ),
+                        direct_verification_state=direct_verification_state,
+                        private_review_throttled_sources=private_review_throttled_sources,
+                        deferred_review_store=(deferred_review_stores or {}).get(brief.client_id) if brief else None,
+                        ashby_review_state=ashby_review_state,
+                        ashby_remaining_requests=remaining_direct - board_reserve,
+                        core_remaining_requests=remaining_direct - board_reserve,
+                        resume_pending=resume_pending, track_retry_leads=True,
+                        teamtailor_preparation=teamtailor_preparation,
+                    )
+                    if teamtailor_preparation is not None and brief is not None:
+                        from job_scout.breezy_identity import exact_breezy_coordinates
+                        from job_scout.gem_identity import exact_gem_coordinates
+                        from job_scout.personio_identity import exact_personio_coordinates
+                        from job_scout.pinpoint_identity import exact_pinpoint_coordinates
+                        from job_scout.recruitee_identity import exact_recruitee_coordinates
+                        from job_scout.storage.daily_batches import BatchConflict
+                        from job_scout.teamtailor_identity import exact_teamtailor_coordinates
+                        from job_scout.workable_identity import exact_workable_coordinates
+
+                        coordinate_parsers = {"teamtailor": exact_teamtailor_coordinates,
+                                              "pinpoint": exact_pinpoint_coordinates,
+                                              "gem": exact_gem_coordinates,
+                                              "recruitee": exact_recruitee_coordinates,
+                                              "personio": exact_personio_coordinates,
+                                              "breezy": exact_breezy_coordinates,
+                                              "workable": exact_workable_coordinates}
+                        # Do not recheck an indexed candidate after an employer
+                        # attempt or a definitive decision. A candidate held
+                        # before any request, however, may use the separately
+                        # reserved board budget. Bind the recovery to the same
+                        # pending lead key so a prepared receipt clears its cursor.
+                        def soft_index_prefilter(lead):
+                            # A mirror's role/region/mode/staleness hint is not
+                            # independent employer proof. Do not treat a known
+                            # negative or contradictory observation that way.
+                            evidence = lead.source_posting_evidence
+                            check = evidence.get("latest_application_check")
+                            return (
+                                lead.rejection_reason in {"wrong_region", "role_miss", "wrong_work_mode", "stale_index_record"}
+                                and bool(lead.job_id)
+                                and evidence.get("posting_status") == "listed"
+                                and evidence.get("known_index_contradiction") in (None, False)
+                                and (check is None or isinstance(check, dict)
+                                     and check.get("result") in ("available", "unknown", "unchecked"))
+                            )
+
+                        hard_index_identities = {
+                            (lead.source_platform, lead.job_id) for lead in leads
+                            if not soft_index_prefilter(lead)
+                        }
+                        indexed_keys = {}
+                        soft_coordinates = set()
+                        hard_coordinates = set()
+                        for lead in leads:
+                            parser = coordinate_parsers.get(lead.source_platform)
+                            if parser is not None and (coordinates := parser(lead.private_review_url)):
+                                coordinate = (lead.source_platform, *coordinates)
+                                indexed_keys.setdefault(coordinate, set()).add(_lead_resume_key(lead))
+                                if (soft_index_prefilter(lead)
+                                        and (lead.source_platform, lead.job_id) not in hard_index_identities):
+                                    soft_coordinates.add(coordinate)
+                                else:
+                                    hard_coordinates.add(coordinate)
+                        retry_keys = set(result.get("_retry_lead_keys", ()))
+                        resume_keys = {
+                            coordinate: next(iter(keys)) for coordinate, keys in indexed_keys.items()
+                            if len(keys) == 1 and keys <= retry_keys
+                            and coordinate not in teamtailor_preparation.attempted_coordinates
+                        }
+                        # Only unattempted coordinates with exclusively soft
+                        # mirror hints may fall through to the independently
+                        # authorized board route. Keep all resume keys intact.
+                        soft_board_fallback = (soft_coordinates - hard_coordinates
+                                               - teamtailor_preparation.attempted_coordinates)
+                        indexed_coordinates = set(indexed_keys) - set(resume_keys) - soft_board_fallback
+                        if getattr(teamtailor_preparation, "board_budget", 0):
+                            board_checks, board_verified = teamtailor_preparation.collect_board(
+                                brief, client=client,
+                                remaining_requests=direct_limit - direct_requests - result["employer_requests_sent"],
+                                excluded=indexed_coordinates, resume_keys=resume_keys,
+                                held_providers=private_review_throttled_sources,
+                            )
+                            private_review_throttled_sources.update(teamtailor_preparation.board_throttled_providers)
+                            result["employer_requests_sent"] += board_checks
+                            board_publication_counts["board_publication_requests"] += board_checks
+                            board_publication_counts["board_publication_verified"] += board_verified
+                        try:
+                            completed, selected = teamtailor_preparation.prepare_page(brief)
+                        except (*PRIVATE_REVIEW_ERRORS, BatchConflict, RuntimeError):
+                            completed, selected = set(), 0
+                        retry = set(result.get("_retry_lead_keys", ()))
+                        removed = len(retry & completed)
+                        result["_retry_lead_keys"] = sorted(retry - completed)
+                        result["retry_required"] = max(0, result.get("retry_required", 0) - removed)
+                        if selected:
+                            for provider, count in teamtailor_preparation.prepared_counts.items():
+                                result[f"{provider}_publication_prepared"] = count
+                    direct_requests += result["employer_requests_sent"]
+                    ashby_review_counts.update({
+                        key: value for key, value in result.items() if key.startswith("ashby_review_")
+                    })
+                    return result
+
+                rotation_options = {}
+                if teamtailor_preparation is not None and getattr(teamtailor_preparation.grant, "expected_region", None):
+                    granted = teamtailor_preparation.grant
+                    rotation_options = {
+                        "only_region": granted.expected_region,
+                        "publication_cursor_scope": sha256_json({
+                            "client": granted.client_id, "profile": granted.profile_id,
+                            "brief": granted.brief_sha256, "destination": granted.destination_sha256,
+                            "delivery_mode": "auto" if granted.config.prepare_for_auto_profile else "review",
+                            "boards": {provider: sorted(boards) for provider, boards in teamtailor_preparation.providers.items()},
+                        }),
+                    }
+                hcl_runner = (headcountlabs_factory or HeadcountLabsDiscovery)(
+                    client,
+                    store,
+                    enabled=True,
+                    max_records_per_run=max(1, direct_limit),
+                    eu_brief=load_active_europe_brief(
+                        repository, plan_dir=Path(os.getenv("JOBSIFT_PLAN_DIR", "config/sourcing_plans")),
+                    ),
+                    allow_unconfigured_europe=False,
+                    lead_handler=handle_leads if direct_limit else None,
+                    resume_context=resume_context if direct_limit else None,
+                    prefer_admitted_sibling=bool(direct_limit),
+                    **rotation_options,
+                )
+                headcountlabs_report = hcl_runner.discover(
+                    base_target_identities=set(approved),
+                    observed_at=current,
+                )
+                # A region may have routed leads before malformed cursor
+                # metadata stops it. The handler's counted requests remain
+                # authoritative even when its regional summary is discarded.
+                headcountlabs_report["employer_requests_sent"] = direct_requests
+                if (teamtailor_preparation is not None
+                        and getattr(teamtailor_preparation, "board_budget", 0)
+                        and not teamtailor_preparation.board_attempted):
+                    # Index has no page for this authorized brief; the second
+                    # discovery route can still prepare using its own exact RSS.
+                    brief = teamtailor_preparation.registration.brief
+                    board_checks, board_verified = teamtailor_preparation.collect_board(
+                        brief, client=client, remaining_requests=direct_limit - direct_requests, excluded=set(),
+                        held_providers=private_review_throttled_sources,
+                    )
+                    direct_requests += board_checks
+                    headcountlabs_report["employer_requests_sent"] = direct_requests
+                    board_publication_counts["board_publication_requests"] += board_checks
+                    board_publication_counts["board_publication_verified"] += board_verified
+                    teamtailor_preparation.prepare_page(brief)
+                if enable_ashby_board_review:
+                    headcountlabs_report["ashby_board_review_counts"] = dict(ashby_review_counts)
+                if teamtailor_preparation is not None:
+                    headcountlabs_report.update(board_publication_counts)
+                    if getattr(teamtailor_preparation,"board_budget",0):
+                        scope_count=teamtailor_preparation.board_scope_count
+                        headcountlabs_report["board_scope_count"]=scope_count
+                        revisit=teamtailor_preparation.ideal_board_revisit_hours
+                        headcountlabs_report["ideal_board_revisit_hours"]=revisit
+                        headcountlabs_report["ideal_board_revisit_exceeds_freshness"]=revisit>72
+                    for provider in teamtailor_preparation.providers:
+                        headcountlabs_report[f"{provider}_publication_prepared"] = teamtailor_preparation.prepared_counts[provider]
+            except (httpx.HTTPError, RuntimeError, TypeError, ValueError) as exc:
+                # Headcount Labs is discovery-only; its failure never blocks
+                # Common Crawl results or health-gated admission.
+                headcountlabs_report = {
+                    "source": "headcountlabs",
+                    "status": "failed",
+                    "error": str(exc),
+                }
+
+    if headcountlabs_active and deferred_review_stores and headcountlabs_report is not None:
+        for private_store in deferred_review_stores.values():
+            try:
+                private_store.prune(as_of=current)
+            except PRIVATE_REVIEW_ERRORS:
+                headcountlabs_report["private_review_maintenance_incomplete"] = (
+                    headcountlabs_report.get("private_review_maintenance_incomplete", 0) + 1
+                )
+
+    if direct_limit:
+        verified_requests = (headcountlabs_report or {}).get("employer_requests_sent")
+        # No more employer checks than the configured shared budget. If an
+        # exception obscures the count, reserve the full direct-search allocation.
+        reserved = (
+            verified_requests if not pending_direct and type(verified_requests) is int
+            and 0 <= verified_requests <= direct_limit else direct_limit
+        )
+        max_health_checks -= reserved
+
     reviewed_seed = None
     reviewed_expected = {seed.identity for seed in REVIEWED_GREENHOUSE_SEEDS}
     reviewed_probe_results: dict[str, str] = {}
     reviewed_newly_admitted: set[str] = set()
-    base_identities = {target.target_identity for target in base.targets}
+    base_identities = base_target_identities
     reviewed_authority_as_of = current if now is not None else utc_now()
     renewal_options = {}
     budget = validated_evidence(
@@ -779,6 +1209,9 @@ def run_once(
             seed.identity for seed in REVIEWED_GREENHOUSE_SEEDS
             if seed.identity.casefold() in base_folded
         },
+        rotate_saturated_ordinary=(
+            renewal_budget is None and include_reviewed_greenhouse_v1 is not True
+        ),
         **renewal_options,
     )
     selection_reasons = Counter()
@@ -792,10 +1225,18 @@ def run_once(
     health_batch_size = 10
 
     def flush_health_results() -> None:
+        nonlocal newly_admitted, reactivated
         if not health_results:
             return
-        store.record_health_batch(health_results.copy())
+        transitions = store.record_health_batch(health_results.copy())
         health_results.clear()
+        for identity, transition in transitions:
+            if transition == "newly_admitted":
+                newly_admitted += 1
+                if reviewed_seed is not None and identity in reviewed_expected:
+                    reviewed_newly_admitted.add(identity)
+            elif transition == "reactivated":
+                reactivated += 1
 
     with httpx.Client(
         timeout=httpx.Timeout(20.0),
@@ -825,26 +1266,39 @@ def run_once(
                 ):
                     expired_reviewed_before_probe += 1
                     continue
+
+            reviewed_at = candidate.get("reviewed_first_discovered_at")
+
+            def first_probe_is_authorized(
+                promoted=promoted, reviewed_only=reviewed_only, reviewed_at=reviewed_at,
+            ) -> bool:
+                instant = (
+                    utc_now().astimezone(UTC)
+                    if budget is not None or now is None else current
+                )
+                if promoted and (
+                    budget is None or not budget.current.starts_at <= instant < budget.current.complete_by
+                ):
+                    return False
+                return not reviewed_only or _reviewed_first_probe_is_current(
+                    reviewed_at, instant,
+                )
+
             try:
-                result = probe.probe(candidate)
+                if promoted or reviewed_only:
+                    result = probe.probe(candidate, request_guard=first_probe_is_authorized)
+                else:
+                    result = probe.probe(candidate)
             except GreenhouseAttemptDenied as hold:
                 local_holds[hold.phase.value] += 1
                 continue
             checked += 1
             selection_reasons[candidate["health_selection_reason"]] += 1
-            before = candidate.get("latest_health_classification")
             health_results.append((candidate["target_identity"], current, result))
             classifications[result["classification"]] += 1
             identity = candidate["target_identity"]
             if reviewed_seed is not None and identity in reviewed_expected:
                 reviewed_probe_results[identity] = result["classification"]
-            if result["classification"] == "active":
-                if not candidate["ever_admitted"]:
-                    newly_admitted += 1
-                    if reviewed_seed is not None and identity in reviewed_expected:
-                        reviewed_newly_admitted.add(identity)
-                elif before != "active":
-                    reactivated += 1
             if len(health_results) >= health_batch_size:
                 flush_health_results()
     flush_health_results()
@@ -854,6 +1308,42 @@ def run_once(
         now=current,
         max_health_age_hours=admission_max_age_hours,
     )
+    # An unknown employer is not authorized by its index result. If ordinary
+    # health admission succeeded in this same pass, verify the exact preserved
+    # vacancy rather than waiting for another full board collection. Anything
+    # still unadmitted remains in the existing board-evidence queue.
+    if pending_direct and headcountlabs_report is not None and headcountlabs_report.get("status") != "failed":
+        from job_scout.headcountlabs_verify import persist_admitted_verified_leads
+
+        now_approved = {target.target_identity: target.company_hint for target in admitted}
+        with httpx.Client(timeout=httpx.Timeout(30.0), headers={"User-Agent": DISCOVERY_USER_AGENT}) as client:
+            for brief_id in {brief.client_id for _, brief in pending_direct}:
+                candidates = [(lead, brief) for lead, brief in pending_direct
+                              if brief.client_id == brief_id and lead.ats_candidate["target_identity"] in now_approved]
+                if not candidates:
+                    continue
+                remaining_direct = max(0, direct_limit - direct_requests)
+                report = persist_admitted_verified_leads(
+                    [lead for lead, _ in candidates], repository=repository,
+                    brief=candidates[0][1], now=current if now is not None else utc_now(),
+                    client=client, approved_companies=now_approved,
+                    direct_verification_state=direct_verification_state,
+                    core_remaining_requests=remaining_direct,
+                    **({
+                        "teamtailor_preparation": teamtailor_preparation,
+                        "ashby_remaining_requests": remaining_direct,
+                    } if teamtailor_preparation is not None else {}),
+                )
+                post_admission = headcountlabs_report.setdefault("post_admission_verification", {})
+                for key, value in report.items():
+                    post_admission[key] = post_admission.get(key, 0) + value
+                direct_requests += report["employer_requests_sent"]
+                headcountlabs_report["employer_requests_sent"] = direct_requests
+                for key in ("verified_jobs", "persisted_jobs"):
+                    headcountlabs_report[key] = headcountlabs_report.get(key, 0) + report.get(key, 0)
+                if report.get("retry_required"):
+                    headcountlabs_report["status"] = "partial"
+                    headcountlabs_report["newly_admitted_verification_pending"] = report["retry_required"]
     runtime, overlay = overlay_admitted_targets(base, admitted)
     overlay["health_evidence"] = admission_health_evidence
     overlay["health_evidence_sha256"] = sha256_json(
@@ -874,10 +1364,7 @@ def run_once(
             "newly_admitted": newly_admitted,
             "reactivated": reactivated,
         },
-        "store": store.summary(
-            now=current,
-            max_health_age_hours=admission_max_age_hours,
-        ),
+        "store": store._summary_for_admitted_snapshot(now=current, admitted=admitted),
         "runtime_overlay": overlay,
         "runtime_registry_sha256": sha256_json(runtime.model_dump(mode="json")),
     }
@@ -892,6 +1379,8 @@ def run_once(
                 reviewed_expected & {target.target_identity for target in admitted}
             ),
         }
+    if headcountlabs_report is not None:
+        payload["headcountlabs"] = headcountlabs_report
     if expired_reviewed_before_probe:
         payload["health"]["expired_reviewed_before_probe"] = expired_reviewed_before_probe
     if local_holds:
@@ -922,6 +1411,18 @@ def main() -> None:
         action="store_true",
         help="Queue the approved-coordinate review batch; normal health admission still applies",
     )
+    run.add_argument(
+        "--enable-headcountlabs",
+        action="store_true",
+        help="Opt in to Headcount Labs role-first discovery (requires HEADCOUNTLABS_API_KEY; default off)",
+    )
+
+    run.add_argument("--enable-ashby-board-review", action="store_true",
+                     help="Optional bounded exact Ashby board observations for authorized private Review")
+    run.add_argument("--private-deferred-review-client")
+    run.add_argument("--private-deferred-review-profile")
+    run.add_argument("--publication-preparation-policy", type=Path)
+    run.add_argument("--publication-preparation-sha256")
 
     status = commands.add_parser("status")
     status.add_argument("--database", type=Path, required=True)
@@ -929,20 +1430,67 @@ def main() -> None:
     status.add_argument("--admission-max-age-hours", type=int, default=48)
 
     args = parser.parse_args()
+    if not 1 <= args.admission_max_age_hours <= MAX_ADMISSION_HEALTH_AGE_HOURS:
+        parser.error(f"--admission-max-age-hours must be between 1 and {MAX_ADMISSION_HEALTH_AGE_HOURS}")
     if args.command == "run":
-        if args.max_health_checks < 1:
-            parser.error("--max-health-checks must be positive")
-        payload = run_once(
-            database=args.database,
-            base_registry_path=args.base_registry,
-            output=args.output,
-            max_health_checks=args.max_health_checks,
-            discovery_delay_seconds=args.discovery_delay_seconds,
-            health_delay_seconds=args.health_delay_seconds,
-            admission_max_age_hours=args.admission_max_age_hours,
-            skip_discovery=args.skip_discovery,
-            include_reviewed_greenhouse_v1=args.include_reviewed_greenhouse_v1,
-        )
+        if not 1 <= args.max_health_checks <= MAX_HEALTH_CHECKS:
+            parser.error(f"--max-health-checks must be between 1 and {MAX_HEALTH_CHECKS}")
+        if args.publication_preparation_policy is not None or args.publication_preparation_sha256 is not None:
+            from job_scout.headcountlabs import shared_index_guard_requested
+
+            # The direct CLI has no live trusted shared-authority issuer.
+            # Hold before reading the private policy or constructing a store.
+            if shared_index_guard_requested():
+                parser.error("shared quota trusted publication authority unavailable")
+        review_binding = None
+        if args.private_deferred_review_client is not None or args.private_deferred_review_profile is not None:
+            from job_scout.operator_transport import transport_key
+
+            key = transport_key(os.getenv("JOBSIFT_PROVISIONING_KEY", "").strip())
+            if (
+                not args.private_deferred_review_client or not args.private_deferred_review_profile
+                or not args.enable_headcountlabs or args.skip_discovery or args.max_health_checks < 4
+                or key is None
+            ):
+                parser.error("private deferred Review requires explicit Headcount, registered client/profile, and protected key")
+            review_binding = (args.private_deferred_review_client, args.private_deferred_review_profile, key)
+        grant = None
+        if args.publication_preparation_policy is not None or args.publication_preparation_sha256 is not None:
+            from job_scout.publication_grant_policy import load_publication_grant
+            from job_scout.strict_release_guard import active_binding
+
+            try:
+                if (
+                    not args.publication_preparation_policy or not args.publication_preparation_sha256
+                    or review_binding is None or args.include_reviewed_greenhouse_v1
+                    or active_binding() is not None
+                ):
+                    raise ValueError("publication policy requires its own explicit review scope")
+                grant = load_publication_grant(
+                    args.publication_preparation_policy, args.publication_preparation_sha256,
+                    database=args.database, output=args.output, client_id=review_binding[0],
+                    profile_id=review_binding[1], now=utc_now(),
+                )
+            except (OSError, ValueError, TypeError, RuntimeError):
+                parser.error("publication preparation policy rejected; inspect private inputs")
+        try:
+            payload = run_once(
+                database=args.database,
+                base_registry_path=args.base_registry,
+                output=args.output,
+                max_health_checks=args.max_health_checks,
+                discovery_delay_seconds=args.discovery_delay_seconds,
+                health_delay_seconds=args.health_delay_seconds,
+                admission_max_age_hours=args.admission_max_age_hours,
+                skip_discovery=args.skip_discovery,
+                include_reviewed_greenhouse_v1=args.include_reviewed_greenhouse_v1,
+                enable_headcountlabs=True if args.enable_headcountlabs else None,
+                deferred_review_binding=review_binding,
+                enable_ashby_board_review=args.enable_ashby_board_review,
+                publication_preparation_grant=grant,
+            )
+        except PrivateReviewUnavailable as exc:
+            parser.error(str(exc))
         print(json.dumps(payload, sort_keys=True))
         return
 
@@ -960,10 +1508,7 @@ def main() -> None:
         admission_health_evidence
     )
     payload = {
-        "store": store.summary(
-            now=current,
-            max_health_age_hours=args.admission_max_age_hours,
-        ),
+        "store": store._summary_for_admitted_snapshot(now=current, admitted=admitted),
         "runtime_overlay": overlay,
         "runtime_registry_sha256": sha256_json(runtime.model_dump(mode="json")),
     }
@@ -971,4 +1516,6 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    from job_scout.service.sentry_errors import run_cli
+
+    run_cli("source_discovery", main)

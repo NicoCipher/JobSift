@@ -50,29 +50,31 @@ export type PageInfo = {
 };
 export type ApiResponse<T> = { data: T; meta: ApiMeta };
 export type ListResponse<T> = ApiResponse<T[]> & { page: PageInfo };
-export type ApiErrorCode =
-  | "NOT_FOUND"
-  | "INVALID_CURSOR"
-  | "SNAPSHOT_EXPIRED"
-  | "VALIDATION_ERROR"
-  | "EVIDENCE_SCOPE_UNAVAILABLE"
-  | "EVIDENCE_UNAVAILABLE"
-  | "REPRESENTATION_UNAVAILABLE"
-  | "UNAUTHENTICATED"
-  | "FORBIDDEN"
-  | "CONFLICT"
-  | "STALE_REVISION"
-  | "SOURCE_UNAVAILABLE"
-  | "RATE_LIMITED"
-  | "INTERNAL_ERROR"
-  | "CAPABILITY_NOT_IMPLEMENTED";
+export const API_ERROR_CODES = [
+  "NOT_FOUND",
+  "INVALID_CURSOR",
+  "SNAPSHOT_EXPIRED",
+  "VALIDATION_ERROR",
+  "EVIDENCE_SCOPE_UNAVAILABLE",
+  "EVIDENCE_UNAVAILABLE",
+  "REPRESENTATION_UNAVAILABLE",
+  "UNAUTHENTICATED",
+  "FORBIDDEN",
+  "CONFLICT",
+  "STALE_REVISION",
+  "SOURCE_UNAVAILABLE",
+  "RATE_LIMITED",
+  "INTERNAL_ERROR",
+  "CAPABILITY_NOT_IMPLEMENTED",
+] as const;
+export type ApiErrorCode = (typeof API_ERROR_CODES)[number];
 export type ApiError = {
   error: {
     code: ApiErrorCode;
     message: string;
     request_id: string;
     retryable: boolean;
-    details: Record<string, string>;
+    details: Record<string, unknown>;
   };
 };
 export type ApplicationDestination =

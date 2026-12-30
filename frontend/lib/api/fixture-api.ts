@@ -1,5 +1,4 @@
 import type {
-  ApiError,
   ApiErrorCode,
   ApiResponse,
   HistoryEntry,
@@ -9,14 +8,8 @@ import type {
 } from "../contracts/service";
 import type { JobSiftApi, JobsQuery } from "./interface";
 import * as fixture from "../fixtures/evidence";
-export class ServiceError extends Error {
-  constructor(
-    public status: number,
-    public body: ApiError,
-  ) {
-    super(body.error.message);
-  }
-}
+import { ServiceError } from "./service-error";
+export { ServiceError } from "./service-error";
 function fail(code: ApiErrorCode, message: string, status = 409): never {
   throw new ServiceError(status, {
     error: {

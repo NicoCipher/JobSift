@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import zipfile
 from dataclasses import dataclass
+from xml.sax.saxutils import escape, quoteattr
 
 import pytest
 
@@ -248,3 +250,186 @@ def test_11107_row_reconciliation_import_is_supported(tmp_path):
             ).fetchall()
         )
     assert counts == {"applied": 9714, "not_applied": 967, "unknown": 426}
+
+
+# Exact optional-provider identities only; no new provider is approved to publish.
+_OPTIONAL_IDENTITIES = [
+    ("workable", "acme", "WORKABLE001",
+     "https://apply.workable.com/acme/j/WORKABLE001", "/apply"),
+    ("pinpoint", "acme", "0c7db8b0-e70a-42f8-9c96-bd680f404401",
+     "https://acme.pinpointhq.com/en/postings/0c7db8b0-e70a-42f8-9c96-bd680f404401", "/applications/new"),
+    ("teamtailor", "acme", "12345",
+     "https://acme.teamtailor.com/jobs/12345-software-engineer", "/applications/new"),
+    ("breezy", "acme", "a12b34c56d",
+     "https://acme.breezy.hr/p/a12b34c56d-software-engineer", "/apply"),
+    ("personio", "acme.jobs.personio.de", "12345",
+     "https://acme.jobs.personio.de/job/12345", ""),
+    ("recruitee", "acme", "software-engineer",
+     "https://acme.recruitee.com/o/software-engineer", "/c/new"),
+]
+
+
+@pytest.mark.parametrize("source,board,posting,url,form", _OPTIONAL_IDENTITIES)
+def test_optional_provider_history_is_exact_and_does_not_infer_aliases(source, board, posting, url, form):
+    identity = (source, board, posting)
+    assert source_identity(url) == source_identity(url + form) == identity
+    for invalid in (
+        url.replace("https://", "http://"),
+        url.replace("https://", "https://user@"),
+        url.replace("/", "%2F", 2),
+        url.replace("https://", "https://evil.example/"),
+        url + "?tracking=foo",
+        url + "#application",
+        url + "/unrelated",
+        url.replace(posting, "%2F" + posting),
+        url.replace(posting, posting + "%2fapply"),
+        url.replace("https://", "https://\t"),
+    ):
+        assert source_identity(invalid) == (None, None, None)
+    other_board = url.replace("acme", "other")
+    other_post = url.replace(posting, {
+        "workable": "WORKABLE002", "pinpoint": "1c7db8b0-e70a-42f8-9c96-bd680f404401",
+        "teamtailor": "12346", "breezy": "a12b34c56e", "personio": "12346",
+        "recruitee": "another-engineer",
+    }[source])
+    assert source_identity(other_board) != identity
+    assert source_identity(other_post) != identity
+
+
+@pytest.mark.parametrize("source,board,posting,url,form", _OPTIONAL_IDENTITIES)
+def test_optional_provider_alias_suppression_uses_actual_historical_delivery_select(
+    tmp_path, source, board, posting, url, form,
+):
+    repo = SQLiteRepository(tmp_path / "jobs.sqlite")
+    import_records(repo, record(url + form))
+    candidate = job(posting, source=source, board=board, url=url)
+    repo.upsert_job(candidate)
+    assert repo.is_historically_surfaced(candidate, "taiwo", "csv")
+    assert not repo.is_historically_surfaced(candidate, "another-client", "csv")
+    assert repo.select_deliveries([candidate], "taiwo", "csv") == []
+    # Typed Teamtailor, Pinpoint, Recruitee, Personio and Breezy proofs are mandatory, so the legacy CSV path
+    # must also hold the otherwise history-clean other-client candidate.
+    assert repo.select_deliveries([candidate], "another-client", "csv") == (
+        [] if source in {"teamtailor", "pinpoint", "recruitee", "personio", "breezy"} else [candidate]
+    )
+    # Same provider token on a different exact employer must not inherit
+    # another tenant's history.
+    foreign_url = url.replace("acme", "other")
+    _, foreign_board, _ = source_identity(foreign_url)
+    assert foreign_board is not None and foreign_board != board
+    foreign = job(posting, source=source, board=foreign_board, url=foreign_url)
+    assert not repo.is_historically_surfaced(foreign, "taiwo", "csv")
+
+
+def test_optional_provider_only_documented_route_variations_are_equivalent():
+    assert source_identity("https://acme.teamtailor.com/jobs/12345-renamed") == ("teamtailor", "acme", "12345")
+    assert source_identity("https://acme.breezy.hr/p/a12b34c56d") == ("breezy", "acme", "a12b34c56d")
+    assert source_identity("https://apply.workable.com/acme/j/WORKABLE001/apply/") == (
+        "workable", "acme", "WORKABLE001",
+    )
+    assert source_identity("https://acme.jobs.personio.com/job/12345") == (
+        "personio", "acme.jobs.personio.com", "12345",
+    )
+    # Exact board+slug is a history alias, not the employer's numeric ATS ID.
+    # The public page and separately observed same-offer form are equivalent.
+    identity = ("recruitee", "acme", "software-engineer")
+    assert source_identity("https://acme.recruitee.com/o/software-engineer") == identity
+    assert source_identity("https://acme.recruitee.com/o/software-engineer/c/new") == identity
+    from job_scout.recruitee_identity import numeric_id
+
+    assert numeric_id(identity[2]) is None
+    assert source_identity("https://acme.recruitee.com/o/12345") != identity
+    for unknown in (
+        "https://apply.workable.com/j/WORKABLE001",
+        "https://acme.jobs.personio.de/job/12345/apply",
+        "https://acme.recruitee.com/o/software-engineer/apply",
+        "https://acme.recruitee.com/o/software-engineer/c/new/another",
+        "https://acme.recruitee.com:443/o/software-engineer",
+        "https://acme.recruitee.com.evil.example/o/software-engineer",
+        "https://acme.recruitee.com/o/software%2Dengineer",
+        "https://acme.recruitee.com/o/software-engineer/c/new?other=1",
+        "https://apply.workable.com:443/acme/j/WORKABLE001",
+        "https://acme.pinpointhq.com.evil.example/en/postings/0c7db8b0-e70a-42f8-9c96-bd680f404401",
+        "https://acme.jobs.personio.de:443/job/12345",
+        "https://[malformed",
+    ):
+        assert source_identity(unknown) == (None, None, None)
+
+
+def test_explicit_greenhouse_embed_history_is_exact_identity_without_guessing_custom_board(tmp_path):
+    embed = "https://boards.greenhouse.io/embed/job_app?for=acme&token=123"
+    assert source_identity(embed) == ("greenhouse", "acme", "123")
+    assert source_identity(embed+"&token=123") == (None, None, None)
+    assert source_identity(embed+"&gh_jid=999") == (None, None, None)
+    assert source_identity("https://careers.example/jobs?gh_jid=123") == (None, None, None)
+    candidate = job("123", url="https://job-boards.greenhouse.io/acme/jobs/123")
+    repo = SQLiteRepository(tmp_path/"greenhouse-embed-history.sqlite")
+    import_records(repo, record(embed))
+    repo.upsert_job(candidate)
+    assert repo.is_historically_surfaced(candidate, "taiwo", "csv")
+    assert repo.select_deliveries([candidate], "taiwo", "csv") == []
+
+
+
+def test_blacklist_import_requires_explicit_sheet_name_and_preserves_provenance(tmp_path):
+    # Only synthetic worksheet fixtures, including negative and draft labels.
+    sheets = {
+        "Blacklisted!!!!": [(3, ["Fixture North"]), (7, ["Do not bid here"]), (11, ["", "Fixture West"])],
+        "  bLaCkLiSt  ": [(2, ["Fixture East"])],
+        "BLACKLISTED": [(8, ["Fixture South"])],
+        "Not Blacklisted": [(2, ["Not Restricted"])],
+        "Blacklist exclusions": [(2, ["Excluded From List"])],
+        "Blacklist review drafts": [(2, ["Not Approved"])],
+        "Blacklist Backup": [(2, ["Archived Candidate"])],
+        "Company Blacklist": [(2, ["Unknown List"])],
+        "Unblacklisted": [(2, ["Restored Candidate"])],
+        "History": [(1, ["TITLE", "COMPANY NAME", "LINKS", "STATUS"]),
+                    (2, ["Engineer", "Not Applied Co", "https://jobs.example.invalid/a", "Not Applied"])],
+    }
+    path = tmp_path / "explicit-sheets.xlsx"
+    namespace = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    rel_namespace = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    package_namespace = "http://schemas.openxmlformats.org/package/2006/relationships"
+    with zipfile.ZipFile(path, "w") as archive:
+        workbook_sheets = []
+        relationships = []
+        for index, (name, rows) in enumerate(sheets.items(), start=1):
+            workbook_sheets.append(f'<sheet name={quoteattr(name)} sheetId="{index}" r:id="rId{index}"/>')
+            relationships.append(f'<Relationship Id="rId{index}" Target="worksheets/sheet{index}.xml"/>')
+            lines = []
+            for number, values in rows:
+                cells = "".join(f'<c r="{chr(65 + col)}{number}" t="inlineStr"><is><t>'
+                                f'{escape(value)}</t></is></c>' for col, value in enumerate(values))
+                lines.append(f'<row r="{number}">{cells}</row>')
+            archive.writestr(f"xl/worksheets/sheet{index}.xml",
+                             f'<worksheet xmlns="{namespace}"><sheetData>{"".join(lines)}</sheetData></worksheet>')
+        archive.writestr("xl/workbook.xml",
+                         f'<workbook xmlns="{namespace}" xmlns:r="{rel_namespace}">'
+                         f'<sheets>{"".join(workbook_sheets)}</sheets></workbook>')
+        archive.writestr("xl/_rels/workbook.xml.rels",
+                         f'<Relationships xmlns="{package_namespace}">{"".join(relationships)}</Relationships>')
+
+    evidence = explicit_blacklist_evidence(path)
+    assert evidence == [
+        HistoricalBlacklistEvidence("Fixture North", "company", "Blacklisted!!!!", 3),
+        HistoricalBlacklistEvidence("Do not bid here", "note", "Blacklisted!!!!", 7),
+        HistoricalBlacklistEvidence("Fixture West", "company", "Blacklisted!!!!", 11),
+        HistoricalBlacklistEvidence("Fixture East", "company", "  bLaCkLiSt  ", 2),
+        HistoricalBlacklistEvidence("Fixture South", "company", "BLACKLISTED", 8),
+    ]
+    records = historical_records(path)
+    assert len(records) == 1 and records[0].operator_status == "not_applied"
+    repo = SQLiteRepository(tmp_path / "synthetic.sqlite")
+    for client in ("fixture-us", "fixture-eu"):
+        assert repo.import_historical_records(client_id=client, workbook_sha256="d" * 64,
+                                              records=records, blacklist_evidence=evidence) == (1, 0)
+    assert repo.import_historical_records(client_id="fixture-us", workbook_sha256="d" * 64,
+                                          records=records, blacklist_evidence=evidence) == (0, 1)
+    with repo.connect() as connection:
+        saved = connection.execute(
+            "SELECT client_id,value,kind,source_sheet,source_row FROM historical_blacklist_evidence ORDER BY id"
+        ).fetchall()
+    assert [tuple(row) for row in saved] == [
+        (client, e.value, e.kind, e.source_sheet, e.source_row)
+        for client in ("fixture-us", "fixture-eu") for e in evidence
+    ]

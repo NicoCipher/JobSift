@@ -35,7 +35,8 @@ def run(monkeypatch, board, hints, *, success_attempt=None, full=False, paths=1)
         calls.append(request.url.path)
         if len(calls) == success_attempt:
             return httpx.Response(200, json={"jobPostingInfo": {
-                "jobReqId": "SYNTHETIC", "title": "Engineer", "externalUrl": str(request.url),
+                "jobReqId": "SYNTHETIC", "title": "Engineer", "externalUrl": f"https://{source.workday.host}/{source.workday.site}"
+                + next(path for path in detail_paths if request.url.path.endswith(path)),
             }})
         header = hints[min(len(calls) - 1, len(hints) - 1)]
         return httpx.Response(429, headers={} if header is None else {"Retry-After": header})

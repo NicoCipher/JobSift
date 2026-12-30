@@ -1,0 +1,105 @@
+name: Verify isolated board-history handoff
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/verify-board-history-handoff.yml"
+      - "validation/no_neon_discovery/board_*.py"
+      - "tests/test_no_neon_board_*.py"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: board-history-handoff-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  write-fixture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Produce synthetic review history
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from datetime import UTC, datetime, timedelta
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+
+          from validation.no_neon_discovery.board_handoff import export_history
+          from validation.no_neon_discovery.board_history import BoardHistory, VerifiedJobEvidence
+
+          now = datetime(2026, 12, 19, 16, tzinfo=UTC)
+          with TemporaryDirectory() as scratch:
+              db = BoardHistory(Path(scratch) / "first.sqlite")
+              for board in ("ashby:synthetic-known", "ashby:synthetic-retry", "ashby:synthetic-new"):
+                  db.stage_board("ashby", board, first_due=now)
+              evidence = (VerifiedJobEvidence("synthetic-opening-1", now),)
+              for event in ("fixture-one", "fixture-two"):
+                  db.record_check(
+                      "ashby:synthetic-known", event, observed=now, next_due=now,
+                      requests=1, status="success", verified=evidence,
+                  )
+              db.record_check(
+                  "ashby:synthetic-retry", "fixture-earlier", observed=now - timedelta(hours=1),
+                  next_due=now, requests=1, status="success",
+              )
+              db.record_check(
+                  "ashby:synthetic-retry", "fixture-one", observed=now,
+                  next_due=now + timedelta(hours=2), requests=1, status="rate_limited",
+              )
+              Path("synthetic-board-history.json").write_bytes(export_history(db, as_of=now))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-board-history
+          path: synthetic-board-history.json
+          if-no-files-found: error
+          retention-days: 1
+
+  restore-fixture:
+    needs: write-fixture
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: synthetic-board-history
+          path: synthetic-handoff
+      - name: Verify ranking, exploration and cooldown on a clean runner
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from datetime import UTC, datetime, timedelta
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+
+          from validation.no_neon_discovery.board_handoff import restore_history
+
+          now = datetime(2026, 12, 19, 16, tzinfo=UTC)
+          snapshot = Path("synthetic-handoff/synthetic-board-history.json").read_bytes()
+          with TemporaryDirectory() as scratch:
+              db = restore_history(snapshot, Path(scratch) / "second.sqlite", now=now)
+              caps = {"ashby": 2}
+              evidence = db.plan(now, provider_caps=caps, global_cap=2)["ashby"]
+              assert [(b.identity, b.verified_recent_unique, b.recent_requests) for b in evidence] == [
+                  ("ashby:synthetic-known", 1, 2), ("ashby:synthetic-new", 0, 0),
+              ]
+              retry = db.plan(
+                  now + timedelta(hours=2), provider_caps={"ashby": 4}, global_cap=4,
+              )["ashby"]
+              assert "ashby:synthetic-retry" in {board.identity for board in retry}
+          print("PASS: clean runner recovered unique yield, and respected cooldown and exploration.")
+          PY

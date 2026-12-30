@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import sys
+from contextlib import contextmanager
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 
@@ -797,3 +799,130 @@ def test_profile_rejects_quota_above_product_ceiling(tmp_path):
             delivery_mode="review",
             timezone="Africa/Lagos",
         )
+
+
+
+def test_normal_quota_pg_reader_uses_existing_guarded_link_projection(monkeypatch):
+    # Route selection only: the actual SQL and full quota result are exercised
+    # by the existing disposable native PostgreSQL projection fixture.
+    from job_scout.delivery_profiles import _POSTGRES_DELIVERED_ROWS_SQL, ClientDeliveryProfile
+
+    now = datetime(2026, 12, 24, 13, tzinfo=UTC)
+    profile = ClientDeliveryProfile(client_id="fixture", destination_id="jobs",
+        sourcing_plan_id="fixture", daily_quota=5, timezone="Africa/Lagos",
+        created_at=now, updated_at=now)
+    monkeypatch.setattr(ClientSheetDestinationStore, "get", lambda *_a, **_k:
+                        SimpleNamespace(logical_uri="client-sheet://jobs"))
+    seen = []
+
+    class Connection:
+        is_postgres = True
+
+        def execute(self, sql, params=()):
+            if "FROM destination_observed_links" in sql:
+                return SimpleNamespace(fetchall=lambda: [{"normalized_url": "https://fixture.invalid/one"}])
+            if "sqlite_master" in sql:
+                return SimpleNamespace(fetchone=lambda: {"present": 1})
+            if "FROM daily_batch_items i" in sql:
+                seen.append((sql, params))
+                return SimpleNamespace(fetchall=lambda: [
+                    {"export_row_json": json.dumps({"Job Link": "https://fixture.invalid/one?utm_source=fixture"})},
+                    {"export_row_json": json.dumps({"Job Link": "https://fixture.invalid/two"})},
+                ])
+            raise AssertionError("unexpected count query")
+
+    @contextmanager
+    def connect():
+        yield Connection()
+
+    repository = SimpleNamespace(initialized_only=True, connect=connect)
+    store = ClientDeliveryProfileStore(repository)
+    assert store.remaining_today(profile, now=now) == 3
+    assert seen == [(_POSTGRES_DELIVERED_ROWS_SQL, (
+        "fixture", "client-sheet://jobs", "2026-12-23T23:00:00+00:00", "2026-12-24T23:00:00+00:00",
+    ))]
+
+
+def test_set_employer_cap_changes_only_static_plan_and_reuses_existing_controls(
+    tmp_path, monkeypatch, capsys,
+):
+    from pathlib import Path
+
+    database = tmp_path / "jobs.db"
+    repo = SQLiteRepository(database)
+    client = "nicocipher"
+    destination = register(repo, client=client)
+    DailyBatchStore(repo)
+    store = ClientDeliveryProfileStore(repo)
+    profile = store.upsert(
+        client_id=client, destination_id="jobs",
+        sourcing_plan_id="taiwo-software-remote-us-v2",
+        daily_quota=500, status="active", delivery_mode="auto", timezone="Africa/Lagos",
+    )
+    plan_dir = Path(__file__).resolve().parents[1] / "config" / "sourcing_plans"
+    monkeypatch.setenv("JOBSIFT_PLAN_DIR", str(plan_dir))
+    monkeypatch.setattr(cli, "GoogleSheetsGateway", lambda: pytest.fail("no Sheet access"))
+    monkeypatch.setattr(sys, "argv", [
+        "job-scout", "delivery-profile", "set-employer-cap", "--database", str(database),
+        "--profile-id", delivery_profile_control_id(client, "jobs"), "--employer-cap", "3",
+    ])
+    cli.main()
+    public = json.loads(capsys.readouterr().out)
+    after = store.get(client, "jobs")
+    assert public["employer_cap"] == 3
+    assert after.sourcing_plan_id == "taiwo-software-remote-us-v4"
+    assert after.model_dump(exclude={"sourcing_plan_id", "updated_at"}) == profile.model_dump(
+        exclude={"sourcing_plan_id", "updated_at"}
+    )
+    assert destination == ClientSheetDestinationStore(repo).get(client, "jobs")
+    cli.main()
+    assert store.get(client, "jobs") == after
+    with pytest.raises(BatchConflict, match="changed"):
+        store.update_equivalent_file_plan(profile, new_plan_id="taiwo-software-remote-us-v3")
+
+
+def test_file_plan_change_preserves_pending_batch(tmp_path):
+    repo = SQLiteRepository(tmp_path / "jobs.db")
+    profile, profiles, batches, _, pending = _setup_review_batch(repo)
+    with pytest.raises(BatchConflict, match="pending delivery batch"):
+        profiles.update_equivalent_file_plan(profile, new_plan_id="new-test-plan")
+    assert profiles.get(profile.client_id, profile.destination_id) == profile
+    assert batches.get(pending.batch_id) == pending
+
+
+def test_file_plan_change_holds_legacy_physical_pending_batch(tmp_path):
+    repo = SQLiteRepository(tmp_path / "jobs.db")
+    profile, profiles, _batches, _, pending = _setup_review_batch(repo)
+    with repo.connect() as connection:
+        connection.execute(
+            "UPDATE daily_batches SET destination=? WHERE batch_id=?",
+            ("gsheet://sheet123/Sheet1", pending.batch_id),
+        )
+    with pytest.raises(BatchConflict, match="pending delivery batch"):
+        profiles.update_equivalent_file_plan(profile, new_plan_id="new-test-plan")
+    assert profiles.get(profile.client_id, profile.destination_id) == profile
+
+
+def test_set_employer_cap_rejects_active_strict_binding(tmp_path, monkeypatch, capsys):
+    db = tmp_path / "jobs.db"
+    repo = SQLiteRepository(db)
+    register(repo)
+    store = ClientDeliveryProfileStore(repo)
+    profile = store.upsert(
+        client_id="client-a", destination_id="jobs", sourcing_plan_id="example-v2",
+        daily_quota=500, status="active", delivery_mode="auto", timezone="UTC",
+    )
+    monkeypatch.setenv("JOBSIFT_STRICT_DELIVERY_BINDING", json.dumps({
+        "client_id": profile.client_id, "destination_id": profile.destination_id,
+        "authority": "file", "plan_id": profile.sourcing_plan_id,
+        "revision": "fixture-v2", "digest": "a" * 64,
+    }))
+    monkeypatch.setattr(sys, "argv", [
+        "job-scout", "delivery-profile", "set-employer-cap", "--database", str(db),
+        "--profile-id", delivery_profile_control_id(profile.client_id, profile.destination_id),
+        "--employer-cap", "3",
+    ])
+    with pytest.raises(SystemExit):
+        cli.main()
+    assert "active strict binding" in capsys.readouterr().err
+    assert store.get(profile.client_id, profile.destination_id) == profile

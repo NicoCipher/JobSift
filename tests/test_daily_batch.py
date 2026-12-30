@@ -289,6 +289,23 @@ def test_company_cap_is_configurable_and_diversity_precedes_second_slot(repo, tm
     assert companies[:2] == ["Alpha", "Beta"]
 
 
+def test_three_distinct_jobs_per_employer_preserves_diversity(repo, tmp_path):
+    jobs = [
+        posting(n, company="Alpha", employer_id="alpha") for n in range(1, 5)
+    ] + [posting(5, company="Beta", employer_id="beta")]
+    seed(repo, jobs)
+    result = prepare(
+        repo, request(repo, tmp_path / "out.csv", jobs, quota=6,
+                      max_jobs_per_employer_per_batch=3),
+    )
+    companies = [row["Company Name"] for row in DailyBatchStore(repo).export_rows(result.batch_id)]
+    assert result.selected_count == 4
+    assert companies.count("Alpha") == 3
+    assert companies.count("Beta") == 1
+    assert companies[:2] == ["Alpha", "Beta"]
+    assert result.counts.company_cap_suppressed_groups == 1
+
+
 def test_employer_cooldown_suppresses_new_role_without_rejecting_it(repo, tmp_path):
     destination = tmp_path / "out.csv"
     first = posting(1, company="Reddit", employer_id="reddit")
@@ -1292,18 +1309,146 @@ def test_historical_replay_separates_journal_time_and_destination(repo, tmp_path
         assert previous["direct_import"] == late["direct_import"] == 1
 
 
-def test_three_slot_policy_cannot_bypass_history_upgrade(repo, tmp_path):
-    jobs = [posting(n, company="Alpha", employer_id="alpha") for n in range(1, 5)]
+_OFFICIAL_GREENHOUSE_EXPORT_HOSTS = (
+    "job-boards.greenhouse.io", "job-boards.eu.greenhouse.io",
+    "boards.greenhouse.io", "boards.eu.greenhouse.io",
+)
+
+
+def _known_kalepa_posting(number="6296297004", board="kalepa", host="job-boards.greenhouse.io"):
+    link = f"https://{host}/{board}/jobs/{number}"
+    return posting(
+        number + board, source_job_id=number, source_board_id=board,
+        company=board, canonical_url=link, job_url=link, posted_at=NOW,
+    )
+
+
+def test_known_kalepa_repost_is_not_selected_and_other_boards_are_unchanged(repo, tmp_path):
+    stale = _known_kalepa_posting()
+    previously_delivered_alias = _known_kalepa_posting(number="6296091004")
+    unrelated = _known_kalepa_posting(board="other")
+    new_kalepa = _known_kalepa_posting(number="9991234")
+    jobs = [stale, previously_delivered_alias, unrelated, new_kalepa]
     seed(repo, jobs)
-    req = request(repo, tmp_path / "out.csv", jobs, quota=6,
-                  max_jobs_per_employer_per_batch=3)
-    try:
-        batches._require_three_slot_history_guard(req)
-    except BatchConflict:
-        with pytest.raises(BatchConflict, match="vacancy-history upgrade"):
-            prepare(repo, req)
-    else:
-        # When #240 is present, missing exact official evidence retains cap one.
-        result = prepare(repo, req)
-        assert result.selected_count == 1
-        assert result.counts.company_cap_suppressed_groups == 3
+    path = tmp_path / "selected.csv"
+    result = prepare(repo, request(repo, path, jobs))
+    assert result.selected_count == 2
+    finalize(repo, result)
+    assert {row["Job Link"] for row in rows(path)} == {str(j.job_url) for j in [unrelated, new_kalepa]}
+
+
+@pytest.mark.parametrize("host", _OFFICIAL_GREENHOUSE_EXPORT_HOSTS)
+def test_prepared_kalepa_repost_is_blocked_before_first_append(repo, tmp_path, monkeypatch, host):
+    stale = _known_kalepa_posting(host=host)
+    fresh = posting(120, posted_at=NOW)
+    jobs = [stale, fresh]
+    seed(repo, jobs)
+    path = tmp_path / "before-fence.csv"
+    with monkeypatch.context() as old:
+        old.setattr(batches, "known_duplicate_or_stale_posting", lambda *_: False)
+        result = prepare(repo, request(repo, path, jobs))
+        assert result.selected_count == 2
+
+    held = finalize(repo, result)
+    assert held.status == "failed"
+    assert "provider publication paused" in held.error
+    assert DailyBatchStore(repo).export_journal(result.batch_id) == (None, None)
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("host", _OFFICIAL_GREENHOUSE_EXPORT_HOSTS)
+def test_previously_sent_kalepa_repost_can_be_reconciled_but_not_resent(repo, tmp_path, monkeypatch, host):
+    job = _known_kalepa_posting(host=host)
+    path = tmp_path / "after-lost-reply.csv"
+    seed(repo, [job])
+    real = batches.publish_csv
+
+    def send_then_lose_reply(*args):
+        real(*args)
+        raise OSError("lost after commit")
+
+    with monkeypatch.context() as old:
+        old.setattr(batches, "known_duplicate_or_stale_posting", lambda *_: False)
+        old.setattr("job_scout.storage.daily_batches.known_duplicate_or_stale_export_link", lambda *_: False)
+        old.setattr(batches, "publish_csv", send_then_lose_reply)
+        prepared = prepare(repo, request(repo, path, [job]))
+        assert finalize(repo, prepared).status == "failed"
+    assert len(rows(path)) == 1
+
+    def must_not_send(*args):
+        pytest.fail("A committed entry must never be sent again")
+
+    monkeypatch.setattr(batches, "publish_csv", must_not_send)
+    recovered = finalize(repo, prepared)
+    assert recovered.status == "delivered"
+    assert len(rows(path)) == 1
+
+
+@pytest.mark.parametrize("host", _OFFICIAL_GREENHOUSE_EXPORT_HOSTS)
+@pytest.mark.parametrize("number", (
+    "6111232004", "6296091004", "6296097004", "6296273004",
+    "6238099004", "6296283004", "6296297004", "6296307004",
+))
+def test_frozen_export_link_fence_holds_only_known_kalepa_ids(host, number):
+    from job_scout.provider_delivery_policy import known_duplicate_or_stale_export_link
+
+    assert known_duplicate_or_stale_export_link(f"https://{host}/kalepa/jobs/{number}/?ref=old")
+    assert not known_duplicate_or_stale_export_link(f"https://{host}/another-board/jobs/{number}")
+    assert not known_duplicate_or_stale_export_link(f"https://{host}/kalepa/jobs/9991234")
+
+
+@pytest.mark.parametrize("origin", (
+    "ftp://boards.greenhouse.io",
+    "https://user@boards.eu.greenhouse.io",
+    "https://boards.greenhouse.io:443",
+    "https://boards.greenhouse.io:bad",
+    "https://boards.greenhouse.io.example.org",
+))
+def test_frozen_export_link_fence_does_not_treat_other_urls_as_public_legacy_hosts(origin):
+    from job_scout.provider_delivery_policy import known_duplicate_or_stale_export_link
+
+    assert not known_duplicate_or_stale_export_link(f"{origin}/kalepa/jobs/6296297004")
+
+
+def test_greenhouse_legacy_numeric_url_guard_holds_wrong_link_but_keeps_exact_sibling(repo):
+    malformed = "https://boards.greenhouse.io/embed/job_app?for=acme&token=99"
+    valid = "https://careers.example/jobs?gh_jid=2"
+    bad = posting(1, job_url=malformed, canonical_url=malformed)
+    good = posting(2, job_url=valid, canonical_url=valid)
+    seed(repo, [bad, good])
+    assert repo.select_deliveries([bad, good], CLIENT, "csv") == [good]
+    dest = sheet_destination("example123", "Sheet1")
+    batch = prepare(repo, request(repo, dest, [bad, good]))
+    assert batch.selected_count == 1
+    assert batch.items[0].representative_job_id == good.id
+    gateway = FakeSheets()
+    result = batches.finalize_daily_batch(repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway)
+    assert result.status == "delivered" and gateway.append_calls == 1
+    assert gateway.values[1][SHEET_COLUMNS.index("Job Link")] == valid
+
+
+@pytest.mark.parametrize("already_appended", [False, True])
+def test_greenhouse_old_prepared_unsafe_link_never_fresh_appends_but_confirmed_recovery_stays_exact(
+    repo, monkeypatch, already_appended,
+):
+    from job_scout.storage import daily_batches as storage
+
+    invalid = "https://job-boards.greenhouse.io/acme"
+    old = posting(1, job_url=invalid, canonical_url=invalid)
+    seed(repo, [old])
+    dest = sheet_destination("example123", "Sheet1")
+    gateway = FakeSheets()
+    # Create an exact receipt under the prior software version, before the
+    # new URL protection. The existing journal, if committed, is not rewritten.
+    with monkeypatch.context() as prior:
+        prior.setattr(batches, "greenhouse_export_link_held", lambda _: False)
+        prior.setattr(storage, "greenhouse_export_link_held", lambda _: False)
+        batch = prepare(repo, request(repo, dest, [old]))
+        assert batch.selected_count == 1
+        if already_appended:
+            gateway.uncertain = True
+            result = batches.finalize_daily_batch(repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway)
+            assert result.status == "failed" and gateway.append_calls == 1
+    result = batches.finalize_daily_batch(repository=repo, batch_id=batch.batch_id, sheets_gateway=gateway)
+    assert result.status == ("delivered" if already_appended else "failed")
+    assert gateway.append_calls == int(already_appended)

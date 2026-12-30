@@ -1,18 +1,20 @@
 "use client";
 
+import { onboardingCountryCodes } from "../lib/onboarding-countries";
+import {
+  currentSheetInspection, matchesOnboardingReceipt, readSheetInspection, sheetMappingFields, sheetMappingReady, uniqueSheetHeaders,
+  validSheetLink, type SheetInspection,
+} from "../lib/onboarding-sheet";
+
+import { chooseExactSpreadsheet, googlePickerFileId, loadGooglePicker, requestGoogleCode, type GooglePickerConfig, type GooglePickerSdk } from "../lib/google-picker-client";
+import { exchangeGoogleSetup, findGoogleSetupTab, getGoogleSetupConfig, prepareGoogleSetup, startGoogleSetup, type GooglePreparationWitness } from "../lib/google-sheet-setup-client";
 import Link from "next/link";
 import { OperatorNotice } from "@/components/operator-notice";
 import { UiIcon } from "@/components/ui-icon";
 import { readOperatorJson } from "@/lib/operator-response";
-import { FormEvent, useMemo, useRef, useState } from "react";
+import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 
-type SheetInspection = {
-  tabs: string[];
-  selected_tab: string;
-  headers: string[];
-  proposed_mapping: Record<string, string>;
-  missing_required_fields: string[];
-};
+const GOOGLE_CONSENT_WINDOW_MS = 5 * 60 * 1000;
 
 type CreatedClient = {
   client_name: string;
@@ -34,14 +36,6 @@ type WorkerHealth = {
   checked_at: string;
 };
 
-
-const mappingFields = [
-  { key: "Job Title", label: "Job title", required: true },
-  { key: "Company Name", label: "Company", required: true },
-  { key: "Job Link", label: "Application link", required: true },
-  { key: "Job Platform", label: "Source", required: false },
-  { key: "Job Description", label: "Description", required: false },
-] as const;
 
 function splitTerms(value: string) {
   return value
@@ -89,6 +83,7 @@ export function ClientOnboardingWizard() {
   const [sheetTab, setSheetTab] = useState("Jobs");
   const [inspection, setInspection] = useState<SheetInspection | null>(null);
   const [mapping, setMapping] = useState<Record<string, string>>({});
+  const [mappingExpanded, setMappingExpanded] = useState(false);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [traceId, setTraceId] = useState("");
@@ -97,39 +92,50 @@ export function ClientOnboardingWizard() {
   const [healthMessage, setHealthMessage] = useState("");
   const [created, setCreated] = useState<CreatedClient | null>(null);
   const pollTimer = useRef<number | null>(null);
+  const sheetVersion = useRef(0);
+  const [googleConfig, setGoogleConfig] = useState<GooglePickerConfig | null>(null);
+  const [googleReady, setGoogleReady] = useState(false);
+  const [googleNote, setGoogleNote] = useState("");
+  const [googlePrepared, setGooglePrepared] = useState<{ state: "prepared"; initialized: boolean } | { state: "unconfirmed" } | null>(null);
+  const googlePreparation = useRef<GooglePreparationWitness | null>(null);
+  const googleStart = useRef<{ state: string; config: GooglePickerConfig; sdk: GooglePickerSdk; target: { url: string; tab: string; clientName: string }; version: number; expires: number } | null>(null);
+  useEffect(() => {
+    let active = true;
+    void getGoogleSetupConfig(window.location.origin).then((config) => { if (active) setGoogleConfig(config); });
+    return () => { active = false; googleStart.current = null; googlePreparation.current = null; sheetVersion.current = sheetVersion.current + 1; };
+  }, []);
 
   const roleTitles = useMemo(() => splitTerms(roles), [roles]);
   const excludedTerms = useMemo(() => splitTerms(exclusions), [exclusions]);
   const preferredTerms = useMemo(() => splitTerms(preferred), [preferred]);
   const timezoneValid = validTimeZone(timezone);
+  const countryCodes = onboardingCountryCodes(country.split(","));
 
-  const requiredMapped = mappingFields
-    .filter((field) => field.required)
-    .every((field) => Boolean(mapping[field.key]));
+  const inspectedSheet = currentSheetInspection(inspection, { url: sheetUrl, tab: sheetTab });
+  const requiredMapped = sheetMappingReady(inspectedSheet, mapping);
+  const showMapping = !requiredMapped || mappingExpanded;
 
   const canContinue =
-    (step === 1 && clientName.trim().length > 0) ||
+    (step === 1 && clientName.trim().length > 0 && requiredMapped) ||
     (step === 2 &&
       roleTitles.length > 0 &&
-      /^[A-Z]{2}$/.test(country.trim().toUpperCase()) &&
+      countryCodes !== null &&
       workModes.length > 0) ||
     (step === 3 &&
       Number.isInteger(Number(dailyLimit)) &&
       Number(dailyLimit) >= 1 &&
       Number(dailyLimit) <= 2000 &&
-      timezoneValid) ||
-    (step === 4 && inspection !== null && requiredMapped);
+      timezoneValid);
 
   const canCreate =
     clientName.trim().length > 0 &&
     roleTitles.length > 0 &&
-    /^[A-Z]{2}$/.test(country.trim().toUpperCase()) &&
+    countryCodes !== null &&
     workModes.length > 0 &&
     Number.isInteger(Number(dailyLimit)) &&
     Number(dailyLimit) >= 1 &&
     Number(dailyLimit) <= 2000 &&
     timezoneValid &&
-    inspection !== null &&
     requiredMapped;
 
   function toggleMode(mode: string) {
@@ -142,6 +148,8 @@ export function ClientOnboardingWizard() {
 
   async function pollAction(
     controlRequestId: string,
+    requestId: string,
+    operation: string,
     onReady: (value: Record<string, unknown>) => void,
     onFailure?: (message: string) => void,
     attempt = 0,
@@ -158,12 +166,22 @@ export function ClientOnboardingWizard() {
           result?: unknown;
           message?: unknown;
           workflow_warning?: unknown;
+          request_id?: unknown;
+          control_request_id?: unknown;
+          operation?: unknown;
         };
         meta?: { trace_id?: unknown };
       };
       if (validRequestId(body.meta?.trace_id)) setTraceId(body.meta.trace_id);
       const state = typeof body.data?.state === "string" ? body.data.state : "";
       if (state === "ready" && body.data?.result && typeof body.data.result === "object") {
+        if (!matchesOnboardingReceipt(body.data, operation, requestId, controlRequestId)) {
+          const failure = "JobSift returned a different request. Check the operation reference before retrying.";
+          setBusy(false);
+          setMessage(failure);
+          onFailure?.(failure);
+          return;
+        }
         setBusy(false);
         setMessage("");
         setOperationWarning(
@@ -192,7 +210,7 @@ export function ClientOnboardingWizard() {
       }
       const delay = attempt < 8 ? 1500 : 5000;
       pollTimer.current = window.setTimeout(
-        () => void pollAction(controlRequestId, onReady, onFailure, attempt + 1),
+        () => void pollAction(controlRequestId, requestId, operation, onReady, onFailure, attempt + 1),
         delay,
       );
     } catch (error) {
@@ -232,12 +250,13 @@ export function ClientOnboardingWizard() {
             : "JobSift could not start this action.",
         );
       }
-      const requestId = raw.data?.control_request_id;
-      if (!validRequestId(requestId)) {
+      const controlRequestId = raw.data?.control_request_id;
+      const requestId = raw.data?.request_id;
+      if (!validRequestId(controlRequestId) || !validRequestId(requestId)) {
         throw new Error("JobSift could not correlate this action.");
       }
-      setTraceId(requestId);
-      await pollAction(requestId, onReady, onFailure);
+      setTraceId(controlRequestId);
+      await pollAction(controlRequestId, requestId, operation, onReady, onFailure);
     } catch (error) {
       const failure = error instanceof Error ? error.message : "Could not start onboarding.";
       setBusy(false);
@@ -295,37 +314,125 @@ export function ClientOnboardingWizard() {
     }
   }
 
-  async function inspectSheet(event: FormEvent) {
-    event.preventDefault();
-    if (!sheetUrl.trim() || !sheetTab.trim()) {
-      setMessage("Paste the Google Sheet URL and enter the tab name.");
-      return;
-    }
+  function clearSheetEvidence() {
+    sheetVersion.current = sheetVersion.current + 1;
+    googleStart.current = null;
+    googlePreparation.current = null;
+    setGoogleReady(false);
+    setGoogleNote("");
     setInspection(null);
     setMapping({});
+    setMappingExpanded(false);
+  }
+
+  async function inspectTarget(target: { url: string; tab: string }, version: number) {
     await dispatch(
       "inspect_sheet",
-      {
-        sheet_url: sheetUrl.trim(),
-        tab: sheetTab.trim(),
-      },
+      { sheet_url: target.url, tab: target.tab },
       (value) => {
-        const inspected = value as unknown as SheetInspection;
+        if (version !== sheetVersion.current) return;
+        const inspected = readSheetInspection(value, target);
+        if (!inspected) {
+          setMessage("The Sheet check did not confirm the selected tab. Check it again before continuing.");
+          return;
+        }
         setInspection(inspected);
-        setMapping(inspected.proposed_mapping ?? {});
+        setMapping(inspected.proposed_mapping);
       },
     );
   }
 
+  async function inspectSheet(event: FormEvent) {
+    event.preventDefault();
+    if (!validSheetLink(sheetUrl) || !sheetTab.trim()) {
+      setMessage("Paste a valid Google Sheet link and enter the tab name.");
+      return;
+    }
+    clearSheetEvidence();
+    await inspectTarget({ url: sheetUrl.trim(), tab: sheetTab.trim() }, sheetVersion.current);
+  }
+
+  async function prepareGoogleConsent(eventTime: number) {
+    if (!googleConfig || !clientName.trim() || !googlePickerFileId(sheetUrl) || !sheetTab.trim() || busy || !Number.isFinite(eventTime) || eventTime < 0) return;
+    clearSheetEvidence();
+    const version = sheetVersion.current;
+    const target = { url: sheetUrl.trim(), tab: sheetTab.trim(), clientName: clientName.trim() };
+    // Both form submissions carry the browser event clock; the server independently enforces signed state expiry.
+    const expires = eventTime + GOOGLE_CONSENT_WINDOW_MS;
+    setBusy(true);
+    setMessage("");
+    try {
+      const [state, sdk] = await Promise.all([startGoogleSetup(target.url, googleConfig, fetch, target.clientName), loadGooglePicker()]);
+      if (sheetVersion.current !== version) return;
+      googleStart.current = { state, config: googleConfig, sdk, target, version, expires };
+      setGoogleReady(true);
+      setGoogleNote("Continue with Google and select the exact Sheet you pasted.");
+    } catch {
+      if (sheetVersion.current === version) setMessage("Google connection could not be prepared. No delivery has been registered.");
+    } finally { if (sheetVersion.current === version) setBusy(false); }
+  }
+
+  async function connectGoogleSheet(eventTime: number) {
+    const pending = googleStart.current;
+    if (!pending || busy) return;
+    googleStart.current = null;
+    setGoogleReady(false);
+    const { config, sdk, target, version } = pending;
+    const id = googlePickerFileId(target.url);
+    if (!id || target.clientName !== clientName.trim() || version !== sheetVersion.current || !Number.isFinite(eventTime) ||
+        eventTime < pending.expires - GOOGLE_CONSENT_WINDOW_MS || pending.expires <= eventTime) {
+      setMessage("Google access expired. Start the connection again.");
+      return;
+    }
+    setBusy(true);
+    setMessage("");
+    setGoogleNote("Waiting for your Google consent…");
+    let preparationAttempted = false;
+    try {
+      // The code popup must be opened directly from this button gesture.
+      const code = await requestGoogleCode(sdk, config, pending.state);
+      if (version !== sheetVersion.current) return;
+      if (!code) { setGoogleNote("Google connection cancelled or unavailable. No delivery was registered."); return; }
+      // The temporary access token lives only in this function's closure, never React state or storage.
+      const session = await exchangeGoogleSetup(pending.state, code);
+      if (version !== sheetVersion.current) return;
+      const selection = await chooseExactSpreadsheet(sdk, config, session.access_token, id);
+      if (version !== sheetVersion.current) return;
+      if (selection !== "selected") {
+        setGoogleNote(selection === "wrong_file" ? "Select the exact spreadsheet you pasted. No writer access was granted by JobSift." : "Google selection cancelled or unavailable. No writer access was granted by JobSift.");
+        return;
+      }
+      const sheetId = await findGoogleSetupTab(session, id, target.tab);
+      if (version !== sheetVersion.current) return;
+      setGoogleNote("Checking existing rows and preparing the selected tab…");
+      preparationAttempted = true;
+      const result = await prepareGoogleSetup(session, id, sheetId, target.tab);
+      if (version !== sheetVersion.current) return;
+      // Google preparation is intentionally independent of registration. Do not
+      // dispatch legacy inspect/provisioning or any database-dependent action.
+      // Keep the opaque owner-bound witness in page memory only. It is not
+      // a registration grant and is deliberately not dispatched.
+      googlePreparation.current = result.preparation ?? null;
+      setGooglePrepared({ state: "prepared", initialized: result.initialized });
+    } catch {
+      if (version === sheetVersion.current) {
+        if (preparationAttempted) setGooglePrepared({ state: "unconfirmed" });
+        else setMessage("Google setup could not be confirmed. No delivery has been registered.");
+      }
+    } finally { if (version === sheetVersion.current) setBusy(false); }
+  }
+
   async function createClient() {
-    if (!requiredMapped || !inspection) return;
+    if (!canCreate || !inspectedSheet) return;
     await dispatch(
       "create_client",
       {
         client_name: clientName.trim(),
         criteria: {
           role_titles: roleTitles,
-          country: country.trim().toUpperCase(),
+          ...(countryCodes?.length === 1
+            ? { country: countryCodes[0] }
+            : { countries: countryCodes }),
           work_modes: workModes,
           exclusions: excludedTerms,
           preferred_terms: preferredTerms,
@@ -340,7 +447,28 @@ export function ClientOnboardingWizard() {
           column_mapping: mapping,
         },
       },
-      (value) => setCreated(value as unknown as CreatedClient),
+      (value) => {
+        if (value.sheet_status !== "ready" || typeof value.client_name !== "string" ||
+            value.client_name !== clientName.trim()) {
+          setMessage("Client setup was not confirmed. Check its operation reference before retrying.");
+          return;
+        }
+        setCreated(value as unknown as CreatedClient);
+      },
+    );
+  }
+
+  if (googlePrepared) {
+    const confirmed = googlePrepared.state === "prepared";
+    return (
+      <section className="section-block onboarding-complete" aria-live="polite">
+        {confirmed ? <div className="completion-mark" aria-hidden="true">✓</div> : null}
+        <h2>{confirmed ? "Sheet prepared" : "Sheet preparation needs confirmation"}</h2>
+        {confirmed ? <p>{googlePrepared.initialized ? "Writer access verified and standard headers prepared." : "Writer access verified; existing rows retained."}</p>
+          : <p>Google may already have granted writer access or added headers. Check the original spreadsheet and its sharing permissions. Do not repeat setup until the outcome is confirmed.</p>}
+        <p>Registration and delivery are paused. No client was registered, no jobs were sent, and no registration check was started.</p>
+        <p className="metadata">You can close this page. JobSift will need a separately authorized registration step before using this Sheet.</p>
+      </section>
     );
   }
 
@@ -350,8 +478,8 @@ export function ClientOnboardingWizard() {
         <div className="completion-mark" aria-hidden="true">✓</div>
         <h2>{created.client_name} is ready</h2>
         <p>
-          JobSift can now match the shared inventory against this client and route
-          eligible jobs through {created.delivery_mode === "auto" ? "Auto" : "Review"} delivery.
+          The Sheet registration was verified. No jobs were sent during setup.
+          Future {created.delivery_mode === "auto" ? "automatic" : "review"} deliveries still require backend safety checks.
         </p>
         <div className="onboarding-summary">
           <div><span>Daily limit</span><strong>{created.daily_limit ?? "—"}</strong></div>
@@ -361,7 +489,7 @@ export function ClientOnboardingWizard() {
         {traceId ? <p className="metadata">Operation reference: <code>{traceId}</code></p> : null}
         {operationWarning ? <p className="metadata">{operationWarning}</p> : null}
         <div className="onboarding-actions">
-          <Link href="/clients" className="client-primary-action"><UiIcon name="users" size={17}/> View clients</Link>
+          <Link href="/clients" className="client-primary-action"><UiIcon name="sheet" size={17}/> View sheets</Link>
         </div>
       </section>
     );
@@ -371,20 +499,18 @@ export function ClientOnboardingWizard() {
     <div className="onboarding-wizard" aria-busy={busy}>
       <section className="section-block onboarding-head">
         <div>
-          <p className="eyebrow">Add client · Step {step} of 5</p>
+          <p className="eyebrow">Add client · Step {step} of 4</p>
           <h2>
             {step === 1
-              ? "Who is the client?"
+              ? "Connect a Google Sheet"
               : step === 2
                 ? "What jobs should JobSift find?"
                 : step === 3
                   ? "How should jobs be delivered?"
-                  : step === 4
-                    ? "Connect the client Google Sheet"
-                    : "Confirm this client"}
+                  : "Confirm this client"}
           </h2>
         </div>
-        <Link href="/clients" className="operator-text-link"><UiIcon name="arrow-right" size={16}/> Cancel setup</Link>
+        <Link href="/clients" className="operator-text-link"><UiIcon name="arrow-left" size={16}/> Cancel setup</Link>
       </section>
 
       <div className="backend-health-check" aria-live="polite">
@@ -405,7 +531,7 @@ export function ClientOnboardingWizard() {
       </div>
 
       <ol className="onboarding-steps" aria-label="Client setup progress">
-        {["Client", "Criteria", "Delivery", "Google Sheet", "Confirm"].map((label, index) => (
+        {["Client & Sheet", "Criteria", "Delivery", "Confirm"].map((label, index) => (
           <li
             key={label}
             className={index + 1 === step ? "current" : index + 1 < step ? "done" : ""}
@@ -426,12 +552,108 @@ export function ClientOnboardingWizard() {
             <input
               autoFocus
               value={clientName}
-              onChange={(event) => setClientName(event.target.value)}
+              disabled={busy}
+              onChange={(event) => { clearSheetEvidence(); setClientName(event.target.value); }}
               placeholder="Example: Acme Software Search"
               maxLength={120}
             />
           </label>
           <p className="metadata">Use the name you recognize. JobSift generates internal IDs itself.</p>
+          {googleConfig ? <div className="sheet-inspection">
+            <p>Google may also authorize files you previously connected to JobSift. JobSift uses temporary access in memory and acts only on the exact spreadsheet you paste and select. All writes happen on the server: JobSift checks existing links, grants writer access, adds a nonsecret setup marker to prevent duplicate setup, and adds standard headers only when the selected tab is empty. Existing rows are not overwritten; a conflicting edit stops setup. JobSift’s delivery account receives edit access to the entire spreadsheet and keeps it after the temporary access token expires; JobSift writes only to the selected tab. Use a dedicated file if other tabs are private.</p>
+            {googleConfig.headerVersion === "v2" ? <p className="metadata">New empty tabs also include Delivered On and automatic day highlighting. Existing tabs keep their layout.</p> : null}
+            <p className="metadata">Writer account: {googleConfig.serviceAccountEmail}</p>
+          </div> : null}
+          <form className="sheet-inspect-form" onSubmit={(event) => {
+            if (!googleConfig) return void inspectSheet(event);
+            event.preventDefault();
+            void (googleReady ? connectGoogleSheet(event.timeStamp) : prepareGoogleConsent(event.timeStamp));
+          }}>
+            <label>
+              Google Sheet URL
+              <input
+                type="url"
+                disabled={busy}
+                value={sheetUrl}
+                onChange={(event) => {
+                  clearSheetEvidence();
+                  setSheetUrl(event.target.value);
+                }}
+                placeholder="https://docs.google.com/spreadsheets/d/..."
+              />
+            </label>
+            <label>
+              Tab
+              <input
+                disabled={busy}
+                value={sheetTab}
+                onChange={(event) => {
+                  clearSheetEvidence();
+                  setSheetTab(event.target.value);
+                }}
+                placeholder="Jobs"
+              />
+            </label>
+            <button type="submit" disabled={busy || Boolean(googleConfig && (!clientName.trim() || !googlePickerFileId(sheetUrl) || !sheetTab.trim()))}>
+              {busy ? "Checking Sheet…" : googleConfig ? googleReady ? "Continue with Google" : "Connect this Sheet" : "Inspect Sheet"}
+            </button>
+          </form>
+          {googleConfig ? <div>
+            <p className="metadata" role="status">{googleNote || (sheetUrl.trim() && !googlePickerFileId(sheetUrl) ? "Use the spreadsheet link from docs.google.com to connect through Google." : "You will choose the exact spreadsheet and grant access in Google. Delivery registration is a separate check.")}</p>
+            <button type="button" className="secondary-action" disabled={busy} onClick={() => {
+              if (!validSheetLink(sheetUrl) || !sheetTab.trim()) { setMessage("Paste a valid Google Sheet link and enter the tab name."); return; }
+              clearSheetEvidence();
+              void inspectTarget({ url: sheetUrl.trim(), tab: sheetTab.trim() }, sheetVersion.current);
+            }}>Check existing access</button>
+          </div> : <p className="metadata" role="status">
+            Automatic Google consent and sharing are not configured yet. If JobSift already has
+            access, this check verifies the existing Sheet. It does not create permissions or change rows.
+          </p>}
+
+          {inspectedSheet ? (
+            <div className="sheet-inspection">
+              <div className="control-ready">Sheet tab found · {inspectedSheet.headers.length} headers</div>
+              <div className="header-chips" aria-label="Detected Sheet headers">
+                {uniqueSheetHeaders(inspectedSheet.headers).map((header) => <span key={header}>{header}</span>)}
+              </div>
+              {requiredMapped ? <p className="metadata">Required columns recognized. You can continue without changing them.</p> : null}
+              {requiredMapped ? <button type="button" className="secondary-action" disabled={busy}
+                aria-expanded={showMapping} onClick={() => setMappingExpanded((current) => !current)}>
+                {showMapping ? "Hide column mapping" : "Customize columns"}
+              </button> : null}
+              {showMapping ? <div>
+                <p className="metadata">Check the title, company, and application link columns.</p>
+                <div className="mapping-grid">
+                {sheetMappingFields.map((field) => (
+                  <label key={field.key}>
+                    {field.label}{field.required ? " *" : ""}
+                    <select
+                      disabled={busy}
+                      value={mapping[field.key] ?? ""}
+                      onChange={(event) => {
+                        const value = event.target.value;
+                        setMapping((current) => {
+                          const updated = { ...current };
+                          if (value) updated[field.key] = value;
+                          else delete updated[field.key];
+                          return updated;
+                        });
+                      }}
+                    >
+                      <option value="">Not mapped</option>
+                      {uniqueSheetHeaders(inspectedSheet.headers).map((header) => (
+                        <option key={header} value={header}>{header}</option>
+                      ))}
+                    </select>
+                  </label>
+                ))}
+              </div>
+              </div> : null}
+              {!requiredMapped ? (
+                <div className="notice">JobSift needs three different, unambiguous columns for job title, company, and application link. No headers or rows were changed.</div>
+              ) : null}
+            </div>
+          ) : null}
         </section>
       ) : null}
 
@@ -450,14 +672,15 @@ export function ClientOnboardingWizard() {
 
           <div className="onboarding-two-col">
             <label>
-              Target country
+              Target countries
               <input
                 value={country}
                 onChange={(event) => setCountry(event.target.value.toUpperCase())}
-                maxLength={2}
+                maxLength={256}
                 aria-describedby="country-help"
+                aria-invalid={countryCodes === null}
               />
-              <span id="country-help" className="metadata">Two-letter country code, e.g. US.</span>
+              <span id="country-help" className="metadata">Enter two-letter country codes separated by commas, e.g. PL, DE.</span>
             </label>
             <label>
               Freshness
@@ -585,78 +808,10 @@ export function ClientOnboardingWizard() {
 
       {step === 4 ? (
         <section className="section-block onboarding-panel">
-          <form className="sheet-inspect-form" onSubmit={inspectSheet}>
-            <label>
-              Google Sheet URL
-              <input
-                type="url"
-                value={sheetUrl}
-                onChange={(event) => {
-                  setSheetUrl(event.target.value);
-                  setInspection(null);
-                }}
-                placeholder="https://docs.google.com/spreadsheets/d/..."
-              />
-            </label>
-            <label>
-              Tab
-              <input
-                value={sheetTab}
-                onChange={(event) => {
-                  setSheetTab(event.target.value);
-                  setInspection(null);
-                }}
-                placeholder="Jobs"
-              />
-            </label>
-            <button type="submit" disabled={busy}>
-              {busy ? "Checking Sheet…" : "Inspect Sheet"}
-            </button>
-          </form>
-
-          {inspection ? (
-            <div className="sheet-inspection">
-              <div className="control-ready">Sheet tab found · {inspection.headers.length} headers</div>
-              <div className="header-chips" aria-label="Detected Sheet headers">
-                {inspection.headers.map((header) => <span key={header}>{header}</span>)}
-              </div>
-              <h3>Column mapping</h3>
-              <p className="metadata">JobSift proposed these mappings. Confirm the required three before continuing.</p>
-              <div className="mapping-grid">
-                {mappingFields.map((field) => (
-                  <label key={field.key}>
-                    {field.label}{field.required ? " *" : ""}
-                    <select
-                      value={mapping[field.key] ?? ""}
-                      onChange={(event) =>
-                        setMapping((current) => ({
-                          ...current,
-                          [field.key]: event.target.value,
-                        }))
-                      }
-                    >
-                      <option value="">Not mapped</option>
-                      {inspection.headers.map((header) => (
-                        <option key={header} value={header}>{header}</option>
-                      ))}
-                    </select>
-                  </label>
-                ))}
-              </div>
-              {!requiredMapped ? (
-                <div className="notice">Map Job title, Company, and Application link to continue.</div>
-              ) : null}
-            </div>
-          ) : null}
-        </section>
-      ) : null}
-
-      {step === 5 ? (
-        <section className="section-block onboarding-panel">
           <div className="confirm-client">
             <div><span>Client</span><strong>{clientName}</strong></div>
             <div><span>Roles</span><strong>{roleTitles.join(", ")}</strong></div>
-            <div><span>Market</span><strong>{country.toUpperCase()} · {workModes.join(", ")}</strong></div>
+            <div><span>Market</span><strong>{countryCodes?.join(", ")} · {workModes.join(", ")}</strong></div>
             <div><span>Freshness</span><strong>Last {freshness} hours · undated jobs excluded</strong></div>
             <div><span>Delivery</span><strong>{deliveryMode === "review" ? "Review first" : "Auto"} · up to {dailyLimit}/day</strong></div>
             <div><span>Daily reset</span><strong>{timezone}</strong></div>
@@ -680,13 +835,13 @@ export function ClientOnboardingWizard() {
         >
           Back
         </button>
-        {step < 5 ? (
+        {step < 4 ? (
           <button
             type="button"
             disabled={busy || !canContinue}
             onClick={() => {
               setMessage("");
-              setStep((current) => Math.min(5, current + 1));
+              setStep((current) => Math.min(4, current + 1));
             }}
           >
             Continue

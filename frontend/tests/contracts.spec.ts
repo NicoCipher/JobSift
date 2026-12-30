@@ -12,7 +12,7 @@ import { GET as proxyRead } from "../app/api/operator/[...path]/route";
 import { GET as onboardingHealth } from "../app/api/onboarding/health/route";
 import { GET as onboardingStatus, POST as onboardingLaunch } from "../app/api/onboarding/route";
 import { NextRequest } from "next/server";
-import sodium from "libsodium-wrappers";
+import { OWNER_COOKIE, issueOwnerSession } from "../lib/owner-auth";
 import { encryptProvisioningPayload } from "../lib/provisioning-crypto";
 import type { ApiError } from "../lib/contracts/service";
 import { canonicalTimeZone, validBatchId } from "../lib/control-validation";
@@ -302,14 +302,15 @@ test("history pagination and metadata describe the same client snapshot", async 
 });
 
 
-test("backend preflight allows the launch path to create a missing provisioning secret", async () => {
+test("backend health preflight reports a missing worker key without fixing settings", async () => {
   const originalFetch = globalThis.fetch;
   const previousToken = process.env.JOBSIFT_GITHUB_TOKEN;
   const previousKey = process.env.JOBSIFT_PROVISIONING_KEY;
   process.env.JOBSIFT_GITHUB_TOKEN = "test-github-token";
   process.env.JOBSIFT_PROVISIONING_KEY = Buffer.alloc(32, 8).toString("base64url");
 
-  globalThis.fetch = async (input) => {
+  globalThis.fetch = async (input, init) => {
+    expect(init?.method).toBe("GET");
     const url = String(input);
     if (url.endsWith("/actions/secrets/public-key")) {
       return Response.json({
@@ -335,7 +336,9 @@ test("backend preflight allows the launch path to create a missing provisioning 
     const body = await response.json();
 
     expect(response.status).toBe(200);
-    expect(body.data.ready).toBe(true);
+    expect(body.data.ready).toBe(false);
+    expect(body.data.summary).toContain("provisioning key");
+    expect(body.data.checks.secret_value_match).toBe("not_verifiable");
     expect(body.data.checks.repository_secrets.JOBSIFT_PROVISIONING_KEY.status).toBe("missing");
   } finally {
     globalThis.fetch = originalFetch;
@@ -347,7 +350,7 @@ test("backend preflight allows the launch path to create a missing provisioning 
 });
 
 
-test("onboarding launch failures include a trace ID and exact GitHub stage", async () => {
+test("legacy Sheet inspection is held before key sync or dispatch, with exact trace", async () => {
   const originalFetch = globalThis.fetch;
   const previousToken = process.env.JOBSIFT_GITHUB_TOKEN;
   const previousKey = process.env.JOBSIFT_PROVISIONING_KEY;
@@ -365,26 +368,28 @@ test("onboarding launch failures include a trace ID and exact GitHub stage", asy
       method: "POST",
       headers: {
         "Content-Type": "application/json",
+        Host: "localhost:3000",
         Origin: "http://localhost:3000",
         "sec-fetch-site": "same-origin",
       },
-      body: JSON.stringify({ operation: "health_check", payload: {} }),
+      body: JSON.stringify({ operation: "inspect_sheet", payload: {
+        sheet_url: "https://docs.google.com/spreadsheets/d/test-sheet/edit",
+        tab: "Jobs",
+      } }),
     });
     const response = await onboardingLaunch(request);
     const body = await response.json();
 
     expect(response.status).toBe(503);
     expect(body.error).toMatchObject({
-      code: "GITHUB_PUBLIC_KEY_REQUEST_FAILED",
-      stage: "public_key_fetch",
-      http_status: 403,
+      code: "PROVISIONING_ADMISSION_HELD",
+      stage: "admission",
     });
     expect(body.data.state).toBe("failed");
-    expect(body.data.operation).toBe("health_check");
+    expect(body.data.operation).toBe("inspect_sheet");
     expect(body.data.control_request_id).toBe(body.meta.trace_id);
     expect(response.headers.get("X-JobSift-Trace-Id")).toBe(body.meta.trace_id);
-    expect(calls).toHaveLength(1);
-    expect(calls[0]).toContain("/actions/secrets/public-key");
+    expect(calls).toHaveLength(0);
   } finally {
     globalThis.fetch = originalFetch;
     if (previousToken === undefined) delete process.env.JOBSIFT_GITHUB_TOKEN;
@@ -395,17 +400,20 @@ test("onboarding launch failures include a trace ID and exact GitHub stage", asy
 });
 
 
-test("health operation dispatches to the isolated non-mutating workflow", async () => {
-  await sodium.ready;
+test("signed health launch is held and historical receipt remains readable", async () => {
   const originalFetch = globalThis.fetch;
   const previousToken = process.env.JOBSIFT_GITHUB_TOKEN;
   const previousKey = process.env.JOBSIFT_PROVISIONING_KEY;
+  const authNames = ["JOBSIFT_REQUIRE_OWNER_AUTH", "JOBSIFT_OWNER_SESSION_SECRET",
+    "JOBSIFT_OWNER_ACCESS_KEY_SHA256"] as const;
+  const previousAuth = authNames.map((name) => process.env[name]);
+  const ownerSecret = Buffer.alloc(32, 12);
+  const cookie = OWNER_COOKIE + "=" + issueOwnerSession(ownerSecret);
+  process.env.JOBSIFT_REQUIRE_OWNER_AUTH = "1";
+  process.env.JOBSIFT_OWNER_SESSION_SECRET = ownerSecret.toString("base64url");
+  process.env.JOBSIFT_OWNER_ACCESS_KEY_SHA256 = "a".repeat(64);
+  let reference: { request_id: string; control_request_id: string } | null = null;
   const calls: Array<{ url: string; method: string; body?: string }> = [];
-  const keyPair = sodium.crypto_box_keypair();
-  const publicKey = sodium.to_base64(
-    keyPair.publicKey,
-    sodium.base64_variants.ORIGINAL,
-  );
   process.env.JOBSIFT_GITHUB_TOKEN = "test-github-token";
   process.env.JOBSIFT_PROVISIONING_KEY = Buffer.alloc(32, 10).toString("base64url");
 
@@ -417,51 +425,82 @@ test("health operation dispatches to the isolated non-mutating workflow", async 
       method,
       body: typeof init?.body === "string" ? init.body : undefined,
     });
-    if (url.endsWith("/actions/secrets/public-key")) {
-      return Response.json({ key: publicKey, key_id: "test-key" });
-    }
     if (url.endsWith("/actions/secrets/JOBSIFT_PROVISIONING_KEY") && method === "PUT") {
       return new Response(null, { status: 201 });
     }
     if (url.endsWith("/actions/workflows/operator-health-check.yml/dispatches")) {
       return new Response(null, { status: 204 });
     }
+    if (reference && url.endsWith("/actions/runs?event=workflow_dispatch&per_page=100")) {
+      return Response.json({
+        workflow_runs: [{
+          id: 123, status: "completed", conclusion: "success",
+          display_title: "JobSift backend health · " + reference.control_request_id,
+        }],
+      });
+    }
+    if (url.endsWith("/actions/runs/123/jobs?per_page=100")) {
+      return Response.json({ jobs: [{ id: 456, name: "provision" }] });
+    }
+    if (reference && url.endsWith("/actions/jobs/456/logs")) {
+      const ciphertext = encryptProvisioningPayload(
+        process.env.JOBSIFT_PROVISIONING_KEY!,
+        JSON.stringify({
+          ...reference,
+          operation: "health_check",
+          result: { database_status: "connected", google_auth_status: "authenticated" },
+        }),
+      );
+      return new Response("JOBSIFT_PROVISION_RESULT_CIPHERTEXT=" + ciphertext);
+    }
     return new Response(null, { status: 404 });
   };
 
   try {
-    const request = new NextRequest("http://localhost:3000/api/onboarding", {
+    const launch = (ownerCookie?: string) => onboardingLaunch(new NextRequest("http://localhost:3000/api/onboarding", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
+        Host: "localhost:3000",
         Origin: "http://localhost:3000",
         "sec-fetch-site": "same-origin",
+        ...(ownerCookie ? { Cookie: ownerCookie } : {}),
       },
       body: JSON.stringify({ operation: "health_check", payload: {} }),
-    });
-    const response = await onboardingLaunch(request);
+    }));
+    expect((await launch()).status).toBe(401);
+    expect(calls).toHaveLength(0);
+    const response = await launch(cookie);
     const body = await response.json();
-    const dispatch = calls.find((call) => call.url.endsWith("/dispatches"));
-    const dispatchBody = dispatch?.body ? JSON.parse(dispatch.body) : null;
-
-    expect(response.status).toBe(202);
-    expect(body.data).toMatchObject({
-      state: "queued",
-      operation: "health_check",
-    });
+    expect(response.status).toBe(503);
+    expect(body.error).toMatchObject({ code: "PROVISIONING_ADMISSION_HELD", stage: "admission" });
+    expect(body.data).toMatchObject({ state: "failed", operation: "health_check" });
     expect(body.data.control_request_id).toBe(body.meta.trace_id);
-    expect(body.data.request_id).toMatch(
-      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
-    );
-    expect(dispatch?.url).toContain("/operator-health-check.yml/dispatches");
-    expect(dispatchBody?.inputs).toMatchObject({
+    expect(calls).toHaveLength(0);
+
+    // Independent historical receipt: never fabricate a run for the held request.
+    reference = { request_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      control_request_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" };
+    const status = await onboardingStatus(new NextRequest(
+      "http://localhost:3000/api/onboarding?control_request_id=" + reference.control_request_id,
+      { headers: { Cookie: cookie } },
+    ));
+    expect(status.status).toBe(200);
+    expect(status.headers.get("X-JobSift-Trace-Id")).toBe(reference.control_request_id);
+    expect((await status.json()).data).toMatchObject({
+      ...reference,
+      workflow_run_id: 123,
+      state: "ready",
       operation: "health_check",
-      request_id: body.data.request_id,
-      control_request_id: body.data.control_request_id,
+      result: { database_status: "connected", google_auth_status: "authenticated" },
     });
-    expect(dispatchBody?.inputs?.payload_ciphertext).not.toBe("{}");
+    expect(calls.map((call) => call.method)).toEqual(["GET", "GET", "GET"]);
   } finally {
     globalThis.fetch = originalFetch;
+    authNames.forEach((name, index) => {
+      if (previousAuth[index] === undefined) delete process.env[name];
+      else process.env[name] = previousAuth[index];
+    });
     if (previousToken === undefined) delete process.env.JOBSIFT_GITHUB_TOKEN;
     else process.env.JOBSIFT_GITHUB_TOKEN = previousToken;
     if (previousKey === undefined) delete process.env.JOBSIFT_PROVISIONING_KEY;
@@ -554,5 +593,304 @@ test("a completed operation remains successful if its later snapshot step fails"
     else process.env.JOBSIFT_GITHUB_TOKEN = previousToken;
     if (previousKey === undefined) delete process.env.JOBSIFT_PROVISIONING_KEY;
     else process.env.JOBSIFT_PROVISIONING_KEY = previousKey;
+  }
+});
+
+for (const evidence of [
+  "job_missing", "logs_unavailable", "logs_empty", "worker_failure", "verified_result",
+  "unrelated_run", "provisioning_timeout", "non_timeout_missing_logs",
+]) {
+  test("health workflow timeout keeps exact workflow and evidence state: " + evidence, async () => {
+    const originalFetch = globalThis.fetch;
+    const previousToken = process.env.JOBSIFT_GITHUB_TOKEN;
+    const previousKey = process.env.JOBSIFT_PROVISIONING_KEY;
+    const key = Buffer.alloc(32, 19).toString("base64url");
+    process.env.JOBSIFT_GITHUB_TOKEN = "synthetic-test-token";
+    process.env.JOBSIFT_PROVISIONING_KEY = key;
+    const control = "11111111-1111-4111-8111-111111111111";
+    const worker = "22222222-2222-4222-8222-222222222222";
+    const titles = [
+      { id: 55, display_title: "JobSift backend health · " + worker },
+      { id: 123, display_title:
+        (evidence === "provisioning_timeout" ? "Provision operator client · " : "JobSift backend health · ") + control },
+    ];
+    const marker = { control_request_id: control, request_id: worker, operation: "health_check" };
+    const calls: string[] = [];
+
+    globalThis.fetch = async (input, init) => {
+      expect(init?.method ?? "GET").toBe("GET");
+      const url = String(input);
+      calls.push(url);
+      if (url.endsWith("/actions/runs?event=workflow_dispatch&per_page=100")) {
+        return Response.json({ workflow_runs: (evidence === "unrelated_run" ? titles.slice(0, 1) : titles).map(
+          (title) => ({ ...title, status: "completed",
+            conclusion: evidence === "non_timeout_missing_logs" ? "failure" : "timed_out" }),
+        ) });
+      }
+      if (url.endsWith("/actions/runs/123/jobs?per_page=100")) {
+        return Response.json({ jobs: ["job_missing", "provisioning_timeout"].includes(evidence) ? [] : [{ id: 456, name: "provision" }] });
+      }
+      if (!url.endsWith("/actions/jobs/456/logs")) throw new Error("Unexpected GitHub call");
+      if (["logs_unavailable", "non_timeout_missing_logs"].includes(evidence)) {
+        return new Response("private-response-not-for-the-owner", { status: 410 });
+      }
+      if (evidence === "worker_failure") {
+        return new Response("JOBSIFT_PROVISION_ERROR=" + JSON.stringify({
+          ...marker, code: "DATABASE_UNAVAILABLE",
+          message: "The JobSift database connection could not be verified.",
+        }));
+      }
+      if (evidence === "verified_result") {
+        return new Response("JOBSIFT_PROVISION_RESULT_CIPHERTEXT=" + encryptProvisioningPayload(
+          key, JSON.stringify({
+            ...marker, result: { database_status: "connected", google_auth_status: "authenticated" },
+          }),
+        ));
+      }
+      return new Response("No diagnostic evidence was emitted.");
+    };
+
+    try {
+      const response = await onboardingStatus(new NextRequest(
+        "http://localhost:3000/api/onboarding?control_request_id=" + control,
+      ));
+      const body = await response.json();
+      expect(response.headers.get("X-JobSift-Trace-Id")).toBe(control);
+      expect(body.meta.trace_id).toBe(control);
+      expect(JSON.stringify(body)).not.toContain("private-response-not-for-the-owner");
+      if (evidence === "unrelated_run") {
+        expect(response.status).toBe(200);
+        expect(body.data).toMatchObject({ state: "queued", workflow_run_id: null });
+        expect(calls).toHaveLength(1);
+        return;
+      }
+      if (evidence === "provisioning_timeout" || evidence === "non_timeout_missing_logs") {
+        expect(response.status).toBe(502);
+        expect(body.data).toMatchObject({ state: "unknown", workflow_run_id: 123 });
+        expect(body.error.stage).toBe(evidence === "provisioning_timeout" ? "job_lookup" : "workflow_logs");
+        return;
+      }
+      expect(response.status).toBe(200);
+      expect(body.data).toMatchObject({
+        operation: "health_check", control_request_id: control, workflow_run_id: 123,
+      });
+      expect(calls).toHaveLength(evidence === "job_missing" ? 2 : 3);
+      if (evidence === "verified_result") {
+        expect(body.data).toMatchObject({
+          state: "ready", request_id: worker, workflow_warning: "post_operation_workflow_step_failed",
+        });
+      } else if (evidence === "worker_failure") {
+        expect(body.data).toMatchObject({
+          state: "failed", request_id: worker, stage: "worker_execution", code: "DATABASE_UNAVAILABLE",
+        });
+      } else {
+        expect(body.data).toMatchObject({
+          state: "failed", request_id: null, stage: "workflow_timeout",
+          code: "HEALTH_WORKFLOW_TIMED_OUT", conclusion: "timed_out",
+        });
+        expect(body.data.message).toContain("before health could be verified");
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (previousToken === undefined) delete process.env.JOBSIFT_GITHUB_TOKEN;
+      else process.env.JOBSIFT_GITHUB_TOKEN = previousToken;
+      if (previousKey === undefined) delete process.env.JOBSIFT_PROVISIONING_KEY;
+      else process.env.JOBSIFT_PROVISIONING_KEY = previousKey;
+    }
+  });
+}
+
+test("operator read bridge preserves request ID, retry advice and evidence tags", async () => {
+  const original = globalThis.fetch;
+  const previous = process.env.JOBSIFT_SERVICE_URL;
+  process.env.JOBSIFT_SERVICE_URL = "http://127.0.0.1:8000";
+  let requests = 0;
+  const failure = {
+    error: { code: "RATE_LIMITED", message: "Rate limited.", request_id: "exact-request",
+      retryable: true, details: { recovery: "retry_later" } },
+  };
+  globalThis.fetch = async (_input, init) => {
+    expect(init?.method).toBe("GET");
+    requests++;
+    return requests === 1 ? Response.json(failure, { status: 429, headers: {
+      "X-Request-ID": "exact-request", "Retry-After": "30",
+      "Set-Cookie": "internal=never-forward", "X-Debug": "private",
+    } }) : Response.json({ data: { posting_id: "job-1" } }, { headers: {
+      "X-Request-ID": "detail-request", "ETag": '"snapshot-evidence"',
+    } });
+  };
+  const request = new NextRequest("http://127.0.0.1:3000/api/operator/clients/example-client/jobs/postings/job-1?snapshot_id=one");
+  const context = { params: Promise.resolve({ path: ["clients", "example-client", "jobs", "postings", "job-1"] }) };
+  try {
+    const limited = await proxyRead(request, context);
+    expect(limited.status).toBe(429);
+    expect(await limited.json()).toEqual(failure);
+    expect(limited.headers.get("X-Request-ID")).toBe("exact-request");
+    expect(limited.headers.get("Retry-After")).toBe("30");
+    expect(limited.headers.get("Cache-Control")).toBe("no-store");
+    expect(limited.headers.get("Set-Cookie")).toBeNull();
+    expect(limited.headers.get("X-Debug")).toBeNull();
+    const detail = await proxyRead(request, context);
+    expect(detail.status).toBe(200);
+    expect(detail.headers.get("X-Request-ID")).toBe("detail-request");
+    expect(detail.headers.get("ETag")).toBe('"snapshot-evidence"');
+    expect(detail.headers.get("Cache-Control")).toBe("no-store");
+    expect(requests).toBe(2);
+  } finally {
+    globalThis.fetch = original;
+    if (previous === undefined) delete process.env.JOBSIFT_SERVICE_URL;
+    else process.env.JOBSIFT_SERVICE_URL = previous;
+  }
+});
+
+test("live reads retain typed recovery details rather than collapsing to message", async () => {
+  const original = globalThis.fetch;
+  const previous = process.env.JOBSIFT_SERVICE_URL;
+  process.env.JOBSIFT_SERVICE_URL = "http://127.0.0.1:8000";
+  try {
+    for (const [code, status, recovery, retryable] of [
+      ["SNAPSHOT_EXPIRED", 409, "refresh_snapshot", false],
+      ["EVIDENCE_SCOPE_UNAVAILABLE", 409, "adjust_request", false],
+      ["EVIDENCE_UNAVAILABLE", 503, "retry_later", true],
+      ["RATE_LIMITED", 429, "retry_later", true],
+    ] as const) {
+      const body = { error: { code, message: "Public service message.", request_id: "service-request",
+        retryable, details: { recovery } } };
+      globalThis.fetch = async () => Response.json(body, { status,
+        headers: status === 429 ? { "Retry-After": "30" } : {} });
+      await expect(new LiveJobSiftApi().listJobs(query)).rejects.toMatchObject({
+        message: body.error.message, status, body, retryAfter: status === 429 ? "30" : null,
+      });
+    }
+  } finally {
+    globalThis.fetch = original;
+    if (previous === undefined) delete process.env.JOBSIFT_SERVICE_URL;
+    else process.env.JOBSIFT_SERVICE_URL = previous;
+  }
+});
+
+test("operator bridge local failures produce a correlated typed error without network details", async () => {
+  const original = globalThis.fetch;
+  const previous = process.env.JOBSIFT_SERVICE_URL;
+  const request = new NextRequest("http://127.0.0.1:3000/api/operator/session");
+  const context = { params: Promise.resolve({ path: ["session"] }) };
+  try {
+    delete process.env.JOBSIFT_SERVICE_URL;
+    let calls = 0;
+    globalThis.fetch = async () => { calls++; throw new Error("private upstream failure"); };
+    for (const configured of [false, true]) {
+      if (configured) process.env.JOBSIFT_SERVICE_URL = "http://127.0.0.1:8000";
+      const unavailable = await proxyRead(request, context);
+      expect(unavailable.status).toBe(503);
+      const body = await unavailable.json();
+      expect(body.error.request_id).toBeTruthy();
+      expect(unavailable.headers.get("X-Request-ID")).toBe(body.error.request_id);
+      expect(unavailable.headers.get("Cache-Control")).toBe("no-store");
+      expect(body).toMatchObject({ error: { code: "EVIDENCE_UNAVAILABLE",
+        retryable: true, details: { recovery: "retry_later" } } });
+      expect(JSON.stringify(body)).not.toContain("private upstream failure");
+    }
+    expect(calls).toBe(1);
+  } finally {
+    globalThis.fetch = original;
+    if (previous === undefined) delete process.env.JOBSIFT_SERVICE_URL;
+    else process.env.JOBSIFT_SERVICE_URL = previous;
+  }
+});
+
+test("live reads redact non-JSON proxy failures", async () => {
+  const original = globalThis.fetch;
+  const previous = process.env.JOBSIFT_SERVICE_URL;
+  process.env.JOBSIFT_SERVICE_URL = "http://127.0.0.1:8000";
+  globalThis.fetch = async () => new Response("private upstream HTML", { status: 502 });
+  try {
+    await expect(new LiveJobSiftApi().getSession()).rejects.toThrow("Could not load operator evidence.");
+  } finally {
+    globalThis.fetch = original;
+    if (previous === undefined) delete process.env.JOBSIFT_SERVICE_URL;
+    else process.env.JOBSIFT_SERVICE_URL = previous;
+  }
+});
+
+test("live reads redact malformed JSON error text but keep known owner-auth recovery", async () => {
+  const original = globalThis.fetch;
+  const previous = process.env.JOBSIFT_SERVICE_URL;
+  process.env.JOBSIFT_SERVICE_URL = "http://127.0.0.1:8000";
+  try {
+    for (const [status, code, message] of [
+      [502, "UNKNOWN_INTERNAL_ERROR", "Could not load operator evidence."],
+      [401, "OWNER_AUTH_REQUIRED", "Sign in as the owner to use JobSift."],
+      [503, "OWNER_AUTH_NOT_CONFIGURED", "Owner authentication is not configured."],
+      [502, "OWNER_AUTH_REQUIRED", "Could not load operator evidence."],
+    ] as const) {
+      globalThis.fetch = async () => Response.json({
+        error: { code, message: "private upstream diagnostic" },
+      }, { status });
+      await expect(new LiveJobSiftApi().getSession()).rejects.toMatchObject({ message });
+    }
+  } finally {
+    globalThis.fetch = original;
+    if (previous === undefined) delete process.env.JOBSIFT_SERVICE_URL;
+    else process.env.JOBSIFT_SERVICE_URL = previous;
+  }
+});
+
+test("operator bridge passes null-body responses without inventing evidence", async () => {
+  const original = globalThis.fetch;
+  const previous = process.env.JOBSIFT_SERVICE_URL;
+  process.env.JOBSIFT_SERVICE_URL = "http://127.0.0.1:8000";
+  const request = new NextRequest("http://127.0.0.1:3000/api/operator/session");
+  const context = { params: Promise.resolve({ path: ["session"] }) };
+  try {
+    for (const status of [204, 304]) {
+      globalThis.fetch = async () => new Response(null, { status, headers: {
+        "X-Request-ID": "test-empty", "ETag": '"empty-evidence"',
+      } });
+      const response = await proxyRead(request, context);
+      expect(response.status).toBe(status);
+      expect(response.headers.get("X-Request-ID")).toBe("test-empty");
+      expect(response.headers.get("ETag")).toBe('"empty-evidence"');
+      expect(response.body).toBeNull();
+      expect(await response.text()).toBe("");
+    }
+  } finally {
+    globalThis.fetch = original;
+    if (previous === undefined) delete process.env.JOBSIFT_SERVICE_URL;
+    else process.env.JOBSIFT_SERVICE_URL = previous;
+  }
+});
+
+test("live reads reject unknown typed codes and unexpected recovery fields", async () => {
+  const original = globalThis.fetch;
+  const previous = process.env.JOBSIFT_SERVICE_URL;
+  process.env.JOBSIFT_SERVICE_URL = "http://127.0.0.1:8000";
+  try {
+    const malformed = [
+      { code: "UNKNOWN_INTERNAL_ERROR", details: {} },
+      { code: "SNAPSHOT_EXPIRED", details: { recovery: "private debug text" } },
+      { code: "SNAPSHOT_EXPIRED", details: { recovery: "refresh_snapshot", debug: "private" } },
+    ];
+    for (const item of malformed) {
+      globalThis.fetch = async () => Response.json({ error: {
+        ...item, message: "private diagnostic", request_id: "test",
+        retryable: false,
+      } }, { status: 409 });
+      await expect(new LiveJobSiftApi().getSession()).rejects.toMatchObject({
+        message: "Could not load operator evidence.",
+      });
+    }
+    const validation = { error: { code: "VALIDATION_ERROR",
+      message: "Invalid request.", request_id: "validation-1",
+      retryable: false, details: { fields: [
+        { path: "query", code: "invalid", message: "Invalid request." },
+      ] } } };
+    globalThis.fetch = async () => Response.json(validation, { status: 422 });
+    await expect(new LiveJobSiftApi().listJobs(query)).rejects.toMatchObject({
+      status: 422, body: validation,
+    });
+  } finally {
+    globalThis.fetch = original;
+    if (previous === undefined) delete process.env.JOBSIFT_SERVICE_URL;
+    else process.env.JOBSIFT_SERVICE_URL = previous;
   }
 });

@@ -20,8 +20,11 @@ formats without provider IDs are quarantined, never identified from titles or ha
 Internal identity is UUID5 over `ashby:{board}:{source_job_id}`, matching the existing
 source/board/provider convention. Provider ID and identity mechanism are recorded.
 
-Both job and application URLs are retained and canonicalized by the existing URL
-rules. The normalized job URL is canonical. Plain description is preferred unchanged
+The normalized job URL remains canonical. Prefer the supplied application URL only
+when it matches the same HTTPS Ashby board and posting UUID at the observed
+`/application` route; otherwise export the exact provider vacancy without deriving
+an application link. This is link identity evidence, not a form-acceptance probe.
+Plain description is preferred unchanged
 and untruncated; existing HTML cleanup supplies the fallback. Original HTML is kept.
 `publishedAt` is `posted_at`; `updated_at` remains unknown.
 
@@ -81,3 +84,97 @@ ad-hoc replay, explicit remote source evidence changes that role from review to 
 explicit Hybrid changes another ClickHouse role from review to reject. All matcher and
 dedupe source bytes remain frozen. Citizenship restrictions remain a human decision
 under this operator-style brief.
+
+## Optional exact employer-backed uncertain Review
+
+Ashby's public endpoint is a board list, not an exact-posting request. Its
+documented `publishedAt` means latest publication; it cannot prove original
+vacancy age, and a supplied application URL does not prove form acceptance.
+Accordingly the optional targeted fallback never inserts verified inventory
+or delivery rows, never declares a missing posting closed, and never ingests
+unrelated board jobs.
+
+The normal discovery CLI's `--enable-ashby-board-review` requires explicit
+Headcount discovery and an authorized existing private Review scope. The
+board must already be in the admitted registry; no employer is inferred
+from the index. A disposable verification can explicitly pass one or more
+`--ashby-review-board BOARD` options (at most three). Both are disabled by
+default. The shared per-run observation caches at most three public board
+GETs, with at most 4 MiB and 1,000 rows per board; no redirects, credentials,
+form submission, or repeat fetches. Each actual GET consumes existing
+employer request capacity, including regional sharing. HTTP throttling
+stops new board requests.
+
+Only the requested canonical board and UUID can qualify; duplicate or
+contradictory identities, unlisted/unknown, stale/undated, or nonmatching
+roles/workplace/countries remain held. The existing normalizer and strict
+brief matcher check official employer fields. Qualifying rows use
+`ashby_public_board_latest_publication` evidence in the existing encrypted
+Review store, with both original-publication and application-acceptance
+flags still false. A stronger observation can replace an existing
+index-only uncertain item but cannot extend its expiry or count as a new
+link. A disposable rehearsal reports employer-backed uncertain Review
+counts separately from its eligible verified Review selection.
+
+The preserved employer excerpts in `tests/fixtures/ashby_audit_examples.json`
+provide only three historical job records, not the full archived boards.
+Each is held by the actual strict matcher in the offline replay; no real
+new eligible link is claimed. Positive bounded-path and budget tests use
+synthetic employer responses.
+
+## Explicit employer publication-event proof (inactive)
+
+An explicitly selected owner policy accepts an actual Ashby publication or
+republication event within 72 hours, not an index update, ordinary content
+edit, or first-seen time. The official
+[Job Postings API](https://developers.ashbyhq.com/docs/public-job-posting-api)
+defines `publishedAt` as the latest publication, and
+[Reporting on Job Postings](https://docs.ashbyhq.com/reporting-on-job-postings)
+distinguishes creation from publication. It does not prove the first-ever
+vacancy date. No paired employer observation here proves that every
+ordinary edit, deadline extension, or third-party refresh leaves that
+field unchanged; known same-publication edits and conflicting retained
+observations fail closed.
+
+Optional disposable verification takes
+`--accept-ashby-publication --ashby-review-board BOARD` and reuses the
+bounded board observation. It requires a supplied exact
+`jobs.ashbyhq.com/<board>/<uuid>/application` URL. Only a bounded HTTPS
+GET with visible candidate controls on that exact route (or a same-job
+redirect) can supply a scoped `AshbyPublicationProof`. JS-only, absent,
+ambiguous and unavailable controls remain uncertain Review; explicit
+closure stays held. The form URL and SHA-256 are bound to exact current
+posting identity, content fingerprint, official published time and
+observation time. This is evidence of form controls, never of successful
+submission, and expires after six hours or the 72-hour publication limit,
+whichever arrives first. No application is submitted.
+
+The existing `DailyBatchRequest.ashby_publication_proofs` field is opt-in
+and distinct from original-publication proof. Explicit empty scope holds
+all unproved Ashby jobs without changing other provider policies. It uses
+the existing selection, evidence digest, owner Review, history,
+cross-region duplicate protection and strict final append/reconciliation
+checks. The real normal `live_runner.run_once` may accept explicit typed
+proofs from a trusted in-process verifier during shared-inventory
+preparation only, never by accepting arbitrary index or job metadata.
+This is not wired to normal scheduled source discovery or profile release.
+There is no durable trusted cross-process proof handoff: ordinary board
+refresh can overwrite metadata, and legacy batches do not guarantee this
+proof gate. Do not persist or activate the new verified source path until
+that authorization and provenance bridge are established.
+
+Ashby's [Integration Partners policy](https://developers.ashbyhq.com/docs/integration-partners)
+does not support aggregation via the public posting API. User policy approval
+is not provider permission; dedicated partner feeds require a provisioned
+integration and employer opt-in. Nothing here expands access or authorizes
+live requests.
+
+A previously closed or possibly closed posting can reopen only when the
+new official publication strictly follows both its old publication and
+its recorded closure/observation, and the exact application form passes
+the observation check. A known delivered exact or equivalent identity
+cannot reopen through this path. The staged job and match are committed
+together under the existing shared writer lock, with the same prior-state
+predicate checked again after the form GET. An intervening newer closure
+therefore blocks staging rather than being overwritten. No additional
+provider request occurs inside the writer transaction.

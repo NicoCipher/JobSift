@@ -1,9 +1,10 @@
+import json
 from types import SimpleNamespace
 
 from job_scout import profile_delivery_runner
 
 
-def test_profile_runner_reconciles_sheet_before_quota_run(tmp_path, monkeypatch):
+def test_profile_runner_reconciles_sheet_before_quota_run(tmp_path, monkeypatch, capsys):
     profile = SimpleNamespace(
         client_id="client-a",
         destination_id="client-jobs",
@@ -48,6 +49,9 @@ def test_profile_runner_reconciles_sheet_before_quota_run(tmp_path, monkeypatch)
         lambda _plan_dir, _plan_id: tmp_path / "plan.json",
     )
 
+    private_map = {"private-employer-canary": 2, "https://example.invalid/private-board": 0}
+    funnel = {"overall": {"retained_evaluated": 10}, "delivery": {"selected_count": 1}}
+
     def run_once_after_reconciliation(
         _config, *, repository=None, recent_inventory_snapshot_loader=None
     ):
@@ -55,7 +59,13 @@ def test_profile_runner_reconciles_sheet_before_quota_run(tmp_path, monkeypatch)
         assert callable(recent_inventory_snapshot_loader)
         assert events == ["reconcile"]
         events.append("run")
-        return {"action": "quota_reached"}
+        return {
+            "action": "quota_reached",
+            "batch_id": "opaque-batch",
+            "batch_status": "prepared",
+            "client_funnel": funnel,
+            "priority_greenhouse_confirmed_new": private_map,
+        }
 
     monkeypatch.setattr(
         profile_delivery_runner, "run_once", run_once_after_reconciliation
@@ -65,11 +75,50 @@ def test_profile_runner_reconciles_sheet_before_quota_run(tmp_path, monkeypatch)
         database_path=tmp_path / "jobs.db",
         plan_dir=tmp_path,
         reports_dir=tmp_path / "runs",
+        priority_greenhouse_evidence=(None, {"tracked": list(private_map)}),
     )
 
     assert events == ["reconcile", "run"]
     assert loads == []
     assert result[0]["action"] == "quota_reached"
+    assert result[0]["priority_greenhouse_confirmed_employers"] == 1
+    assert "priority_greenhouse_confirmed_new" not in result[0]
+
+    # Exercise the hosted main stdout path, with all operational IO mocked.
+    # The signed status consumer still gets the exact existing profile/funnel
+    # envelope (and opaque batch/action), never per-employer map keys.
+    report_file = tmp_path / "fan-in.json"
+    report_file.write_text(json.dumps({
+        "fan_in": {},
+        "priority_greenhouse": {"tracked": list(private_map)},
+    }))
+    monkeypatch.setattr(
+        profile_delivery_runner.FanInReport, "model_validate",
+        lambda _raw: SimpleNamespace(local_authorization_holds=False, hpe_deferred=False),
+    )
+    monkeypatch.setenv("JOBSIFT_DATABASE", str(tmp_path / "jobs.db"))
+    monkeypatch.setenv("JOBSIFT_PLAN_DIR", str(tmp_path))
+    monkeypatch.setenv("JOBSIFT_REPORTS_DIR", str(tmp_path / "runs"))
+    monkeypatch.setenv("JOBSIFT_FAN_IN_REPORT", str(report_file))
+    monkeypatch.delenv("JOBSIFT_PROFILE_CONTROL_ID", raising=False)
+    monkeypatch.delenv("JOBSIFT_CYPHER_RANKED", raising=False)
+    monkeypatch.delenv("JOBSIFT_REVIEW_PREVIEW_MODE", raising=False)
+    monkeypatch.delenv("JOBSIFT_REVIEW_PREVIEW_POLICY_FILE", raising=False)
+    events.clear()
+    assert profile_delivery_runner.main() is None
+    assert events == ["reconcile", "run"]
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert json.loads(captured.out) == {"profiles": result}
+    assert result[0]["profile_id"] == profile_delivery_runner.delivery_profile_control_id(
+        profile.client_id, profile.destination_id,
+    )
+    assert result[0]["batch_id"] == "opaque-batch"
+    assert result[0]["batch_status"] == "prepared"
+    assert result[0]["client_funnel"] == funnel
+    assert "private-employer-canary" not in captured.out
+    assert "private-board" not in captured.out
+    assert private_map == {"private-employer-canary": 2, "https://example.invalid/private-board": 0}
 
 
 def test_profile_runner_main_fails_when_batch_delivery_failed(tmp_path, monkeypatch):
