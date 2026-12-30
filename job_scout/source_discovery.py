@@ -1209,6 +1209,9 @@ def run_once(
             seed.identity for seed in REVIEWED_GREENHOUSE_SEEDS
             if seed.identity.casefold() in base_folded
         },
+        rotate_saturated_ordinary=(
+            renewal_budget is None and include_reviewed_greenhouse_v1 is not True
+        ),
         **renewal_options,
     )
     selection_reasons = Counter()

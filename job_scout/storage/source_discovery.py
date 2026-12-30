@@ -503,14 +503,15 @@ class SourceDiscoveryStore:
         reviewed_authority_as_of: datetime | None = None,
         reviewed_baseline_matches: set[str] | None = None,
         renewal_budget: RenewalBudgetEvidence | None = None,
+        rotate_saturated_ordinary: bool = False,
     ) -> list[dict[str, Any]]:
-        """Select due health work without starving either admission or rechecks.
+        """Select due checks, allowing a bounded ordinary first-probe share.
 
-        Previously admitted active targets that are close to aging out of the
-        admission window always win. Outside that guard window, half of a
-        multi-target batch is reserved for never-checked discovery candidates;
-        routine rechecks and retries consume the other half, then either side
-        may use spare capacity.
+        At full expiry-guard saturation, ordinary selection may defer up to
+        one twentieth of urgent work (one at limits >=3) to permit first
+        probes. Deferred boards may expire; admission still requires current
+        active evidence. The verified renewal-proof path is unchanged.
+        Outside saturation, the existing reserve and spare-capacity rules apply.
         """
         if type(limit) is not int or not 1 <= limit <= MAX_HEALTH_CHECKS:
             raise ValueError(f"health candidate limit must be between 1 and {MAX_HEALTH_CHECKS}")
@@ -581,11 +582,18 @@ class SourceDiscoveryStore:
                 "ORDER BY latest_health_checked_at,target_identity LIMIT ?",
                 (current, urgent_cutoff, limit),
             ).fetchall()
-            # Ordinary selection can never use more rows from the other
-            # queues than its remaining slots after urgent work. A verified
-            # renewal proof still needs the existing full lookahead.
+            # Full ordinary saturation may read a small first-probe lane.
+            # Proof-enabled selection retains the existing full lookahead.
             remaining_after_urgent = max(0, limit - len(urgent))
-            unchecked_limit = limit if budget is not None else remaining_after_urgent
+            rotation_slots = (
+                max(1, limit // 20)
+                if (rotate_saturated_ordinary is True and renewal_budget is None
+                    and budget is None and remaining_after_urgent == 0 and limit >= 3)
+                else 0
+            )
+            unchecked_limit = (
+                limit if budget is not None else max(remaining_after_urgent, rotation_slots)
+            )
             unchecked = connection.execute(
                 select_columns
                 + due_clause
@@ -620,7 +628,8 @@ class SourceDiscoveryStore:
                 ).fetchall()
 
         selected: list[tuple[Any, str]] = [
-            (row, "expiry_guard") for row in urgent[:limit]
+            (row, "expiry_guard")
+            for row in urgent[:limit - min(rotation_slots, len(unchecked))]
         ]
         remaining = limit - len(selected)
         reserve = min(remaining, limit // 2, len(unchecked))

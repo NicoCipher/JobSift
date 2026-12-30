@@ -1557,7 +1557,7 @@ def test_postgres_discovery_health_read_limits(migration_database, monkeypatch):
     measurements = exercise_health_read_limits(
         SourceDiscoveryStore(PostgresRepository(migration_database)), monkeypatch, size=30,
     )
-    assert measurements["urgent_full"][0:2] == (90, 30)
+    assert measurements["urgent_full"][0:2] == (90, 31)
 
 
 @pytest.mark.skipif(
