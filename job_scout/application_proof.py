@@ -29,7 +29,8 @@ _CLOSED = re.compile(
     r"\b(?:no longer accepting (?:new )?applications"
     r"|applications (?:are )?(?:closed|no longer (?:being )?accepted)"
     r"|(?:job(?: posting)?|position|vacancy|opening) (?:is |has (?:been )?)?"
-    r"(?:closed|filled|expired|unavailable|no longer (?:available|open)))\b",
+    r"(?:closed|filled|expired|withdrawn|unavailable|no longer (?:available|open))"
+    r"|(?:the )?application deadline (?:has passed|has expired))\b",
     re.IGNORECASE,
 )
 _COORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
@@ -47,6 +48,22 @@ def _exact(job: Job, url: str) -> bool:
     except ValueError:
         return False
     segments = p.path.removeprefix("/").removesuffix("/").split("/")
+    if job.source in {"greenhouse", "workday"}:
+        from job_scout.history import source_identity
+        from job_scout.private_link_report import private_report_url_allowed
+
+        if job.apply_url is None or url != str(job.apply_url) or p.query:
+            return False
+        canonical = str(job.canonical_url)
+        expected = (job.source, job.source_board_id, job.source_job_id)
+        if any(not private_report_url_allowed(job.source, link) or source_identity(link) != expected
+               for link in (canonical, url)):
+            return False
+        if job.source == "greenhouse":
+            return canonical == url
+        # A requisition suffix can recur under another location or job path.
+        return (not canonical.rstrip("/").endswith("/apply")
+                and url.rstrip("/").removesuffix("/apply") == canonical.rstrip("/"))
     if job.source == "personio":
         from job_scout.personio_identity import exact_personio_coordinates
 
@@ -185,7 +202,13 @@ class _ApplicationForm(HTMLParser):
             if not disabled and (a.get("method") or "").strip().lower() != "dialog":
                 action = a.get("action") or self.url
                 resolved = urljoin(self.url, action)
-                if (
+                if self.job.source in {"greenhouse", "workday"} and (
+                    (a.get("method") or "").lower() != "post" or resolved != self.url
+                    or (a.get("enctype") or "").lower() != "multipart/form-data"
+                ):
+                    # Ignore unrelated forms without invalidating a separate application.
+                    self.controls = None
+                elif (
                     self.job.source == "pinpoint"
                     and _exact(self.job, self.url)
                     and (a.get("method") or "").lower() == "post"
@@ -206,7 +229,10 @@ class _ApplicationForm(HTMLParser):
                 }.get(name, name)
             # Controls explicitly associated with other forms or another action
             # cannot establish the current exact candidate application path.
-            if ("form" in a or "formaction" in a or "readonly" in a or kind == "hidden"
+            hosted = self.job.source in {"greenhouse", "workday"}
+            if ((hosted and ("formmethod" in a or "formenctype" in a
+                             or (kind != "submit" and not (a.get("name") or "").strip())))
+                    or "form" in a or "formaction" in a or "readonly" in a or kind == "hidden"
                     or (a.get("formmethod") or "").strip().lower() == "dialog"):
                 pass
             elif self.job.source == "recruitee" and tag == "input" and kind == "text" and name == "candidatename":
@@ -244,7 +270,9 @@ class _ApplicationForm(HTMLParser):
                 if tag == "form" and self.controls is not None:
                     fields = self.controls
                     if (self.job.source == "recruitee" and {"full", "email", "resume", "submit"} <= fields) or (
-                        self.job.source != "recruitee" and {"email", "submit"} <= fields and (
+                        self.job.source in {"greenhouse", "workday"} and {"email", "resume", "submit"} <= fields
+                    ) or (
+                        self.job.source not in {"greenhouse", "workday", "recruitee"} and {"email", "submit"} <= fields and (
                             "resume" in fields or {"first", "last"} <= fields
                         )
                     ):
@@ -341,7 +369,7 @@ def probe_application(job: Job, client: httpx.Client, *, remaining_requests: int
                 parser.feed(raw.decode("utf-8"))
                 parser.close()
                 status = parser.status()
-                if job.source in {"ashby", "gem", "workable", "teamtailor", "pinpoint", "personio", "breezy"} and status == "visible_application_controls":
+                if job.source in {"greenhouse", "workday", "ashby", "gem", "workable", "teamtailor", "pinpoint", "personio", "breezy"} and status == "visible_application_controls":
                     return ApplicationProof(status, calls, url, hashlib.sha256(raw).hexdigest())
                 if retain_observed_form_url and status == "visible_application_controls":
                     return ApplicationProof(status, calls, url, hashlib.sha256(raw).hexdigest())
