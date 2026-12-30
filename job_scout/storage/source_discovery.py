@@ -503,6 +503,7 @@ class SourceDiscoveryStore:
         reviewed_authority_as_of: datetime | None = None,
         reviewed_baseline_matches: set[str] | None = None,
         renewal_budget: RenewalBudgetEvidence | None = None,
+        rotate_saturated_ordinary: bool = False,
     ) -> list[dict[str, Any]]:
         """Select due checks, allowing a bounded ordinary first-probe share.
 
@@ -586,7 +587,8 @@ class SourceDiscoveryStore:
             remaining_after_urgent = max(0, limit - len(urgent))
             rotation_slots = (
                 max(1, limit // 20)
-                if budget is None and remaining_after_urgent == 0 and limit >= 3
+                if (rotate_saturated_ordinary is True and renewal_budget is None
+                    and budget is None and remaining_after_urgent == 0 and limit >= 3)
                 else 0
             )
             unchecked_limit = (
