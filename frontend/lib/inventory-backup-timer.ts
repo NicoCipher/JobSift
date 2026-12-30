@@ -83,6 +83,12 @@ export function decideBackup(slot: string, scheduledAt: Date, history: unknown):
   if (runs.some(r => r.head_branch === "main" && (r.display_title === `JobSift backup timer ${slot}` || (r.event === "schedule" && r.conclusion === "success" && Date.parse(r.created_at) >= start)))) return "already-ran";
   return null;
 }
+/** A deployment-specific no-op proof, isolated from every live timer slot. */
+export function backupVerificationToken(env: NodeJS.ProcessEnv): string | null {
+  const deployment = env.VERCEL_DEPLOYMENT_ID;
+  if (env.VERCEL_ENV !== "production" || env.JOBSIFT_BACKUP_TIMER_APP || !deployment || !/^dpl_[A-Za-z0-9]+$/.test(deployment)) return null;
+  return `jobsift-inventory-backup-verification:${deployment}`;
+}
 export async function runInventoryBackup(scheduledAt: Date, env: NodeJS.ProcessEnv, claimSlot: (slot: string) => Promise<boolean>, fetcher: Fetcher = fetch, clock: () => number = Date.now): Promise<TimerResult> {
   // The app is scoped to this single existing workflow; no DB/Sheets access.
   // No credential installed in preview, and no dispatch until production
