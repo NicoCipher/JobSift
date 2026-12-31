@@ -1,0 +1,120 @@
+/* Read-only projection of GitHub run/job metadata. Never a delivery receipt. */
+export type ActivityState = "queued" | "running" | "complete" | "failed" | "stopped" | "skipped" | "waiting" | "unknown";
+export type ActivityStage = { key: string; state: ActivityState; reported?: { finished: number; total: number } };
+export type ActivityRun = { number: number; state: ActivityState; startedAt: string; updatedAt: string; url: string; stages: ActivityStage[]; metadataComplete: boolean; mode: "ordinary" | "public-only" | "protected-search" | "registered-delivery" | "prepared-delivery" | "unknown" };
+export type ActivityLane = { state: "reported"; run: ActivityRun } | { state: "none" | "unavailable" };
+export type ActivityFeed = { checkedAt: string; discovery: ActivityLane; inventory: ActivityLane; refreshAfterSeconds: number };
+
+type RecordValue = Record<string, unknown>;
+const record = (value: unknown): RecordValue | null => value !== null && typeof value === "object" && !Array.isArray(value) ? value as RecordValue : null;
+const id = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+const stamp = (value: unknown): value is string => typeof value === "string" && value.length <= 40 && /^\d{4}-\d{2}-\d{2}T/.test(value) && Number.isFinite(Date.parse(value));
+const running = new Set(["in_progress"]);
+const queued = new Set(["queued", "waiting", "pending", "requested"]);
+function stateOf(status: unknown, conclusion: unknown): ActivityState {
+  if (typeof status !== "string") return "unknown";
+  if (running.has(status)) return "running";
+  if (queued.has(status)) return "queued";
+  if (status !== "completed") return "unknown";
+  if (conclusion === "success") return "complete";
+  if (conclusion === "failure" || conclusion === "timed_out" || conclusion === "startup_failure") return "failed";
+  if (conclusion === "skipped") return "skipped";
+  if (conclusion === "cancelled" || conclusion === "stale" || conclusion === "action_required") return "stopped";
+  return "unknown";
+}
+
+type RunIdentity = { id: number; attempt: number; number: number; state: ActivityState; startedAt: string; updatedAt: string };
+export function chooseRecentRun(payload: unknown): RunIdentity | "none" | null {
+  const body = record(payload);
+  if (!body || !Array.isArray(body.workflow_runs) || body.workflow_runs.length > 5) return null;
+  if (body.workflow_runs.length === 0) return body.total_count === 0 ? "none" : null;
+  const runs: RunIdentity[] = [];
+  const seen = new Set<number>();
+  for (const value of body.workflow_runs) {
+    const row = record(value);
+    if (!row || !id(row.id) || !id(row.run_attempt) || !id(row.run_number) || seen.has(row.id) ||
+      row.head_branch !== "main" || !stamp(row.created_at) || !stamp(row.updated_at)) return null;
+    seen.add(row.id);
+    if (row.event !== "schedule" && row.event !== "workflow_dispatch") continue;
+    runs.push({ id: row.id, attempt: row.run_attempt, number: row.run_number, state: stateOf(row.status, row.conclusion), startedAt: row.created_at, updatedAt: row.updated_at });
+  }
+  runs.sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt) || b.id - a.id);
+  return runs.find(r => r.state === "running") ?? runs.find(r => r.state === "queued") ?? runs[0] ?? null;
+}
+
+function exactJob(jobs: RecordValue[], name: string): RecordValue | null {
+  const matching = jobs.filter(job => job.name === name);
+  return matching.length === 1 ? matching[0] : null;
+}
+function exactStep(job: RecordValue | null, name: string, fallback: ActivityState): ActivityState {
+  if (!job) return fallback;
+  const jobState = stateOf(job.status, job.conclusion);
+  if (jobState === "skipped") return "skipped";
+  if (!Array.isArray(job.steps)) return fallback;
+  const matching = job.steps.map(record).filter(step => step?.name === name);
+  if (matching.length !== 1) return matching.length > 1 ? "unknown" : jobState === "queued" || jobState === "running" ? "waiting" : fallback;
+  return stateOf(matching[0]?.status, matching[0]?.conclusion);
+}
+function projectedJob(job: RecordValue | null, fallback: ActivityState) {
+  return job ? stateOf(job.status, job.conclusion) : fallback;
+}
+function searchBatches(jobs: RecordValue[], fallback: ActivityState): ActivityStage {
+  const rows = jobs.filter(job => typeof job.name === "string" && /^collect(?: \([a-z0-9_-]+, (?:ashby|greenhouse|lever|smartrecruiters|workday|workable|personio|teamtailor|recruitee|pinpoint|breezy|gem)\))?$/.test(job.name));
+  if (!rows.length) return { key: "search", state: fallback };
+  if (new Set(rows.map(job => job.name)).size !== rows.length) return { key: "search", state: "unknown" };
+  const statuses = rows.map(job => {
+    const jobState = stateOf(job.status, job.conclusion);
+    if (jobState === "skipped" || jobState === "failed" || jobState === "stopped" || jobState === "unknown") return jobState;
+    const step = Array.isArray(job.steps) ? job.steps.map(record).filter(s => typeof s?.name === "string" && /^Collect [a-z0-9_-]+$/.test(s.name)) : [];
+    if (step.length === 1) {
+      const stepState = stateOf(step[0]?.status, step[0]?.conclusion);
+      return stepState === "complete" && jobState === "running" ? "running" : stepState;
+    }
+    return step.length === 0 && ["queued", "running"].includes(stateOf(job.status, job.conclusion)) ? "waiting" : "unknown";
+  });
+  const states = statuses as ActivityState[];
+  const total = states.length;
+  const finished = states.filter(s => s === "complete" || s === "failed" || s === "stopped" || s === "skipped").length;
+  const state: ActivityState = states.includes("running") ? "running" : states.includes("failed") ? "failed" : states.includes("stopped") ? "stopped" : states.includes("unknown") ? "unknown" : states.includes("waiting") || states.includes("queued") ? "waiting" : states.every(s => s === "skipped") ? "skipped" : states.every(s => s === "complete") ? "complete" : "unknown";
+  return { key: "search", state, ...(states.includes("unknown") ? {} : { reported: { finished, total } }) };
+}
+
+const stageKeys = { discovery: ["discover"], inventory: ["plan", "search", "save", "deliver"] } as const;
+export function projectActivity(kind: "discovery" | "inventory", run: RunIdentity, payload: unknown): ActivityRun {
+  const fallback: ActivityState = run.state === "running" || run.state === "queued" ? "waiting" : "unknown";
+  const body = record(payload);
+  const jobs = body && Array.isArray(body.jobs) && body.jobs.length <= 100 && body.total_count === body.jobs.length ? body.jobs.map(record) : null;
+  const complete = jobs !== null && jobs.every(job => job && id(job.id) && job.run_id === run.id && job.run_attempt === run.attempt && typeof job.name === "string") && new Set(jobs.map(job => job!.id)).size === jobs.length && new Set(jobs.map(job => job!.name)).size === jobs.length;
+  const base = { number: run.number, state: run.state, startedAt: run.startedAt, updatedAt: run.updatedAt, url: `https://github.com/NicoCipher/JobSift/actions/runs/${run.id}/attempts/${run.attempt}`, metadataComplete: complete };
+  if (!complete) return { ...base, mode: "unknown", stages: stageKeys[kind].map(key => ({key, state: "unknown"})) };
+  const safeJobs = jobs as RecordValue[];
+  if (kind === "discovery") {
+    const primary = exactJob(safeJobs, "discover-and-admit");
+    const publicJob = exactJob(safeJobs, "public-board-discovery");
+    const publicOnly = publicJob && projectedJob(publicJob, fallback) !== "skipped" && (!primary || projectedJob(primary, fallback) === "skipped");
+    return { ...base, mode: publicOnly ? "public-only" : primary ? "ordinary" : "unknown", stages: [{key:"discover", state: publicOnly ? exactStep(publicJob, "Discover public boards without database or index credentials", fallback) : exactStep(primary, "Discover and health-gate ATS targets", fallback)}] };
+  }
+  const plan = exactJob(safeJobs, "plan");
+  const persist = exactJob(safeJobs, "persist-and-deliver");
+  const stand = exactJob(safeJobs, "standing_source") ?? exactJob(safeJobs, "standing-source");
+  const delivery = exactJob(safeJobs, "scheduled-delivery");
+  const prepared = exactJob(safeJobs, "consume-prepared-auto-proof");
+  const planStage = exactStep(plan,"Build rotating refresh cohort",fallback);
+  const specials = [stand, delivery, prepared].filter(job => job && projectedJob(job, fallback) !== "skipped");
+  // A successful plan can intentionally skip building a cohort and run the prepared-delivery path.
+  const ordinary = plan && projectedJob(plan, fallback) !== "skipped" && planStage !== "skipped";
+  const special = specials.length === 1 && (!ordinary || planStage === "unknown") ? specials[0] : null;
+  if (specials.length > 1 || (ordinary && special === null && specials.some(job => ["running","complete","failed","stopped"].includes(projectedJob(job,fallback))))) {
+    return { ...base,mode:"unknown",stages:stageKeys.inventory.map(key=>({key,state:"unknown"})) };
+  }
+  const mode = special === stand && special ? "protected-search" : special === delivery && special ? "registered-delivery" : special === prepared && special ? "prepared-delivery" : ordinary ? "ordinary" : "unknown";
+  if (mode === "protected-search") return { ...base, mode, stages: [{key:"protected-search", state:exactStep(stand,"Run the one counted source-only hour (no Neon or Sheet)",fallback)}] };
+  if (mode === "registered-delivery") return { ...base, mode, stages: [{key:"registered-delivery", state:exactStep(delivery,"Verify standing policy and run one counted registered delivery",fallback)}] };
+  if (mode === "prepared-delivery") return { ...base, mode, stages: [{key:"prepared-delivery", state:exactStep(prepared,"Consume exact previously prepared automatic proof receipts",fallback)}] };
+  return { ...base, mode, stages: [
+    {key:"plan", state:exactStep(plan, "Build rotating refresh cohort", fallback)},
+    searchBatches(safeJobs, fallback),
+    {key:"save", state:exactStep(persist,"Persist shared inventory",fallback)},
+    {key:"deliver", state:exactStep(persist,"Deliver to active client profiles",fallback)},
+  ] };
+}
