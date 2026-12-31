@@ -73,3 +73,18 @@ html[data-jobsift-operator="true"] .js-empty-state svg { flex: 0 0 20px; color: 
 html[data-jobsift-operator="true"] .js-empty-state p { margin: 5px 0; font-size: .87rem; line-height: 1.5; }
 html[data-jobsift-operator="true"] .js-empty-state a, html[data-jobsift-operator="true"] .js-readiness-link { display: inline-flex; min-height: 44px; align-items: center; gap: 8px; font-size: .88rem; }
 html[data-jobsift-operator="true"] .js-readiness-section { display: grid; gap: 16px; }
+
+/* Keep connection checks readable together on a narrow phone. */
+html[data-jobsift-operator="true"] .js-connection-checks {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  align-items: baseline;
+  gap: 10px 12px;
+  margin: 16px 0;
+}
+html[data-jobsift-operator="true"] .js-connection-checks dd {
+  margin: 0;
+  text-align: right;
+  overflow-wrap: anywhere;
+  font-weight: 550;
+}
+html[data-jobsift-operator="true"] #client-state-recovery .control-actions > button { min-height: 44px; }

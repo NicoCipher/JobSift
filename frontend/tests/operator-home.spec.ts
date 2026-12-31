@@ -584,3 +584,72 @@ test("owner client settings target exactly the chosen verified client and never 
   await expect(page.getByText("Client settings",{exact:true})).toHaveCount(0);
   expect(payloads.length).toBe(1);
 });
+
+test("signed connection guidance explains unavailable commands and retries read-only", async ({ page }, testInfo) => {
+  test.skip(process.env.NEXT_PUBLIC_JOBSIFT_OPERATOR !== "1", "Runs on the signed operator UI.");
+  const ownerTestKey = process.env.JOBSIFT_OWNER_TEST_KEY;
+  expect(ownerTestKey).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  let commandReady = false;
+  let complete = false;
+  let error = false;
+  let statusReads = 0;
+  let dispatches = 0;
+  await page.route("**/api/control/status**", route => {
+    statusReads++;
+    return route.fulfill({ status: error ? 503 : 200, contentType: "application/json", body: JSON.stringify(error ? { error: { message: "Status temporarily unavailable" } } : { data: {
+      control_ready: commandReady, source_runtime: { ready: false, request: null },
+      inventory: { name: "Sourcing", state: "active", url: "https://example.com", runs: [] },
+      delivery: { name: "Delivery", state: "active", url: "https://example.com", runs: [] },
+      operator_snapshot: { complete, truncated: false, observed_at: null, control_request_id: null, confirmed_control_request_id: null, state_error: null, run: null, profiles: [] },
+    } }) });
+  });
+  await page.route("**/api/control/dispatch**", route => { dispatches++; return route.abort(); });
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.goto("/");
+  await page.getByLabel("Owner access key").fill(ownerTestKey!);
+  await page.getByRole("button", { name: "Unlock JobSift" }).click();
+  await expect(page.getByRole("heading", { name: "Manual controls unavailable" })).toBeVisible();
+  await page.getByRole("navigation", { name: "Primary navigation" }).getByRole("link", { name: "Search" }).click();
+  await expect(page.getByRole("button", { name: "Run inventory refresh" })).toBeDisabled();
+  await expect(page.getByText("Manual inventory search is unavailable until the connection is confirmed.")).toBeVisible();
+  await page.locator(".operations-primary-action").getByRole("link", { name: "Check connection" }).click();
+  await expect(page).toHaveURL(/\/settings#client-state-recovery$/);
+  const connection = page.locator("#client-state-recovery");
+  await expect(connection.getByRole("heading", { name: "Connection & recovery" })).toBeVisible();
+  await expect(connection.getByText("Schedule enabled", { exact: true })).toBeVisible();
+  await expect(connection.getByText("Unavailable", { exact: true })).toBeVisible();
+  await expect(connection.getByText(/Do not create duplicate Sheets or clients/)).toBeVisible();
+  await expect(connection.getByRole("button", { name: "Request client snapshot" })).toHaveCount(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(361);
+  if (process.env.JOBSIFT_UI_EVIDENCE === "1") await connection.screenshot({ path: testInfo.outputPath("connection-mobile.png") });
+  const readsBefore = statusReads;
+  commandReady = true;
+  await connection.getByRole("button", {name:"Check connection again"}).click();
+  await expect(connection.getByText("Available", { exact: true })).toBeVisible();
+  expect(statusReads).toBeGreaterThan(readsBefore);
+  await connection.getByText("Request a fresh client report", { exact: true }).click();
+  await expect(connection.getByRole("button", { name: "Request client snapshot" })).toBeEnabled();
+  complete = true;
+  await connection.getByRole("button", {name:"Check connection again"}).click();
+  await expect(connection.getByText("Latest report confirmed", {exact:true})).toBeVisible();
+  await expect(connection.getByRole("link", {name:"Open Sheets"})).toHaveAttribute("href", "/clients");
+  error = true;
+  await connection.getByRole("button", {name:"Check connection again"}).click();
+  await expect(connection.getByText("Unknown", {exact:true})).toHaveCount(2);
+  await expect(connection.getByRole("button", { name: "Request client snapshot" })).toHaveCount(0);
+  await expect(connection.getByRole("link", {name:"Open Sheets"})).toHaveCount(0);
+  const retry = connection.getByRole("button", {name:"Check connection again"});
+  expect((await retry.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(44);
+  error = false;
+  commandReady = false;
+  complete = false;
+  await retry.focus();
+  await retry.press("Enter");
+  await expect(connection.getByText("Unavailable", {exact:true})).toBeVisible();
+  await page.getByRole("combobox", {name:"Theme", exact:true}).selectOption("dark");
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  if (process.env.JOBSIFT_UI_EVIDENCE === "1") await connection.screenshot({path: testInfo.outputPath("connection-mobile-dark.png")});
+  await page.setViewportSize({width:1440,height:900});
+  await expect(connection.getByRole("button", {name:"Check connection again"})).toBeVisible();
+  expect(dispatches).toBe(0);
+});

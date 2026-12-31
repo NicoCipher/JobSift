@@ -298,6 +298,7 @@ export function OperationsControl({
   const [status, setStatus] = useState<ControlStatus | null>(null);
   const { ask, confirmationDialog } = useOperatorConfirmation();
   const [statusError, setStatusError] = useState("");
+  const [connectionChecking, setConnectionChecking] = useState(false);
   const [message, setMessage] = useState("");
   const [messageTone, setMessageTone] = useState<"error" | "warning" | "info" | "success">("info");
   const [failedCommand, setFailedCommand] = useState<RememberedFailedOperation | null>(() => typeof window === "undefined" ? null : readRememberedFailure());
@@ -463,7 +464,7 @@ export function OperationsControl({
       }
       return surface === "full"
         ? { tone: "caution", title: "Operator controls need attention", detail: "Commands are paused until connection details are verified.", action: "controls", label: "View connection details" }
-        : { tone: "neutral", title: "Controls are not connected yet", detail: "JobSift cannot verify the connection. Starting searches and changing delivery are unavailable for now.", action: "controls", label: "Check connection" };
+        : { tone: "neutral", title: "Manual controls unavailable", detail: "JobSift cannot confirm that manual commands are ready. Check the connection. This does not mean your Google Sheet is missing or automatic sourcing has stopped.", action: "controls", label: "Check connection" };
     }
     if (!verifiedSnapshot) {
       return surface === "full"
@@ -635,6 +636,12 @@ export function OperationsControl({
       setStatusError(error instanceof Error ? error.message : "Could not load control status.");
     }
   }, []);
+
+  const checkConnection = async () => {
+    if (connectionChecking) return;
+    setConnectionChecking(true);
+    try { await loadStatus(); } finally { setConnectionChecking(false); }
+  };
 
   const pollForFreshState = useCallback((attempt = 0) => {
     function schedule(index: number) {
@@ -931,6 +938,20 @@ export function OperationsControl({
       </div>
     </section>
   );
+  // Explain why the existing action is unavailable without changing its authority.
+  const inventoryBlockedReason = !status || statusError
+    ? "Search availability is unknown. Check the latest status first."
+    : activeInventoryRun
+      ? `Run #${activeInventoryRun.run_number} is still ${activeInventoryRun.status.replaceAll("_", " ")}. Wait for it to finish.`
+      : busy || awaitingFreshState
+        ? "Waiting for the current command to finish."
+        : !status.control_ready
+          ? "Manual inventory search is unavailable until the connection is confirmed."
+          : !stateVerified
+            ? "The current client state is not confirmed. Check the connection before searching."
+            : status.source_runtime?.ready === true
+              ? "Use the available protected US search above."
+              : null;
   const inventoryRefreshAction = (
     <form key="inventory-refresh" className="operations-primary-action" onSubmit={submitInventory}>
       <input type="hidden" name="workday_targets" value="1" />
@@ -946,11 +967,15 @@ export function OperationsControl({
             ? "Starting…"
             : "Run inventory refresh"}
       </button>
-      <p className="metadata">
-        {activeInventoryRun
+      <p className="metadata" aria-live="polite">
+        {surface === "search" ? inventoryBlockedReason ?? "Search for jobs using the default settings. This can use database and GitHub Actions capacity." : activeInventoryRun
           ? `Run #${activeInventoryRun.run_number} is currently ${activeInventoryRun.status.replaceAll("_", " ")}. Wait for it to finish rather than starting a duplicate run.`
           : "Small preset, but not quota-free: it can use Neon and GitHub Actions. It does not change the scheduled crawl cursor."}
       </p>
+      {surface === "search" && inventoryBlockedReason && !busy && !activeInventoryRun ? (
+        !status || statusError ? <button type="button" className="secondary-action" disabled={connectionChecking} onClick={() => void checkConnection()}>{connectionChecking ? "Checking…" : "Check search status"}</button>
+          : !awaitingFreshState && (!status.control_ready || !stateVerified) ? <Link className="js-protected-search-link" href="/settings#client-state-recovery">Check connection</Link> : null
+      ) : null}
     </form>
   );
 
@@ -1021,7 +1046,7 @@ export function OperationsControl({
           ) : nextStep.action === "controls" ? (
             <a
               className="operator-main-link"
-              href={surface === "full" ? "#system-status" : "/settings#system-status"}
+              href={surface === "full" ? "#system-status" : nextStep.label === "View sourcing controls" ? "/settings#automation" : "/settings#client-state-recovery"}
               onClick={() => {
                 if (surface !== "full") return;
                 setShowManualControls(true);
@@ -1545,10 +1570,29 @@ export function OperationsControl({
       {surface === "settings" ? (
         <section className="section-block operations-section" id="client-state-recovery">
           <h2>Connection & recovery</h2>
-          <p>Check the latest registered client snapshot before taking any action. This does not add or recreate a Sheet.</p>
-          <div className="operations-help">{stateVerified ? "Client state confirmed." : "Client state is not confirmed. Client commands stay locked."}</div>
-          <button type="button" className="secondary-action" disabled={busy || awaitingFreshState || !status?.control_ready} onClick={() => void send({command:"client-control", operation:"list", profile_id:"", daily_quota:"100", delivery_mode:"review", timezone:"Africa/Lagos", batch_id:""},{waitForState:true})}>{awaitingFreshState ? "Syncing…" : "Request client snapshot"}</button>
-          <p className="metadata">A manual snapshot can use database capacity. Only request it when needed.</p>
+          <p>Read the latest status without starting searches or changing Sheets.</p>
+          <dl className="facts js-connection-checks" aria-label="Connection checks">
+            <dt>Manual commands</dt><dd>{!status || statusError ? "Unknown" : status.control_ready ? "Available" : "Unavailable"}</dd>
+            <dt>Client report</dt><dd>{stateVerified ? "Latest report confirmed" : awaitingFreshState ? "Waiting for confirmation" : "Not confirmed"}</dd>
+            <dt>Automatic sourcing</dt><dd>{scheduleState === null ? "Unknown" : scheduleState ? "Schedule enabled" : "Schedule paused"}</dd>
+          </dl>
+          <div className="operations-help" role="status">{!status || statusError
+            ? "JobSift could not confirm its current connection. Check again; no search or delivery will start."
+            : !status.control_ready
+              ? "Manual commands are locked. Do not create duplicate Sheets or clients to resolve this."
+              : awaitingFreshState
+                ? "Waiting for your previous command to be confirmed. Do not retry it yet."
+                : !stateVerified
+                  ? "The command connection is available, but the latest client state is incomplete. You can request an updated report below if needed."
+                  : "The latest client state is confirmed. You can return to Sheets for everyday management."}</div>
+          <div className="control-actions">
+            <button type="button" className="secondary-action" disabled={busy || connectionChecking} onClick={() => void checkConnection()}>{connectionChecking ? "Checking…" : "Check connection again"}</button>
+            {stateVerified ? <Link className="js-protected-search-link" href="/clients">Open Sheets</Link> : null}
+          </div>
+          {status?.control_ready && !statusError && !awaitingFreshState ? <details className="operations-advanced"><summary>Request a fresh client report</summary>
+            <p className="metadata">This is a separate operation that can use database capacity. It does not add or recreate a Sheet.</p>
+            <button type="button" className="secondary-action" disabled={busy || awaitingFreshState || !status?.control_ready} onClick={() => void send({command:"client-control", operation:"list", profile_id:"", daily_quota:"100", delivery_mode:"review", timezone:"Africa/Lagos", batch_id:""},{waitForState:true})}>Request client snapshot</button>
+          </details> : null}
         </section>
       ) : null}
       {settings ? (
