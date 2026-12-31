@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { WorkflowDefinitionPanel } from "@/components/workflow-definition-panel";
+import { WorkflowActivity } from "@/components/workflow-activity";
 import { UiIcon } from "@/components/ui-icon";
 import { ControlDispatchUnconfirmed, noEffectControlResult, readOperatorJson, sendWorkflowCommand } from "@/lib/operator-response";
 import { clearUnconfirmedDispatch, readUnconfirmedDispatch, UNCONFIRMED_DISPATCH_PREFIX } from "@/lib/unconfirmed-control";
@@ -916,6 +917,8 @@ export function OperationsControl({
     });
   }
 
+  const activityFirst = surface === "overview" && nextStep.tone !== "caution" && nextStep.tone !== "attention";
+
   const protectedSearchAction = (
     <section key="protected-search" className="js-protected-search-action" aria-labelledby="protected-us-search-heading">
       <div>
@@ -957,6 +960,7 @@ export function OperationsControl({
       {overview ? (
       <div className={surface === "full" ? "js-ops-grid" : "js-ops-grid js-control-overview"}>
       <div className="js-ops-primary">
+      {activityFirst ? <WorkflowActivity key="workflow-activity" /> : null}
       <section
         className="section-block operator-driving-home"
         data-urgency={activeRun && nextStep.tone === "neutral" ? "running" : nextStep.tone}
@@ -1003,7 +1007,7 @@ export function OperationsControl({
             </div>
           </div>
         ) : null}
-        <PipelineStrip stages={pipelineStages} />
+        {surface === "full" ? <PipelineStrip stages={pipelineStages} /> : null}
         <HeroDailyProgress
           deliveredToday={sentToday}
           dailyTarget={dailyTarget}
@@ -1071,6 +1075,8 @@ export function OperationsControl({
         <OperatorFeedback error={statusError} message={message} messageTone={messageTone} onRetry={() => void loadStatus()} />
         <OperatorTraceNotice trace={latestSnapshot?.control_trace} existingMessage={message} />
       </section>
+
+      {surface === "overview" && !activityFirst ? <WorkflowActivity key="workflow-activity" /> : null}
 
       <section className="section-block operator-command-center" id="review-queue" aria-labelledby="operator-now-title">
         <div className="control-heading">

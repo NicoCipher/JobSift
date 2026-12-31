@@ -55,7 +55,8 @@
       "cipher/ordinary-repeat-invalid-cooldown": false,
       "cipher/job-status-clarity": false,
       "cipher/compact-incremental-checkpoint": false,
-      "cipher/ordinary-cooldown-diagnostic": false
+      "cipher/ordinary-cooldown-diagnostic": false,
+      "cipher/home-live-activity": false
     }
   },
   "schedules": {

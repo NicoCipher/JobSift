@@ -1,0 +1,118 @@
+import { expect, test } from "@playwright/test";
+import { NextRequest } from "next/server";
+import { chooseRecentRun, projectActivity, type ActivityFeed } from "../lib/workflow-activity";
+import { GET } from "../app/api/control/activity/route";
+import { issueOwnerSession, OWNER_COOKIE } from "../lib/owner-auth";
+
+const start="2026-12-31T08:37:00Z";
+const end="2026-12-31T08:45:00Z";
+const baseRun={id:101,run_attempt:1,run_number:200,head_branch:"main",event:"schedule",status:"completed",conclusion:"failure",created_at:start,updated_at:end,display_title:"DO NOT RETURN arbitrary private metadata"};
+const parsed=()=>{const r=chooseRecentRun({total_count:1,workflow_runs:[baseRun]});if(!r||r==="none")throw Error("fixture");return r;};
+const step=(name:string,status="completed",conclusion:string|null="success")=>({name,status,conclusion});
+const job=(id:number,name:string,steps:unknown[],status="completed",conclusion:string|null="success")=>({id,name,run_id:101,run_attempt:1,status,conclusion,steps});
+const steps=(jobs:unknown[])=>({jobs,total_count:jobs.length});
+
+test("project failure at persistence without inventing Sheet delivery",()=>{
+  const j=[job(1,"plan",[step("Build rotating refresh cohort")]),
+    job(2,"collect (ashby-001, ashby)",[step("Collect ashby-001")]),
+    job(3,"collect (greenhouse-005, greenhouse)",[step("Collect greenhouse-005")]),
+    job(4,"persist-and-deliver",[step("Persist shared inventory","completed","failure"),step("Deliver to active client profiles","completed","skipped")],"completed","failure")];
+  const feed=projectActivity("inventory",parsed(),steps(j));
+  expect(feed.stages).toEqual([{key:"plan",state:"complete"},{key:"search",state:"complete",reported:{finished:2,total:2}},{key:"save",state:"failed"},{key:"deliver",state:"skipped"}]);
+  expect(feed.url).toBe("https://github.com/NicoCipher/JobSift/actions/runs/101/attempts/1");
+  expect(JSON.stringify(feed)).not.toContain("ashby-001");
+});
+
+test("queued, incomplete, source-only and discovery-only states are distinct",()=>{
+  const selected=chooseRecentRun({total_count:2,workflow_runs:[{...baseRun,id:102,run_number:201,status:"queued",conclusion:null},{...baseRun,status:"in_progress",conclusion:null}]});
+  expect(selected).toMatchObject({id:101,state:"running"});
+  expect(projectActivity("inventory",parsed(),{total_count:101,jobs:[]}).stages.every(x=>x.state==="unknown")).toBe(true);
+  const source=projectActivity("inventory",parsed(),steps([job(1,"plan",[],"completed","skipped"),job(2,"standing_source",[step("Run the one counted source-only hour (no Neon or Sheet)")])]));
+  expect(source.mode).toBe("protected-search");expect(source.stages).toHaveLength(1);
+  const prepared=projectActivity("inventory",parsed(),steps([job(1,"plan",[step("Build rotating refresh cohort","completed","skipped")]),job(2,"persist-and-deliver",[],"completed","skipped"),job(3,"consume-prepared-auto-proof",[step("Consume exact previously prepared automatic proof receipts")])]));
+  expect(prepared.mode).toBe("prepared-delivery");expect(prepared.stages).toEqual([{key:"prepared-delivery",state:"complete"}]);
+  expect(projectActivity("inventory",parsed(),steps([job(1,"standing_source",[]),job(2,"scheduled-delivery",[])])).mode).toBe("unknown");
+  expect(projectActivity("inventory",parsed(),steps([job(1,"plan",[]),job(2,"plan",[])])).metadataComplete).toBe(false);
+  const publicOnly=projectActivity("discovery",parsed(),steps([job(1,"discover-and-admit",[],"completed","skipped"),job(2,"public-board-discovery",[step("Discover public boards without database or index credentials")])]));
+  expect(publicOnly.mode).toBe("public-only");
+  expect(chooseRecentRun({total_count:0,workflow_runs:[]})).toBe("none");
+  expect(chooseRecentRun({total_count:2,workflow_runs:[]})).toBe(null);
+  expect(chooseRecentRun({total_count:1,workflow_runs:[{...baseRun,head_branch:"bad-branch"}]})).toBe(null);
+  expect(projectActivity("inventory",parsed(),steps([{...job(1,"plan",[]),run_attempt:2}])).metadataComplete).toBe(false);
+});
+
+test("activity route requires owner and uses only four fixed metadata GETs",async()=>{
+  const oldFetch=globalThis.fetch;
+  const names=["JOBSIFT_GITHUB_TOKEN","JOBSIFT_REQUIRE_OWNER_AUTH","JOBSIFT_OWNER_SESSION_SECRET","JOBSIFT_OWNER_ACCESS_KEY_SHA256"] as const;
+  const old=names.map(name=>process.env[name]);
+  const secret=Buffer.alloc(32,37);
+  process.env.JOBSIFT_GITHUB_TOKEN="fixture-read-token";
+  process.env.JOBSIFT_REQUIRE_OWNER_AUTH="1";
+  process.env.JOBSIFT_OWNER_SESSION_SECRET=secret.toString("base64url");
+  process.env.JOBSIFT_OWNER_ACCESS_KEY_SHA256="0".repeat(64);
+  const urls:string[]=[];
+  globalThis.fetch=async(input,init)=>{
+    urls.push(String(input));expect(init?.method??"GET").toBe("GET");
+    expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer fixture-read-token");
+    const url=String(input);
+    if(url.includes("/workflows/"))return Response.json({total_count:1,workflow_runs:[baseRun]});
+    if(url.includes("/runs/101/attempts/1/jobs?per_page=100"))return Response.json(steps([job(1,"plan",[step("Build rotating refresh cohort")])]));
+    throw Error("Unexpected read");
+  };
+  try {
+    const url="http://localhost:3000/api/control/activity";
+    expect((await GET(new NextRequest(url))).status).toBe(401);expect(urls).toHaveLength(0);
+    const request=new NextRequest(url,{headers:{cookie:OWNER_COOKIE+"="+issueOwnerSession(secret)}});
+    delete process.env.JOBSIFT_GITHUB_TOKEN;
+    const unavailable=await GET(request);expect((await unavailable.json()).data.inventory.state).toBe("unavailable");expect(urls).toHaveLength(0);
+    process.env.JOBSIFT_GITHUB_TOKEN="fixture-read-token";
+    const response=await GET(request);expect(response.status).toBe(200);expect(response.headers.get("Cache-Control")).toBe("no-store");
+    const result=await response.json();expect(result.data.inventory.run.number).toBe(200);expect(urls).toHaveLength(4);
+    expect(urls.every(u=>u.startsWith("https://api.github.com/repos/NicoCipher/JobSift/actions/")&&!u.includes("logs"))).toBe(true);
+    const rendered=JSON.stringify(result);expect(rendered).not.toContain("fixture-read-token");expect(rendered).not.toContain("control_ready");expect(rendered).not.toContain("arbitrary private metadata");
+    await GET(request);expect(urls).toHaveLength(4);
+  } finally {globalThis.fetch=oldFetch;names.forEach((name,i)=>old[i]===undefined?delete process.env[name]:process.env[name]=old[i]);}
+});
+
+test("signed mobile Home shows pipeline failure while client controls stay locked",async({page},testInfo)=>{
+  test.skip(process.env.NEXT_PUBLIC_JOBSIFT_OPERATOR!=="1","Runs on signed operator UI");
+  const key=process.env.JOBSIFT_OWNER_TEST_KEY;
+  expect(key).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  const discovery=projectActivity("discovery",{...parsed(),number:213},steps([job(5,"discover-and-admit",[step("Discover and health-gate ATS targets")])]));
+  const inventory=projectActivity("inventory",parsed(),steps([job(1,"plan",[step("Build rotating refresh cohort")]),job(2,"collect (ashby-001, ashby)",[step("Collect ashby-001")]),job(3,"persist-and-deliver",[step("Persist shared inventory","completed","failure"),step("Deliver to active client profiles","completed","skipped")],"completed","failure")]));
+  const data:ActivityFeed={checkedAt:end,discovery:{state:"reported",run:{...discovery,state:"complete"}},inventory:{state:"reported",run:inventory},refreshAfterSeconds:60};
+  let dispatches=0;let unavailable=false;let active=true;
+  const activeInventory={...inventory,state:"running" as const,stages:[{key:"plan",state:"complete" as const},{key:"search",state:"running" as const,reported:{finished:1,total:2}},{key:"save",state:"waiting" as const},{key:"deliver",state:"waiting" as const}]};
+  await page.route("**/api/control/activity",route=>route.fulfill({status:unavailable?503:200,contentType:"application/json",body:JSON.stringify(unavailable?{error:{message:"Unavailable"}}:{data:active?{...data,inventory:{state:"reported",run:activeInventory}}:data})}));
+  await page.route("**/api/control/status**",route=>route.fulfill({status:200,contentType:"application/json",body:JSON.stringify({data:{control_ready:false,canonical_display_only:true,source_runtime:{ready:false,request:null},inventory:{name:"Sourcing",state:"unverified",url:"https://github.com/NicoCipher/JobSift/actions",runs:[]},delivery:{name:"Delivery",state:"unverified",url:"https://github.com/NicoCipher/JobSift/actions",runs:[]},operator_snapshot:{complete:false,truncated:true,observed_at:null,control_request_id:null,confirmed_control_request_id:null,state_error:null,run:null,profiles:[]}}})}));
+  await page.route("**/api/control/dispatch**",route=>{dispatches++;return route.abort();});
+  await page.setViewportSize({width:360,height:800});await page.clock.install();await page.goto("/");
+  await page.getByLabel("Owner access key").fill(key!);await page.getByRole("button",{name:"Unlock JobSift"}).click();
+  const panel=page.getByRole("region",{name:"JobSift activity"});
+  await expect(panel).toHaveCount(1);
+  expect(await panel.evaluate(el=>Boolean(el.compareDocumentPosition(document.querySelector(".operator-driving-home")!) & Node.DOCUMENT_POSITION_FOLLOWING))).toBe(true);
+  await expect(panel.getByText("Search employer boards in progress")).toBeVisible();
+  await expect(panel.getByText("1 of 2 reported batches finished")).toBeVisible();
+  active=false;await page.clock.fastForward(61_000);
+  await expect(panel.getByText("Stopped at: Save inventory")).toBeVisible();
+  await expect(panel.getByText("Verify & deliver to Sheets")).toBeVisible();
+  await expect(panel.getByText("Finished",{exact:true}).first()).toBeVisible();
+  await expect(panel.getByText("Skipped",{exact:true})).toBeVisible();
+  await expect(page.getByRole("heading",{name:"Controls are not connected yet"})).toBeVisible();
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(361);
+  if(process.env.JOBSIFT_UI_EVIDENCE==="1")await panel.screenshot({path:testInfo.outputPath("job-activity-phone.png")});
+  unavailable=true;const refresh=panel.getByRole("button",{name:"Refresh activity"});
+  expect((await refresh.boundingBox())?.height??0).toBeGreaterThanOrEqual(44);await refresh.focus();await refresh.press("Enter");
+  await expect(panel.getByText(/Refresh failed. Showing the report checked/)).toBeVisible();
+  await expect(panel.getByText("Stopped at: Save inventory")).toBeVisible();
+  await page.setViewportSize({width:1440,height:900});
+  if(process.env.JOBSIFT_UI_EVIDENCE==="1")await page.screenshot({path:testInfo.outputPath("job-activity-desktop.png"),fullPage:true});
+  unavailable=false;
+  await page.getByRole("link",{name:"Settings"}).first().click();
+  await page.getByRole("combobox",{name:"Theme",exact:true}).selectOption("light");
+  await page.getByRole("navigation",{name:"Primary navigation"}).getByRole("link",{name:"Home"}).click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme","light");
+  await expect(page.getByRole("region",{name:"JobSift activity"}).getByText("Stopped at: Save inventory")).toBeVisible();
+  if(process.env.JOBSIFT_UI_EVIDENCE==="1")await page.getByRole("region",{name:"JobSift activity"}).screenshot({path:testInfo.outputPath("job-activity-light.png")});
+  expect(dispatches).toBe(0);
+});
