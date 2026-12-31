@@ -1723,10 +1723,11 @@ def test_approved_workable_board_is_queued_checked_and_reused(tmp_path):
         return httpx.Response(200, json={"jobs": [{"shortcode": "WORKABLE001", "title": "Software Engineer"}]})
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-        result = HeadcountLabsDiscovery(client, store, api_key="jc_live_test", enabled=True).ingest_records(
-            records, region="US", allowed_countries={"US"}, brief=US_BRIEF,
-            base_target_identities=set(), observed_at=NOW, query_id="test", snapshot_id="test",
-        )
+        runner = HeadcountLabsDiscovery(client, store, api_key="jc_live_test", enabled=True)
+        common = {"region": "US", "allowed_countries": {"US"}, "brief": US_BRIEF,
+                  "base_target_identities": set(), "observed_at": NOW, "query_id": "test", "snapshot_id": "test"}
+        assert runner.ingest_records(records, **common)["new_targets"] == 0
+        result = runner.ingest_records(records, queue_workable_board_fallback=True, **common)
         assert result["new_targets"] == 1
         target = {"target_identity": "workable:flosum", "source": "workable",
                   "coordinates": {"board": "flosum"}, "company_hint": "Flosum"}

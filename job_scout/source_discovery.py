@@ -1215,6 +1215,7 @@ def run_once(
                     lead_handler=handle_leads if direct_limit else None,
                     resume_context=resume_context if direct_limit else None,
                     prefer_admitted_sibling=bool(direct_limit),
+                    **({"ordinary_workable_admission": True} if ordinary_runtime_budget_seconds is not None else {}),
                     **rotation_options,
                 )
                 headcountlabs_report = hcl_runner.discover(
@@ -1324,6 +1325,11 @@ def run_once(
         ),
         **renewal_options,
     )
+    # Scoped publication already owns its Workable widget observation and
+    # request allowance. An ordinary admission's due health row must wait for
+    # the ordinary discovery invocation, never duplicate that protected read.
+    if ordinary_runtime_budget_seconds is None:
+        candidates = [candidate for candidate in candidates if candidate["source"] != "workable"]
     selection_reasons = Counter()
     classifications = Counter()
     local_holds = Counter()

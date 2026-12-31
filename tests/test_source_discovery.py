@@ -1419,3 +1419,32 @@ def test_workable_health_stays_exact_and_never_retries(status, jobs, expected):
             probe.probe({"target_identity": "workable:other", "source": "workable",
                          "coordinates": {"board": "other"}, "company_hint": "Other"})
         assert len(calls) == 1
+
+
+def test_existing_workable_candidate_only_health_checked_by_ordinary_run(tmp_path, monkeypatch):
+    database = tmp_path / "jobs.sqlite3"
+    store = SourceDiscoveryStore(SQLiteRepository(database))
+    store.observe_candidate(
+        target_identity="workable:flosum", source="workable", coordinates={"board": "flosum"},
+        company_hint="Flosum", discovery_source="headcountlabs", crawl_id="fixture",
+        query_id="fixture", captured_at="20261003120000", observed_at=NOW,
+        discovered_url="https://apply.workable.com/flosum/j/WORKABLE001",
+    )
+    registry = tmp_path / "registry.json"
+    registry.write_text(_base_registry().model_dump_json(), encoding="utf-8")
+    calls = []
+
+    def probe(_self, candidate):
+        calls.append(candidate["target_identity"])
+        return {"classification": "active", "request_count": 1, "http_status": 200,
+                "current_postings": 1, "inventory_exact": True, "error": None}
+
+    monkeypatch.setattr(SourceAdmissionProbe, "probe", probe)
+    common = {"database": database, "base_registry_path": registry, "max_health_checks": 5,
+              "skip_discovery": True, "enable_headcountlabs": False, "now": NOW}
+    scoped = run_once(output=tmp_path / "scoped.json", **common)
+    assert scoped["health"]["checked"] == 0 and not calls
+    ordinary = run_once(output=tmp_path / "ordinary.json", ordinary_runtime_budget_seconds=60, **common)
+    assert calls == ["workable:flosum"]
+    assert ordinary["health"]["newly_admitted"] == 1
+    assert store.admitted_targets(now=NOW)[0].target_identity == "workable:flosum"

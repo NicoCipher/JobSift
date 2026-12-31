@@ -990,6 +990,7 @@ class HeadcountLabsDiscovery:
         lead_handler: Callable[..., dict[str, Any]] | None = None,
         resume_context: str | None = None,
         prefer_admitted_sibling: bool = False,
+        ordinary_workable_admission: bool = False,
         only_region: str | None = None,
         publication_cursor_scope: str | None = None,
         clock: Callable[[], datetime] | None = None,
@@ -1023,6 +1024,9 @@ class HeadcountLabsDiscovery:
         if type(prefer_admitted_sibling) is not bool:
             raise ValueError("invalid posting selection policy")
         self.prefer_admitted_sibling = prefer_admitted_sibling and bool(lead_handler and resume_context)
+        if type(ordinary_workable_admission) is not bool or (ordinary_workable_admission and only_region is not None):
+            raise ValueError("Workable board admission is only for ordinary discovery")
+        self.ordinary_workable_admission = ordinary_workable_admission
         if (only_region not in (None, "us", "eu")
                 or (only_region is None) != (publication_cursor_scope is None)
                 or publication_cursor_scope is not None and not re.fullmatch(r"[0-9a-f]{64}", publication_cursor_scope)):
@@ -1427,6 +1431,7 @@ class HeadcountLabsDiscovery:
         query_id: str,
         snapshot_id: str,
         queue_board_fallback: bool = True,
+        queue_workable_board_fallback: bool = False,
         prefer_admitted_sibling: bool = False,
     ) -> dict[str, Any]:
         """Extract job-level leads and optionally queue secondary board fallback evidence."""
@@ -1483,7 +1488,7 @@ class HeadcountLabsDiscovery:
             # Workable inventory is limited to the existing approved board
             # scope, never inferred from an unqualified or contradictory hint.
             queue_workable = False
-            if source == "workable" and queue_board_fallback:
+            if source == "workable" and queue_board_fallback and queue_workable_board_fallback:
                 from job_scout.production_registry import WORKABLE_ALLOWED_BOARDS
                 from job_scout.workable_canary_runner import _COMPANIES
 
@@ -1507,7 +1512,7 @@ class HeadcountLabsDiscovery:
                 ):
                     queue_workable = True
                     candidate = {**candidate, "company_hint": _COMPANIES[exact[0]]}
-            if source == "workable" and queue_board_fallback and not queue_workable:
+            if source == "workable" and queue_board_fallback and queue_workable_board_fallback and not queue_workable:
                 # An incomplete sibling must not prevent a later qualified
                 # observation of the same approved board.
                 continue
@@ -1845,6 +1850,7 @@ class HeadcountLabsDiscovery:
                 region=region, allowed_countries=set(countries), brief=brief,
                 base_target_identities=base_target_identities, observed_at=now,
                 query_id=query_id, snapshot_id=snapshot_id,
+                queue_workable_board_fallback=self.ordinary_workable_admission,
                 prefer_admitted_sibling=expected_scope.get("posting_selection") == _ADMITTED_SIBLING_SELECTION,
             )
             leads = ingested.pop("_leads", [])
