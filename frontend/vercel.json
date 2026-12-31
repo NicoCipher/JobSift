@@ -51,7 +51,8 @@
       "cipher/original-automatic-sheet-delivery": false,
       "cipher/inventory-backup-timer": false,
       "cipher/inventory-backup-verification": false,
-      "cipher/discovery-timeout-recovery": false
+      "cipher/discovery-timeout-recovery": false,
+      "cipher/ordinary-repeat-invalid-cooldown": false
     }
   },
   "schedules": {

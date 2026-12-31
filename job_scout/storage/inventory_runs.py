@@ -220,6 +220,120 @@ def bounded_ashby_pilot_hints(connection, *, approved, now, stats=None):
     return _invalid_hints(routes, by_target, now=now, oldest=oldest, cooldown=cooldown)
 
 
+# Ordinary planning: at most 16 recent invalid anchors per existing provider.
+# Read only complete bounded evidence for those exact selected identities.
+_ORDINARY_INVALID_ANCHORS_PER_SOURCE = 16
+_ORDINARY_INVALID_HISTORY_BYTES = 128_000
+
+
+def bounded_ordinary_invalid_hints(connection, *, approved: dict[str, str], now: datetime):
+    """Temporary hints for already selected, unambiguous static Ashby/Lever routes.
+
+    This is not an admission, pilot, or new collection authority. A response
+    over the bound, a malformed result or missing evidence cannot defer a route.
+    """
+    if now.utcoffset() is None or not approved or len(approved) > 500:
+        return {}
+    if any(source not in {"ashby", "lever"} or not identity.startswith(source + ":")
+           for identity, source in approved.items()):
+        return {}
+    if sum(len(identity.encode()) + len(source.encode()) + 16
+           for identity, source in approved.items()) > 64_000:
+        return {}
+    now = now.astimezone(UTC)
+    cooldown, oldest = timedelta(hours=12), now - timedelta(days=7)
+    anchor_bounds = ((now - cooldown - timedelta(days=1)).isoformat(),
+                     (now + timedelta(days=1)).isoformat())
+    pairs = tuple(sorted(approved.items()))
+    if getattr(connection, "is_postgres", False):
+        placeholders = ",".join("(CAST(? AS TEXT),CAST(? AS TEXT))" for _ in pairs)
+        params = tuple(value for pair in pairs for value in pair)
+        connection.execute("SET LOCAL statement_timeout = '5s'")
+        row = connection.execute(
+            f"""
+            WITH wanted(identity,source) AS (VALUES {placeholders}),
+            anchored AS MATERIALIZED (
+                SELECT w.identity,w.source,row_number() OVER (
+                    PARTITION BY w.source ORDER BY w.identity
+                ) AS rank
+                FROM wanted w WHERE EXISTS (
+                    SELECT FROM inventory_target_observations o
+                    JOIN inventory_runs r ON r.run_id=o.run_id
+                    WHERE o.target_identity=w.identity AND o.source=w.source
+                    AND o.status='invalid_target' AND r.status!='running'
+                    AND o.completed_at>=? AND o.completed_at<=?
+                )
+            ), picked AS MATERIALIZED (
+                SELECT identity FROM anchored WHERE rank<=?
+            ), evidence AS (
+                SELECT o.target_identity,o.source,o.started_at,o.completed_at,o.status,
+                       o.raw_postings_received,o.normalized_jobs,r.status AS run_status,
+                       r.started_at AS run_started_at,r.completed_at AS run_completed_at
+                FROM picked w CROSS JOIN LATERAL (
+                    SELECT * FROM inventory_target_observations
+                    WHERE target_identity=w.identity LIMIT ?
+                ) o JOIN inventory_runs r ON r.run_id=o.run_id
+            ), payload AS MATERIALIZED (
+                SELECT COALESCE(jsonb_agg(to_jsonb(evidence)), '[]'::jsonb)::text AS body
+                FROM evidence
+            )
+            SELECT CASE WHEN octet_length(body)<=? THEN body ELSE NULL END AS body
+            FROM payload
+            """,
+            (*params, *anchor_bounds, _ORDINARY_INVALID_ANCHORS_PER_SOURCE,
+             _REPEAT_INVALID_ROUTE_LIMIT + 1, _ORDINARY_INVALID_HISTORY_BYTES),
+        ).fetchone()
+        if not row or not isinstance(row["body"], str):
+            return {}
+        if len(row["body"].encode()) > _ORDINARY_INVALID_HISTORY_BYTES:
+            return {}
+        try:
+            rows = json.loads(row["body"])
+        except (TypeError, ValueError):
+            return {}
+        if not isinstance(rows, list):
+            return {}
+    else:
+        anchored = []
+        counts = {"ashby": 0, "lever": 0}
+        for identity, source in pairs:
+            if counts[source] >= _ORDINARY_INVALID_ANCHORS_PER_SOURCE:
+                continue
+            anchor = connection.execute(
+                "SELECT 1 FROM inventory_target_observations o JOIN inventory_runs r "
+                "ON r.run_id=o.run_id WHERE o.target_identity=? AND o.source=? "
+                "AND o.status='invalid_target' AND r.status!='running' "
+                "AND o.completed_at>=? AND o.completed_at<=? LIMIT 1",
+                (identity, source, *anchor_bounds),
+            ).fetchone()
+            if anchor:
+                anchored.append(identity)
+                counts[source] += 1
+        rows = [dict(row) for row in _invalid_route_evidence(connection, tuple(anchored))]
+        if len(json.dumps(rows).encode()) > _ORDINARY_INVALID_HISTORY_BYTES:
+            return {}
+
+    by_target = {}
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("target_identity"), str):
+            return {}
+        identity = row["target_identity"]
+        if identity not in approved or row.get("source") != approved[identity]:
+            return {}
+        by_target.setdefault(identity, []).append(row)
+    if any(sum(approved[key] == source for key in by_target) > _ORDINARY_INVALID_ANCHORS_PER_SOURCE
+           for source in ("ashby", "lever")):
+        return {}
+    routes = {
+        identity: {approved[identity]} for identity, evidence in by_target.items()
+        if not any(row.get("run_status") == "running" for row in evidence)
+    }
+    try:
+        return _invalid_hints(routes, by_target, now=now, oldest=oldest, cooldown=cooldown)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return {}
+
+
 INVENTORY_RUN_SCHEMA = """
 CREATE TABLE IF NOT EXISTS inventory_runs (
   run_id TEXT PRIMARY KEY,

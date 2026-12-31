@@ -49,6 +49,7 @@ from job_scout.storage.inventory_runs import (
     HPE_TARGET_ID,
     InventoryRunStore,
     bounded_ashby_pilot_hints,
+    bounded_ordinary_invalid_hints,
     latest_hpe_observation,
     recently_persistent_invalid_targets,
 )
@@ -880,6 +881,47 @@ def yield_aware_registry(
     )
 
 
+def apply_ordinary_static_invalid_hints(
+    registry, *, cohort, fairness_limits, selection_state, yield_state, extra_budget,
+    ordinary, ordinary_bonus, hints,
+):
+    """Replan once; keep original ordinary selection whenever parity is uncertain."""
+    sources = {target.target_identity: target.source for target in registry.targets}
+    selected = {target.target_identity for target in ordinary.targets}
+    eligible = {
+        identity for identity, source in hints.items()
+        if identity in selected and source in {"ashby", "lever"}
+        and sources.get(identity) == source
+        and not (identity in yield_state and yield_state[identity].eligible_fresh_jobs)
+    }
+    if not eligible:
+        return ordinary, ordinary_bonus, selection_state
+    revised_state = {
+        identity: {**value, **({"repeat_invalid_deferred": "yes"} if identity in eligible else {})}
+        for identity, value in selection_state.items()
+    }
+    revised, bonus = yield_aware_registry(
+        registry, cohort=cohort, fairness_limits=fairness_limits,
+        selection_state=revised_state, yield_state=yield_state, extra_budget=extra_budget,
+    )
+    revised_ids = {target.target_identity for target in revised.targets}
+    removed, added = selected - revised_ids, revised_ids - selected
+    if (
+        not removed or not removed <= eligible or len(removed) != len(added)
+        or revised.target_counts_by_source != ordinary.target_counts_by_source
+        or bonus != ordinary_bonus
+        or any(sources.get(identity) not in {"ashby", "lever"} for identity in removed | added)
+        or any(revised_state[identity].get("repeat_invalid_deferred") == "yes"
+               for identity in added)
+        or any(revised_state[identity].get("retry_deferred") == "yes"
+               for identity in added)
+        or any(revised_state[identity].get("pilot_replacement_ineligible") == "yes"
+               for identity in added)
+    ):
+        return ordinary, ordinary_bonus, selection_state
+    return revised, bonus, revised_state
+
+
 def build_history_coverage_capacity(
     registry: ProductionSourceRegistry,
     *,
@@ -1172,6 +1214,7 @@ def build_refresh_plan(
     yield_extra_budget: int = YIELD_PRIORITY_EXTRA_BUDGET,
     manual_repository=None,
     priority_repository=None,
+    ordinary_repeat_invalid_scope: frozenset[str] | None = None,
 ):
     providers = tuple(source for source in PROVIDERS if source in registry.target_counts_by_source)
     fairness_limits = _refresh_limits(registry, limits, cohort=cohort)
@@ -1202,6 +1245,38 @@ def build_refresh_plan(
             yield_state=yield_state,
             extra_budget=yield_extra_budget,
         )
+
+    # Ordinary scheduled path only; preserve the existing Greenhouse priority
+    # path. Extra evidence reads are bounded to already-selected static A/L
+    # routes and fail open to the unchanged authorized ordinary selection.
+    if ordinary_repeat_invalid_scope and priority_repository is not None and (
+        manual_repository is None and selection_state is not None and yield_state is not None
+    ):
+        approved = {
+            target.target_identity: target.source for target in subset.targets
+            if target.source in {"ashby", "lever"}
+            and target.target_identity in ordinary_repeat_invalid_scope
+        }
+        if approved:
+            try:
+                with priority_repository.connect() as connection:
+                    hints = bounded_ordinary_invalid_hints(
+                        connection, approved=approved, now=datetime.now(UTC),
+                    )
+                old_state = selection_state
+                subset, yield_priority_counts, selection_state = apply_ordinary_static_invalid_hints(
+                    registry, cohort=cohort, fairness_limits=fairness_limits,
+                    selection_state=selection_state, yield_state=yield_state,
+                    extra_budget=yield_extra_budget, ordinary=subset,
+                    ordinary_bonus=yield_priority_counts, hints=hints,
+                )
+                if hints:
+                    print(json.dumps({
+                        "event": "ordinary_static_invalid_backoff",
+                        "hinted": len(hints), "applied": selection_state is not old_state,
+                    }))
+            except Exception as error:  # noqa: BLE001 - ordinary work must survive optional evidence failure.
+                print(json.dumps({"ordinary_static_invalid_history_unavailable": type(error).__name__}))
 
     promoted = []
     if manual_repository is not None:
@@ -1471,6 +1546,17 @@ def _retained_workday_invalidation_identities(
             for binding in plan.workday_retained_candidates
             for source_job_id in binding.source_job_ids
         }
+    )
+
+
+def ordinary_static_backoff_enabled(args, env, *, pilot_binding, scheduled_pin, static_trial):
+    """The workflow also enables Greenhouse priority for ordinary manual runs."""
+    return (
+        env.get("REFRESH_MODE") == "scheduled"
+        and env.get("GITHUB_REF") == "refs/heads/main"
+        and args.scheduled_priority_greenhouse and not args.cypher_ranked
+        and not pilot_binding and not scheduled_pin and not static_trial
+        and not args.defer_repeated_invalid_targets
     )
 
 
@@ -1816,6 +1902,13 @@ def main(*, guarded_schedule_authority=None) -> None:
                     planning_repository if args.scheduled_priority_greenhouse
                     and not args.cypher_ranked and not pilot_binding and not scheduled_pin
                     and not static_trial and not args.defer_repeated_invalid_targets else None
+                ),
+                ordinary_repeat_invalid_scope=(
+                    _pinned_static_repeat_invalid_scope(base_registry, registry, admitted_targets)
+                    if ordinary_static_backoff_enabled(
+                        args, os.environ, pilot_binding=pilot_binding,
+                        scheduled_pin=scheduled_pin, static_trial=static_trial,
+                    ) else None
                 ),
             )
             # Read ordinary state once. The armed Ashby pilot may add only bounded
