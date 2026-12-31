@@ -334,9 +334,9 @@ def _workable_canary_registry():
     )
 
 
-@pytest.mark.parametrize("legacy_frozen_link", [False, True])
+@pytest.mark.parametrize("legacy_frozen_link,ordinary", [(False, False), (True, False), (False, True)])
 def test_workable_real_shard_fanin_and_sheet_retry(
-    tmp_path, monkeypatch, align_workable_fixture_clocks, legacy_frozen_link
+    tmp_path, monkeypatch, align_workable_fixture_clocks, legacy_frozen_link, ordinary
 ):
     registry = _workable_canary_registry()
     plan, selected, manifest = inventory_refresh.build_refresh_plan(registry=registry, cohort=10)
@@ -355,12 +355,18 @@ def test_workable_real_shard_fanin_and_sheet_retry(
         )
 
     monkeypatch.setattr(inventory_refresh, "default_collector_factory", collector_factory)
-    artifact = inventory_refresh.collect_refresh_shard(
-        registry=selected,
-        manifest=manifest,
-        plan=plan,
-        shard_id="workable-000",
-    )
+    if ordinary:
+        artifact = inventory_refresh.collect_refresh_shard(
+            registry=selected, manifest=manifest, plan=plan, shard_id="workable-000",
+        )
+    else:
+        # Preserve the existing explicit legacy canary behavior; new ordinary
+        # discovery must not fall back to that path without exact form proof.
+        from job_scout.shard_collection import collect_shard
+        artifact = collect_shard(
+            registry=selected, manifest=manifest, shard_id="workable-000",
+            collector_factory=collector_factory,
+        )
     repo = SQLiteRepository(tmp_path / "canary.sqlite")
     evidence = {
         "repository": repo,
@@ -408,6 +414,10 @@ def test_workable_real_shard_fanin_and_sheet_retry(
         completeness="complete",
     )
     batch = prepare_daily_batch(repository=repo, request=request)
+    if ordinary:
+        assert batch.selected_count == 0
+        assert sheet.append_calls == 0
+        return
     assert batch.selected_count == 1
     assert batch.counts.unknown_age_suppressed_groups == 1
     assert DailyBatchStore(repo).export_rows(batch.batch_id)[0]["Job Link"] == frozen_link
@@ -589,3 +599,30 @@ def test_ninth_fresh_workable_role_defers_board_without_opening_db():
     assert result["raw_postings"] == 9 and result["known_publication"] == 8
     assert result["status"] == "partial" and result["detail_budget_exhausted"]
     assert result["persisted"] is False
+
+
+def test_ordinary_workable_crawler_uses_bounded_budget_and_requires_exact_publication(monkeypatch):
+    from job_scout.posting_freshness import requires_workable_employer_proof
+
+    original_client = httpx.Client
+    mock_client = original_client(transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, json={"jobs": []})
+    ))
+    with monkeypatch.context() as patch:
+        patch.setattr(httpx, "Client", lambda **kwargs: mock_client)
+        collector = inventory_refresh._refresh_collector_factory(
+            "workable", workday_detail_concurrency=1, registry=_workable_canary_registry(),
+            workday_briefs=None, workday_retained_candidates=None, incremental_target_state=None,
+        )
+    try:
+        assert collector.detail_budget == 8
+        assert collector.require_employer_proof is True
+    finally:
+        collector.close()
+    with httpx.Client(transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, json={"jobs": [ROW]} if "/api/v1/" in request.url.path else DETAIL)
+    )) as client:
+        result = WorkableCollector(client, detail_budget=8, require_employer_proof=True, clock=lambda: NOW).collect(TARGET)
+    assert result.status == CollectionStatus.SUCCESS
+    assert requires_workable_employer_proof(result.jobs[0])
+    assert result.jobs[0].apply_url is None

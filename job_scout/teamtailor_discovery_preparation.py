@@ -238,14 +238,19 @@ class TeamtailorDiscoveryPreparation:
         if employer_access is not None:
             from job_scout.managed_employer_access import _BoundEmployerAccess
 
+            # The protected caller verifies every exact reviewed coordinate in
+            # the grant, including directly supported Recruitee and existing
+            # allowlisted boards. Only the missing allowlist entries may use
+            # the private coordinate parser; the full grant must still match.
+            reviewed_scope = {(provider, board) for provider, boards in self.providers.items() for board in boards}
             if (type(employer_access) is not _BoundEmployerAccess or private_board_fixture is not None
                     or employer_access.repository is not repository or employer_access.claimed
-                    or employer_access.coordinates != missing_private
+                    or employer_access.coordinates != reviewed_scope
                     or replace(grant, config=employer_access.grant.config) != employer_access.grant
                     or grant.config.destination_id != employer_access.grant.config.destination_id
                     or grant.config.prepare_for_auto_profile is not employer_access.automatic):
                 raise ValueError("private employer scope held")
-            self._private_coordinates = employer_access.coordinates
+            self._private_coordinates = frozenset(missing_private)
         elif private_board_fixture is not None:
             from job_scout.private_board_fixture_authority import validate_private_board_fixture
 

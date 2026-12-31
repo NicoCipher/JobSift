@@ -1696,3 +1696,46 @@ def test_form_requires_visible_submitting_control(source, form_attr, button_attr
         proof = probe_application(job, client, remaining_requests=1)
     assert proof.requests == 1
     assert proof.status == ("visible_application_controls" if visible else "form_controls_unproven")
+
+
+def test_approved_workable_board_is_queued_checked_and_reused(tmp_path):
+    from job_scout.source_discovery import SourceAdmissionProbe
+
+    store = SourceDiscoveryStore(create_repository(tmp_path / "workable-discovery.sqlite3"))
+    records = [
+        _hcl_record("bad-first", "https://apply.workable.com/flosum/j/WORKABLE001", "workable",
+                    source_posting_id="WRONGCODE"),
+        _hcl_record("yes", "https://apply.workable.com/flosum/j/WORKABLE001", "workable",
+                    source_posting_id="WORKABLE001"),
+        _hcl_record("outside", "https://apply.workable.com/acme/j/WORKABLE002", "workable",
+                    source_posting_id="WORKABLE002"),
+        _hcl_record("wrong-id", "https://apply.workable.com/methods/j/WORKABLE003", "workable",
+                    source_posting_id="WRONGCODE"),
+        _hcl_record("contradictory", "https://apply.workable.com/lawnstarter/j/WORKABLE004", "workable",
+                    source_posting_id="WORKABLE004"),
+    ]
+    records[-1]["postings"][0]["application_url"]["value"] = "https://apply.workable.com/lawnstarter/j/WORKABLE005"
+    requests = []
+
+    def handler(request):
+        requests.append(str(request.url))
+        assert request.url.path == "/api/v1/widget/accounts/flosum"
+        return httpx.Response(200, json={"jobs": [{"shortcode": "WORKABLE001", "title": "Software Engineer"}]})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        runner = HeadcountLabsDiscovery(client, store, api_key="jc_live_test", enabled=True)
+        common = {"region": "US", "allowed_countries": {"US"}, "brief": US_BRIEF,
+                  "base_target_identities": set(), "observed_at": NOW, "query_id": "test", "snapshot_id": "test"}
+        assert runner.ingest_records(records, **common)["new_targets"] == 0
+        result = runner.ingest_records(records, queue_workable_board_fallback=True, **common)
+        assert result["new_targets"] == 1
+        target = {"target_identity": "workable:flosum", "source": "workable",
+                  "coordinates": {"board": "flosum"}, "company_hint": "Flosum"}
+        observed = SourceAdmissionProbe(client, delay_seconds=0, retries=2).probe(target)
+        assert observed["classification"] == "active"
+        assert observed["request_count"] == 1
+        store.record_health(target_identity=target["target_identity"], checked_at=NOW, result=observed)
+    assert len(requests) == 1
+    admitted = store.admitted_targets(now=NOW)
+    assert [a.target_identity for a in admitted] == ["workable:flosum"]
+    assert store.admitted_targets(now=NOW + timedelta(hours=49)) == []

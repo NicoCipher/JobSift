@@ -471,6 +471,13 @@ jobs:
         env:
           LOGICAL_COHORT: ${{ needs.plan.outputs.cohort }}
         run: |
+          # The ordinary registry now consumes this provider's existing single
+          # board allowance when admitted. Never check a second Workable board.
+          workable_selected="$(python -c 'import json; print(json.load(open("refresh-plan/plan.json"))["target_counts_by_source"].get("workable",0))')"
+          if [[ "$workable_selected" != "0" ]]; then
+            echo "Workable already selected in the ordinary refresh"
+            exit 0
+          fi
           timeout 50s python -m job_scout.workable_canary_runner \
             --cohort "$LOGICAL_COHORT" \
             --board-policy-blob-sha "$(git rev-parse HEAD:job_scout/workable_canary_runner.py)" \
