@@ -59,7 +59,8 @@
       "cipher/home-live-activity": false,
       "cipher/connection-guidance": false,
       "cipher/receipt-delivery-count": false,
-      "cipher/provider-progress": false
+      "cipher/provider-progress": false,
+      "cipher/compact-checkpoint-v2": false
     }
   },
   "schedules": {

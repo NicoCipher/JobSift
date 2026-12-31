@@ -253,12 +253,19 @@ def test_checkpoint_omits_only_reader_defaults_and_preserves_legacy_v1() -> None
     old_bytes = canonical({"sha256": hashlib.sha256(canonical(payload)).hexdigest(), "payload": payload})
     store = IncrementalCheckpointStore.from_bytes(old_bytes)
     compact = store.export_bytes()
-    records = json.loads(compact)["payload"]["boards"]["ashby:sample"]["postings"]
+    # The existing v1 board representation still preserves the old defaults.
+    records = board.to_dict()["postings"]
     assert "status" not in records["active-id"]
     assert "pub" not in records["closed-id"] and "sig" not in records["closed-id"]
     assert records["closed-id"]["status"] == "closed"
     assert records["closed-id"]["highest_pub"] == T1.isoformat()
-    assert len(compact) < len(old_bytes)
+    encoded = json.loads(compact)["payload"]
+    assert encoded["schema_version"] == 2
+    compact_board = encoded["boards"]["ashby:sample"]
+    assert compact_board["timestamps"] == sorted({T0.isoformat(), T1.isoformat(), T2.isoformat()})
+    assert compact_board["postings"]["closed-id"][2] == 1
+    assert compact_board["timestamps"][compact_board["postings"]["closed-id"][6]] == T1.isoformat()
+    assert IncrementalCheckpointStore.from_bytes(compact).export_bytes() == compact
     assert IncrementalCheckpointStore.from_bytes(compact).get("ashby", "sample") == board
 
 
@@ -291,6 +298,55 @@ def test_checkpoint_compaction_fits_tombstone_history_without_relaxing_cap(tmp_p
     with pytest.raises(ValueError, match="checkpoint exceeds bounded cap"):
         capped.save_atomic(path)
     assert path.read_bytes() == compact
+
+
+@pytest.mark.parametrize("field,bad", [(0, -1), (3, 99), (4, True), (2, 2), (5, 5), (6, 99)])
+def test_compact_checkpoint_invalid_records_rejected_even_with_valid_checksum(field, bad) -> None:
+    board = BoardCheckpoint(provider="ashby", board_id="x", postings={
+        "p": PostingCheckpointRecord(T0.isoformat(), "sig", "active", T0.isoformat(), T1.isoformat(),
+                                      rev="revision", highest_pub=T2.isoformat()),
+    })
+    store = IncrementalCheckpointStore()
+    store.put(board)
+    envelope = json.loads(store.export_bytes())
+    payload = envelope["payload"]
+    payload["boards"]["ashby:x"]["postings"]["p"][field] = bad
+    body = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    envelope["sha256"] = hashlib.sha256(body).hexdigest()
+    with pytest.raises(ValueError, match="checkpoint"):
+        IncrementalCheckpointStore.from_bytes(json.dumps(envelope).encode())
+
+
+
+def test_compact_checkpoint_duplicate_timestamp_table_and_unknown_version_rejected() -> None:
+    store = IncrementalCheckpointStore()
+    store.put(BoardCheckpoint(provider="ashby", board_id="x", postings={
+        "p": PostingCheckpointRecord(None, "", "closed", T0.isoformat(), T0.isoformat()),
+    }))
+    for mutation, message in (("duplicate", "compact postings"), ("version", "unsupported checkpoint")):
+        envelope = json.loads(store.export_bytes())
+        payload = envelope["payload"]
+        if mutation == "duplicate":
+            payload["boards"]["ashby:x"]["timestamps"].append(T0.isoformat())
+        else:
+            payload["schema_version"] = 3
+        body = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+        envelope["sha256"] = hashlib.sha256(body).hexdigest()
+        with pytest.raises(ValueError, match=message):
+            IncrementalCheckpointStore.from_bytes(json.dumps(envelope).encode())
+
+
+def test_compact_checkpoint_preserves_default_strings_and_all_optional_evidence() -> None:
+    board = BoardCheckpoint(provider="ashby", board_id="x", postings={
+        "empty": PostingCheckpointRecord(None, "", "closed", "", ""),
+        "legacy": PostingCheckpointRecord("", "", "active", "", "", rev="", highest_pub=""),
+        "non-default": PostingCheckpointRecord(T0.isoformat(), "hash", "active", T0.isoformat(),
+                                               T1.isoformat(), "rev", T2.isoformat()),
+    })
+    store = IncrementalCheckpointStore()
+    store.put(board)
+    assert IncrementalCheckpointStore.from_bytes(store.export_bytes()).boards == store.boards
+
 
 def _make_empty_checkpoint():
     from job_scout.incremental_funnel import BoardCheckpoint
