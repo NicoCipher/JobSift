@@ -98,7 +98,7 @@ test("signed mobile Home shows pipeline failure while client controls stay locke
   await expect(panel.getByText("Verify & deliver to Sheets")).toBeVisible();
   await expect(panel.getByText("Finished",{exact:true}).first()).toBeVisible();
   await expect(panel.getByText("Skipped",{exact:true})).toBeVisible();
-  await expect(page.getByRole("heading",{name:"Controls are not connected yet"})).toBeVisible();
+  await expect(page.getByRole("heading",{name:"Manual controls unavailable"})).toBeVisible();
   expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(361);
   if(process.env.JOBSIFT_UI_EVIDENCE==="1")await panel.screenshot({path:testInfo.outputPath("job-activity-phone.png")});
   unavailable=true;const refresh=panel.getByRole("button",{name:"Refresh activity"});

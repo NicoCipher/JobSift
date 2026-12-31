@@ -56,7 +56,8 @@
       "cipher/job-status-clarity": false,
       "cipher/compact-incremental-checkpoint": false,
       "cipher/ordinary-cooldown-diagnostic": false,
-      "cipher/home-live-activity": false
+      "cipher/home-live-activity": false,
+      "cipher/connection-guidance": false
     }
   },
   "schedules": {
