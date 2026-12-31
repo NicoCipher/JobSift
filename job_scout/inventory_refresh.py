@@ -1215,6 +1215,7 @@ def build_refresh_plan(
     manual_repository=None,
     priority_repository=None,
     ordinary_repeat_invalid_scope: frozenset[str] | None = None,
+    ordinary_backoff_stats: dict | None = None,
 ):
     providers = tuple(source for source in PROVIDERS if source in registry.target_counts_by_source)
     fairness_limits = _refresh_limits(registry, limits, cohort=cohort)
@@ -1246,6 +1247,9 @@ def build_refresh_plan(
             extra_budget=yield_extra_budget,
         )
 
+    # Aggregate only; no extra database reads or changes to plan selection.
+    backoff_stats = ordinary_backoff_stats if ordinary_backoff_stats is not None else {}
+    backoff_stats.update(attempted=0, hinted=0, applied=0, reason="not_eligible")
     # Ordinary scheduled path only; preserve the existing Greenhouse priority
     # path. Extra evidence reads are bounded to already-selected static A/L
     # routes and fail open to the unchanged authorized ordinary selection.
@@ -1257,12 +1261,15 @@ def build_refresh_plan(
             if target.source in {"ashby", "lever"}
             and target.target_identity in ordinary_repeat_invalid_scope
         }
+        backoff_stats["attempted"] = len(approved)
         if approved:
             try:
                 with priority_repository.connect() as connection:
                     hints = bounded_ordinary_invalid_hints(
-                        connection, approved=approved, now=datetime.now(UTC),
+                        connection, approved=approved, now=datetime.now(UTC), stats=backoff_stats,
                     )
+                backoff_stats["hinted"] = len(hints)
+                old_selected = {target.target_identity for target in subset.targets}
                 old_state = selection_state
                 subset, yield_priority_counts, selection_state = apply_ordinary_static_invalid_hints(
                     registry, cohort=cohort, fairness_limits=fairness_limits,
@@ -1271,11 +1278,17 @@ def build_refresh_plan(
                     ordinary_bonus=yield_priority_counts, hints=hints,
                 )
                 if hints:
+                    backoff_stats["applied"] = len(old_selected - {target.target_identity for target in subset.targets})
+                    backoff_stats["reason"] = "applied" if backoff_stats["applied"] else (
+                        "known_yield" if all(identity in yield_state and yield_state[identity].eligible_fresh_jobs for identity in hints)
+                        else "parity"
+                    )
                     print(json.dumps({
                         "event": "ordinary_static_invalid_backoff",
                         "hinted": len(hints), "applied": selection_state is not old_state,
                     }))
             except Exception as error:  # noqa: BLE001 - ordinary work must survive optional evidence failure.
+                backoff_stats["reason"] = "history_unavailable"
                 print(json.dumps({"ordinary_static_invalid_history_unavailable": type(error).__name__}))
 
     promoted = []
@@ -1886,8 +1899,10 @@ def main(*, guarded_schedule_authority=None) -> None:
                 registry,
                 loaded_workday_briefs,
             )
+            ordinary_backoff_stats = {}
             plan_for = partial(
                 build_refresh_plan,
+                ordinary_backoff_stats=ordinary_backoff_stats,
                 registry=registry,
                 cohort=args.cohort,
                 limits=limits,
@@ -2041,6 +2056,7 @@ def main(*, guarded_schedule_authority=None) -> None:
                     ),
                     "yield_signal_sha256": refresh.yield_signal_sha256,
                     "yield_extra_budget": args.yield_extra_budget,
+                    "ordinary_static_invalid_backoff": ordinary_backoff_stats,
                     "yield_positive_targets": sum(
                         signal.eligible_fresh_jobs > 0
                         for signal in yield_state.values()

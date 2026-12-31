@@ -118,12 +118,15 @@ def test_bounded_ordinary_backoff_preserves_priority_and_bonus(tmp_path):
         "incremental_target_state": ats,
         "priority_repository": repo,
     }
+    stats = {}
     before, before_subset, before_manifest = ir.build_refresh_plan(
-        **plan_args, selection_state=state
+        **plan_args, selection_state=state, ordinary_backoff_stats=stats
     )
+    assert stats == {"attempted": 0, "hinted": 0, "applied": 0, "reason": "not_eligible"}
     after, after_subset, after_manifest = ir.build_refresh_plan(
-        **plan_args, selection_state=state, ordinary_repeat_invalid_scope=scope
+        **plan_args, selection_state=state, ordinary_repeat_invalid_scope=scope, ordinary_backoff_stats=stats
     )
+    assert stats == {"attempted": 2, "hinted": 2, "applied": 2, "reason": "applied"}
     assert (
         before.priority_greenhouse_swaps
         == after.priority_greenhouse_swaps
@@ -148,8 +151,9 @@ def test_bounded_ordinary_backoff_preserves_priority_and_bonus(tmp_path):
     drift_args = {**plan_args, "yield_state": drift_signals}
     drift_base, drift_subset, _ = ir.build_refresh_plan(**drift_args, selection_state=state)
     drift_plan, drift_after, _ = ir.build_refresh_plan(
-        **drift_args, selection_state=state, ordinary_repeat_invalid_scope=scope
+        **drift_args, selection_state=state, ordinary_repeat_invalid_scope=scope, ordinary_backoff_stats=stats
     )
+    assert stats["reason"] == "parity" and stats["hinted"] == 2 and stats["applied"] == 0
     assert (
         selected(drift_subset) == selected(drift_after)
         and drift_plan.priority_greenhouse_swaps == drift_base.priority_greenhouse_swaps
@@ -158,8 +162,9 @@ def test_bounded_ordinary_backoff_preserves_priority_and_bonus(tmp_path):
     # Greenhouse evidence provider must still be called normally.
     with patch.object(ir, "bounded_ordinary_invalid_hints", side_effect=RuntimeError("synthetic")):
         failed_plan, failed_subset, _ = ir.build_refresh_plan(
-            **plan_args, selection_state=state, ordinary_repeat_invalid_scope=scope
+            **plan_args, selection_state=state, ordinary_repeat_invalid_scope=scope, ordinary_backoff_stats=stats
         )
+    assert stats == {"attempted": 2, "hinted": 0, "applied": 0, "reason": "history_unavailable"}
     assert selected(failed_subset) == selected(before_subset)
     assert failed_plan.priority_greenhouse_swaps == before.priority_greenhouse_swaps
 
@@ -199,11 +204,14 @@ def test_bounded_ordinary_backoff_preserves_priority_and_bonus(tmp_path):
 def test_bounded_reader_rejects_oversize_foreign_and_excess_route_evidence():
     import json
 
+    from job_scout.storage.postgres import PostgresRow
+
     class PostgresFixture:
         is_postgres = True
 
-        def __init__(self, body):
+        def __init__(self, body, body_bytes=None):
             self.body = body
+            self.body_bytes = body_bytes
             self.calls = []
 
         def execute(self, sql, params=()):
@@ -211,23 +219,34 @@ def test_bounded_reader_rejects_oversize_foreign_and_excess_route_evidence():
             return self
 
         def fetchone(self):
-            return {"body": self.body}
+            return PostgresRow({"body": self.body, "body_bytes": self.body_bytes})
 
     approved = {"ashby:bad": "ashby", "lever:global:bad": "lever"}
-    for value in [
-        None,
-        "x" * 128001,
-        "not-json",
-        "{}",
-        json.dumps([{"target_identity": "greenhouse:other", "source": "greenhouse"}]),
-        json.dumps([{"target_identity": "ashby:bad", "source": "lever"}]),
+    for value, body_bytes, reason in [
+        (None, 128001, "oversize"),
+        (None, None, "history_unavailable"),
+        (None, 2, "history_unavailable"),
+        ("x" * 128001, 128001, "oversize"),
+        ("not-json", 8, "history_unavailable"),
+        ("{}", 2, "history_unavailable"),
+        (json.dumps([{"target_identity": "greenhouse:other", "source": "greenhouse"}]), 60, "history_unavailable"),
+        (json.dumps([{"target_identity": "ashby:bad", "source": "lever"}]), 50, "history_unavailable"),
     ]:
-        fixture = PostgresFixture(value)
-        assert bounded_ordinary_invalid_hints(fixture, approved=approved, now=now) == {}
+        fixture = PostgresFixture(value, body_bytes)
+        stats = {}
+        assert bounded_ordinary_invalid_hints(fixture, approved=approved, now=now, stats=stats) == {}
+        assert stats == {"reason": reason}
         assert len(fixture.calls) == 2
         query, params = fixture.calls[-1]
         assert "picked AS MATERIALIZED" in query and "octet_length(body)<=?" in query
+        assert "octet_length(body) AS body_bytes" in query
         assert params[-3:] == (16, 257, 128000)
+
+    stats = {}
+    empty = PostgresFixture("[]")
+    assert bounded_ordinary_invalid_hints(empty, approved=approved, now=now, stats=stats) == {}
+    assert stats == {"reason": "no_proof"}
+    assert len(empty.calls) == 2
 
     wrong_scope = PostgresFixture("[]")
     assert (
@@ -312,4 +331,6 @@ def test_disposable_postgres_ordinary_reader_caps_anchors_and_response(migration
             ("x" * 130000, "bounded-ordinary-0", "ashby:00"),
         )
     with repo.connect() as connection:
-        assert bounded_ordinary_invalid_hints(connection, approved=approved, now=now) == {}
+        stats = {}
+        assert bounded_ordinary_invalid_hints(connection, approved=approved, now=now, stats=stats) == {}
+        assert stats == {"reason": "oversize"}
