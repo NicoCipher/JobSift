@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { summarizeReceiptReports, type ReceiptReport } from "@/lib/delivery-report";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { WorkflowDefinitionPanel } from "@/components/workflow-definition-panel";
@@ -61,6 +62,7 @@ type ProfileSnapshot = {
   daily_quota: number | null;
   sheet_status: string | null;
   delivered_today: number | null;
+  delivery_report?: ReceiptReport | null;
   batch_id: string | null;
   batch_status: string | null;
   requested_quota: number | null;
@@ -339,6 +341,8 @@ export function OperationsControl({
     latestSnapshot.profiles.every((profile) => typeof profile.delivered_today === "number")
       ? latestSnapshot.profiles.reduce((total, profile) => total + (profile.delivered_today ?? 0), 0)
       : null;
+  const [, refreshReceiptClock] = useState(0);
+  const receiptSummary = summarizeReceiptReports(verifiedSnapshot ? latestSnapshot?.profiles.map(profile => profile.delivery_report) ?? [] : [], verifiedSnapshot ? latestSnapshot?.observed_at ?? null : null);
   const dailyTarget =
     verifiedSnapshot &&
     latestSnapshot &&
@@ -448,6 +452,21 @@ export function OperationsControl({
   ];
   const [showManualControls, setShowManualControls] = useState(false);
   const [showLastActivity, setShowLastActivity] = useState(false);
+
+  // The report is a snapshot of each destination's local day. Repaint at its
+  // first day boundary even if the page stays open; never start a new read.
+  useEffect(() => {
+    if (surface !== "overview" || !stateVerified || !latestSnapshot) return;
+    const boundary = Math.min(...latestSnapshot.profiles.map(p => Date.parse(p.delivery_report?.windowEnd ?? "")).filter(Number.isFinite));
+    const update = () => refreshReceiptClock(n => n + 1);
+    const delay = boundary - Date.now();
+    const timer = Number.isFinite(delay) && delay > 0 ? window.setTimeout(update, delay + 10) : null;
+    window.addEventListener("focus", update);
+    return () => {
+      if (timer !== null) window.clearTimeout(timer);
+      window.removeEventListener("focus", update);
+    };
+  }, [surface, stateVerified, latestSnapshot]);
 
   // The overview describes only verified, reported facts. It never treats an
   // enabled schedule as proof that jobs were found or delivered successfully.
@@ -1033,6 +1052,10 @@ export function OperationsControl({
           </div>
         ) : null}
         {surface === "full" ? <PipelineStrip stages={pipelineStages} /> : null}
+        {surface === "overview" ? <div className="js-receipt-summary" aria-label="Confirmed delivery report">
+          <div className="js-hero-progress-head"><strong>{receiptSummary.title}</strong><strong className="js-receipt-value">{receiptSummary.value}</strong></div>
+          <p>{receiptSummary.detail}</p>
+        </div> : null}
         <HeroDailyProgress
           deliveredToday={sentToday}
           dailyTarget={dailyTarget}
@@ -1092,9 +1115,9 @@ export function OperationsControl({
             </button>
           ) : null}
         </div>
-        <dl className="operator-driving-metrics" aria-label="Verified sheets summary">
+        <dl className="operator-driving-metrics" data-counter-scope={surface === "overview" ? "receipt-summary" : undefined} aria-label="Verified sheets summary">
           <div><dt><UiIcon name="database" size={12} /> Sheets</dt><dd>{countLabel(reportedClients)}</dd></div>
-          <div><dt><UiIcon name="send" size={12} /> Links counted today</dt><dd>{countLabel(sentToday)}</dd></div>
+          {surface !== "overview" ? <div><dt><UiIcon name="send" size={12} /> Links counted in report</dt><dd>{countLabel(sentToday)}</dd></div> : null}
           <div><dt><UiIcon name="review" size={12} /> {waitingMetricLabel}</dt><dd>{countLabel(waitingJobsCount)}</dd></div>
         </dl>
         <OperatorFeedback error={statusError} message={message} messageTone={messageTone} onRetry={() => void loadStatus()} />
@@ -1341,7 +1364,7 @@ export function OperationsControl({
                       </p>
                     </div>
                     <strong>
-                      {countLabel(profile.delivered_today)}/{countLabel(profile.daily_quota)} counted toward daily cap
+                      {countLabel(profile.delivered_today)}/{countLabel(profile.daily_quota)} counted in report / daily cap
                     </strong>
                   </div>
                   <div className="operator-mini-grid">

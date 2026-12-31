@@ -18,7 +18,7 @@ test("production operator opens Home and separates daily work from settings", as
   await expect(page.locator(".brand-symbol svg")).toHaveCount(1);
   await expect(page.getByRole("heading", { name: "Home", level: 1 })).toBeVisible();
   await expect(page.locator(".operator-hero-emblem svg")).toHaveCount(1);
-  await expect(page.locator(".operator-driving-metrics svg")).toHaveCount(3);
+  await expect(page.locator(".operator-driving-metrics svg")).toHaveCount(2);
 
   await expect(page.locator("#manual-controls")).toHaveCount(0);
   await expect(page.locator(".operations-primary-action")).toBeHidden();
@@ -99,7 +99,7 @@ test("signed Home and Search distinguish caps, schedule, and protected search on
   await page.getByRole("button", { name: "Unlock JobSift" }).click();
   await expect(page).toHaveURL(/\/dashboard\/?$/);
   await expect(page.getByRole("heading", { name: "No batches waiting" })).toBeVisible();
-  await expect(page.locator(".operator-driving-home").getByText("Links counted today")).toBeVisible();
+  await expect(page.locator(".operator-driving-home").getByRole("progressbar",{name:"Reported cap usage"})).toHaveAttribute("aria-valuetext","42 links counted toward a cap of 100");
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(361);
   if (process.env.JOBSIFT_UI_EVIDENCE === "1") await page.screenshot({ path: testInfo.outputPath("home-phone.png") });
   await page.getByRole("navigation", { name: "Primary navigation" }).getByRole("link", { name: "Search" }).click();
@@ -425,7 +425,7 @@ test("client details and maintenance actions stay closed by default", async ({ p
   await page.goto("/clients");
   const card = page.locator(".client-card").filter({ hasText: "Test Client" });
   await expect(card).toBeVisible();
-  await expect(card.getByText("counted today")).toBeVisible();
+  await expect(card.getByText("counted in report")).toBeVisible();
   await expect(card.getByText("Sheet ready", { exact: true })).toBeVisible();
   const actions = card.locator(".client-more-actions");
   await expect(actions).not.toHaveAttribute("open", "");

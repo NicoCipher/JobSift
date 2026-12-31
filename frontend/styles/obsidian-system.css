@@ -4497,3 +4497,13 @@ html[data-jobsift-operator="true"] .js-activity-stage[data-tone="success"] .js-a
 html[data-jobsift-operator="true"] .js-activity-stage[data-tone="error"] .js-activity-state { color:var(--error); }
 html[data-jobsift-operator="true"] .js-activity-note { border-top:1px solid var(--border);padding-top:12px;margin:0; }
 @media(max-width:480px) { html[data-jobsift-operator="true"] .js-activity-header { align-items:flex-start; } html[data-jobsift-operator="true"] .js-activity-refresh { padding-inline:10px; } html[data-jobsift-operator="true"] .js-activity-stage { gap:7px; } }
+
+html[data-jobsift-operator="true"] .js-receipt-summary {
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 10px;
+}
+html[data-jobsift-operator="true"] .js-receipt-summary strong {font-size: .9rem;font-weight: 650;}
+html[data-jobsift-operator="true"] .js-receipt-summary .js-receipt-value {font-size: 1.3rem; font-variant-numeric: tabular-nums;}
+html[data-jobsift-operator="true"] .js-receipt-summary p {font-size: .78rem; line-height:1.4; color:var(--muted); margin:2px 0 0;}
+
+html[data-jobsift-operator="true"] .operator-driving-metrics[data-counter-scope="receipt-summary"] {grid-template-columns: repeat(2, minmax(0, 1fr));}
