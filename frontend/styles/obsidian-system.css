@@ -4507,3 +4507,11 @@ html[data-jobsift-operator="true"] .js-receipt-summary .js-receipt-value {font-s
 html[data-jobsift-operator="true"] .js-receipt-summary p {font-size: .78rem; line-height:1.4; color:var(--muted); margin:2px 0 0;}
 
 html[data-jobsift-operator="true"] .operator-driving-metrics[data-counter-scope="receipt-summary"] {grid-template-columns: repeat(2, minmax(0, 1fr));}
+
+html[data-jobsift-operator="true"] .js-activity-provider-breakdown { grid-column: 2 / -1; min-width:0; display:grid; gap:6px; padding:2px 0 4px; }
+html[data-jobsift-operator="true"] .js-activity-provider-breakdown p {margin:0;font-size:.75rem;}
+html[data-jobsift-operator="true"] .js-activity-provider-breakdown ul {list-style:none;padding:0;margin:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 12px;}
+html[data-jobsift-operator="true"] .js-activity-provider-breakdown li {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:baseline;gap:3px;font-size:.77rem;min-width:0;}
+html[data-jobsift-operator="true"] .js-activity-provider-breakdown li span {overflow-wrap:anywhere;color:var(--secondary);}
+html[data-jobsift-operator="true"] .js-activity-provider-breakdown li strong {font-variant-numeric:tabular-nums;font-weight:600;}
+html[data-jobsift-operator="true"] .js-activity-provider-breakdown li small {grid-column:1/-1;color:var(--muted);font-size:.72rem;}

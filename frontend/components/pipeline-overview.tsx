@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { UiIcon } from "@/components/ui-icon";
 import {
   ATS_PROVIDERS,
@@ -36,20 +37,12 @@ export function PipelineStrip({ stages }: { stages: PipelineStage[] }) {
   );
 }
 
-function sourceDotTone(readiness: SourceEntry["readiness"]): StageTone {
-  if (readiness === "guarded_ramp" || readiness === "pending_authority") return "amber";
-  if (readiness === "unresolved") return "crimson";
-  return "neutral";
-}
-
 function SourceTile({ entry }: { entry: SourceEntry }) {
   return (
-    <div className="js-source-tile" data-state={entry.readiness} title={entry.detail}>
+    <div className="js-source-tile" data-state="not_reported">
       <div className="js-source-tile-top">
         <span className="js-source-name">{entry.name}</span>
-        <span className="js-source-dot" data-tone={sourceDotTone(entry.readiness)} aria-hidden="true" />
       </div>
-      <span className="js-source-state">{entry.statusLabel}</span>
     </div>
   );
 }
@@ -59,20 +52,15 @@ export function SourceCoveragePanel({
 }: {
   inventoryState: string | null;
 }) {
-  const coreAts = ATS_PROVIDERS.filter((item) => item.group === "ats_core");
-  const optionalAts = ATS_PROVIDERS.filter((item) => item.group === "ats_optional");
-  const gatedCount =
-    DISCOVERY_INDEXES.filter((e) => e.readiness === "offline_gated" || e.readiness === "unresolved").length +
-    optionalAts.length;
   return (
     <details className="js-source-disclosure">
       <summary>
         <span className="js-summary-stack">
           <span className="js-summary-title">
             <UiIcon name="globe" size={16} />
-            <span>Sources &amp; readiness</span>
+            <span>Source catalogue</span>
           </span>
-          <span className="js-summary-meta">4 indexes · 12 ATSs · {gatedCount} offline/gated</span>
+          <span className="js-summary-meta">{DISCOVERY_INDEXES.length} indexes · {ATS_PROVIDERS.length} ATS platforms</span>
         </span>
       </summary>
       <div className="js-details-body">
@@ -85,9 +73,10 @@ export function SourceCoveragePanel({
                 ? "Unknown"
                 : inventoryState.replaceAll("_", " ")}
           </strong>
-          . Per-provider status and cooldown recovery times are not yet reported individually. A low-yield run does not mean a provider is broken.
+          . This is a catalogue, not a list of active or healthy sources. Admission, publication and cooldown status are not reported here.
         </p>
 
+        {process.env.NEXT_PUBLIC_JOBSIFT_OPERATOR === "1" ? <Link className="js-readiness-link" href="/dashboard#jobsift-activity-title">See reported ATS batches on Home <UiIcon name="arrow-right" size={16}/></Link> : null}
         <p className="js-source-group-label">Discovery indexes ({DISCOVERY_INDEXES.length})</p>
         <div className="js-source-grid">
           {DISCOVERY_INDEXES.map((entry) => (
@@ -95,16 +84,9 @@ export function SourceCoveragePanel({
           ))}
         </div>
 
-        <p className="js-source-group-label">Core ATS verifiers ({coreAts.length})</p>
+        <p className="js-source-group-label">ATS catalogue ({ATS_PROVIDERS.length})</p>
         <div className="js-source-grid">
-          {coreAts.map((entry) => (
-            <SourceTile key={entry.id} entry={entry} />
-          ))}
-        </div>
-
-        <p className="js-source-group-label">Optional ATS verifiers ({optionalAts.length})</p>
-        <div className="js-source-grid">
-          {optionalAts.map((entry) => (
+          {ATS_PROVIDERS.map((entry) => (
             <SourceTile key={entry.id} entry={entry} />
           ))}
         </div>

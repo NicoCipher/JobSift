@@ -18,7 +18,7 @@ test("project failure at persistence without inventing Sheet delivery",()=>{
     job(3,"collect (greenhouse-005, greenhouse)",[step("Collect greenhouse-005")]),
     job(4,"persist-and-deliver",[step("Persist shared inventory","completed","failure"),step("Deliver to active client profiles","completed","skipped")],"completed","failure")];
   const feed=projectActivity("inventory",parsed(),steps(j));
-  expect(feed.stages).toEqual([{key:"plan",state:"complete"},{key:"search",state:"complete",reported:{finished:2,total:2}},{key:"save",state:"failed"},{key:"deliver",state:"skipped"}]);
+  expect(feed.stages).toEqual([{key:"plan",state:"complete"},{key:"search",state:"complete",reported:{finished:2,total:2},providers:[{provider:"ashby",total:1,ended:1,failed:0,stopped:0,skipped:0,unknown:0},{provider:"greenhouse",total:1,ended:1,failed:0,stopped:0,skipped:0,unknown:0}]},{key:"save",state:"failed"},{key:"deliver",state:"skipped"}]);
   expect(feed.url).toBe("https://github.com/NicoCipher/JobSift/actions/runs/101/attempts/1");
   expect(JSON.stringify(feed)).not.toContain("ashby-001");
 });
@@ -39,6 +39,26 @@ test("queued, incomplete, source-only and discovery-only states are distinct",()
   expect(chooseRecentRun({total_count:2,workflow_runs:[]})).toBe(null);
   expect(chooseRecentRun({total_count:1,workflow_runs:[{...baseRun,head_branch:"bad-branch"}]})).toBe(null);
   expect(projectActivity("inventory",parsed(),steps([{...job(1,"plan",[]),run_attempt:2}])).metadataComplete).toBe(false);
+});
+
+test("named provider batches reflect exact outcomes without treating other ATSs as inactive",()=>{
+  const matrix=[job(1,"plan",[step("Build rotating refresh cohort")]),
+    job(2,"collect (ashby-001, ashby)",[step("Collect ashby-001")]),
+    job(3,"collect (ashby-002, ashby)",[],"completed","failure"),
+    job(4,"collect (workday-001, workday)",[step("Collect workday-001","in_progress",null)],"in_progress",null),
+    job(5,"collect (lever-001, lever)",[],"completed","skipped"),
+    job(6,"collect (gem-001, gem)",[step("Collect other-shard")])];
+  const stage=projectActivity("inventory",parsed(),steps(matrix)).stages[1];
+  expect(stage.state).toBe("running");expect(stage.reported).toBeUndefined();
+  expect(stage.providers).toMatchObject([{provider:"ashby",total:2,ended:2,failed:1},
+    {provider:"gem",total:1,ended:0,unknown:1},{provider:"lever",total:1,ended:1,skipped:1},{provider:"workday",total:1,ended:0}]);
+  expect(JSON.stringify(stage)).not.toContain("ashby-001");
+  expect(projectActivity("inventory",parsed(),{jobs:matrix.slice(0,2),total_count:matrix.length}).stages[1].providers).toBeUndefined();
+  expect(projectActivity("inventory",parsed(),steps([...matrix,job(7,"collect",[],"queued",null)])).stages[1].providers).toBeUndefined();
+  expect(projectActivity("inventory",parsed(),steps([...matrix,job(7,"collect (x-001, unrecognized)",[])])).stages[1]).toEqual({key:"search",state:"unknown"});
+  expect(projectActivity("inventory",parsed(),steps([...matrix,job(7,"collect (ashby-001, lever)",[step("Collect ashby-001")])])).stages[1]).toEqual({key:"search",state:"unknown"});
+  expect(projectActivity("inventory",parsed(),steps([matrix[0],job(7,"collect (ashby-001, lever)",[step("Collect ashby-001")])])).stages[1]).toEqual({key:"search",state:"unknown"});
+  expect(projectActivity("inventory",parsed(),steps([matrix[0],job(7,"collect (lever-abc, lever)",[step("Collect lever-abc")])])).stages[1]).toEqual({key:"search",state:"unknown"});
 });
 
 test("activity route requires owner and uses only four fixed metadata GETs",async()=>{
@@ -96,6 +116,8 @@ test("signed mobile Home shows pipeline failure while client controls stay locke
   active=false;await page.clock.fastForward(61_000);
   await expect(panel.getByText("Stopped at: Save inventory")).toBeVisible();
   await expect(panel.getByText("Verify & deliver to Sheets")).toBeVisible();
+  await expect(panel.getByRole("list",{name:"Reported search batches by ATS"}).getByText("Ashby",{exact:true})).toBeVisible();
+  await expect(panel.getByText("1 ATS platform reported in this run · batches ended",{exact:true})).toBeVisible();
   await expect(panel.getByText("Finished",{exact:true}).first()).toBeVisible();
   await expect(panel.getByText("Skipped",{exact:true})).toBeVisible();
   await expect(page.getByRole("heading",{name:"Manual controls unavailable"})).toBeVisible();

@@ -1,6 +1,9 @@
 /* Read-only projection of GitHub run/job metadata. Never a delivery receipt. */
 export type ActivityState = "queued" | "running" | "complete" | "failed" | "stopped" | "skipped" | "waiting" | "unknown";
-export type ActivityStage = { key: string; state: ActivityState; reported?: { finished: number; total: number } };
+export const providerNames = {ashby:"Ashby",greenhouse:"Greenhouse",lever:"Lever",smartrecruiters:"SmartRecruiters",workday:"Workday",workable:"Workable",personio:"Personio",teamtailor:"Teamtailor",recruitee:"Recruitee",pinpoint:"Pinpoint",breezy:"Breezy HR",gem:"Gem"} as const;
+export type ProviderName = keyof typeof providerNames;
+export type ProviderBatchProgress = {provider:ProviderName;total:number;ended:number;failed:number;stopped:number;skipped:number;unknown:number};
+export type ActivityStage = { key: string; state: ActivityState; reported?: { finished: number; total: number }; providers?: ProviderBatchProgress[] };
 export type ActivityRun = { number: number; state: ActivityState; startedAt: string; updatedAt: string; url: string; stages: ActivityStage[]; metadataComplete: boolean; mode: "ordinary" | "public-only" | "protected-search" | "registered-delivery" | "prepared-delivery" | "unknown" };
 export type ActivityLane = { state: "reported"; run: ActivityRun } | { state: "none" | "unavailable" };
 export type ActivityFeed = { checkedAt: string; discovery: ActivityLane; inventory: ActivityLane; refreshAfterSeconds: number };
@@ -58,25 +61,52 @@ function exactStep(job: RecordValue | null, name: string, fallback: ActivityStat
 function projectedJob(job: RecordValue | null, fallback: ActivityState) {
   return job ? stateOf(job.status, job.conclusion) : fallback;
 }
+const matrixCollect = /^collect \(([a-z0-9_-]+), (ashby|greenhouse|lever|smartrecruiters|workday|workable|personio|teamtailor|recruitee|pinpoint|breezy|gem)\)$/;
+const terminal = new Set<ActivityState>(["complete","failed","stopped","skipped"]);
 function searchBatches(jobs: RecordValue[], fallback: ActivityState): ActivityStage {
-  const rows = jobs.filter(job => typeof job.name === "string" && /^collect(?: \([a-z0-9_-]+, (?:ashby|greenhouse|lever|smartrecruiters|workday|workable|personio|teamtailor|recruitee|pinpoint|breezy|gem)\))?$/.test(job.name));
+  const rows = jobs.filter(job => typeof job.name === "string" && (job.name === "collect" || job.name.startsWith("collect (")));
   if (!rows.length) return { key: "search", state: fallback };
-  if (new Set(rows.map(job => job.name)).size !== rows.length) return { key: "search", state: "unknown" };
-  const statuses = rows.map(job => {
+  const matrices = rows.map(job=>matrixCollect.exec(String(job.name)));
+  const shardIds = matrices.filter(matrix=>matrix!==null).map(matrix=>matrix[1]);
+  const invalidMatrix = rows.some((job,index)=>{
+    if (job.name === "collect") return false;
+    const matrix = matrices[index];
+    if (!matrix) return true;
+    const [shard,provider] = [matrix[1],matrix[2]];
+    const suffix = shard.slice(provider.length+1);
+    const ordinal = Number(suffix);
+    return !/^\d{3,}$/.test(suffix) || !Number.isSafeInteger(ordinal) || ordinal < 0 ||
+      shard !== `${provider}-${String(ordinal).padStart(3,"0")}`;
+  });
+  if (new Set(rows.map(job => job.name)).size !== rows.length || invalidMatrix || new Set(shardIds).size!==shardIds.length) return { key: "search", state: "unknown" };
+  const statuses = rows.map((job,index) => {
+    const matrix = matrices[index];
     const jobState = stateOf(job.status, job.conclusion);
-    if (jobState === "skipped" || jobState === "failed" || jobState === "stopped" || jobState === "unknown") return jobState;
-    const step = Array.isArray(job.steps) ? job.steps.map(record).filter(s => typeof s?.name === "string" && /^Collect [a-z0-9_-]+$/.test(s.name)) : [];
+    if (jobState === "skipped" || jobState === "failed" || jobState === "stopped" || jobState === "unknown") return {matrix,state:jobState};
+    const step = Array.isArray(job.steps) ? job.steps.map(record).filter(s => typeof s?.name === "string" && (matrix ? s.name === `Collect ${matrix[1]}` : /^Collect [a-z0-9_-]+$/.test(s.name))) : [];
     if (step.length === 1) {
       const stepState = stateOf(step[0]?.status, step[0]?.conclusion);
-      return stepState === "complete" && jobState === "running" ? "running" : stepState;
+      return {matrix,state:stepState === "complete" && jobState === "running" ? "running" as const : stepState};
     }
-    return step.length === 0 && ["queued", "running"].includes(stateOf(job.status, job.conclusion)) ? "waiting" : "unknown";
+    return {matrix,state:step.length === 0 && ["queued", "running"].includes(stateOf(job.status, job.conclusion)) ? "waiting" as const : "unknown" as const};
   });
-  const states = statuses as ActivityState[];
+  const states = statuses.map(row=>row.state);
   const total = states.length;
-  const finished = states.filter(s => s === "complete" || s === "failed" || s === "stopped" || s === "skipped").length;
+  const finished = states.filter(s => terminal.has(s)).length;
   const state: ActivityState = states.includes("running") ? "running" : states.includes("failed") ? "failed" : states.includes("stopped") ? "stopped" : states.includes("unknown") ? "unknown" : states.includes("waiting") || states.includes("queued") ? "waiting" : states.every(s => s === "skipped") ? "skipped" : states.every(s => s === "complete") ? "complete" : "unknown";
-  return { key: "search", state, ...(states.includes("unknown") ? {} : { reported: { finished, total } }) };
+  // Only exact named matrix jobs from the complete attempt can establish the
+  // provider mix. Never treat an unlabelled collector as an absent provider.
+  const groups = new Map<ProviderName,ProviderBatchProgress>();
+  if (statuses.every(row=>row.matrix)) for (const row of statuses) {
+    const provider = row.matrix![2] as ProviderName;
+    const item = groups.get(provider) ?? {provider,total:0,ended:0,failed:0,stopped:0,skipped:0,unknown:0};
+    item.total++;
+    if (terminal.has(row.state)) item.ended++;
+    if (row.state === "failed" || row.state === "stopped" || row.state === "skipped" || row.state === "unknown") item[row.state]++;
+    groups.set(provider,item);
+  }
+  const providers = [...groups.values()].sort((a,b)=>providerNames[a.provider].localeCompare(providerNames[b.provider]));
+  return { key: "search", state, ...(states.includes("unknown") ? {} : { reported: { finished, total } }), ...(providers.length ? {providers} : {}) };
 }
 
 const stageKeys = { discovery: ["discover"], inventory: ["plan", "search", "save", "deliver"] } as const;
