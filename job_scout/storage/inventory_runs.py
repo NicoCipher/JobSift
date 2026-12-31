@@ -226,12 +226,19 @@ _ORDINARY_INVALID_ANCHORS_PER_SOURCE = 16
 _ORDINARY_INVALID_HISTORY_BYTES = 128_000
 
 
-def bounded_ordinary_invalid_hints(connection, *, approved: dict[str, str], now: datetime):
+def bounded_ordinary_invalid_hints(connection, *, approved: dict[str, str], now: datetime, stats: dict | None = None):
     """Temporary hints for already selected, unambiguous static Ashby/Lever routes.
 
     This is not an admission, pilot, or new collection authority. A response
     over the bound, a malformed result or missing evidence cannot defer a route.
     """
+    def unavailable(reason="history_unavailable"):
+        if stats is not None:
+            stats["reason"] = reason
+        return {}
+
+    if stats is not None:
+        stats["reason"] = "no_proof"
     if now.utcoffset() is None or not approved or len(approved) > 500:
         return {}
     if any(source not in {"ashby", "lever"} or not identity.startswith(source + ":")
@@ -277,22 +284,28 @@ def bounded_ordinary_invalid_hints(connection, *, approved: dict[str, str], now:
                 SELECT COALESCE(jsonb_agg(to_jsonb(evidence)), '[]'::jsonb)::text AS body
                 FROM evidence
             )
-            SELECT CASE WHEN octet_length(body)<=? THEN body ELSE NULL END AS body
+            SELECT CASE WHEN octet_length(body)<=? THEN body ELSE NULL END AS body,
+                   octet_length(body) AS body_bytes
             FROM payload
             """,
             (*params, *anchor_bounds, _ORDINARY_INVALID_ANCHORS_PER_SOURCE,
              _REPEAT_INVALID_ROUTE_LIMIT + 1, _ORDINARY_INVALID_HISTORY_BYTES),
         ).fetchone()
         if not row or not isinstance(row["body"], str):
-            return {}
+            try:
+                size = row["body_bytes"] if row else None
+            except (KeyError, TypeError, IndexError):
+                size = None
+            return unavailable("oversize" if isinstance(size, int) and size > _ORDINARY_INVALID_HISTORY_BYTES
+                               else "history_unavailable")
         if len(row["body"].encode()) > _ORDINARY_INVALID_HISTORY_BYTES:
-            return {}
+            return unavailable("oversize")
         try:
             rows = json.loads(row["body"])
         except (TypeError, ValueError):
-            return {}
+            return unavailable()
         if not isinstance(rows, list):
-            return {}
+            return unavailable()
     else:
         anchored = []
         counts = {"ashby": 0, "lever": 0}
@@ -311,19 +324,19 @@ def bounded_ordinary_invalid_hints(connection, *, approved: dict[str, str], now:
                 counts[source] += 1
         rows = [dict(row) for row in _invalid_route_evidence(connection, tuple(anchored))]
         if len(json.dumps(rows).encode()) > _ORDINARY_INVALID_HISTORY_BYTES:
-            return {}
+            return unavailable("oversize")
 
     by_target = {}
     for row in rows:
         if not isinstance(row, dict) or not isinstance(row.get("target_identity"), str):
-            return {}
+            return unavailable()
         identity = row["target_identity"]
         if identity not in approved or row.get("source") != approved[identity]:
-            return {}
+            return unavailable()
         by_target.setdefault(identity, []).append(row)
     if any(sum(approved[key] == source for key in by_target) > _ORDINARY_INVALID_ANCHORS_PER_SOURCE
            for source in ("ashby", "lever")):
-        return {}
+        return unavailable()
     routes = {
         identity: {approved[identity]} for identity, evidence in by_target.items()
         if not any(row.get("run_status") == "running" for row in evidence)
@@ -331,7 +344,7 @@ def bounded_ordinary_invalid_hints(connection, *, approved: dict[str, str], now:
     try:
         return _invalid_hints(routes, by_target, now=now, oldest=oldest, cooldown=cooldown)
     except (KeyError, TypeError, ValueError, OverflowError):
-        return {}
+        return unavailable()
 
 
 INVENTORY_RUN_SCHEMA = """
