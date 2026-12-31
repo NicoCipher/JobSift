@@ -157,6 +157,14 @@ _POSTGRES_RECEIPT_WITNESS = """CASE WHEN b.purpose='verified'
  THEN 1 ELSE 0 END AS receipt_bound"""
 
 
+def _receipt_purpose_available(connection) -> bool:
+    # The repository translates this bounded schema read to information_schema
+    # on PostgreSQL. Older live schemas predate explicit batch purpose.
+    return any(row["name"] == "purpose" for row in connection.execute(
+        "PRAGMA table_info(daily_batches)"
+    ).fetchall())
+
+
 def _today_delivery_report(
     connection,
     *,
@@ -164,7 +172,10 @@ def _today_delivery_report(
     destination: str,
     binding_sha256: str,
     observed_at: datetime,
+    purpose_available: bool | None = None,
 ) -> dict[str, object]:
+    if purpose_available is None:
+        purpose_available = _receipt_purpose_available(connection)
     start, end = _day_window(profile, observed_at)
     links = {
         row["normalized_url"]
@@ -178,12 +189,19 @@ def _today_delivery_report(
     postgres = getattr(connection, "is_postgres", False)
     query = _POSTGRES_DELIVERED_ROWS_SQL if postgres else _DELIVERED_ROWS_SQL
     witness = _POSTGRES_RECEIPT_WITNESS if postgres else _SQLITE_RECEIPT_WITNESS
+    params = (profile.client_id, destination, start.isoformat(), end.isoformat())
+    if purpose_available:
+        params = (binding_sha256, *params)
+    else:
+        # A legacy schema cannot prove the batch purpose; preserve the
+        # existing counted-link union without claiming verified receipts.
+        witness = "0 AS receipt_bound"
     query = query.replace("SELECT ", f"SELECT {witness}, ", 1)
     confirmed: set[str] = set()
     unconfirmed: set[str] = set()
     unknown_row = False
     for row in connection.execute(
-        query, (binding_sha256, profile.client_id, destination, start.isoformat(), end.isoformat()),
+        query, params,
     ).fetchall():
         export = json.loads(row["export_row_json"])
         raw = export.get("Job Link", "")
@@ -206,7 +224,7 @@ def _today_delivery_report(
     return {
         "delivered_today": len(links),
         "receipt_confirmed_links": len(confirmed),
-        "receipt_report_complete": not unknown_row and not (unconfirmed - confirmed),
+        "receipt_report_complete": purpose_available and not unknown_row and not (unconfirmed - confirmed),
         "delivery_report_window_start": start.isoformat(),
         "delivery_report_window_end": end.isoformat(),
     }
@@ -323,6 +341,7 @@ def snapshot(repository) -> dict[str, object]:
         if observation is None:
             raise RuntimeError("operator state observation boundary is unavailable")
         observed_at = datetime.fromisoformat(str(observation["observed_at"]))
+        purpose_available = _receipt_purpose_available(connection)
         profile_rows = connection.execute(
             "SELECT * FROM client_delivery_profiles "
             "ORDER BY client_id,destination_id LIMIT ?",
@@ -400,6 +419,7 @@ def snapshot(repository) -> dict[str, object]:
                         destination=destination,
                         binding_sha256=destination_row["config_sha256"],
                         observed_at=observed_at,
+                        purpose_available=purpose_available,
                     ),
                     "pending_batch": _pending_batch(
                         connection,
