@@ -179,6 +179,7 @@ class WorkdayCollector:
         *,
         delay: float = 0.5,
         detail_concurrency: int = 1,
+        defer_unpaced_hydration_on_429: bool = False,
     ) -> None:
         if (
             isinstance(detail_concurrency, bool)
@@ -193,6 +194,7 @@ class WorkdayCollector:
         )
         self.delay = delay
         self.detail_concurrency = detail_concurrency
+        self.defer_unpaced_hydration_on_429 = defer_unpaced_hydration_on_429
         self.last_counts: dict[str, int | float | str | bool] = {}
         self.last_path_ids: dict[str, str] = {}
 
@@ -318,6 +320,7 @@ class WorkdayCollector:
             single_detail_server_hint=(
                 len(unique_paths) == 1 and config.board_id in _SINGLE_DETAIL_SERVER_HINT_BOARDS
             ),
+            defer_unpaced_on_429=self.defer_unpaced_hydration_on_429,
         )
         self.last_path_ids = dict(path_ids)
         self.last_counts.update(normalized=len(jobs), quarantined=len(errors))
@@ -446,6 +449,7 @@ class WorkdayCollector:
         payload: dict[str, Any] | None = None,
         detail_pacing: tuple[str, float, float, float] | None = None,
         single_detail_server_hint: bool = False,
+        defer_unpaced_on_429: bool = False,
     ) -> tuple[httpx.Response | None, _RequestFailure | None]:
         """Make one serial CXS request with bounded transient retries.
 
@@ -472,6 +476,11 @@ class WorkdayCollector:
                 failure = _RequestFailure(
                     "http_status", f"HTTP {response.status_code}", response.status_code
                 )
+            if (defer_unpaced_on_429 and detail_pacing is None and not single_detail_server_hint
+                    and failure.status_code == 429):
+                # Do not keep requesting a throttled ordinary board. The
+                # index-first caller records partial coverage and tries other boards.
+                return None, failure
             retry_after = 0.0
             if detail_pacing is not None and failure.status_code == 429:
                 throttled = True
@@ -569,11 +578,13 @@ class WorkdayCollector:
         path: str,
         *,
         single_detail_server_hint: bool = False,
+        defer_unpaced_on_429: bool = False,
     ) -> _DetailResult:
         detail_pacing = self._detail_pacing(config.board_id)
         response, failure = self._request(
             "get", f"{self._base(config)}{quote(path, safe='/')}",
             detail_pacing=detail_pacing, single_detail_server_hint=single_detail_server_hint,
+            defer_unpaced_on_429=defer_unpaced_on_429,
         )
         if response is None:
             assert failure is not None
@@ -603,6 +614,7 @@ class WorkdayCollector:
         paths: list[str],
         *,
         single_detail_server_hint: bool = False,
+        defer_unpaced_on_429: bool = False,
     ) -> tuple[list[Job], list[str], dict[str, str]]:
         jobs: dict[str, Job] = {}
         path_ids: dict[str, str] = {}
@@ -610,6 +622,7 @@ class WorkdayCollector:
         attempts = 0
         resolver = partial(
             self._resolve_detail, config, target, single_detail_server_hint=single_detail_server_hint,
+            defer_unpaced_on_429=defer_unpaced_on_429,
         )
 
         def record(detail: _DetailResult) -> None:
@@ -636,6 +649,18 @@ class WorkdayCollector:
                     if deferred:
                         provider = "HPE" if config.board_id == HPE_BOARD_ID else "Workday"
                         errors.append(f"{provider} rate limit: deferred {deferred} remaining details")
+                    break
+        elif defer_unpaced_on_429:
+            # Submit one ordinary hydration at a time so a 429 stops all
+            # remaining paths for this target before any more GETs are queued.
+            for index, path in enumerate(paths):
+                resolved = resolver(path)
+                record(resolved)
+                if resolved.throttled:
+                    deferred = len(paths) - index - 1
+                    self.last_counts["rate_limit_deferred_details"] = deferred
+                    if deferred:
+                        errors.append(f"Workday rate limit: deferred {deferred} remaining details")
                     break
         elif self.detail_concurrency == 1 or len(paths) <= 1:
             for resolved in map(resolver, paths):

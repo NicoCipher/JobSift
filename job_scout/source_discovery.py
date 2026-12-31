@@ -492,12 +492,13 @@ class SourceAdmissionProbe:
 
     def _request(
         self, method: str, url: str, *, request_guard: Callable[[], bool] | None = None,
-        **kwargs: Any,
+        allow_retries: bool = True, **kwargs: Any,
     ):
         attempts = 0
         last_error: str | None = None
         response: httpx.Response | None = None
-        for attempt in range(1, self.retries + 2):
+        retries = self.retries if allow_retries else 0
+        for attempt in range(1, retries + 2):
             # Selection authority must still be current at each send, including
             # a retry after provider backoff. A prior attempt may have consumed
             # the capability; do not invent a new health observation.
@@ -516,11 +517,11 @@ class SourceAdmissionProbe:
                 )
             except httpx.RequestError as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
-                if attempt <= self.retries:
+                if attempt <= retries:
                     self._pause(attempt)
                     continue
                 return None, attempts, last_error
-            if (response.status_code == 429 or response.status_code >= 500) and attempt <= self.retries:
+            if (response.status_code == 429 or response.status_code >= 500) and attempt <= retries:
                 self._pause(attempt)
                 continue
             self._pause()
@@ -602,6 +603,21 @@ class SourceAdmissionProbe:
             )
             url = f"https://{host}/v0/postings/{quote(coordinates['site'], safe='')}"
             kwargs = {"params": {"mode": "json", "skip": 0, "limit": 1}}
+        elif source == "workable":
+            from job_scout.production_registry import WORKABLE_ALLOWED_BOARDS
+            from job_scout.workable_canary_runner import _COMPANIES
+
+            board = coordinates.get("board")
+            if (
+                board not in WORKABLE_ALLOWED_BOARDS
+                or coordinates != {"board": board}
+                or target["target_identity"] != f"workable:{board}"
+                or target["company_hint"] != _COMPANIES[board]
+            ):
+                raise ValueError("Workable health requires an exact approved board")
+            method = "GET"
+            url = f"https://apply.workable.com/api/v1/widget/accounts/{board}"
+            kwargs = {"follow_redirects": False}
         elif source == "workday":
             method = "POST"
             base = (
@@ -622,7 +638,8 @@ class SourceAdmissionProbe:
             raise ValueError(f"unsupported live discovery source: {source}")
 
         response, attempts, error = self._request(
-            method, url, request_guard=request_guard, **kwargs,
+            method, url, request_guard=request_guard,
+            allow_retries=source != "workable", **kwargs,
         )
         result = self._base_result(response, attempts, error)
         if self._http_stop(result, response):
@@ -635,6 +652,38 @@ class SourceAdmissionProbe:
                 if not isinstance(jobs, list):
                     raise ValueError("jobs list missing")
                 current = len(jobs)
+                exact = True
+            elif source == "workable":
+                from job_scout.collectors.workable import _unique_object
+                from job_scout.workable_identity import exact_workable_coordinates
+
+                if (
+                    response.history or str(response.url) != url
+                    or response.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json"
+                    or "content-range" in response.headers
+                    or len(response.content) > 2 * 1024 * 1024
+                    or json.loads(response.content, object_pairs_hook=_unique_object) != body
+                ):
+                    raise ValueError("invalid Workable health response")
+                jobs = body.get("jobs") if isinstance(body, dict) else None
+                if not isinstance(jobs, list) or len(jobs) > 1500:
+                    raise ValueError("invalid Workable jobs list")
+                codes = []
+                for job in jobs:
+                    if not isinstance(job, dict):
+                        raise TypeError("invalid Workable job")
+                    code = job.get("shortcode")
+                    if (
+                        not isinstance(code, str)
+                        or exact_workable_coordinates(f"https://apply.workable.com/{board}/j/{code}") != (board, code)
+                        or not isinstance(job.get("title"), str)
+                        or not job["title"].strip()
+                    ):
+                        raise ValueError("invalid Workable job identity")
+                    codes.append(code)
+                if len(set(codes)) != len(codes):
+                    raise ValueError("duplicate Workable shortcode")
+                current = len(codes)
                 exact = True
             elif source == "smartrecruiters":
                 content = body.get("content") if isinstance(body, dict) else None

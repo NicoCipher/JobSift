@@ -1154,3 +1154,123 @@ def test_fan_in_parent_registry_snapshot_mismatch_fails_closed():
         assert "parent registry does not match refresh-plan snapshot" in str(exc)
     else:
         raise AssertionError("mismatched parent registry was accepted")
+
+
+def _workday_funnel_artifact(rows, *, source="workday"):
+    from job_scout.domain.models import CollectionStatus
+    from job_scout.shard_collection import ShardTargetResult, _build_artifact
+
+    registry = inventory_refresh.load_production_registry(REGISTRY)
+    manifest = inventory_refresh.build_shard_manifest(
+        registry, shard_counts_by_source={key: 1 for key in registry.target_counts_by_source}
+    )
+    now = datetime(2026, 12, 31, tzinfo=UTC)
+    targets = []
+    identities = [t.target_identity for t in registry.targets if t.source == source]
+    for identity, (status, count, telemetry) in zip(identities, rows, strict=False):
+        targets.append(
+            ShardTargetResult(
+                target_identity=identity,
+                source=source,
+                status=status,
+                started_at=now,
+                completed_at=now,
+                runtime_ms=0,
+                raw_postings_received=count,
+                telemetry=telemetry,
+                errors=[] if status == CollectionStatus.SUCCESS else ["fixture failure"],
+            )
+        )
+    return _build_artifact(
+        registry=registry, manifest=manifest, shard_id="funnel-fixture", source=source,
+        started_at=now, completed_at=now, targets=targets,
+    )
+
+
+def _index_counters(**changes):
+    return {
+        "collection_mode": "index_first",
+        "fallback_full_collection": False,
+        "index_unique_postings": 10,
+        "index_stale_skipped": 4,
+        "index_title_skipped": 3,
+        "candidate_paths": 3,
+        "detail_attempts": 2,
+        **changes,
+    }
+
+
+def test_workday_funnel_aggregates_exact_counters_even_when_detail_collection_is_partial():
+    ordinary = _workday_funnel_artifact([
+        ("partial", 10, _index_counters()),
+        ("success", 5, _index_counters(
+            index_unique_postings=5, index_stale_skipped=2, index_title_skipped=3,
+            candidate_paths=0, detail_attempts=0,
+        )),
+    ])
+    unrelated = _workday_funnel_artifact(
+        [("success", 10, _index_counters())], source="greenhouse"
+    )
+    assert inventory_refresh.summarize_workday_index_funnel([ordinary, unrelated]) == {
+        "workday_targets": 2,
+        "targets_with_index_counters": 2,
+        "counter_coverage_complete": True,
+        "index_unique_postings": 15,
+        "index_stale_skipped": 6,
+        "index_title_skipped": 6,
+        "candidate_paths": 3,
+        "detail_attempts": 2,
+        "partial_index_detail_deferred": 0,
+    }
+
+
+@pytest.mark.parametrize("telemetry,count", [
+    ({}, 10),
+    ({"collection_mode": "index_first", "fallback_full_collection": False,
+      "index_deferred": True}, 10),
+    (_index_counters(fallback_full_collection=True), 10),
+    (_index_counters(index_stale_skipped=True), 10),
+    (_index_counters(index_stale_skipped=-1), 10),
+    (_index_counters(candidate_paths=5), 10),
+    (_index_counters(candidate_paths=2), 10),
+    (_index_counters(detail_attempts=4), 10),
+    (_index_counters(), 11),
+    (_index_counters(candidate_paths=2, partial_index_detail_deferred=1), 10),
+])
+def test_workday_funnel_unknown_without_valid_index_evidence(telemetry, count):
+    artifact = _workday_funnel_artifact([("partial", count, telemetry)])
+    result = inventory_refresh.summarize_workday_index_funnel([artifact])
+    assert result["workday_targets"] == 1
+    assert result["targets_with_index_counters"] == 0
+    assert result["counter_coverage_complete"] is False
+    for key in (
+        "index_unique_postings", "index_stale_skipped", "index_title_skipped",
+        "candidate_paths", "detail_attempts", "partial_index_detail_deferred",
+    ):
+        assert result[key] is None
+
+
+def test_workday_funnel_sample_coverage_is_distinct_from_provider_completion():
+    artifact = _workday_funnel_artifact([
+        ("partial", 10, _index_counters(
+            candidate_paths=2, partial_index_detail_deferred=1,
+            partial_index_positive_only=True, detail_attempts=1,
+        )),
+        ("rate_limited", 0, {}),
+    ])
+    result = inventory_refresh.summarize_workday_index_funnel([artifact])
+    assert result == {
+        "workday_targets": 2,
+        "targets_with_index_counters": 1,
+        "counter_coverage_complete": False,
+        "index_unique_postings": 10,
+        "index_stale_skipped": 4,
+        "index_title_skipped": 3,
+        "candidate_paths": 2,
+        "detail_attempts": 1,
+        "partial_index_detail_deferred": 1,
+    }
+    empty = inventory_refresh.summarize_workday_index_funnel([])
+    assert empty["workday_targets"] == 0
+    assert empty["counter_coverage_complete"] is False
+    assert empty["candidate_paths"] is None

@@ -785,3 +785,29 @@ def test_detail_rejects_nonvacancy_or_unbound_external_link(external):
         result = WorkdayCollector(client, delay=0).hydrate_paths(TARGET, [path])
     assert result.status is CollectionStatus.PARTIAL
     assert result.jobs == []
+
+
+def test_ordinary_index_hydration_stops_unpaced_target_at_first_429(monkeypatch):
+    calls = []
+    monkeypatch.setattr(workday.time, "sleep", lambda _: None)
+    first, second = "/job/Remote/Engineer_R1", "/job/Remote/Engineer_R2"
+
+    def handler(request):
+        calls.append(request.url.path)
+        if len(calls) == 1:
+            return httpx.Response(429, headers={"Retry-After": "60"})
+        return httpx.Response(200, json=detail(request.url.path.split(CONFIG.site, 1)[-1]))
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        collector = WorkdayCollector(http, delay=0, detail_concurrency=4,
+                                      defer_unpaced_hydration_on_429=True)
+        outcome = collector.hydrate_paths(TARGET, [first, second])
+        assert outcome.status is CollectionStatus.PARTIAL
+        assert not outcome.jobs and len(calls) == 1
+        assert collector.last_counts["detail_attempts"] == 1
+        assert collector.last_counts["rate_limit_deferred_details"] == 1
+        assert "HTTP 429" in outcome.errors[0]
+        healthy = collector.hydrate_paths(TARGET, [first, second])
+        assert healthy.status is CollectionStatus.SUCCESS and len(healthy.jobs) == 2
+        assert len(calls) == 3
+        assert "rate_limit_deferred_details" not in collector.last_counts

@@ -91,6 +91,7 @@ class WorkableCollector:
         client: httpx.Client | None = None,
         *,
         detail_budget: int = 24,
+        require_employer_proof: bool = False,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         if not 0 <= detail_budget <= 50:
@@ -100,6 +101,7 @@ class WorkableCollector:
         )
         self._owns_client = client is None
         self.detail_budget = detail_budget
+        self.require_employer_proof = require_employer_proof
         self.detail_budget_exhausted = False
         self.clock = clock or (lambda: datetime.now(UTC))
 
@@ -295,7 +297,10 @@ class WorkableCollector:
                             ))
                     except (httpx.HTTPError, ValueError):
                         failures += 1
-            jobs.append(self._normalize(target, board, code, title, row, detail, original, now))
+            job = self._normalize(target, board, code, title, row, detail, original, now)
+            if self.require_employer_proof:
+                job.raw_metadata = {**job.raw_metadata, "employer_publication_required": True}
+            jobs.append(job)
         return self._result(
             target,
             CollectionStatus.PARTIAL if failures else CollectionStatus.SUCCESS,

@@ -973,6 +973,63 @@ def build_history_coverage_capacity(
     }
 
 
+def summarize_workday_index_funnel(
+    artifacts: list[ShardCollectionArtifact],
+) -> dict[str, int | bool | None]:
+    """Summarize the existing index evidence, not successful coverage or HTTP requests.
+
+    Legacy, deferred and fallback artifacts may lack these counters. Do not
+    turn absent evidence into zero or read the database for this diagnostic.
+    Detail attempts count resolved paths, not individual HTTP retry requests.
+    """
+    keys = (
+        "index_unique_postings",
+        "index_stale_skipped",
+        "index_title_skipped",
+        "candidate_paths",
+        "detail_attempts",
+        "partial_index_detail_deferred",
+    )
+    totals = dict.fromkeys(keys, 0)
+    targets = sampled = 0
+    for artifact in artifacts:
+        for target in artifact.targets:
+            if target.source != "workday":
+                continue
+            targets += 1
+            telemetry = target.telemetry
+            if (
+                telemetry.get("collection_mode") != "index_first"
+                or telemetry.get("fallback_full_collection") is not False
+            ):
+                continue
+            # A capped positive-only slice can deliberately defer candidate paths.
+            # Ordinary index paths have no such field.
+            values = {key: telemetry.get(key) for key in keys[:-1]}
+            values[keys[-1]] = telemetry.get(keys[-1], 0)
+            if any(type(value) is not int or value < 0 for value in values.values()):
+                continue
+            unique, stale, title, candidates, attempts, deferred = (
+                values[key] for key in keys
+            )
+            if (
+                unique != target.raw_postings_received
+                or stale + title + candidates + deferred != unique
+                or attempts > candidates
+                or (deferred and telemetry.get("partial_index_positive_only") is not True)
+            ):
+                continue
+            sampled += 1
+            for key in keys:
+                totals[key] += values[key]
+    return {
+        "workday_targets": targets,
+        "targets_with_index_counters": sampled,
+        "counter_coverage_complete": targets > 0 and sampled == targets,
+        **{key: totals[key] if sampled else None for key in keys},
+    }
+
+
 def build_fan_in_coverage_payload(
     *,
     repository,
@@ -1470,6 +1527,11 @@ def _refresh_collector_factory(
     if incremental_target_state is not None and source == "smartrecruiters":
         return SmartRecruitersCollector(incremental_states=incremental_target_state)
     collector = default_collector_factory(source)
+    if source == "workable":
+        # Use the existing canary request budget. Collection alone is not
+        # proof of an accepting application or exact original publication.
+        collector.detail_budget = 8
+        collector.require_employer_proof = True
     if incremental_target_state is not None and source in CONDITIONAL_BOARD_SOURCES:
         collector.board_etags = {
             state.board_id: state.board_etag for state in incremental_target_state
@@ -2353,6 +2415,7 @@ def main(*, guarded_schedule_authority=None) -> None:
         payload = {
             "fan_in": report.model_dump(mode="json"),
             "coverage": coverage_payload,
+            "workday_index_funnel": summarize_workday_index_funnel(artifacts),
             "retention": retention,
             "membership_retention": membership_retention,
             "timings": {

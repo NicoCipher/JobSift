@@ -1395,3 +1395,27 @@ def test_ordinary_runtime_budget_does_not_apply_to_scoped_or_invalid_runs(tmp_pa
         run_once(database=tmp_path / "db.sqlite", base_registry_path=tmp_path / "registry.json",
                  output=tmp_path / "report.json", ordinary_runtime_budget_seconds=budget, **extra)
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("status,jobs,expected", [
+    (200, [], "valid_empty"),
+    (200, [{"shortcode": "BAD", "title": "Software Engineer"}], "malformed_response"),
+    (200, [{"shortcode": "WORKABLE001", "title": "Software Engineer"}] * 2, "malformed_response"),
+    (429, [], "rate_limited"),
+    (403, [], "restricted"),
+])
+def test_workable_health_stays_exact_and_never_retries(status, jobs, expected):
+    calls = []
+    def handler(request):
+        calls.append(request.url)
+        return httpx.Response(status, json={"jobs": jobs})
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        probe = SourceAdmissionProbe(client, delay_seconds=0, retries=2)
+        result = probe.probe({"target_identity": "workable:flosum", "source": "workable",
+                              "coordinates": {"board": "flosum"}, "company_hint": "Flosum"})
+        assert result["classification"] == expected
+        assert len(calls) == 1
+        with pytest.raises(ValueError, match="exact approved board"):
+            probe.probe({"target_identity": "workable:other", "source": "workable",
+                         "coordinates": {"board": "other"}, "company_hint": "Other"})
+        assert len(calls) == 1

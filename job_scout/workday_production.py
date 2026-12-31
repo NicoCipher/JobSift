@@ -313,7 +313,9 @@ class IndexFirstWorkdayCollector:
         self.enable_mgb_capped_pilot = enable_mgb_capped_pilot
         self.scanner_factory = scanner_factory
         self.hydration_factory = hydration_factory or (
-            lambda concurrency: WorkdayCollector(detail_concurrency=concurrency)
+            lambda concurrency: WorkdayCollector(
+                detail_concurrency=concurrency, defer_unpaced_hydration_on_429=True,
+            )
         )
         self.targets_by_board: dict[str, ProductionTarget] = {}
         for production_target in registry.targets:
