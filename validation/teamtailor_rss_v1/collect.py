@@ -8,7 +8,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from validation.teamtailor_rss_v1.review import _MAX_FEED_BYTES, FeedLead, parse_feed
 
-BOARD_SLUG = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+BOARD_SLUG = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.na)?")
 TIMEOUT_SECONDS = 8
 
 

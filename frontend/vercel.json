@@ -56,6 +56,7 @@
       "cipher/job-status-clarity": false,
       "cipher/compact-incremental-checkpoint": false,
       "cipher/ordinary-cooldown-diagnostic": false,
+      "cipher/teamtailor-na-host": false,
       "cipher/home-live-activity": false,
       "cipher/connection-guidance": false,
       "cipher/receipt-delivery-count": false,

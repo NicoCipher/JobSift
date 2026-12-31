@@ -62,6 +62,10 @@ def _board(provider, board):
         from job_scout.production_registry import WORKABLE_ALLOWED_BOARDS
 
         return board in WORKABLE_ALLOWED_BOARDS
+    if provider == "teamtailor":
+        from job_scout.teamtailor_identity import valid_teamtailor_identity
+
+        return valid_teamtailor_identity(board, "1")
     return _DNS_LABEL.fullmatch(board) is not None
 
 
