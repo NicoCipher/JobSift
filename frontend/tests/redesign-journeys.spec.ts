@@ -166,11 +166,12 @@ function sampleProfiles() {
 
 test("Search shows honest pipeline, 4 indexes + 12 ATSs, and 4.0 GB Neon ceiling unknown state", async ({ page }) => {
   test.skip(process.env.NEXT_PUBLIC_JOBSIFT_OPERATOR === "1", "Runs in isolated fixture mode.");
+  let statusUnavailable = false;
   await page.route("**/api/control/status**", (route) =>
     route.fulfill({
-      status: 200,
+      status: statusUnavailable ? 503 : 200,
       contentType: "application/json",
-      body: JSON.stringify(statusPayload({ profiles: [sampleProfiles()[0]] })),
+      body: JSON.stringify(statusUnavailable ? {error:{message:"Status unavailable"}} : statusPayload({ profiles: [sampleProfiles()[0]] })),
     }),
   );
   await page.goto("/operations");
@@ -186,6 +187,14 @@ test("Search shows honest pipeline, 4 indexes + 12 ATSs, and 4.0 GB Neon ceiling
   await expect(sources.getByText("Greenhouse")).toBeVisible();
   await expect(sources.getByText("Workable")).toBeVisible();
   await expect(sources.getByText("Gem")).toBeVisible();
+  await expect(sources.locator(".js-source-tile[data-state=not_reported]")).toHaveCount(16);
+  await expect(sources.getByText(/catalogue, not a list of active or healthy sources/)).toBeVisible();
+  await expect(sources.getByText(/offline \/ gated/i)).toHaveCount(0);
+  await expect(sources.getByText("Schedule enabled",{exact:true})).toBeVisible();
+  statusUnavailable = true;
+  await page.locator(".operator-driving-home").getByRole("button",{name:"Refresh status"}).click();
+  await expect(sources.getByText("Unknown",{exact:true})).toBeVisible();
+  await expect(sources.getByText("Schedule enabled",{exact:true})).toHaveCount(0);
 });
 
 test("Running workflow guards against redundant manual sourcing dispatch", async ({ page }) => {

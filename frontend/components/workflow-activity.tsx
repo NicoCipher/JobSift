@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ExternalLink } from "@/components/external-link";
 import { UiIcon } from "@/components/ui-icon";
-import type { ActivityFeed, ActivityLane, ActivityRun, ActivityStage, ActivityState } from "@/lib/workflow-activity";
+import { providerNames, type ActivityFeed, type ActivityLane, type ActivityRun, type ActivityStage, type ActivityState, type ProviderBatchProgress } from "@/lib/workflow-activity";
 
 const labels: Record<string, string> = {
   discover: "Find & check job boards", plan: "Choose boards to search", search: "Search employer boards",
@@ -28,6 +28,16 @@ function summary(run: ActivityRun) {
   if (run.state === "complete") return "Run finished";
   return states[run.state] ?? "Status not reported";
 }
+function ProviderBreakdown({providers}:{providers:ProviderBatchProgress[]}) {
+  return <div className="js-activity-provider-breakdown">
+    <p className="metadata">{providers.length} ATS platform{providers.length === 1 ? "" : "s"} reported in this run · batches ended</p>
+    <ul aria-label="Reported search batches by ATS">{providers.map(item=>{
+      const issues = [item.failed ? `${item.failed} failed` : null,item.stopped ? `${item.stopped} stopped` : null,item.skipped ? `${item.skipped} skipped` : null,item.unknown ? `${item.unknown} unreported` : null].filter(Boolean).join(", ");
+      return <li key={item.provider}><span>{providerNames[item.provider]}</span><strong>{item.ended}/{item.total}</strong>{issues ? <small>{issues}</small> : null}</li>;
+    })}</ul>
+    <p className="metadata">Batches are groups of board checks, not jobs found. Other ATS health is not established by this run.</p>
+  </div>;
+}
 function Stage({stage}:{stage:ActivityStage}) {
   const counts = stage.reported;
   return <li className="js-activity-stage" data-tone={tone(stage.state)}>
@@ -36,6 +46,7 @@ function Stage({stage}:{stage:ActivityStage}) {
       {counts && Number.isSafeInteger(counts.finished) && Number.isSafeInteger(counts.total) && counts.total > 0 && counts.finished <= counts.total ? <span>{counts.finished} of {counts.total} reported batches finished</span> : null}
     </div>
     <span className="js-activity-state">{states[stage.state] ?? "Not reported"}</span>
+    {stage.providers?.length ? <ProviderBreakdown providers={stage.providers}/> : null}
   </li>;
 }
 function Lane({title,lane}:{title:string;lane:ActivityLane}) {
