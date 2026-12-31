@@ -56,7 +56,11 @@ def _valid_board(provider, board):
         return _GEM_BOARD.fullmatch(board) is not None
     if provider == "recruitee":
         return RECRUITEE_BOARD.fullmatch(board) is not None
-    return (provider in {"teamtailor", "breezy", "pinpoint"}
+    if provider == "teamtailor":
+        from job_scout.teamtailor_identity import valid_teamtailor_identity
+
+        return valid_teamtailor_identity(board, "1")
+    return (provider in {"breezy", "pinpoint"}
             and re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", board) is not None)
 
 

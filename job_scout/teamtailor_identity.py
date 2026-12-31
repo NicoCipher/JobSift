@@ -2,7 +2,9 @@
 
 import re
 
-_BOARD = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+# US/North American hosted boards have a distinct .na namespace.
+# Keep it as part of the exact board identity, never alias a global host.
+_BOARD = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.na)?")
 _POST = re.compile(r"[1-9][0-9]{0,19}")
 _URL = re.compile(
     r"https://(" + _BOARD.pattern + r")\.teamtailor\.com/jobs/(" + _POST.pattern
