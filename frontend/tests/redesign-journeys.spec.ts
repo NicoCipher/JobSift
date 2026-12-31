@@ -356,13 +356,13 @@ test("The schedule, protected search readiness, and delivery cap are separate fa
   const home = page.locator(".operator-driving-home");
   await expect(home.getByRole("heading", { name: "No batches waiting" })).toBeVisible();
   await expect(home.getByText(/a new search or delivery is not confirmed/)).toBeVisible();
-  await expect(home.getByText("Links counted today", { exact: true })).toBeVisible();
+  await expect(home.getByText("Links counted in report", { exact: true })).toBeVisible();
   await expect(home.locator(".operator-driving-metrics dd")).toHaveText(["1", "108", "0"]);
-  const usage = home.getByRole("progressbar", { name: "Daily cap usage" });
+  const usage = home.getByRole("progressbar", { name: "Reported cap usage" });
   await expect(usage).toHaveAttribute("aria-valuemax", "100");
   await expect(usage).toHaveAttribute("aria-valuenow", "100");
   await expect(usage).toHaveAttribute("aria-valuetext", "108 links counted toward a cap of 100");
-  await expect(page.getByText(/108% of daily cap used/)).toBeVisible();
+  await expect(page.getByText(/108% of daily cap in the latest report/)).toBeVisible();
   const manual = page.locator("#manual-controls");
   if (await manual.locator("summary").first().isVisible() && await manual.evaluate(el => el.tagName === "DETAILS" && !(el as HTMLDetailsElement).open)) {
     await manual.locator("summary").first().click();
@@ -372,14 +372,14 @@ test("The schedule, protected search readiness, and delivery cap are separate fa
   await expect(page.getByRole("button", { name: "Source now" })).toHaveCount(0);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(361);
   await page.goto("/clients");
-  await expect(page.locator(".js-sheets-metrics").getByText("Links counted today")).toBeVisible();
-  await expect(page.getByText(/Counted links include observed Sheet rows and confirmed batches/)).toBeVisible();
-  await expect(page.locator(".js-sheet-row").getByText("108 counted today", { exact: true })).toBeVisible();
+  await expect(page.locator(".js-sheets-metrics").getByText("Links counted in report")).toBeVisible();
+  await expect(page.getByText(/Counted links include observed rows and delivered batches/)).toBeVisible();
+  await expect(page.locator(".js-sheet-row").getByText("108 counted in report", { exact: true })).toBeVisible();
   complete = false;
   await page.goto("/operations");
   await expect(home.getByRole("heading", { name: "Waiting for a verified update" })).toBeVisible();
   await expect(usage).not.toHaveAttribute("aria-valuenow", /.+/);
-  await expect(usage).toHaveAttribute("aria-valuetext", "Daily cap usage unknown");
+  await expect(usage).toHaveAttribute("aria-valuetext", "Reported cap usage unknown");
   await expect(home.locator(".operator-driving-metrics dd")).toHaveText(["—", "—", "—"]);
   expect(dispatches).toBe(0);
 });

@@ -734,7 +734,7 @@ export function ClientWorkspace({
         <div className="js-sheets-summary-wrap">
           <dl className="operator-driving-metrics js-sheets-metrics" aria-label="Sheets summary">
             <div>
-              <dt><UiIcon name="send" size={12} /> Links counted today</dt>
+              <dt><UiIcon name="send" size={12} /> Links counted in report</dt>
               <dd>{totalSent === null ? "—" : totalSent.toLocaleString()}{totalQuota !== null ? <span className="js-metric-denom">/{totalQuota.toLocaleString()}</span> : null}</dd>
             </div>
             <div>
@@ -748,7 +748,7 @@ export function ClientWorkspace({
           </dl>
           <p className="js-scope-note">
             {canonicalOnly ? "Full connected-Sheet totals are not verified." : targeted ? "One registration is confirmed below. Full connected-Sheet totals are not verified." :
-              <>Daily cap totals across all {configured.length} connected sheet{configured.length === 1 ? "" : "s"} (including paused). Counted links include observed Sheet rows and confirmed batches.</>}
+              <>Daily cap totals across all {configured.length} connected sheet{configured.length === 1 ? "" : "s"} (including paused). Counted links include observed rows and delivered batches. Older Sheet history may not be included.</>}
           </p>
         </div>
 
@@ -886,7 +886,7 @@ export function ClientWorkspace({
                   ) : null}
 
                   <p className="js-sheet-meta-line">
-                    <span><strong>{count(stateVerified ? state?.delivered_today : null)}</strong> counted today</span>
+                    <span><strong>{count(stateVerified ? state?.delivered_today : null)}</strong> counted in report</span>
                     <span aria-hidden="true">·</span>
                     <span><strong>{count(waiting)}</strong> waiting</span>
                     <span aria-hidden="true">·</span>

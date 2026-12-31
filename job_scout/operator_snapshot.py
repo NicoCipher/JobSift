@@ -13,6 +13,7 @@ import json
 import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -22,11 +23,13 @@ from job_scout.delivery_destinations import (
     logical_destination,
 )
 from job_scout.delivery_profiles import (
+    _DELIVERED_ROWS_SQL,
+    _POSTGRES_DELIVERED_ROWS_SQL,
     ClientDeliveryProfile,
     ClientDeliveryProfileStore,
     delivery_profile_control_id,
-    frozen_delivered_links,
 )
+from job_scout.normalization.core import canonicalize_url
 from job_scout.operator_clients import sheet_binding_sha256
 from job_scout.operator_transport import seal_evidence, transport_key
 from job_scout.storage.daily_batches import DailyBatchStore
@@ -135,13 +138,33 @@ def _day_window(
     return start_local.astimezone(UTC), end_local.astimezone(UTC)
 
 
-def _delivered_today(
+# The cap reader remains unchanged. The operator's existing scoped frozen-row
+# query projects one additional scalar: a verified, exact-bound append witness.
+# Neither the digests nor the request JSON are transferred to the operator.
+_SQLITE_RECEIPT_WITNESS = """CASE WHEN b.purpose='verified'
+ AND length(b.export_before_sha256)=64 AND b.export_before_sha256 NOT GLOB '*[^0-9a-f]*'
+ AND length(b.export_after_sha256)=64 AND b.export_after_sha256 NOT GLOB '*[^0-9a-f]*'
+ AND b.export_before_sha256<>b.export_after_sha256
+ AND (CASE WHEN json_valid(b.request_json)
+      THEN json_extract(b.request_json,'$.destination_config_sha256') END)=?
+ THEN 1 ELSE 0 END AS receipt_bound"""
+_POSTGRES_RECEIPT_WITNESS = """CASE WHEN b.purpose='verified'
+ AND b.export_before_sha256 ~ '^[0-9a-f]{64}$'
+ AND b.export_after_sha256 ~ '^[0-9a-f]{64}$'
+ AND b.export_before_sha256<>b.export_after_sha256
+ AND (CASE WHEN pg_input_is_valid(b.request_json,'jsonb')
+      THEN b.request_json::jsonb->>'destination_config_sha256' END)=?
+ THEN 1 ELSE 0 END AS receipt_bound"""
+
+
+def _today_delivery_report(
     connection,
     *,
     profile: ClientDeliveryProfile,
     destination: str,
+    binding_sha256: str,
     observed_at: datetime,
-) -> int:
+) -> dict[str, object]:
     start, end = _day_window(profile, observed_at)
     links = {
         row["normalized_url"]
@@ -149,17 +172,44 @@ def _delivered_today(
             "SELECT normalized_url FROM destination_observed_links "
             "WHERE client_id=? AND destination=? "
             "AND first_observed_at>=? AND first_observed_at<?",
-            (
-                profile.client_id,
-                destination,
-                start.isoformat(),
-                end.isoformat(),
-            ),
+            (profile.client_id, destination, start.isoformat(), end.isoformat()),
         ).fetchall()
     }
-    links.update(frozen_delivered_links(connection, client_id=profile.client_id,
-                                        destination=destination, start=start, end=end))
-    return len(links)
+    postgres = getattr(connection, "is_postgres", False)
+    query = _POSTGRES_DELIVERED_ROWS_SQL if postgres else _DELIVERED_ROWS_SQL
+    witness = _POSTGRES_RECEIPT_WITNESS if postgres else _SQLITE_RECEIPT_WITNESS
+    query = query.replace("SELECT ", f"SELECT {witness}, ", 1)
+    confirmed: set[str] = set()
+    unconfirmed: set[str] = set()
+    unknown_row = False
+    for row in connection.execute(
+        query, (binding_sha256, profile.client_id, destination, start.isoformat(), end.isoformat()),
+    ).fetchall():
+        export = json.loads(row["export_row_json"])
+        raw = export.get("Job Link", "")
+        link = str(raw).strip()
+        if not link:
+            unknown_row = True
+            continue
+        identity = canonicalize_url(link)
+        # Preserve the historical union, including its unusual legacy coercions.
+        links.add(identity)
+        try:
+            parsed = urlsplit(link)
+            valid_url = isinstance(raw, str) and parsed.scheme in {"http", "https"} and bool(parsed.hostname)
+        except ValueError:
+            valid_url = False
+        if row["receipt_bound"] == 1 and valid_url:
+            confirmed.add(identity)
+        else:
+            unconfirmed.add(identity)
+    return {
+        "delivered_today": len(links),
+        "receipt_confirmed_links": len(confirmed),
+        "receipt_report_complete": not unknown_row and not (unconfirmed - confirmed),
+        "delivery_report_window_start": start.isoformat(),
+        "delivery_report_window_end": end.isoformat(),
+    }
 
 
 def _pending_batch(connection, *, client_id: str, destination: str, profile_id: str):
@@ -344,10 +394,11 @@ def snapshot(repository) -> dict[str, object]:
                         if operator_row is not None
                         else None
                     ),
-                    "delivered_today": _delivered_today(
+                    **_today_delivery_report(
                         connection,
                         profile=profile,
                         destination=destination,
+                        binding_sha256=destination_row["config_sha256"],
                         observed_at=observed_at,
                     ),
                     "pending_batch": _pending_batch(

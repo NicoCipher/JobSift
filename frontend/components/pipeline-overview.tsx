@@ -130,7 +130,7 @@ export function HeroDailyProgress({
   return (
     <div className="js-hero-progress">
       <div className="js-hero-progress-head">
-        <span className="js-hero-progress-label">Daily cap used · {scopeLabel}</span>
+        <span className="js-hero-progress-label">Reported cap usage · {scopeLabel}</span>
         <span className="js-hero-progress-val">
           {deliveredToday === null ? "—" : deliveredToday.toLocaleString()}
           <span> / {dailyTarget === null ? "—" : dailyTarget.toLocaleString()}</span>
@@ -142,8 +142,8 @@ export function HeroDailyProgress({
         aria-valuemin={0}
         aria-valuemax={dailyTarget !== null && dailyTarget > 0 ? dailyTarget : 100}
         aria-valuenow={deliveredToday !== null && dailyTarget !== null && dailyTarget > 0 ? Math.min(deliveredToday, dailyTarget) : undefined}
-        aria-valuetext={ratio === null ? "Daily cap usage unknown" : `${deliveredToday} links counted toward a cap of ${dailyTarget}`}
-        aria-label="Daily cap usage"
+        aria-valuetext={ratio === null ? "Reported cap usage unknown" : `${deliveredToday} links counted toward a cap of ${dailyTarget}`}
+        aria-label="Reported cap usage"
       >
         <div
           className="js-fill"
@@ -177,7 +177,7 @@ export function BudgetGuardrailsPanel({
         <div className="js-meter-head">
           <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
             <span className="operator-eyebrow">Daily limit</span>
-            <h3 className="js-rail-title">Links counted today</h3>
+            <h3 className="js-rail-title">Links counted in report</h3>
           </div>
           <div className="js-meter-val">
             {deliveredToday === null ? "—" : deliveredToday.toLocaleString()}
@@ -190,8 +190,8 @@ export function BudgetGuardrailsPanel({
           aria-valuemin={0}
           aria-valuemax={dailyTarget !== null && dailyTarget > 0 ? dailyTarget : 100}
           aria-valuenow={deliveredToday !== null && dailyTarget !== null && dailyTarget > 0 ? Math.min(deliveredToday, dailyTarget) : undefined}
-          aria-valuetext={ratio === null ? "Daily cap usage unknown" : `${deliveredToday} links counted toward a cap of ${dailyTarget}`}
-          aria-label="Daily cap usage"
+          aria-valuetext={ratio === null ? "Reported cap usage unknown" : `${deliveredToday} links counted toward a cap of ${dailyTarget}`}
+          aria-label="Reported cap usage"
         >
           <div
             className="js-fill"
@@ -201,8 +201,8 @@ export function BudgetGuardrailsPanel({
         </div>
         <p className="metadata">
           {ratio === null
-            ? "Daily cap usage unavailable. A dash means unknown, not zero."
-            : `${ratio}% of daily cap used (${scopeLabel}). Includes observed Sheet rows and confirmed batches.`}
+            ? "Reported cap usage unavailable. A dash means unknown, not zero."
+            : `${ratio}% of daily cap in the latest report (${scopeLabel}). Includes observed rows and delivered batches; older Sheet history may not be included.`}
         </p>
       </div>
 

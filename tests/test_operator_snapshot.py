@@ -491,3 +491,78 @@ def exercise_delivered_today_projection(repo):
 
 def test_delivered_today_snapshot_historical_rows_and_scope(tmp_path):
     exercise_delivered_today_projection(SQLiteRepository(tmp_path / "delivered-count.sqlite3"))
+
+
+def exercise_receipt_delivery_report(repo):
+    """A real fake-Sheet append/readback, not a guessed status or write count."""
+    from test_job34_paired_delivery import US, Sheet, destination, posting, prepare, publish
+
+    from job_scout.delivery_destinations import paired_legacy_destination
+    from job_scout.operator_snapshot import _today_delivery_report
+
+    sheet = Sheet("receipt-us")
+    dest = destination(repo, US, sheet)
+    store = ClientDeliveryProfileStore(repo)
+    profile = store.upsert(
+        client_id=US, destination_id=dest.destination_id, sourcing_plan_id=US,
+        daily_quota=10, status="active", delivery_mode="review", timezone="Africa/Lagos",
+    )
+    manual = "https://example.invalid/manual"
+    sheet.values.append(["Manual role", "Manual employer", manual, "", "", "", ""])
+    store.reconcile_destination_sheet(profile, gateway=sheet)
+    batch = prepare(repo, dest, "receipt-report", [
+        posting(40201, ["United States"]), posting(40202, ["United States"]),
+    ])
+    assert batch.selected_count == 2
+    assert publish(repo, batch, sheet).status == "delivered"
+    assert publish(repo, batch, sheet).status == "delivered"
+    assert sheet.append_calls == 1 and len(sheet.values) == 4
+    store.reconcile_destination_sheet(profile, gateway=sheet)
+    now = datetime.now(UTC)
+    start, end = _day_window(profile, now)
+
+    def report(at=now, binding=dest.config_sha256):
+        with repo.connect() as c:
+            return _today_delivery_report(c, profile=profile, destination=dest.logical_uri,
+                                          binding_sha256=binding, observed_at=at)
+
+    actual = report()
+    assert actual == {
+        "delivered_today": 3, "receipt_confirmed_links": 2,
+        "receipt_report_complete": True,
+        "delivery_report_window_start": start.isoformat(), "delivery_report_window_end": end.isoformat(),
+    }
+    state = next(r for r in snapshot(repo)["profiles"] if r["profile_id"] == delivery_profile_control_id(US, dest.destination_id))
+    assert all(state[k] == v for k, v in actual.items())
+    assert "example.invalid" not in json.dumps(state)
+    assert report(at=end)["receipt_confirmed_links"] == 0
+    assert report(at=end)["delivered_today"] == 0
+    wrong_binding = report(binding="0" * 64)
+    assert wrong_binding["delivered_today"] == 3
+    assert wrong_binding["receipt_confirmed_links"] == 0
+    assert wrong_binding["receipt_report_complete"] is False
+
+    # A prior-day legacy observation re-seen on the registered URI is still
+    # included by the existing operator snapshot, but not the writer's quota.
+    # Preserve the snapshot union and report its scope honestly in the UI.
+    alias = paired_legacy_destination(US, dest)
+    old_link = "https://example.invalid/previous-day-reobserved"
+    with repo.connect() as c:
+        for locator, timestamp in ((alias, start - timedelta(microseconds=1)), (dest.logical_uri, start)):
+            c.execute("INSERT INTO destination_observed_links "
+                      "(client_id,destination,normalized_url,first_observed_at) VALUES (?,?,?,?)",
+                      (US, locator, old_link, timestamp.isoformat()))
+    assert report()["delivered_today"] == 4
+    assert store.delivered_today(profile, now=now) == 3
+    assert report()["receipt_confirmed_links"] == 2
+
+    # A delivered flag without exact receipt evidence cannot become a confirmed count.
+    with repo.connect() as c:
+        c.execute("UPDATE daily_batches SET export_after_sha256=export_before_sha256 WHERE batch_id=?", (batch.batch_id,))
+    degraded = report()
+    assert degraded["delivered_today"] == 4
+    assert degraded["receipt_confirmed_links"] == 0 and degraded["receipt_report_complete"] is False
+
+
+def test_receipt_delivery_report(tmp_path):
+    exercise_receipt_delivery_report(SQLiteRepository(tmp_path / "receipt-report.sqlite3"))

@@ -51,7 +51,9 @@ test("owner control status uses the exact rerun attempt, not cached evidence fro
       return new Response("JOBSIFT_OPERATOR_STATE=" + JSON.stringify({
         schema_version: "operator-state-v1", observed_at: updated(), control_request_id: requestId,
         profiles: [{ profile_id: profileId, profile_status: attempt === 1 ? "paused" : "active",
-          operator_managed: true, daily_quota: attempt === 1 ? 10 : 20 }], truncated: false,
+          operator_managed: true, daily_quota: attempt === 1 ? 10 : 20,
+          delivered_today: 3, receipt_confirmed_links: attempt === 1 ? 2 : 4, receipt_report_complete: true,
+          delivery_report_window_start: "2026-12-23T23:00:00Z", delivery_report_window_end: "2026-12-24T23:00:00Z" }], truncated: false,
       }));
     }
     if (url.endsWith(`/actions/jobs/${930000 + attempt}/logs`)) {
@@ -78,6 +80,7 @@ test("owner control status uses the exact rerun attempt, not cached evidence fro
     expect(first.complete).toBe(true);
     expect(first.confirmed_control_request_id).toBe(requestId);
     expect(first.profiles[0]).toMatchObject({ profile_status: "paused", daily_quota: 10,
+      delivered_today: 3, delivery_report: {confirmedLinks:2,complete:true,windowStart:"2026-12-23T23:00:00.000Z",windowEnd:"2026-12-24T23:00:00.000Z"},
       client_funnel: { overall: { retained_evaluated: 10 }, delivery: { selected_count: 1 } } });
     const firstReads = evidenceReads;
     await load();
@@ -89,7 +92,7 @@ test("owner control status uses the exact rerun attempt, not cached evidence fro
     expect(second.observed_at).toBe("2026-12-24T09:02:00.000Z");
     expect(second.confirmed_control_request_id).toBe(requestId);
     expect(second.confirmed_run).toMatchObject({ run_attempt: 2, url: base + runId + "/attempts/2" });
-    expect(second.profiles[0]).toMatchObject({ profile_status: "active", daily_quota: 20,
+    expect(second.profiles[0]).toMatchObject({ profile_status: "active", daily_quota: 20, delivery_report:null,
       client_funnel: { overall: { retained_evaluated: 20 }, delivery: { selected_count: 2 } } });
     expect(paths.some((url) => url.includes(`/attempts/2/jobs?`))).toBe(true);
     const secondReads = evidenceReads;

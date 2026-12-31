@@ -1,3 +1,4 @@
+import { projectReceiptReport, type ReceiptReport } from "@/lib/delivery-report";
 import { NextRequest, NextResponse } from "next/server";
 import { isOwner, ownerAuthConfigured, ownerApiGuard } from "../../../../lib/owner-auth";
 import { issueOperatorCapability, operatorCapabilityKey } from "../../../../lib/operator-capability";
@@ -86,6 +87,7 @@ type ProfileSnapshot = {
   daily_quota: number | null;
   sheet_status: string | null;
   delivered_today: number | null;
+  delivery_report: ReceiptReport | null;
   batch_id: string | null;
   batch_status: string | null;
   requested_quota: number | null;
@@ -312,6 +314,7 @@ function authoritativeProfile(value: unknown): ProfileSnapshot | null {
     daily_quota: integer(source.daily_quota),
     sheet_status: textValue(source.sheet_status, 32),
     delivered_today: integer(source.delivered_today),
+    delivery_report: projectReceiptReport(source),
     batch_id: batchId,
     batch_status: textValue(pending?.status, 32),
     requested_quota: integer(pending?.requested_quota),
