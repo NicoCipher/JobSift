@@ -124,13 +124,13 @@ export function HeroDailyProgress({
 }) {
   const ratio =
     deliveredToday !== null && dailyTarget !== null && dailyTarget > 0
-      ? Math.min(100, Math.round((deliveredToday / dailyTarget) * 100))
+      ? Math.round((deliveredToday / dailyTarget) * 100)
       : null;
 
   return (
     <div className="js-hero-progress">
       <div className="js-hero-progress-head">
-        <span className="js-hero-progress-label">Delivered today · {scopeLabel}</span>
+        <span className="js-hero-progress-label">Daily cap used · {scopeLabel}</span>
         <span className="js-hero-progress-val">
           {deliveredToday === null ? "—" : deliveredToday.toLocaleString()}
           <span> / {dailyTarget === null ? "—" : dailyTarget.toLocaleString()}</span>
@@ -140,14 +140,15 @@ export function HeroDailyProgress({
         className="js-track"
         role="progressbar"
         aria-valuemin={0}
-        aria-valuemax={dailyTarget ?? 100}
-        aria-valuenow={deliveredToday ?? 0}
-        aria-label="Daily delivered links"
+        aria-valuemax={dailyTarget !== null && dailyTarget > 0 ? dailyTarget : 100}
+        aria-valuenow={deliveredToday !== null && dailyTarget !== null && dailyTarget > 0 ? Math.min(deliveredToday, dailyTarget) : undefined}
+        aria-valuetext={ratio === null ? "Daily cap usage unknown" : `${deliveredToday} links counted toward a cap of ${dailyTarget}`}
+        aria-label="Daily cap usage"
       >
         <div
           className="js-fill"
           data-tone={ratio !== null && ratio >= 90 ? "amber" : "emerald"}
-          style={{ width: `${ratio ?? 0}%` }}
+          style={{ width: `${Math.min(100, ratio ?? 0)}%` }}
         />
       </div>
     </div>
@@ -167,7 +168,7 @@ export function BudgetGuardrailsPanel({
 }) {
   const ratio =
     deliveredToday !== null && dailyTarget !== null && dailyTarget > 0
-      ? Math.min(100, Math.round((deliveredToday / dailyTarget) * 100))
+      ? Math.round((deliveredToday / dailyTarget) * 100)
       : null;
 
   return (
@@ -175,8 +176,8 @@ export function BudgetGuardrailsPanel({
       <div className="js-meter-block">
         <div className="js-meter-head">
           <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-            <span className="operator-eyebrow">Daily goal</span>
-            <h3 className="js-rail-title">Delivered today</h3>
+            <span className="operator-eyebrow">Daily limit</span>
+            <h3 className="js-rail-title">Links counted today</h3>
           </div>
           <div className="js-meter-val">
             {deliveredToday === null ? "—" : deliveredToday.toLocaleString()}
@@ -187,20 +188,21 @@ export function BudgetGuardrailsPanel({
           className="js-track"
           role="progressbar"
           aria-valuemin={0}
-          aria-valuemax={dailyTarget ?? 100}
-          aria-valuenow={deliveredToday ?? 0}
-          aria-label="Daily delivered links"
+          aria-valuemax={dailyTarget !== null && dailyTarget > 0 ? dailyTarget : 100}
+          aria-valuenow={deliveredToday !== null && dailyTarget !== null && dailyTarget > 0 ? Math.min(deliveredToday, dailyTarget) : undefined}
+          aria-valuetext={ratio === null ? "Daily cap usage unknown" : `${deliveredToday} links counted toward a cap of ${dailyTarget}`}
+          aria-label="Daily cap usage"
         >
           <div
             className="js-fill"
             data-tone={ratio !== null && ratio >= 90 ? "amber" : "emerald"}
-            style={{ width: `${ratio ?? 0}%` }}
+            style={{ width: `${Math.min(100, ratio ?? 0)}%` }}
           />
         </div>
         <p className="metadata">
           {ratio === null
-            ? "Verified delivery total unavailable. A dash means unknown, not zero."
-            : `${ratio}% of daily cap confirmed delivered (${scopeLabel}).`}
+            ? "Daily cap usage unavailable. A dash means unknown, not zero."
+            : `${ratio}% of daily cap used (${scopeLabel}). Includes observed Sheet rows and confirmed batches.`}
         </p>
       </div>
 
