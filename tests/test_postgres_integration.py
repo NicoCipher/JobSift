@@ -1763,6 +1763,29 @@ def test_postgres_operator_receipt_delivery_report(migration_database):
     exercise_receipt_delivery_report(PostgresRepository(migration_database))
 
 
+def test_postgres_operator_legacy_receipt_report_preserves_count(migration_database):
+    from test_operator_snapshot import exercise_receipt_delivery_report
+
+    from job_scout.operator_snapshot import snapshot
+
+    # migration_database creates/drops an isolated temporary database. Model
+    # the observed older schema after seeding actual frozen delivery evidence.
+    repo = PostgresRepository(migration_database)
+    exercise_receipt_delivery_report(repo)
+    with repo.connect() as connection:
+        connection.execute("ALTER TABLE daily_batches DROP COLUMN purpose")
+        assert not any(
+            row["name"] == "purpose"
+            for row in connection.execute("PRAGMA table_info(daily_batches)").fetchall()
+        )
+    state = snapshot(PostgresRepository(migration_database, initialized_only=True))
+    assert len(state["profiles"]) == 1
+    profile = state["profiles"][0]
+    assert profile["delivered_today"] == 4
+    assert profile["receipt_confirmed_links"] == 0
+    assert profile["receipt_report_complete"] is False
+
+
 def test_postgres_warm_destination_observations(migration_database, monkeypatch):
     from test_warm_destination_observations import exercise_warm_destination_observations
 

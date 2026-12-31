@@ -566,3 +566,49 @@ def exercise_receipt_delivery_report(repo):
 
 def test_receipt_delivery_report(tmp_path):
     exercise_receipt_delivery_report(SQLiteRepository(tmp_path / "receipt-report.sqlite3"))
+
+
+def test_legacy_receipt_report_counts_links_without_inventing_witness():
+    import sqlite3
+
+    from job_scout.operator_snapshot import _today_delivery_report
+
+    with sqlite3.connect(":memory:") as connection:
+        connection.row_factory = sqlite3.Row
+        connection.executescript("""
+            CREATE TABLE daily_batches (
+                batch_id TEXT, client_id TEXT, destination TEXT, status TEXT,
+                delivered_at TEXT, request_json TEXT, export_before_sha256 TEXT,
+                export_after_sha256 TEXT
+            );
+            CREATE TABLE daily_batch_items (batch_id TEXT, export_row_json TEXT);
+            CREATE TABLE destination_observed_links (
+                client_id TEXT, destination TEXT, normalized_url TEXT, first_observed_at TEXT
+            );
+        """)
+        now = datetime(2026, 12, 31, 12, tzinfo=UTC)
+        stamp = now.isoformat()
+        binding = "a" * 64
+        connection.execute("INSERT INTO daily_batches VALUES (?,?,?,?,?,?,?,?)",
+            ("batch", "client", "sheet", "delivered", stamp,
+             json.dumps({"destination_config_sha256": binding}), "b" * 64, "c" * 64))
+        connection.execute("INSERT INTO daily_batch_items VALUES (?,?)",
+            ("batch", json.dumps({"Job Link": "https://example.invalid/receipt"})))
+        connection.execute("INSERT INTO destination_observed_links VALUES (?,?,?,?)",
+            ("client", "sheet", "https://example.invalid/manual", stamp))
+        profile = SimpleNamespace(client_id="client", timezone="UTC")
+        actual = _today_delivery_report(
+            connection, profile=profile, destination="sheet",
+            binding_sha256=binding, observed_at=now,
+        )
+        assert actual["delivered_today"] == 2
+        assert actual["receipt_confirmed_links"] == 0
+        assert actual["receipt_report_complete"] is False
+        empty = _today_delivery_report(
+            connection, profile=profile, destination="sheet",
+            binding_sha256=binding, observed_at=now + timedelta(days=1),
+        )
+        assert empty["delivered_today"] == 0
+        assert empty["receipt_confirmed_links"] == 0
+        assert empty["receipt_report_complete"] is False
+        assert "example.invalid" not in json.dumps(actual)
