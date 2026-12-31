@@ -47,6 +47,11 @@ StoragePolicy = Literal["delta_only", "review_only_no_production_write"]
 
 CHECKPOINT_SCHEMA_VERSION = 1
 DEFAULT_MAX_CHECKPOINT_BYTES = 16_000_000
+# Exact defaults accepted by the original schema-v1 reader.
+_POSTING_CHECKPOINT_DEFAULTS: dict[str, str | None] = {
+    "pub": None, "sig": "", "status": "active", "first_seen": "", "last_seen": "",
+    "rev": None, "highest_pub": None,
+}
 _VALID_ACTIVATION_TIERS = frozenset({"production_active", "canary_only", "review_only"})
 _VALID_FETCH_MODES = frozenset({"index_only", "feed_xml", "board_json"})
 _VALID_STORAGE_POLICIES = frozenset({"delta_only", "review_only_no_production_write"})
@@ -442,7 +447,12 @@ class BoardCheckpoint:
             "postings": {
                 pid: {
                     key: value for key, value in asdict(rec).items()
-                    if key not in {"rev", "highest_pub"} or value is not None
+                    # The schema-v1 reader already supplies these exact defaults.
+                    # Most historical tombstones have neither pub nor sig; avoid
+                    # writing those redundant fields for every posting. Keep all
+                    # IDs and non-default evidence, including closed status and
+                    # highest proven publication time, for backward-compatible replay.
+                    if value != _POSTING_CHECKPOINT_DEFAULTS[key]
                 }
                 for pid, rec in sorted(self.postings.items())
             },

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -12,8 +13,10 @@ import pytest
 from job_scout.incremental_funnel import (
     ADAPTER_CONTRACTS,
     TWELVE_ATS_PROVIDERS,
+    BoardCheckpoint,
     IncrementalCheckpointStore,
     IncrementalFunnel,
+    PostingCheckpointRecord,
     PostingSnapshot,
     digest_content,
     discover_registered_providers,
@@ -225,6 +228,69 @@ def test_checkpoint_checksum_tamper_rejected() -> None:
     with pytest.raises(ValueError, match="checksum mismatch"):
         IncrementalCheckpointStore.from_bytes(json.dumps(raw).encode("utf-8"))
 
+
+
+def test_checkpoint_omits_only_reader_defaults_and_preserves_legacy_v1() -> None:
+    active = PostingCheckpointRecord(
+        pub=T0.isoformat(), sig="digest", status="active", first_seen=T0.isoformat(),
+        last_seen=T1.isoformat(), rev="revision", highest_pub=T1.isoformat(),
+    )
+    closed = PostingCheckpointRecord(
+        pub=None, sig="", status="closed", first_seen=T0.isoformat(),
+        last_seen=T2.isoformat(), highest_pub=T1.isoformat(),
+    )
+    board = BoardCheckpoint(provider="ashby", board_id="sample", etag='"v1"',
+                            postings={"active-id": active, "closed-id": closed})
+    # Build an actual pre-change schema-v1 envelope, including redundant defaults.
+    old_board = board.to_dict()
+    old_board["postings"] = {
+        pid: {k: v for k, v in asdict(rec).items() if k not in {"rev", "highest_pub"} or v is not None}
+        for pid, rec in board.postings.items()
+    }
+    payload = {"schema_version": 1, "boards": {"ashby:sample": old_board}}
+    def canonical(obj):
+        return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    old_bytes = canonical({"sha256": hashlib.sha256(canonical(payload)).hexdigest(), "payload": payload})
+    store = IncrementalCheckpointStore.from_bytes(old_bytes)
+    compact = store.export_bytes()
+    records = json.loads(compact)["payload"]["boards"]["ashby:sample"]["postings"]
+    assert "status" not in records["active-id"]
+    assert "pub" not in records["closed-id"] and "sig" not in records["closed-id"]
+    assert records["closed-id"]["status"] == "closed"
+    assert records["closed-id"]["highest_pub"] == T1.isoformat()
+    assert len(compact) < len(old_bytes)
+    assert IncrementalCheckpointStore.from_bytes(compact).get("ashby", "sample") == board
+
+
+def test_checkpoint_compaction_fits_tombstone_history_without_relaxing_cap(tmp_path: Path) -> None:
+    # Shape observed in a scheduled inventory: many closed posting identities
+    # with absent pub/sig, alongside active and otherwise non-default records.
+    tombstone = PostingCheckpointRecord(None, "", "closed", T0.isoformat(), T1.isoformat())
+    active = PostingCheckpointRecord(T0.isoformat(), "digest", "active", T0.isoformat(), T2.isoformat())
+    board = BoardCheckpoint(provider="greenhouse", board_id="large", postings={
+        **{f"closed-{i}": tombstone for i in range(1000)}, "active": active,
+    })
+    store = IncrementalCheckpointStore()
+    store.put(board)
+    compact = store.export_bytes()
+    legacy = board.to_dict()
+    legacy["postings"] = {pid: {k: v for k, v in asdict(rec).items()
+                                if k not in {"rev", "highest_pub"} or v is not None}
+                            for pid, rec in board.postings.items()}
+    old_payload = {"schema_version": 1, "boards": {"greenhouse:large": legacy}}
+    old_body = json.dumps(old_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    old_size = len(json.dumps({"sha256": hashlib.sha256(old_body).hexdigest(), "payload": old_payload},
+                              sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode())
+    assert old_size > len(compact) + 10_000
+    capped = IncrementalCheckpointStore(max_bytes=len(compact))
+    capped.put(board)
+    path = tmp_path / "checkpoint.json"
+    assert capped.save_atomic(path) == len(compact)
+    assert IncrementalCheckpointStore.load(path, max_bytes=len(compact)).get("greenhouse", "large") == board
+    capped.max_bytes -= 1
+    with pytest.raises(ValueError, match="checkpoint exceeds bounded cap"):
+        capped.save_atomic(path)
+    assert path.read_bytes() == compact
 
 def _make_empty_checkpoint():
     from job_scout.incremental_funnel import BoardCheckpoint

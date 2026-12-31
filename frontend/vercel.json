@@ -53,7 +53,8 @@
       "cipher/inventory-backup-verification": false,
       "cipher/discovery-timeout-recovery": false,
       "cipher/ordinary-repeat-invalid-cooldown": false,
-      "cipher/job-status-clarity": false
+      "cipher/job-status-clarity": false,
+      "cipher/compact-incremental-checkpoint": false
     }
   },
   "schedules": {
