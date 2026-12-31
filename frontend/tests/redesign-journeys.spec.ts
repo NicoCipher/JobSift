@@ -340,6 +340,50 @@ test("Sheets summary and cards stay readable without horizontal overflow on 390p
 });
 
 
+test("The schedule, protected search readiness, and delivery cap are separate facts", async ({ page }) => {
+  test.skip(process.env.NEXT_PUBLIC_JOBSIFT_OPERATOR === "1", "Runs in isolated fixture mode.");
+  const profile = { ...sampleProfiles()[0], delivered_today: 108, daily_quota: 100 };
+  let complete = true;
+  let dispatches = 0;
+  await page.route("**/api/control/status**", route => route.fulfill({
+    status: 200, contentType: "application/json",
+    body: JSON.stringify(statusPayload({ profiles: [profile], complete,
+      inventory_state: "active", source_runtime: { ready: false, request: null } })),
+  }));
+  await page.route("**/api/control/dispatch**", route => { dispatches++; return route.abort(); });
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.goto("/operations");
+  const home = page.locator(".operator-driving-home");
+  await expect(home.getByRole("heading", { name: "No batches waiting" })).toBeVisible();
+  await expect(home.getByText(/a new search or delivery is not confirmed/)).toBeVisible();
+  await expect(home.getByText("Links counted today", { exact: true })).toBeVisible();
+  await expect(home.locator(".operator-driving-metrics dd")).toHaveText(["1", "108", "0"]);
+  const usage = home.getByRole("progressbar", { name: "Daily cap usage" });
+  await expect(usage).toHaveAttribute("aria-valuemax", "100");
+  await expect(usage).toHaveAttribute("aria-valuenow", "100");
+  await expect(usage).toHaveAttribute("aria-valuetext", "108 links counted toward a cap of 100");
+  await expect(page.getByText(/108% of daily cap used/)).toBeVisible();
+  const manual = page.locator("#manual-controls");
+  if (await manual.locator("summary").first().isVisible() && await manual.evaluate(el => el.tagName === "DETAILS" && !(el as HTMLDetailsElement).open)) {
+    await manual.locator("summary").first().click();
+  }
+  await expect(page.getByText("Inventory schedule: Enabled", { exact: true })).toBeVisible();
+  await expect(page.getByText(/Protected US search is unavailable/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Source now" })).toHaveCount(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(361);
+  await page.goto("/clients");
+  await expect(page.locator(".js-sheets-metrics").getByText("Links counted today")).toBeVisible();
+  await expect(page.getByText(/Counted links include observed Sheet rows and confirmed batches/)).toBeVisible();
+  await expect(page.locator(".js-sheet-row").getByText("108 counted today", { exact: true })).toBeVisible();
+  complete = false;
+  await page.goto("/operations");
+  await expect(home.getByRole("heading", { name: "Waiting for a verified update" })).toBeVisible();
+  await expect(usage).not.toHaveAttribute("aria-valuenow", /.+/);
+  await expect(usage).toHaveAttribute("aria-valuetext", "Daily cap usage unknown");
+  await expect(home.locator(".operator-driving-metrics dd")).toHaveText(["—", "—", "—"]);
+  expect(dispatches).toBe(0);
+});
+
 test("Held protected source remains a fixed workflow link with no live dispatch", async ({ page }) => {
   test.skip(process.env.NEXT_PUBLIC_JOBSIFT_OPERATOR === "1", "Runs in isolated fixture mode.");
   let dispatches = 0;
@@ -360,7 +404,7 @@ test("Held protected source remains a fixed workflow link with no live dispatch"
   await expect(link).toHaveAttribute("href", "https://github.com/NicoCipher/JobSift/actions/workflows/refresh-live-inventory.yml");
   await expect(link).toHaveAttribute("rel", "noopener noreferrer");
   await expect(link).toHaveAttribute("target", "_blank");
-  await expect(protectedSearch.getByText(/Standing sourcing is not ready to request yet/)).toBeVisible();
+  await expect(protectedSearch.getByText(/Protected US search is unavailable/)).toBeVisible();
   await expect(protectedSearch.getByRole("button", { name: "Source now" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Run inventory refresh" })).toBeDisabled();
   await page.context().route("https://github.com/NicoCipher/JobSift/actions/workflows/refresh-live-inventory.yml", route =>
@@ -397,6 +441,8 @@ test("Ready standing source uses one correlated source-only request, not legacy 
     await manual.locator("summary").first().click();
   }
   const protectedSearch = page.getByRole("region", { name: "Protected US search" });
+  await expect(page.getByRole("heading", { name: "Client controls are unavailable" })).toBeVisible();
+  expect(await protectedSearch.evaluate(element => Boolean(element.compareDocumentPosition(document.querySelector(".operations-primary-action")!) & Node.DOCUMENT_POSITION_FOLLOWING))).toBe(true);
   const source = protectedSearch.getByRole("button", { name: "Source now", exact: true });
   await expect(source).toBeEnabled();
   await expect(page.getByRole("button", { name: "Run inventory refresh" })).toBeDisabled();

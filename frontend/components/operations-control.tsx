@@ -440,7 +440,7 @@ export function OperationsControl({
               : latestSnapshot?.profiles.some((profile) => profile.profile_status === "paused")
                 ? "Paused"
                 : sentToday !== null
-                  ? `${sentToday.toLocaleString()} sent`
+                  ? `${sentToday.toLocaleString()} counted`
                   : "No sheets",
     },
   ];
@@ -454,9 +454,12 @@ export function OperationsControl({
       return { tone: "neutral", title: "Checking JobSift…", detail: "Reading the last reported state. No sourcing run is being started.", action: "none", label: "" };
     }
     if (statusError) {
-      return { tone: "caution", title: "JobSift status is unavailable", detail: "Cannot confirm recent deliveries right now. Check again; no jobs will be sent.", action: "refresh", label: "Check again" };
+      return { tone: "caution", title: "JobSift status is unavailable", detail: "Cannot confirm recent deliveries right now. Checking status does not start a search or delivery.", action: "refresh", label: "Check again" };
     }
     if (!status?.control_ready) {
+      if (status?.source_runtime?.ready === true) {
+        return { tone: "neutral", title: "Client controls are unavailable", detail: "The protected US search setup is confirmed, but client state and delivery controls are not. Check Search for availability.", action: "search", label: "Open search" };
+      }
       return surface === "full"
         ? { tone: "caution", title: "Operator controls need attention", detail: "Commands are paused until connection details are verified.", action: "controls", label: "View connection details" }
         : { tone: "neutral", title: "Controls are not connected yet", detail: "JobSift cannot verify the connection. Starting searches and changing delivery are unavailable for now.", action: "controls", label: "Check connection" };
@@ -515,7 +518,7 @@ export function OperationsControl({
     if (status.inventory.state !== "active") {
       return { tone: "caution", title: "Automatic sourcing is not confirmed active", detail: "The sourcing workflow is not active. Check the schedule before expecting new links.", action: "controls", label: "View sourcing controls" };
     }
-    return { tone: "neutral", title: "All caught up", detail: "No batches are waiting and automatic sourcing is scheduled. Verified links will appear here when found.", action: "link", label: "View sheets", href: "/clients" };
+    return { tone: "neutral", title: "No batches waiting", detail: "No waiting batches reported. The schedule is enabled; a new search or delivery is not confirmed.", action: "link", label: "View sheets", href: "/clients" };
   })();
 
   function profileLabel(profileId: string) {
@@ -913,6 +916,41 @@ export function OperationsControl({
     });
   }
 
+  const protectedSearchAction = (
+    <section key="protected-search" className="js-protected-search-action" aria-labelledby="protected-us-search-heading">
+      <div>
+        <h3 id="protected-us-search-heading">Protected US search</h3>
+        <p>This protected search uses a free-only source run without opening Neon. Sheet delivery and the ordinary inventory schedule are separate.</p>
+        {status?.source_runtime?.ready && !statusError ? <button type="button" disabled={busy || awaitingFreshState}
+          onClick={() => void send({command:"source-now"},{waitForState:true})}>Source now</button> :
+          <p>{status && !statusError && status.source_runtime ? "Protected US search is unavailable. The inventory schedule is a separate status; no protected search will start here." : "Protected US search status is unknown. Refresh status before expecting a search."}</p>}
+        <ExternalLink className="js-protected-search-link" href="https://github.com/NicoCipher/JobSift/actions/workflows/refresh-live-inventory.yml">View source workflow</ExternalLink>
+      </div>
+    </section>
+  );
+  const inventoryRefreshAction = (
+    <form key="inventory-refresh" className="operations-primary-action" onSubmit={submitInventory}>
+      <input type="hidden" name="workday_targets" value="1" />
+      <input type="hidden" name="workday_detail_concurrency" value="4" />
+      <input type="hidden" name="yield_extra_budget" value="100" />
+      <button
+        type="submit"
+        disabled={busy || !status?.control_ready || !stateVerified || Boolean(activeInventoryRun) || status?.source_runtime?.ready === true}
+      >
+        {activeInventoryRun
+          ? "Equivalent search already active"
+          : busy
+            ? "Starting…"
+            : "Run inventory refresh"}
+      </button>
+      <p className="metadata">
+        {activeInventoryRun
+          ? `Run #${activeInventoryRun.run_number} is currently ${activeInventoryRun.status.replaceAll("_", " ")}. Wait for it to finish rather than starting a duplicate run.`
+          : "Small preset, but not quota-free: it can use Neon and GitHub Actions. It does not change the scheduled crawl cursor."}
+      </p>
+    </form>
+  );
+
   return (
     <>
       {confirmationDialog}
@@ -992,6 +1030,13 @@ export function OperationsControl({
             >
               {nextStep.label} <UiIcon name="arrow-right" size={17} />
             </a>
+          ) : nextStep.action === "search" ? (
+            <a className="operator-main-link" href={surface === "full" ? "#find-jobs" : "/operations"} onClick={() => {
+              if (surface === "full") {
+                setShowManualControls(true);
+                window.requestAnimationFrame(() => document.getElementById("find-jobs")?.scrollIntoView({ block: "start" }));
+              }
+            }}>{nextStep.label} <UiIcon name="arrow-right" size={17} /></a>
           ) : nextStep.action === "failed-command" ? (
             <ExternalLink className="operator-main-link" href={failedCommand?.url}>
               {nextStep.label}
@@ -1020,7 +1065,7 @@ export function OperationsControl({
         </div>
         <dl className="operator-driving-metrics" aria-label="Verified sheets summary">
           <div><dt><UiIcon name="database" size={12} /> Sheets</dt><dd>{countLabel(reportedClients)}</dd></div>
-          <div><dt><UiIcon name="send" size={12} /> Sent today</dt><dd>{countLabel(sentToday)}</dd></div>
+          <div><dt><UiIcon name="send" size={12} /> Links counted today</dt><dd>{countLabel(sentToday)}</dd></div>
           <div><dt><UiIcon name="review" size={12} /> {waitingMetricLabel}</dt><dd>{countLabel(waitingJobsCount)}</dd></div>
         </dl>
         <OperatorFeedback error={statusError} message={message} messageTone={messageTone} onRetry={() => void loadStatus()} />
@@ -1265,7 +1310,7 @@ export function OperationsControl({
                       </p>
                     </div>
                     <strong>
-                      {countLabel(profile.delivered_today)}/{countLabel(profile.daily_quota)} sent today
+                      {countLabel(profile.delivered_today)}/{countLabel(profile.daily_quota)} counted toward daily cap
                     </strong>
                   </div>
                   <div className="operator-mini-grid">
@@ -1389,45 +1434,15 @@ export function OperationsControl({
           <div>
             <h2>Find Jobs</h2>
             <p>
-              Choose the protected US search or the separate inventory refresh. The refresh can use Neon and GitHub Actions capacity. JobSift still enforces freshness, matching and deduplication.
+              Choose an available search. Inventory refresh uses database and GitHub Actions capacity.
             </p>
           </div>
           <span className="operations-state">
-            Automatic sourcing: {!status ? "Unknown" : status.source_runtime?.ready ? "Ready to request" : "Not active"}
+            Inventory schedule: {scheduleState === null ? "Unknown" : scheduleState ? "Enabled" : "Paused"}
           </span>
         </div>
 
-        <section className="js-protected-search-action" aria-labelledby="protected-us-search-heading">
-          <div>
-            <h3 id="protected-us-search-heading">Protected US search</h3>
-            <p>Manual and scheduled sourcing use the same protected free-only run. Verified links are sourced without opening Neon; Sheet delivery is separate.</p>
-            {status?.source_runtime?.ready && !statusError ? <button type="button" disabled={busy || awaitingFreshState}
-              onClick={() => void send({command:"source-now"},{waitForState:true})}>Source now</button> :
-              <p>Standing sourcing is not ready to request yet. No search is started while the protected setup is held.</p>}
-            <ExternalLink className="js-protected-search-link" href="https://github.com/NicoCipher/JobSift/actions/workflows/refresh-live-inventory.yml">View source workflow</ExternalLink>
-          </div>
-        </section>
-
-        <form className="operations-primary-action" onSubmit={submitInventory}>
-          <input type="hidden" name="workday_targets" value="1" />
-          <input type="hidden" name="workday_detail_concurrency" value="4" />
-          <input type="hidden" name="yield_extra_budget" value="100" />
-          <button
-            type="submit"
-            disabled={busy || !status?.control_ready || !stateVerified || Boolean(activeInventoryRun) || status?.source_runtime?.ready === true}
-          >
-            {activeInventoryRun
-              ? "Equivalent search already active"
-              : busy
-                ? "Starting…"
-                : "Run inventory refresh"}
-          </button>
-          <p className="metadata">
-            {activeInventoryRun
-              ? `Run #${activeInventoryRun.run_number} is currently ${activeInventoryRun.status.replaceAll("_", " ")}. Wait for it to finish rather than starting a duplicate run.`
-              : "Small preset, but not quota-free: it can use Neon and GitHub Actions. It does not change the scheduled crawl cursor."}
-          </p>
-        </form>
+        {status?.source_runtime?.ready && !statusError ? [protectedSearchAction, inventoryRefreshAction] : [inventoryRefreshAction, protectedSearchAction]}
 
       </section>
       ) : null}

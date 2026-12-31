@@ -415,7 +415,7 @@ html[data-jobsift-operator="true"] .mobile-dock {
   width: min(calc(100% - 24px), 374px);
   z-index: 40;
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 4px;
   padding: 6px;
   border-radius: 18px;

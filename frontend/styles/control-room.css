@@ -59,6 +59,7 @@ html[data-jobsift-operator="true"] .js-settings-preferences { margin-top: 16px; 
   html[data-jobsift-operator="true"] .js-search-start .operations-primary-action > button { width: 100%; }
   html[data-jobsift-operator="true"] .js-protected-search-link { width: 100%; justify-content: space-between; box-sizing: border-box; }
   html[data-jobsift-operator="true"] .mobile-dock a { min-width: 0; padding-inline: 4px; }
+  html[data-jobsift-operator="true"] .operator-driving-metrics dt { white-space: normal; min-width: 0; overflow-wrap: anywhere; }
 }
 @media (prefers-reduced-motion: reduce) { html[data-jobsift-operator="true"] .js-workspace-shortcut { transition: none; } }
 html[data-jobsift-operator="true"] .js-client-settings { flex: 1 0 100%; }

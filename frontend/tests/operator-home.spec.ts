@@ -71,6 +71,54 @@ test("production operator opens Home and separates daily work from settings", as
 });
 
 
+test("signed Home and Search distinguish caps, schedule, and protected search on a phone", async ({ page }, testInfo) => {
+  test.skip(process.env.NEXT_PUBLIC_JOBSIFT_OPERATOR !== "1", "Runs on the signed operator UI.");
+  const ownerTestKey = process.env.JOBSIFT_OWNER_TEST_KEY;
+  expect(ownerTestKey).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  let dispatches = 0;
+  await page.route("**/api/control/status**", route => route.fulfill({
+    status: 200, contentType: "application/json",
+    body: JSON.stringify({ data: {
+      control_ready: true,
+      source_runtime: { ready: false, request: null },
+      inventory: { name: "Sourcing", state: "active", url: "https://example.com", runs: [] },
+      delivery: { name: "Delivery", state: "active", url: "https://example.com", runs: [] },
+      operator_snapshot: { complete: true, truncated: false, observed_at: "2026-10-09T12:00:00Z",
+        control_request_id: null, confirmed_control_request_id: null, state_error: null, run: null,
+        profiles: [{ action: "status", profile_id: "0123456789abcdef", profile_status: "active",
+          delivery_mode: "auto", daily_quota: 100, sheet_status: "ready", delivered_today: 42,
+          batch_id: null, selected_count: null, recovery_required: false, operator_managed: true,
+          client_name: "Example US client", destination_name: "Example US Sheet", pending_items: [] }],
+      },
+    } }),
+  }));
+  await page.route("**/api/control/dispatch**", route => { dispatches++; return route.abort(); });
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.goto("/");
+  await page.getByLabel("Owner access key").fill(ownerTestKey!);
+  await page.getByRole("button", { name: "Unlock JobSift" }).click();
+  await expect(page).toHaveURL(/\/dashboard\/?$/);
+  await expect(page.getByRole("heading", { name: "No batches waiting" })).toBeVisible();
+  await expect(page.locator(".operator-driving-home").getByText("Links counted today")).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(361);
+  if (process.env.JOBSIFT_UI_EVIDENCE === "1") await page.screenshot({ path: testInfo.outputPath("home-phone.png") });
+  await page.getByRole("navigation", { name: "Primary navigation" }).getByRole("link", { name: "Search" }).click();
+  await expect(page.getByText("Inventory schedule: Enabled", { exact: true })).toBeVisible();
+  await expect(page.getByText(/Protected US search is unavailable/)).toBeVisible();
+  const form = page.locator(".operations-primary-action");
+  expect(await form.evaluate(element => Boolean(element.compareDocumentPosition(document.querySelector(".js-protected-search-action")!) & Node.DOCUMENT_POSITION_FOLLOWING))).toBe(true);
+  const refreshBottom = await form.getByRole("button", { name: "Run inventory refresh" }).evaluate(element => element.getBoundingClientRect().bottom);
+  const dockTop = await page.locator(".mobile-dock").evaluate(element => element.getBoundingClientRect().top);
+  expect(refreshBottom).toBeLessThanOrEqual(dockTop);
+  await expect(page.getByRole("button", { name: "Source now" })).toHaveCount(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(361);
+  if (process.env.JOBSIFT_UI_EVIDENCE === "1") await page.screenshot({ path: testInfo.outputPath("search-phone.png") });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await expect(page.getByRole("heading", { name: "Find Jobs" })).toBeVisible();
+  await expect(page.getByText("Inventory schedule: Enabled", { exact: true })).toBeVisible();
+  expect(dispatches).toBe(0);
+});
+
 test("unexpected upstream replies never imply a delivery was confirmed", async () => {
   await expect(readOperatorJson(new Response("<html>Gateway unavailable</html>", {
     status: 503, headers: { "Content-Type": "text/html" },
@@ -267,6 +315,12 @@ test("private owner navigation stays usable at 360px", async ({ page }) => {
   await expect(page).toHaveURL(/\/dashboard\/?$/);
   await expect(page.locator(".mobile-dock")).toBeVisible();
   await expect(page.locator(".mobile-dock a")).toHaveCount(4);
+  const tabs = await page.locator(".mobile-dock a").evaluateAll(elements => elements.map(element => {
+    const rect = element.getBoundingClientRect();
+    return { top: rect.top, width: rect.width, height: rect.height };
+  }));
+  expect(new Set(tabs.map(tab => tab.top)).size).toBe(1);
+  expect(tabs.every(tab => tab.width >= 44 && tab.height >= 44)).toBe(true);
   await expect(page.locator(".mobile-dock a[aria-current=page]")).toContainText("Home");
   await expect(page.locator(".workspace-navigation")).toBeHidden();
   const width = await page.evaluate(() => document.documentElement.scrollWidth);
@@ -371,7 +425,7 @@ test("client details and maintenance actions stay closed by default", async ({ p
   await page.goto("/clients");
   const card = page.locator(".client-card").filter({ hasText: "Test Client" });
   await expect(card).toBeVisible();
-  await expect(card.getByText("sent today")).toBeVisible();
+  await expect(card.getByText("counted today")).toBeVisible();
   await expect(card.getByText("Sheet ready", { exact: true })).toBeVisible();
   const actions = card.locator(".client-more-actions");
   await expect(actions).not.toHaveAttribute("open", "");
