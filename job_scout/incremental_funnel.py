@@ -45,7 +45,7 @@ ActivationTier = Literal["production_active", "canary_only", "review_only"]
 FetchMode = Literal["index_only", "feed_xml", "board_json"]
 StoragePolicy = Literal["delta_only", "review_only_no_production_write"]
 
-CHECKPOINT_SCHEMA_VERSION = 1
+CHECKPOINT_SCHEMA_VERSION = 2
 DEFAULT_MAX_CHECKPOINT_BYTES = 16_000_000
 # Exact defaults accepted by the original schema-v1 reader.
 _POSTING_CHECKPOINT_DEFAULTS: dict[str, str | None] = {
@@ -489,6 +489,69 @@ class BoardCheckpoint:
         )
 
 
+def _compact_checkpoint_board(board: BoardCheckpoint) -> dict[str, Any]:
+    """Losslessly share repeated timestamp strings within each board."""
+    dates = sorted({
+        value for rec in board.postings.values()
+        for value in (rec.pub, rec.first_seen, rec.last_seen, rec.highest_pub)
+        if value
+    })
+    indices = {value: i for i, value in enumerate(dates)}
+
+    def timestamp(value: str | None) -> int | str | None:
+        return indices[value] if value else value
+
+    compact = board.to_dict()
+    compact["timestamps"] = dates
+    postings: dict[str, list[Any]] = {}
+    for pid, rec in sorted(board.postings.items()):
+        row = [
+            timestamp(rec.pub), rec.sig, int(rec.status == "closed"),
+            timestamp(rec.first_seen), timestamp(rec.last_seen),
+            rec.rev, timestamp(rec.highest_pub),
+        ]
+        while row[-1] is None and len(row) > 5:
+            row.pop()
+        postings[pid] = row
+    compact["postings"] = postings
+    return compact
+
+
+def _expand_checkpoint_board(data: dict[str, Any]) -> BoardCheckpoint:
+    """Decode schema v2 strictly; malformed references must never erase history."""
+    dates = data.get("timestamps")
+    postings = data.get("postings")
+    if not isinstance(dates, list) or any(type(value) is not str or not value for value in dates):
+        raise ValueError("checkpoint timestamp table is malformed")
+    if len(set(dates)) != len(dates) or not isinstance(postings, dict):
+        raise ValueError("checkpoint compact postings are malformed")
+
+    def timestamp(value: Any, *, optional: bool) -> str | None:
+        if type(value) is int and 0 <= value < len(dates):
+            return dates[value]
+        if value == "" or (value is None and optional):
+            return value
+        raise ValueError("checkpoint timestamp reference is malformed")
+
+    expanded: dict[str, Any] = {}
+    for pid, row in postings.items():
+        if (
+            not isinstance(row, list) or not 5 <= len(row) <= 7
+            or type(row[1]) is not str or type(row[2]) is not int or row[2] not in (0, 1)
+            or (len(row) >= 6 and row[5] is not None and type(row[5]) is not str)
+        ):
+            raise ValueError("checkpoint compact posting is malformed")
+        expanded[pid] = {
+            "pub": timestamp(row[0], optional=True),
+            "sig": row[1], "status": "closed" if row[2] else "active",
+            "first_seen": timestamp(row[3], optional=False),
+            "last_seen": timestamp(row[4], optional=False),
+            "rev": row[5] if len(row) >= 6 else None,
+            "highest_pub": timestamp(row[6], optional=True) if len(row) >= 7 else None,
+        }
+    return BoardCheckpoint.from_dict({**data, "postings": expanded})
+
+
 @dataclass(frozen=True)
 class IncrementalDelta:
     """Result of comparing one board fetch against the Neon-free checkpoint."""
@@ -529,7 +592,7 @@ class IncrementalCheckpointStore:
     def export_bytes(self) -> bytes:
         payload = {
             "schema_version": CHECKPOINT_SCHEMA_VERSION,
-            "boards": {key: board.to_dict() for key, board in sorted(self.boards.items())},
+            "boards": {key: _compact_checkpoint_board(board) for key, board in sorted(self.boards.items())},
         }
         body = _canonical_json(payload)
         sha = hashlib.sha256(body.encode("utf-8")).hexdigest()
@@ -549,11 +612,20 @@ class IncrementalCheckpointStore:
         expected_sha = hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
         if outer["sha256"] != expected_sha:
             raise ValueError("checkpoint checksum mismatch")
-        if payload.get("schema_version") != CHECKPOINT_SCHEMA_VERSION:
+        version = payload.get("schema_version")
+        if type(version) is not int or version not in (1, CHECKPOINT_SCHEMA_VERSION):
             raise ValueError("unsupported checkpoint schema version")
         store = cls(max_bytes=max_bytes)
-        for key, board_dict in (payload.get("boards") or {}).items():
-            store.boards[str(key)] = BoardCheckpoint.from_dict(board_dict)
+        boards = payload.get("boards")
+        if not isinstance(boards, dict):
+            raise TypeError("checkpoint boards are malformed")
+        for key, board_dict in boards.items():
+            if not isinstance(board_dict, dict):
+                raise TypeError("checkpoint board is malformed")
+            store.boards[str(key)] = (
+                BoardCheckpoint.from_dict(board_dict) if version == 1
+                else _expand_checkpoint_board(board_dict)
+            )
         return store
 
     def save_atomic(self, path: Path) -> int:
