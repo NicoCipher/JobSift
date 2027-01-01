@@ -252,6 +252,7 @@ def bounded_ordinary_invalid_hints(connection, *, approved: dict[str, str], now:
     anchor_bounds = ((now - cooldown - timedelta(days=1)).isoformat(),
                      (now + timedelta(days=1)).isoformat())
     pairs = tuple(sorted(approved.items()))
+    diagnostic_row = None
     if getattr(connection, "is_postgres", False):
         placeholders = ",".join("(CAST(? AS TEXT),CAST(? AS TEXT))" for _ in pairs)
         params = tuple(value for pair in pairs for value in pair)
@@ -300,7 +301,8 @@ def bounded_ordinary_invalid_hints(connection, *, approved: dict[str, str], now:
                 -- Each packet is complete or omitted, never cut mid-route.
                 WHERE octet_length(p.body)+2<=l.cap
             ), payload AS MATERIALIZED (
-                SELECT '[' || COALESCE(string_agg(s.body, ',' ORDER BY rank,source,identity), '') || ']' AS body
+                SELECT '[' || COALESCE(string_agg(s.body, ',' ORDER BY rank,source,identity), '') || ']' AS body,
+                       count(*) AS packed_routes
                 FROM sized s CROSS JOIN limits l
                 WHERE s.cumulative_bytes<=l.cap-1
             )
@@ -308,7 +310,11 @@ def bounded_ordinary_invalid_hints(connection, *, approved: dict[str, str], now:
                        SELECT FROM evidence e JOIN picked w ON w.identity=e.target_identity
                        WHERE e.source IS DISTINCT FROM w.source
                    ) THEN NULL WHEN octet_length(body)<=cap THEN body ELSE NULL END AS body,
-                   octet_length(body) AS body_bytes
+                   octet_length(body) AS body_bytes,
+                   (SELECT count(*) FROM picked) AS picked_routes,
+                   packed_routes,
+                   (SELECT count(*) FROM route_arrays WHERE row_count > {_REPEAT_INVALID_ROUTE_LIMIT}) AS row_cap_skipped_routes,
+                   (SELECT count(*) FROM packets)-packed_routes AS byte_cap_skipped_routes
             FROM payload CROSS JOIN limits
             """,
             (*params, *anchor_bounds, _ORDINARY_INVALID_ANCHORS_PER_SOURCE,
@@ -329,6 +335,7 @@ def bounded_ordinary_invalid_hints(connection, *, approved: dict[str, str], now:
             return unavailable()
         if not isinstance(rows, list):
             return unavailable()
+        diagnostic_row = row
     else:
         anchored = []
         counts = {"ashby": 0, "lever": 0}
@@ -365,9 +372,24 @@ def bounded_ordinary_invalid_hints(connection, *, approved: dict[str, str], now:
         if not any(row.get("run_status") == "running" for row in evidence)
     }
     try:
-        return _invalid_hints(routes, by_target, now=now, oldest=oldest, cooldown=cooldown)
+        hints = _invalid_hints(routes, by_target, now=now, oldest=oldest, cooldown=cooldown)
     except (KeyError, TypeError, ValueError, OverflowError):
         return unavailable()
+    # Optional projection only: never use diagnostic counters as proof.
+    if stats is not None and diagnostic_row is not None:
+        names = ("picked_routes", "packed_routes", "row_cap_skipped_routes", "byte_cap_skipped_routes")
+        try:
+            counts = {key: diagnostic_row[key] for key in names}
+        except (KeyError, TypeError, IndexError):
+            counts = {}
+        bound = min(len(approved), 2 * _ORDINARY_INVALID_ANCHORS_PER_SOURCE)
+        if (counts and all(type(count) is int and 0 <= count <= bound for count in counts.values())
+                and counts["packed_routes"] == len(by_target)
+                and counts["picked_routes"] == (
+                    counts["packed_routes"] + counts["row_cap_skipped_routes"] + counts["byte_cap_skipped_routes"]
+                )):
+            stats.update(counts)
+    return hints
 
 
 INVENTORY_RUN_SCHEMA = """
