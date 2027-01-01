@@ -271,8 +271,8 @@ def bounded_ordinary_invalid_hints(connection, *, approved: dict[str, str], now:
                     AND o.completed_at>=? AND o.completed_at<=?
                 )
             ), picked AS MATERIALIZED (
-                SELECT identity FROM anchored WHERE rank<=?
-            ), evidence AS (
+                SELECT identity,source,rank FROM anchored WHERE rank<=?
+            ), evidence AS MATERIALIZED (
                 SELECT o.target_identity,o.source,o.started_at,o.completed_at,o.status,
                        o.raw_postings_received,o.normalized_jobs,r.status AS run_status,
                        r.started_at AS run_started_at,r.completed_at AS run_completed_at
@@ -280,13 +280,36 @@ def bounded_ordinary_invalid_hints(connection, *, approved: dict[str, str], now:
                     SELECT * FROM inventory_target_observations
                     WHERE target_identity=w.identity LIMIT ?
                 ) o JOIN inventory_runs r ON r.run_id=o.run_id
+            ), limits AS (SELECT CAST(? AS BIGINT) AS cap),
+            route_arrays AS MATERIALIZED (
+                SELECT target_identity, count(*) AS row_count,
+                       jsonb_agg(to_jsonb(evidence))::text AS array_text
+                FROM evidence GROUP BY target_identity
+            ), packets AS MATERIALIZED (
+                SELECT w.identity,w.source,w.rank,
+                       substring(a.array_text FROM 2 FOR char_length(a.array_text)-2) AS body
+                FROM route_arrays a JOIN picked w ON w.identity=a.target_identity
+                -- A probe at the row limit plus one cannot establish full history.
+                WHERE a.row_count <= {_REPEAT_INVALID_ROUTE_LIMIT}
+            ), sized AS MATERIALIZED (
+                SELECT p.*,
+                       sum(octet_length(p.body)+1) OVER (
+                           ORDER BY rank,source,identity ROWS UNBOUNDED PRECEDING
+                       ) AS cumulative_bytes
+                FROM packets p CROSS JOIN limits l
+                -- Each packet is complete or omitted, never cut mid-route.
+                WHERE octet_length(p.body)+2<=l.cap
             ), payload AS MATERIALIZED (
-                SELECT COALESCE(jsonb_agg(to_jsonb(evidence)), '[]'::jsonb)::text AS body
-                FROM evidence
+                SELECT '[' || COALESCE(string_agg(s.body, ',' ORDER BY rank,source,identity), '') || ']' AS body
+                FROM sized s CROSS JOIN limits l
+                WHERE s.cumulative_bytes<=l.cap-1
             )
-            SELECT CASE WHEN octet_length(body)<=? THEN body ELSE NULL END AS body,
+            SELECT CASE WHEN EXISTS (
+                       SELECT FROM evidence e JOIN picked w ON w.identity=e.target_identity
+                       WHERE e.source IS DISTINCT FROM w.source
+                   ) THEN NULL WHEN octet_length(body)<=cap THEN body ELSE NULL END AS body,
                    octet_length(body) AS body_bytes
-            FROM payload
+            FROM payload CROSS JOIN limits
             """,
             (*params, *anchor_bounds, _ORDINARY_INVALID_ANCHORS_PER_SOURCE,
              _REPEAT_INVALID_ROUTE_LIMIT + 1, _ORDINARY_INVALID_HISTORY_BYTES),
