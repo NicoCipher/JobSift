@@ -31,6 +31,17 @@ test("terminal run age uses checked metadata, not execution start or live clock"
   expect(terminalRunAge({...run,updatedAt:"2026-12-31T08:36:00Z"},end)).toBeNull();
 });
 
+test("run trigger preserves only the supported GitHub event",()=>{
+  for (const event of ["schedule","workflow_dispatch"] as const) {
+    const run=chooseRecentRun({total_count:1,workflow_runs:[{...baseRun,event}]});
+    if (!run || run==="none") throw Error("fixture");
+    expect(projectActivity("inventory",run,steps([])).trigger).toBe(event);
+    expect(projectActivity("discovery",run,{}).trigger).toBe(event);
+  }
+  expect(chooseRecentRun({total_count:1,workflow_runs:[{...baseRun,event:"pull_request"}]})).toBeNull();
+  expect(chooseRecentRun({total_count:1,workflow_runs:[{...baseRun,event:undefined}]})).toBeNull();
+});
+
 test("project failure at persistence without inventing Sheet delivery",()=>{
   const j=[job(1,"plan",[step("Build rotating refresh cohort")]),
     job(2,"collect (ashby-001, ashby)",[step("Collect ashby-001")]),
@@ -118,7 +129,7 @@ test("signed mobile Home shows pipeline failure while client controls stay locke
   const key=process.env.JOBSIFT_OWNER_TEST_KEY;
   expect(key).toMatch(/^[A-Za-z0-9_-]{43}$/);
   const discovery=projectActivity("discovery",{...parsed(),number:213},steps([job(5,"discover-and-admit",[step("Discover and health-gate ATS targets")])]));
-  const inventory=projectActivity("inventory",parsed(),steps([job(1,"plan",[step("Build rotating refresh cohort")]),job(2,"collect (ashby-001, ashby)",[step("Collect ashby-001")]),job(3,"persist-and-deliver",[step("Persist shared inventory","completed","failure"),step("Deliver to active client profiles","completed","skipped")],"completed","failure")]));
+  const inventory=projectActivity("inventory",{...parsed(),trigger:"workflow_dispatch"},steps([job(1,"plan",[step("Build rotating refresh cohort")]),job(2,"collect (ashby-001, ashby)",[step("Collect ashby-001")]),job(3,"persist-and-deliver",[step("Persist shared inventory","completed","failure"),step("Deliver to active client profiles","completed","skipped")],"completed","failure")]));
   const data:ActivityFeed={checkedAt:"2026-12-31T11:50:00Z",discovery:{state:"reported",run:{...discovery,state:"complete"}},inventory:{state:"reported",run:inventory},refreshAfterSeconds:60};
   let dispatches=0;let unavailable=false;let active=true;
   const activeInventory={...inventory,state:"running" as const,stages:[{key:"plan",state:"complete" as const},{key:"search",state:"running" as const,reported:{finished:1,total:2}},{key:"save",state:"waiting" as const},{key:"deliver",state:"waiting" as const}]};
@@ -131,12 +142,15 @@ test("signed mobile Home shows pipeline failure while client controls stay locke
   await expect(panel).toHaveCount(1);
   expect(await panel.evaluate(el=>Boolean(el.compareDocumentPosition(document.querySelector(".operator-driving-home")!) & Node.DOCUMENT_POSITION_FOLLOWING))).toBe(true);
   await expect(panel.getByText("Search employer boards in progress")).toBeVisible();
+  await expect(panel.getByText("Scheduled run",{exact:true})).toHaveCount(1);
+  await expect(panel.getByText("Requested separately",{exact:true})).toHaveCount(1);
   await expect(panel.getByText("1 of 2 reported batches finished")).toBeVisible();
   const elapsed=panel.getByText("Run created 3 hours before last check. No active run reported then.",{exact:true});
   await expect(elapsed).toHaveCount(1);
   active=false;await page.clock.fastForward(61_000);
   await expect(panel.getByText("Stopped at: Save inventory")).toBeVisible();
   await expect(elapsed).toHaveCount(2);
+  await expect(panel.getByText("Requested separately",{exact:true})).toBeVisible();
   await expect(panel.getByText("Verify & deliver to Sheets")).toBeVisible();
   await expect(panel.getByRole("list",{name:"Reported search batches by ATS"}).getByText("Ashby",{exact:true})).toBeVisible();
   await expect(panel.getByText("1 ATS platform reported in this run · batches ended",{exact:true})).toBeVisible();
