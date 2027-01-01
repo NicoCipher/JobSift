@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from email.utils import parsedate_to_datetime
 from functools import partial
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote, unquote, urlsplit
 
 import httpx
@@ -148,6 +148,25 @@ class _DetailResult:
     job: Job | None
     error: str | None
     throttled: bool = False
+    rejection_reason: _DetailRejectionReason | None = None
+
+
+_DetailRejectionReason = Literal[
+    "missing_requisition_id",
+    "missing_title",
+    "external_path_mismatch",
+    "external_url_mismatch",
+    "malformed_posted_status",
+    "other_value_error",
+]
+
+
+class _DetailValidationError(ValueError):
+    """Known fail-closed detail validation, categorized without payload text."""
+
+    def __init__(self, reason: _DetailRejectionReason, message: str) -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 @dataclass
@@ -599,8 +618,14 @@ class WorkdayCollector:
                 if not isinstance(body, dict):
                     raise TypeError("response is not an object")
                 job = self._normalize(body, target, config, path)
+            except _DetailValidationError as exc:
+                # Preserve the existing error category and fail-closed outcome.
+                result = _DetailResult(path, None, f"detail {path}: ValueError", rejection_reason=exc.reason)
             except (TypeError, ValueError, ValidationError) as exc:
-                result = _DetailResult(path, None, f"detail {path}: {type(exc).__name__}")
+                result = _DetailResult(
+                    path, None, f"detail {path}: {type(exc).__name__}",
+                    rejection_reason="other_value_error" if type(exc) is ValueError else None,
+                )
             else:
                 result = _DetailResult(path, job, None)
         if detail_pacing is None:
@@ -630,6 +655,9 @@ class WorkdayCollector:
             attempts += 1
             if detail.error is not None:
                 errors.append(detail.error)
+                if detail.rejection_reason is not None:
+                    key = f"detail_rejected_{detail.rejection_reason}"
+                    self.last_counts[key] = int(self.last_counts.get(key, 0)) + 1
                 return
             assert detail.job is not None
             path_ids[detail.path] = detail.job.source_job_id
@@ -699,24 +727,24 @@ class WorkdayCollector:
         external_path = info.get("externalPath")
         external_url = info.get("externalUrl")
         if not isinstance(provider_id, str) or not provider_id.strip():
-            raise ValueError("jobReqId is missing")
+            raise _DetailValidationError("missing_requisition_id", "jobReqId is missing")
         if not isinstance(title, str) or not title.strip():
-            raise ValueError("title is missing")
+            raise _DetailValidationError("missing_title", "title is missing")
         # CXS search rows carry externalPath. The detail payload observed on
         # production boards does not; when a future detail response does supply
         # it, retain the cross-endpoint consistency check.
         if external_path is not None and external_path != expected_path:
-            raise ValueError("detail externalPath does not match list path")
+            raise _DetailValidationError("external_path_mismatch", "detail externalPath does not match list path")
         if not isinstance(external_url, str) or not self._exact_vacancy_url(
             external_url, config, expected_path,
         ):
-            raise ValueError("externalUrl does not identify the expected Workday vacancy")
+            raise _DetailValidationError("external_url_mismatch", "externalUrl does not identify the expected Workday vacancy")
         # A still-readable detail can belong to a withdrawn posting. Only
         # accept a negative after binding its identity to this exact request.
         if info.get("posted") is False:
             raise WorkdayPostingClosed("Workday posting withdrawn")
         if "posted" in info and info["posted"] is not True:
-            raise ValueError("Workday posted status is malformed")
+            raise _DetailValidationError("malformed_posted_status", "Workday posted status is malformed")
         description_html = (
             info.get("jobDescription") if isinstance(info.get("jobDescription"), str) else None
         )

@@ -811,3 +811,49 @@ def test_ordinary_index_hydration_stops_unpaced_target_at_first_429(monkeypatch)
         assert healthy.status is CollectionStatus.SUCCESS and len(healthy.jobs) == 2
         assert len(calls) == 3
         assert "rate_limit_deferred_details" not in collector.last_counts
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "reason"),
+    [
+        ("jobReqId", None, "missing_requisition_id"),
+        ("title", "", "missing_title"),
+        ("externalPath", "/job/other/R2", "external_path_mismatch"),
+        ("externalUrl", "https://other.wd1.myworkdayjobs.com/External/job/Remote/Engineer_R1", "external_url_mismatch"),
+        ("posted", "true", "malformed_posted_status"),
+    ],
+)
+def test_hydration_value_errors_have_bounded_rejection_counts(field, value, reason):
+    path = "/job/Remote/Engineer_R1"
+    body = detail(path)
+    body["jobPostingInfo"][field] = value
+    with client_for_pages({}, {path: body}) as client:
+        collector = WorkdayCollector(client, delay=0)
+        result = collector.hydrate_paths(TARGET, [path])
+    assert result.status is CollectionStatus.PARTIAL
+    assert result.jobs == []
+    assert result.errors == [f"detail {path}: ValueError"]
+    assert collector.last_counts["detail_attempts"] == 1
+    assert collector.last_counts["quarantined"] == 1
+    assert {k: v for k, v in collector.last_counts.items() if k.startswith("detail_rejected_")} == {
+        f"detail_rejected_{reason}": 1
+    }
+
+
+def test_distinct_failed_details_count_once_and_omit_unknown_exception_text(monkeypatch):
+    paths = ["/job/Remote/Engineer_R1", "/job/Remote/Engineer_R2"]
+    with client_for_pages({}, {path: detail(path) for path in paths}) as client:
+        collector = WorkdayCollector(client, delay=0, detail_concurrency=2)
+
+        def unknown_value_error(*args):
+            raise ValueError("untrusted body content must never appear in telemetry")
+
+        monkeypatch.setattr(collector, "_normalize", unknown_value_error)
+        result = collector.hydrate_paths(TARGET, paths)
+    assert result.status is CollectionStatus.PARTIAL
+    assert result.jobs == []
+    assert result.errors == [f"detail {path}: ValueError" for path in paths]
+    assert collector.last_counts["detail_attempts"] == 2
+    assert collector.last_counts["quarantined"] == 2
+    assert collector.last_counts["detail_rejected_other_value_error"] == 2
+    assert "untrusted" not in str(collector.last_counts)
