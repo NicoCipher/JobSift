@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { NextRequest } from "next/server";
-import { chooseRecentRun, projectActivity, type ActivityFeed } from "../lib/workflow-activity";
+import { chooseRecentRun, projectActivity, terminalRunAge, type ActivityFeed } from "../lib/workflow-activity";
 import { GET } from "../app/api/control/activity/route";
 import { issueOwnerSession, OWNER_COOKIE } from "../lib/owner-auth";
 
@@ -11,6 +11,25 @@ const parsed=()=>{const r=chooseRecentRun({total_count:1,workflow_runs:[baseRun]
 const step=(name:string,status="completed",conclusion:string|null="success")=>({name,status,conclusion});
 const job=(id:number,name:string,steps:unknown[],status="completed",conclusion:string|null="success")=>({id,name,run_id:101,run_attempt:1,status,conclusion,steps});
 const steps=(jobs:unknown[])=>({jobs,total_count:jobs.length});
+
+test("terminal run age uses checked metadata, not execution start or live clock",()=>{
+  const run=projectActivity("inventory",parsed(),steps([]));
+  expect(terminalRunAge(run,end)).toBe("8 minutes");
+  expect(terminalRunAge(run,"2026-12-31T11:50:00Z")).toBe("3 hours");
+  expect(terminalRunAge(run,"2027-01-01T08:37:00Z")).toBe("1 day");
+  expect(terminalRunAge({...run,updatedAt:start},start)).toBe("less than a minute");
+  expect(terminalRunAge({...run,updatedAt:start},"2026-12-31T08:37:59Z")).toBe("less than a minute");
+  expect(terminalRunAge({...run,updatedAt:start},"2026-12-31T08:38:00Z")).toBe("1 minute");
+  expect(terminalRunAge(run,"2026-12-31T09:37:00Z")).toBe("1 hour");
+  expect(terminalRunAge(run,"2027-01-02T08:37:00Z")).toBe("2 days");
+  expect(terminalRunAge({...run,startedAt:"2026-12-31T09:00:00Z",updatedAt:"2026-12-31T09:01:00Z"},end)).toBeNull();
+  for(const state of ["queued","running","waiting","unknown"] as const)
+    expect(terminalRunAge({...run,state},end)).toBeNull();
+  for(const stamp of [undefined,"invalid","2026-12-31T08:36:00Z","2026-12-31T08:40:00Z"])
+    expect(terminalRunAge(run,stamp)).toBeNull();
+  expect(terminalRunAge({...run,startedAt:"invalid"},end)).toBeNull();
+  expect(terminalRunAge({...run,updatedAt:"2026-12-31T08:36:00Z"},end)).toBeNull();
+});
 
 test("project failure at persistence without inventing Sheet delivery",()=>{
   const j=[job(1,"plan",[step("Build rotating refresh cohort")]),
@@ -100,7 +119,7 @@ test("signed mobile Home shows pipeline failure while client controls stay locke
   expect(key).toMatch(/^[A-Za-z0-9_-]{43}$/);
   const discovery=projectActivity("discovery",{...parsed(),number:213},steps([job(5,"discover-and-admit",[step("Discover and health-gate ATS targets")])]));
   const inventory=projectActivity("inventory",parsed(),steps([job(1,"plan",[step("Build rotating refresh cohort")]),job(2,"collect (ashby-001, ashby)",[step("Collect ashby-001")]),job(3,"persist-and-deliver",[step("Persist shared inventory","completed","failure"),step("Deliver to active client profiles","completed","skipped")],"completed","failure")]));
-  const data:ActivityFeed={checkedAt:end,discovery:{state:"reported",run:{...discovery,state:"complete"}},inventory:{state:"reported",run:inventory},refreshAfterSeconds:60};
+  const data:ActivityFeed={checkedAt:"2026-12-31T11:50:00Z",discovery:{state:"reported",run:{...discovery,state:"complete"}},inventory:{state:"reported",run:inventory},refreshAfterSeconds:60};
   let dispatches=0;let unavailable=false;let active=true;
   const activeInventory={...inventory,state:"running" as const,stages:[{key:"plan",state:"complete" as const},{key:"search",state:"running" as const,reported:{finished:1,total:2}},{key:"save",state:"waiting" as const},{key:"deliver",state:"waiting" as const}]};
   await page.route("**/api/control/activity",route=>route.fulfill({status:unavailable?503:200,contentType:"application/json",body:JSON.stringify(unavailable?{error:{message:"Unavailable"}}:{data:active?{...data,inventory:{state:"reported",run:activeInventory}}:data})}));
@@ -113,8 +132,11 @@ test("signed mobile Home shows pipeline failure while client controls stay locke
   expect(await panel.evaluate(el=>Boolean(el.compareDocumentPosition(document.querySelector(".operator-driving-home")!) & Node.DOCUMENT_POSITION_FOLLOWING))).toBe(true);
   await expect(panel.getByText("Search employer boards in progress")).toBeVisible();
   await expect(panel.getByText("1 of 2 reported batches finished")).toBeVisible();
+  const elapsed=panel.getByText("Run created 3 hours before last check. No active run reported then.",{exact:true});
+  await expect(elapsed).toHaveCount(1);
   active=false;await page.clock.fastForward(61_000);
   await expect(panel.getByText("Stopped at: Save inventory")).toBeVisible();
+  await expect(elapsed).toHaveCount(2);
   await expect(panel.getByText("Verify & deliver to Sheets")).toBeVisible();
   await expect(panel.getByRole("list",{name:"Reported search batches by ATS"}).getByText("Ashby",{exact:true})).toBeVisible();
   await expect(panel.getByText("1 ATS platform reported in this run · batches ended",{exact:true})).toBeVisible();
@@ -126,6 +148,7 @@ test("signed mobile Home shows pipeline failure while client controls stay locke
   unavailable=true;const refresh=panel.getByRole("button",{name:"Refresh activity"});
   expect((await refresh.boundingBox())?.height??0).toBeGreaterThanOrEqual(44);await refresh.focus();await refresh.press("Enter");
   await expect(panel.getByText(/Refresh failed. Showing the report checked/)).toBeVisible();
+  await expect(elapsed).toHaveCount(0);
   await expect(panel.getByText("Stopped at: Save inventory")).toBeVisible();
   await page.setViewportSize({width:1440,height:900});
   if(process.env.JOBSIFT_UI_EVIDENCE==="1")await page.screenshot({path:testInfo.outputPath("job-activity-desktop.png"),fullPage:true});

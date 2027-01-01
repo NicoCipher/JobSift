@@ -63,6 +63,23 @@ function projectedJob(job: RecordValue | null, fallback: ActivityState) {
 }
 const matrixCollect = /^collect \(([a-z0-9_-]+), (ashby|greenhouse|lever|smartrecruiters|workday|workable|personio|teamtailor|recruitee|pinpoint|breezy|gem)\)$/;
 const terminal = new Set<ActivityState>(["complete","failed","stopped","skipped"]);
+/** GitHub's created_at is the creation time, not a proven execution start.
+ * Relative age is anchored to the last successful metadata read, not a live clock. */
+export function terminalRunAge(run: ActivityRun, checkedAt: unknown): string | null {
+  if (!terminal.has(run.state) || !stamp(checkedAt) || !stamp(run.startedAt) || !stamp(run.updatedAt)) return null;
+  const created = Date.parse(run.startedAt);
+  const updated = Date.parse(run.updatedAt);
+  const checked = Date.parse(checkedAt);
+  if (updated < created || checked < updated) return null;
+  const minutes = Math.floor((checked - created) / 60_000);
+  if (minutes < 1) return "less than a minute";
+  if (minutes < 60) return minutes + (minutes === 1 ? " minute" : " minutes");
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return hours + (hours === 1 ? " hour" : " hours");
+  const days = Math.floor(hours / 24);
+  return days + (days === 1 ? " day" : " days");
+}
+
 function searchBatches(jobs: RecordValue[], fallback: ActivityState): ActivityStage {
   const rows = jobs.filter(job => typeof job.name === "string" && (job.name === "collect" || job.name.startsWith("collect (")));
   if (!rows.length) return { key: "search", state: fallback };
