@@ -45,6 +45,12 @@ def environment(now=NOW):
     }
 
 
+class FixtureClock(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return NOW
+
+
 class NativeFixture(FakeConnection):
     def __init__(self, *, lost=False):
         super().__init__()
@@ -149,8 +155,7 @@ class ManualTests(unittest.TestCase):
             self.assertEqual(calls, [])
 
     def test_actual_driver_boundary_consumes_before_connect_and_never_retries(self):
-        now = datetime.now(UTC)
-        env = environment(now)
+        env = environment()
         fixture = NativeFixture()
         calls = []
         row_factory = object()
@@ -163,18 +168,18 @@ class ManualTests(unittest.TestCase):
                    "psycopg.rows": SimpleNamespace(dict_row=row_factory)}
         with patch.dict(os.environ, env, clear=True), patch.dict(sys.modules, modules), patch.object(
             postgres_connect, "_manual_display_consumed", threading.Event(),
-        ):
-            marker = run_once(os.environ)
+        ), patch.object(postgres_connect, "datetime", FixtureClock):
+            marker = run_once(os.environ, clock=lambda: NOW)
             self.assertTrue(marker.startswith("JOBSIFT_CANONICAL_PROFILE_DISPLAY_CIPHERTEXT="))
             self.assertEqual(len(calls), 1)
             self.assertEqual(calls[0][0], "")
             self.assertIs(calls[0][1]["row_factory"], row_factory)
             with self.assertRaises(NeonTransferAdmissionHeld):
-                run_once(os.environ)
+                run_once(os.environ, clock=lambda: NOW)
             self.assertEqual(len(calls), 1)
 
     def test_actual_driver_failure_is_consumed_before_retry(self):
-        env = environment(datetime.now(UTC))
+        env = environment()
         calls = []
 
         def driver(*args, **kwargs):
@@ -185,12 +190,32 @@ class ManualTests(unittest.TestCase):
                    "psycopg.rows": SimpleNamespace(dict_row=object())}
         with patch.dict(os.environ, env, clear=True), patch.dict(sys.modules, modules), patch.object(
             postgres_connect, "_manual_display_consumed", threading.Event(),
-        ):
+        ), patch.object(postgres_connect, "datetime", FixtureClock):
             with self.assertRaises(OSError):
-                run_once(os.environ)
+                run_once(os.environ, clock=lambda: NOW)
             with self.assertRaises(NeonTransferAdmissionHeld):
-                run_once(os.environ)
+                run_once(os.environ, clock=lambda: NOW)
             self.assertEqual(len(calls), 1)
+
+    def test_actual_driver_month_rollover_is_held_before_connect(self):
+        now = datetime(2026, 12, 31, 23, 58, tzinfo=UTC)
+        env = environment(now)
+        calls = []
+
+        def driver(*args, **kwargs):
+            calls.append((args, kwargs))
+            raise AssertionError("month rollover must not reach the driver")
+
+        modules = {"psycopg": SimpleNamespace(connect=driver),
+                   "psycopg.rows": SimpleNamespace(dict_row=object())}
+        consumed = threading.Event()
+        with patch.dict(os.environ, env, clear=True), patch.dict(sys.modules, modules), patch.object(
+            postgres_connect, "_manual_display_consumed", consumed,
+        ):
+            with self.assertRaisesRegex(ValueError, "canonical manual display held"):
+                run_once(os.environ, clock=lambda: now)
+            self.assertEqual(calls, [])
+            self.assertFalse(consumed.is_set())
 
     def test_seam_rejects_kwargs_mismatch_forged_context_and_guard(self):
         env = environment()
