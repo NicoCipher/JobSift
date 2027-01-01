@@ -225,6 +225,31 @@ def bounded_ashby_pilot_hints(connection, *, approved, now, stats=None):
 _ORDINARY_INVALID_ANCHORS_PER_SOURCE = 16
 _ORDINARY_INVALID_HISTORY_BYTES = 128_000
 
+# Fixed row projection for the private, in-process PostgreSQL read. Do not
+# change the evaluator or persist a second format. This saves repeated JSON
+# object keys without dropping any older, contradictory or running evidence.
+_ORDINARY_INVALID_FIELDS = (
+    "target_identity", "source", "started_at", "completed_at", "status",
+    "raw_postings_received", "normalized_jobs", "run_status", "run_started_at", "run_completed_at",
+)
+
+
+def _decode_ordinary_invalid_rows(payload):
+    if not isinstance(payload, list):
+        return None
+    rows = []
+    for row in payload:
+        if (
+            not isinstance(row, list) or len(row) != len(_ORDINARY_INVALID_FIELDS)
+            or any(not isinstance(row[index], str) for index in (0, 1, 2, 3, 4, 7, 8))
+            or any(type(row[index]) is not int or row[index] < 0 for index in (5, 6))
+            or (row[9] is not None and not isinstance(row[9], str))
+        ):
+            return None
+        rows.append(dict(zip(_ORDINARY_INVALID_FIELDS, row, strict=True)))
+    return rows
+
+
 
 def bounded_ordinary_invalid_hints(connection, *, approved: dict[str, str], now: datetime, stats: dict | None = None):
     """Temporary hints for already selected, unambiguous static Ashby/Lever routes.
@@ -284,7 +309,8 @@ def bounded_ordinary_invalid_hints(connection, *, approved: dict[str, str], now:
             ), limits AS (SELECT CAST(? AS BIGINT) AS cap),
             route_arrays AS MATERIALIZED (
                 SELECT target_identity, count(*) AS row_count,
-                       jsonb_agg(to_jsonb(evidence))::text AS array_text
+                       jsonb_agg(jsonb_build_array(target_identity,source,started_at,completed_at,status,
+                           raw_postings_received,normalized_jobs,run_status,run_started_at,run_completed_at))::text AS array_text
                 FROM evidence GROUP BY target_identity
             ), packets AS MATERIALIZED (
                 SELECT w.identity,w.source,w.rank,
@@ -330,10 +356,10 @@ def bounded_ordinary_invalid_hints(connection, *, approved: dict[str, str], now:
         if len(row["body"].encode()) > _ORDINARY_INVALID_HISTORY_BYTES:
             return unavailable("oversize")
         try:
-            rows = json.loads(row["body"])
+            rows = _decode_ordinary_invalid_rows(json.loads(row["body"]))
         except (TypeError, ValueError):
             return unavailable()
-        if not isinstance(rows, list):
+        if rows is None:
             return unavailable()
         diagnostic_row = row
     else:

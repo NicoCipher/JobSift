@@ -10,7 +10,12 @@ from job_scout import inventory_refresh as ir
 from job_scout import priority_greenhouse as gh
 from job_scout.incremental_collection import IncrementalTargetState
 from job_scout.production_registry import ProductionTarget
-from job_scout.storage.inventory_runs import InventoryRunStore, bounded_ordinary_invalid_hints
+from job_scout.storage.inventory_runs import (
+    _ORDINARY_INVALID_FIELDS,
+    InventoryRunStore,
+    _decode_ordinary_invalid_rows,
+    bounded_ordinary_invalid_hints,
+)
 from job_scout.storage.postgres import PostgresRepository
 from job_scout.storage.sqlite import SQLiteRepository
 from job_scout.yield_scheduling import TargetYieldSignal
@@ -260,6 +265,27 @@ def test_bounded_reader_rejects_oversize_foreign_and_excess_route_evidence():
             "run_status": "partial", "run_started_at": started.isoformat(),
             "run_completed_at": completed.isoformat(),
         })
+    compact_rows = [[row[name] for name in _ORDINARY_INVALID_FIELDS] for row in rows]
+    assert _decode_ordinary_invalid_rows(compact_rows) == rows
+    assert len(json.dumps(compact_rows).encode()) < len(json.dumps(rows).encode())
+    first = compact_rows[0]
+    for malformed in (
+        first[:-1], first + ["extra"], {"target_identity": first[0]},
+        [*first[:5], False, *first[6:]],
+        [*first[:6], -1, *first[7:]],
+        [*first[:9], 1],
+        ["greenhouse:other", "greenhouse", *first[2:]],
+        [first[0], "lever", *first[2:]],
+    ):
+        fixture = PostgresFixture(json.dumps([malformed, *compact_rows]))
+        stats = {}
+        assert bounded_ordinary_invalid_hints(fixture, approved=approved, now=now, stats=stats) == {}
+        assert stats == {"reason": "history_unavailable"}
+    running = [*first[:7], "running", first[8], None]
+    assert _decode_ordinary_invalid_rows([running])[0]["run_completed_at"] is None
+    assert bounded_ordinary_invalid_hints(
+        PostgresFixture(json.dumps([*compact_rows, running])), approved=approved, now=now
+    ) == {}
     counts = {"picked_routes": 2, "packed_routes": 1, "row_cap_skipped_routes": 0, "byte_cap_skipped_routes": 1}
     for diagnostic, expected in [
         (counts, counts),
@@ -269,7 +295,7 @@ def test_bounded_reader_rejects_oversize_foreign_and_excess_route_evidence():
         ({**counts, "packed_routes": 0}, {}),
         ({**counts, "picked_routes": 33, "byte_cap_skipped_routes": 32}, {}),
     ]:
-        fixture = PostgresFixture(json.dumps(rows), diagnostics=diagnostic)
+        fixture = PostgresFixture(json.dumps(compact_rows), diagnostics=diagnostic)
         stats = {}
         assert bounded_ordinary_invalid_hints(fixture, approved=approved, now=now, stats=stats) == {
             "ashby:bad": "ashby"
@@ -378,7 +404,7 @@ def test_disposable_postgres_ordinary_reader_caps_anchors_and_response(migration
 
     # Even when no individual route is too large, a larger historical data set
     # may overflow the aggregate cap. Each included route must be complete.
-    for index in range(20):
+    for index in range(40):
         completed = now - timedelta(days=8, hours=index)
         started = completed - timedelta(seconds=1)
         run_id = f"bounded-ordinary-old-{index}"
@@ -403,6 +429,7 @@ def test_disposable_postgres_ordinary_reader_caps_anchors_and_response(migration
             self.body = None
 
         def execute(self, sql, params=()):
+            self.query, self.params = sql, params
             self.cursor = self.connection.execute(sql, params)
             return self
 
@@ -417,38 +444,57 @@ def test_disposable_postgres_ordinary_reader_caps_anchors_and_response(migration
     with repo.connect() as connection:
         capture = Capture(connection)
         hints = bounded_ordinary_invalid_hints(capture, approved=approved, now=now, stats=stats)
-    rows = json.loads(capture.body)
+        # Compare the old complete-object packing using the identical disposable
+        # data and exact cap. This second query exists only in the test.
+        old_sql = capture.query.replace(
+            "jsonb_agg(jsonb_build_array(target_identity,source,started_at,completed_at,status,"
+            "\n                           raw_postings_received,normalized_jobs,run_status,run_started_at,run_completed_at))",
+            "jsonb_agg(to_jsonb(evidence))",
+        )
+        assert old_sql != capture.query
+        previous = connection.execute(old_sql, capture.params).fetchone()
+    rows = _decode_ordinary_invalid_rows(json.loads(capture.body))
     counts = Counter(row["target_identity"] for row in rows)
-    assert 0 < len(counts) < len(expected)
+    old_rows = json.loads(previous["body"])
+    old_counts = Counter(row["target_identity"] for row in old_rows)
+    assert 0 < len(old_counts) < len(counts) < len(expected)
+    assert set(old_counts).issubset(counts)
+    assert set(old_counts.values()) == {43}
+    # Identical evidence for every previously packed route, not just equal counts.
+    for identity in old_counts:
+        assert sorted(json.dumps(row, sort_keys=True) for row in old_rows if row["target_identity"] == identity) == sorted(
+            json.dumps(row, sort_keys=True) for row in rows if row["target_identity"] == identity
+        )
+    print(f"Complete histories under same 128 KB: old={len(old_counts)} compact={len(counts)}")
     assert len(capture.body.encode()) <= 128_000
-    assert set(counts.values()) == {23}
+    assert set(counts.values()) == {43}
     assert hints == {identity: expected[identity] for identity in counts}
     assert {row["source"] for row in rows} == {"ashby", "lever"}
     assert stats == {"reason": "no_proof", "picked_routes": 32, "packed_routes": len(counts),
                      "row_cap_skipped_routes": 0, "byte_cap_skipped_routes": 32-len(counts)}
 
-    # 23 existing rows plus 234 old rows exceeds the per-route proof bound.
+    # 43 existing rows plus 214 old rows exceeds the per-route proof bound.
     # All inserted rows are disposable and linked to distinct committed runs.
     old_start = (now - timedelta(days=9, seconds=1)).isoformat()
     old_end = (now - timedelta(days=9)).isoformat()
     with repo.connect() as connection:
         connection.execute(
             "INSERT INTO inventory_runs(run_id,plan_id,started_at,completed_at,status,membership_count) "
-            "SELECT 'row-cap-' || i,'synthetic',?,?,'success',0 FROM generate_series(1,234) AS i",
+            "SELECT 'row-cap-' || i,'synthetic',?,?,'success',0 FROM generate_series(1,214) AS i",
             (old_start, old_end),
         )
         connection.execute(
             "INSERT INTO inventory_target_observations(run_id,target_identity,source,started_at,completed_at,status,"
             "runtime_ms,raw_postings_received,normalized_jobs,postings_with_trustworthy_timestamps,postings_at_most_24h_old) "
             "SELECT 'row-cap-' || i,'ashby:01','ashby',?,?,'success',100,0,0,0,0 "
-            "FROM generate_series(1,234) AS i",
+            "FROM generate_series(1,214) AS i",
             (old_start, old_end),
         )
     stats = {}
     with repo.connect() as connection:
         capture = Capture(connection)
         hints = bounded_ordinary_invalid_hints(capture, approved=approved, now=now, stats=stats)
-    rows = json.loads(capture.body)
+    rows = _decode_ordinary_invalid_rows(json.loads(capture.body))
     counts = Counter(row["target_identity"] for row in rows)
     assert stats == {"reason": "no_proof", "picked_routes": 32, "packed_routes": len(counts),
                      "row_cap_skipped_routes": 1, "byte_cap_skipped_routes": 31-len(counts)}
