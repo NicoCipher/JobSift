@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { NextRequest } from "next/server";
-import { chooseRecentRun, projectActivity, terminalRunAge, type ActivityFeed } from "../lib/workflow-activity";
+import { chooseRecentRun, projectActivity, scheduledRunInRecentHistory, terminalRunAge, type ActivityFeed } from "../lib/workflow-activity";
 import { GET } from "../app/api/control/activity/route";
 import { issueOwnerSession, OWNER_COOKIE } from "../lib/owner-auth";
 
@@ -40,6 +40,21 @@ test("run trigger preserves only the supported GitHub event",()=>{
   }
   expect(chooseRecentRun({total_count:1,workflow_runs:[{...baseRun,event:"pull_request"}]})).toBeNull();
   expect(chooseRecentRun({total_count:1,workflow_runs:[{...baseRun,event:undefined}]})).toBeNull();
+});
+
+test("scheduled history survives a later manual request without additional reads",()=>{
+  const scheduled={...baseRun,run_number:204,created_at:"2026-12-31T03:51:00Z",updated_at:"2026-12-31T04:00:00Z",conclusion:"success"};
+  const manual={...baseRun,id:102,run_number:205,event:"workflow_dispatch",status:"in_progress",conclusion:null};
+  const payload={total_count:2,workflow_runs:[manual,scheduled]};
+  expect(chooseRecentRun(payload)).toMatchObject({number:205,trigger:"workflow_dispatch"});
+  expect(scheduledRunInRecentHistory(payload)).toEqual({state:"reported",number:204,createdAt:scheduled.created_at,runState:"complete"});
+  expect(scheduledRunInRecentHistory({total_count:25,workflow_runs:[manual]})).toEqual({state:"not_in_recent",checkedRuns:1});
+  expect(scheduledRunInRecentHistory({total_count:0,workflow_runs:[]})).toEqual({state:"not_in_recent",checkedRuns:0});
+  expect(scheduledRunInRecentHistory({total_count:2,workflow_runs:[manual,{...scheduled,id:102}]})).toEqual({state:"unavailable"});
+  expect(scheduledRunInRecentHistory({total_count:2,workflow_runs:[manual,{...scheduled,head_branch:"other"}]})).toEqual({state:"unavailable"});
+  expect(scheduledRunInRecentHistory({total_count:2,workflow_runs:[manual,{...scheduled,created_at:"bad"}]})).toEqual({state:"unavailable"});
+  const olderActive={...scheduled,id:103,run_number:203,status:"in_progress",conclusion:null,created_at:"2026-12-30T04:00:00Z"};
+  expect(scheduledRunInRecentHistory({total_count:3,workflow_runs:[manual,olderActive,scheduled]})).toMatchObject({number:204});
 });
 
 test("project failure at persistence without inventing Sheet delivery",()=>{
@@ -117,7 +132,7 @@ test("activity route requires owner and uses only four fixed metadata GETs",asyn
     const unavailable=await GET(request);expect((await unavailable.json()).data.inventory.state).toBe("unavailable");expect(urls).toHaveLength(0);
     process.env.JOBSIFT_GITHUB_TOKEN="fixture-read-token";
     const response=await GET(request);expect(response.status).toBe(200);expect(response.headers.get("Cache-Control")).toBe("no-store");
-    const result=await response.json();expect(result.data.inventory.run.number).toBe(200);expect(urls).toHaveLength(4);
+    const result=await response.json();expect(result.data.inventory.run.number).toBe(200);expect(result.data.inventory.scheduledHistory).toEqual({state:"reported",number:200,createdAt:start,runState:"failed"});expect(urls).toHaveLength(4);
     expect(urls.every(u=>u.startsWith("https://api.github.com/repos/NicoCipher/JobSift/actions/")&&!u.includes("logs"))).toBe(true);
     const rendered=JSON.stringify(result);expect(rendered).not.toContain("fixture-read-token");expect(rendered).not.toContain("control_ready");expect(rendered).not.toContain("arbitrary private metadata");
     await GET(request);expect(urls).toHaveLength(4);
@@ -130,10 +145,10 @@ test("signed mobile Home shows pipeline failure while client controls stay locke
   expect(key).toMatch(/^[A-Za-z0-9_-]{43}$/);
   const discovery=projectActivity("discovery",{...parsed(),number:213},steps([job(5,"discover-and-admit",[step("Discover and health-gate ATS targets")])]));
   const inventory=projectActivity("inventory",{...parsed(),trigger:"workflow_dispatch"},steps([job(1,"plan",[step("Build rotating refresh cohort")]),job(2,"collect (ashby-001, ashby)",[step("Collect ashby-001")]),job(3,"persist-and-deliver",[step("Persist shared inventory","completed","failure"),step("Deliver to active client profiles","completed","skipped")],"completed","failure")]));
-  const data:ActivityFeed={checkedAt:"2026-12-31T11:50:00Z",discovery:{state:"reported",run:{...discovery,state:"complete"}},inventory:{state:"reported",run:inventory},refreshAfterSeconds:60};
+  const data:ActivityFeed={checkedAt:"2026-12-31T11:50:00Z",discovery:{state:"reported",run:{...discovery,state:"complete"}},inventory:{state:"reported",run:inventory,scheduledHistory:{state:"reported",number:199,createdAt:"2026-12-31T03:51:00Z",runState:"complete"}},refreshAfterSeconds:60};
   let dispatches=0;let unavailable=false;let active=true;
   const activeInventory={...inventory,state:"running" as const,stages:[{key:"plan",state:"complete" as const},{key:"search",state:"running" as const,reported:{finished:1,total:2}},{key:"save",state:"waiting" as const},{key:"deliver",state:"waiting" as const}]};
-  await page.route("**/api/control/activity",route=>route.fulfill({status:unavailable?503:200,contentType:"application/json",body:JSON.stringify(unavailable?{error:{message:"Unavailable"}}:{data:active?{...data,inventory:{state:"reported",run:activeInventory}}:data})}));
+  await page.route("**/api/control/activity",route=>route.fulfill({status:unavailable?503:200,contentType:"application/json",body:JSON.stringify(unavailable?{error:{message:"Unavailable"}}:{data:active?{...data,inventory:{...data.inventory,state:"reported",run:activeInventory}}:data})}));
   await page.route("**/api/control/status**",route=>route.fulfill({status:200,contentType:"application/json",body:JSON.stringify({data:{control_ready:false,canonical_display_only:true,source_runtime:{ready:false,request:null},inventory:{name:"Sourcing",state:"unverified",url:"https://github.com/NicoCipher/JobSift/actions",runs:[]},delivery:{name:"Delivery",state:"unverified",url:"https://github.com/NicoCipher/JobSift/actions",runs:[]},operator_snapshot:{complete:false,truncated:true,observed_at:null,control_request_id:null,confirmed_control_request_id:null,state_error:null,run:null,profiles:[]}}})}));
   await page.route("**/api/control/dispatch**",route=>{dispatches++;return route.abort();});
   await page.setViewportSize({width:360,height:800});await page.clock.install();await page.goto("/");
@@ -144,6 +159,7 @@ test("signed mobile Home shows pipeline failure while client controls stay locke
   await expect(panel.getByText("Search employer boards in progress")).toBeVisible();
   await expect(panel.getByText("Scheduled run",{exact:true})).toHaveCount(1);
   await expect(panel.getByText("Requested separately",{exact:true})).toHaveCount(1);
+  await expect(panel.getByText(/Latest scheduled run reported: #199/)).toBeVisible();
   await expect(panel.getByText("1 of 2 reported batches finished")).toBeVisible();
   const elapsed=panel.getByText("Run created 3 hours before last check. No active run reported then.",{exact:true});
   await expect(elapsed).toHaveCount(1);
@@ -151,6 +167,7 @@ test("signed mobile Home shows pipeline failure while client controls stay locke
   await expect(panel.getByText("Stopped at: Save inventory")).toBeVisible();
   await expect(elapsed).toHaveCount(2);
   await expect(panel.getByText("Requested separately",{exact:true})).toBeVisible();
+  await expect(panel.getByText(/Latest scheduled run reported: #199/)).toBeVisible();
   await expect(panel.getByText("Verify & deliver to Sheets")).toBeVisible();
   await expect(panel.getByRole("list",{name:"Reported search batches by ATS"}).getByText("Ashby",{exact:true})).toBeVisible();
   await expect(panel.getByText("1 ATS platform reported in this run · batches ended",{exact:true})).toBeVisible();

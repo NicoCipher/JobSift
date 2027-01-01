@@ -59,6 +59,10 @@ function Lane({title,lane,checkedAt}:{title:string;lane:ActivityLane;checkedAt?:
     <p className="js-activity-summary" data-tone={tone(run.state)}>{summary(run)}</p>
     {run.trigger === "schedule" ? <p className="metadata">Scheduled run</p> :
       run.trigger === "workflow_dispatch" ? <p className="metadata">Requested separately</p> : null}
+    {run.trigger === "workflow_dispatch" && lane.scheduledHistory?.state === "reported" ?
+      <p className="metadata">Latest scheduled run reported: #{lane.scheduledHistory.number} · {dateLabel(lane.scheduledHistory.createdAt)} · {states[lane.scheduledHistory.runState]}</p> :
+      run.trigger === "workflow_dispatch" && lane.scheduledHistory?.state === "not_in_recent" ?
+        <p className="metadata">No scheduled run in the {lane.scheduledHistory.checkedRuns} recent results.</p> : null}
     {age ? <p className="metadata">Run created {age} before last check. No active run reported then.</p> : null}
     {run.mode === "public-only" ? <p className="metadata">Public board search only; this run does not save boards to the database.</p> : null}
     {!run.metadataComplete ? <p className="metadata">The run is reported, but its stage details are unavailable.</p> : null}
