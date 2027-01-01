@@ -1,6 +1,7 @@
 {
   "git": {
     "deploymentEnabled": {
+      "fix/compact-ordinary-history": false,
       "fix/ordinary-direct-reservation": false,
       "cipher/last-scheduled-run": false,
       "cipher/run-origin-label": false,

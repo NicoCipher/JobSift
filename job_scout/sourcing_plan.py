@@ -32,8 +32,9 @@ from job_scout.domain.models import (
 )
 from job_scout.funnel_diagnostics import ClientFunnelAccumulator, ClientFunnelDiagnostics
 from job_scout.greenhouse_request import GreenhouseAttemptDenied
-from job_scout.matching.matcher import match_job, target_title_hits
+from job_scout.matching.matcher import match_job
 from job_scout.matching.payload_projection import postgres_match_payload
+from job_scout.normalization.core import normalize_title
 from job_scout.orchestration.pipeline import PipelineSummary, run_pipeline
 from job_scout.retention import retention_basis
 from job_scout.search_brief import load_search_brief
@@ -723,17 +724,26 @@ def _typed_projection_job(row, cutoff):
     return job
 
 
+def _title_needs_description(title: str, roles: tuple[str, ...]) -> bool:
+    # This is solely a read projection of the frozen matcher's first title
+    # predicate; the matcher remains the authoritative decision. Keep exact
+    # Python normalization and prove parity rather than approximate in SQL.
+    normalized = normalize_title(title)
+    return any(normalize_title(role) in normalized for role in roles)
+
+
 def _load_title_match_jobs(connection, *, cutoff, brief: SearchBrief):
     # Both reads refer to the same retained rows, even if a concurrent
     # inventory updates a description between statements.
     connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
     jobs = []
     hydrate = {}
+    roles = tuple(brief.target_roles)
     for row in connection.execute(_POSTGRES_TITLE_MATCH_INVENTORY_SQL, (cutoff.isoformat(),)):
         job = _typed_projection_job(row, cutoff)
         if job is None:
             continue
-        if row["description_omitted"] is True and target_title_hits(job.title, brief.target_roles):
+        if row["description_omitted"] is True and _title_needs_description(job.title, roles):
             hydrate[row["storage_id"]] = len(jobs)
         jobs.append(job)
     if hydrate:

@@ -217,12 +217,6 @@ def _management_title_kind(title: str) -> str | None:
     return None
 
 
-def target_title_hits(title: str, roles: list[str]) -> list[str]:
-    """The exact first role check, shared with a matching-only payload read."""
-    normalized = normalize_title(title)
-    return [role for role in roles if normalize_title(role) in normalized]
-
-
 def match_job(job: Job, profile: SearchBrief | CandidateProfile) -> JobMatch:
     brief = (
         search_brief_from_candidate_profile(profile)
@@ -240,7 +234,7 @@ def match_job(job: Job, profile: SearchBrief | CandidateProfile) -> JobMatch:
     preference_hits = 0
     title = normalize_title(job.title)
 
-    role_hits = target_title_hits(job.title, brief.target_roles)
+    role_hits = [role for role in brief.target_roles if normalize_title(role) in title]
     if not role_hits:
         return JobMatch(
             job_id=job.id,
