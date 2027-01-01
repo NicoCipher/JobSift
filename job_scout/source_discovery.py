@@ -1323,6 +1323,7 @@ def run_once(
         rotate_saturated_ordinary=(
             renewal_budget is None and include_reviewed_greenhouse_v1 is not True
         ),
+        interleave_runtime_first_probes=ordinary_runtime_budget_seconds is not None,
         **renewal_options,
     )
     # Scoped publication already owns its Workable widget observation and
@@ -1447,14 +1448,17 @@ def run_once(
         now_approved = {target.target_identity: target.company_hint for target in admitted}
         with httpx.Client(timeout=httpx.Timeout(30.0), headers={"User-Agent": DISCOVERY_USER_AGENT}) as client:
             for brief_id in {brief.client_id for _, brief in pending_direct}:
-                candidates = [(lead, brief) for lead, brief in pending_direct
-                              if brief.client_id == brief_id and lead.ats_candidate["target_identity"] in now_approved]
-                if not candidates:
+                pending_candidates = [
+                    (lead, brief) for lead, brief in pending_direct
+                    if brief.client_id == brief_id
+                    and lead.ats_candidate["target_identity"] in now_approved
+                ]
+                if not pending_candidates:
                     continue
                 remaining_direct = max(0, direct_limit - direct_requests)
                 report = persist_admitted_verified_leads(
-                    [lead for lead, _ in candidates], repository=repository,
-                    brief=candidates[0][1], now=current if now is not None else utc_now(),
+                    [lead for lead, _ in pending_candidates], repository=repository,
+                    brief=pending_candidates[0][1], now=current if now is not None else utc_now(),
                     client=client, approved_companies=now_approved,
                     direct_verification_state=direct_verification_state,
                     core_remaining_requests=remaining_direct,

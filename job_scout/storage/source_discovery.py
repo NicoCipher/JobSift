@@ -504,6 +504,7 @@ class SourceDiscoveryStore:
         reviewed_baseline_matches: set[str] | None = None,
         renewal_budget: RenewalBudgetEvidence | None = None,
         rotate_saturated_ordinary: bool = False,
+        interleave_runtime_first_probes: bool = False,
     ) -> list[dict[str, Any]]:
         """Select due checks, allowing a bounded ordinary first-probe share.
 
@@ -644,6 +645,22 @@ class SourceDiscoveryStore:
                 (row, "new_candidate")
                 for row in unchecked[reserve : reserve + remaining]
             )
+
+        if interleave_runtime_first_probes is True and rotation_slots and reserve:
+            # The ordinary first-probe share is already bounded to about 5%.
+            # Spread those same selected rows through the urgent queue so a
+            # runtime-limited prefix cannot systematically miss the entire share.
+            urgent_lane = selected[:limit - reserve]
+            first_probe_lane = selected[limit - reserve:]
+            selected = []
+            cursor = 0
+            first_after = min(9, len(urgent_lane) // 2)
+            for index, probe in enumerate(first_probe_lane):
+                stop = min(len(urgent_lane), first_after + index * 19)
+                selected.extend(urgent_lane[cursor:stop])
+                selected.append(probe)
+                cursor = stop
+            selected.extend(urgent_lane[cursor:])
 
         if budget is not None:
             selected = verified_first_probe_lane(
