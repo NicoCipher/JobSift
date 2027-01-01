@@ -70,7 +70,8 @@
       "cipher/deterministic-month-boundary-tests": false,
       "cipher/legacy-snapshot-compat": false,
       "cipher/ats-coverage-workable": false,
-      "cipher/workday-detail-rejection-reasons": false
+      "cipher/workday-detail-rejection-reasons": false,
+      "fix/cooldown-proof-packing-counts": false
     }
   },
   "schedules": {

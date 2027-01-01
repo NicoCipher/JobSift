@@ -209,9 +209,10 @@ def test_bounded_reader_rejects_oversize_foreign_and_excess_route_evidence():
     class PostgresFixture:
         is_postgres = True
 
-        def __init__(self, body, body_bytes=None):
+        def __init__(self, body, body_bytes=None, diagnostics=None):
             self.body = body
             self.body_bytes = body_bytes
+            self.diagnostics = diagnostics or {}
             self.calls = []
 
         def execute(self, sql, params=()):
@@ -219,7 +220,7 @@ def test_bounded_reader_rejects_oversize_foreign_and_excess_route_evidence():
             return self
 
         def fetchone(self):
-            return PostgresRow({"body": self.body, "body_bytes": self.body_bytes})
+            return PostgresRow({"body": self.body, "body_bytes": self.body_bytes, **self.diagnostics})
 
     approved = {"ashby:bad": "ashby", "lever:global:bad": "lever"}
     for value, body_bytes, reason in [
@@ -247,6 +248,34 @@ def test_bounded_reader_rejects_oversize_foreign_and_excess_route_evidence():
     assert bounded_ordinary_invalid_hints(empty, approved=approved, now=now, stats=stats) == {}
     assert stats == {"reason": "no_proof"}
     assert len(empty.calls) == 2
+
+    rows = []
+    for age in (10, 6, 2):
+        completed = now - timedelta(hours=age)
+        started = completed - timedelta(seconds=1)
+        rows.append({
+            "target_identity": "ashby:bad", "source": "ashby",
+            "started_at": started.isoformat(), "completed_at": completed.isoformat(),
+            "status": "invalid_target", "raw_postings_received": 0, "normalized_jobs": 0,
+            "run_status": "partial", "run_started_at": started.isoformat(),
+            "run_completed_at": completed.isoformat(),
+        })
+    counts = {"picked_routes": 2, "packed_routes": 1, "row_cap_skipped_routes": 0, "byte_cap_skipped_routes": 1}
+    for diagnostic, expected in [
+        (counts, counts),
+        ({}, {}),
+        ({**counts, "byte_cap_skipped_routes": False}, {}),
+        ({**counts, "picked_routes": 1}, {}),
+        ({**counts, "packed_routes": 0}, {}),
+        ({**counts, "picked_routes": 33, "byte_cap_skipped_routes": 32}, {}),
+    ]:
+        fixture = PostgresFixture(json.dumps(rows), diagnostics=diagnostic)
+        stats = {}
+        assert bounded_ordinary_invalid_hints(fixture, approved=approved, now=now, stats=stats) == {
+            "ashby:bad": "ashby"
+        }
+        assert stats == {"reason": "no_proof", **expected}
+        assert len(fixture.calls) == 2
 
     wrong_scope = PostgresFixture("[]")
     assert (
@@ -317,8 +346,11 @@ def test_disposable_postgres_ordinary_reader_caps_anchors_and_response(migration
             status="partial",
             completed_at=completed,
         )
+    stats = {}
     with repo.connect() as connection:
-        hints = bounded_ordinary_invalid_hints(connection, approved=approved, now=now)
+        hints = bounded_ordinary_invalid_hints(connection, approved=approved, now=now, stats=stats)
+    assert stats == {"reason": "no_proof", "picked_routes": 32, "packed_routes": 32,
+                     "row_cap_skipped_routes": 0, "byte_cap_skipped_routes": 0}
     assert hints == {
         f"{source}:{'global:' if source == 'lever' else ''}{index:02}": source
         for source in ("ashby", "lever")
@@ -330,8 +362,11 @@ def test_disposable_postgres_ordinary_reader_caps_anchors_and_response(migration
             "WHERE run_id=? AND target_identity=?",
             ("x" * 130000, "bounded-ordinary-0", "ashby:00"),
         )
+    stats = {}
     with repo.connect() as connection:
-        hints = bounded_ordinary_invalid_hints(connection, approved=approved, now=now)
+        hints = bounded_ordinary_invalid_hints(connection, approved=approved, now=now, stats=stats)
+    assert stats == {"reason": "no_proof", "picked_routes": 32, "packed_routes": 31,
+                     "row_cap_skipped_routes": 0, "byte_cap_skipped_routes": 1}
     # One oversized route does not erase complete evidence for other boards.
     expected = {
         f"{source}:{'global:' if source == 'lever' else ''}{index:02}": source
@@ -378,9 +413,10 @@ def test_disposable_postgres_ordinary_reader_caps_anchors_and_response(migration
 
     import json
 
+    stats = {}
     with repo.connect() as connection:
         capture = Capture(connection)
-        hints = bounded_ordinary_invalid_hints(capture, approved=approved, now=now)
+        hints = bounded_ordinary_invalid_hints(capture, approved=approved, now=now, stats=stats)
     rows = json.loads(capture.body)
     counts = Counter(row["target_identity"] for row in rows)
     assert 0 < len(counts) < len(expected)
@@ -388,6 +424,37 @@ def test_disposable_postgres_ordinary_reader_caps_anchors_and_response(migration
     assert set(counts.values()) == {23}
     assert hints == {identity: expected[identity] for identity in counts}
     assert {row["source"] for row in rows} == {"ashby", "lever"}
+    assert stats == {"reason": "no_proof", "picked_routes": 32, "packed_routes": len(counts),
+                     "row_cap_skipped_routes": 0, "byte_cap_skipped_routes": 32-len(counts)}
+
+    # 23 existing rows plus 234 old rows exceeds the per-route proof bound.
+    # All inserted rows are disposable and linked to distinct committed runs.
+    old_start = (now - timedelta(days=9, seconds=1)).isoformat()
+    old_end = (now - timedelta(days=9)).isoformat()
+    with repo.connect() as connection:
+        connection.execute(
+            "INSERT INTO inventory_runs(run_id,plan_id,started_at,completed_at,status,membership_count) "
+            "SELECT 'row-cap-' || i,'synthetic',?,?,'success',0 FROM generate_series(1,234) AS i",
+            (old_start, old_end),
+        )
+        connection.execute(
+            "INSERT INTO inventory_target_observations(run_id,target_identity,source,started_at,completed_at,status,"
+            "runtime_ms,raw_postings_received,normalized_jobs,postings_with_trustworthy_timestamps,postings_at_most_24h_old) "
+            "SELECT 'row-cap-' || i,'ashby:01','ashby',?,?,'success',100,0,0,0,0 "
+            "FROM generate_series(1,234) AS i",
+            (old_start, old_end),
+        )
+    stats = {}
+    with repo.connect() as connection:
+        capture = Capture(connection)
+        hints = bounded_ordinary_invalid_hints(capture, approved=approved, now=now, stats=stats)
+    rows = json.loads(capture.body)
+    counts = Counter(row["target_identity"] for row in rows)
+    assert stats == {"reason": "no_proof", "picked_routes": 32, "packed_routes": len(counts),
+                     "row_cap_skipped_routes": 1, "byte_cap_skipped_routes": 31-len(counts)}
+    assert "ashby:01" not in counts and "ashby:01" not in hints
+    assert hints == {identity: expected[identity] for identity in counts}
+    assert len(capture.body.encode()) <= 128_000
 
     # A source mismatch is global integrity failure, even on the omitted giant
     # packet; the old reader rejected foreign evidence in the same way.
