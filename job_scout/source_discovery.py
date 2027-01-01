@@ -1276,7 +1276,6 @@ def run_once(
                     headcountlabs_report.get("private_review_maintenance_incomplete", 0) + 1
                 )
 
-    narrowed_direct_budget = False
     if direct_limit:
         verified_requests = (headcountlabs_report or {}).get("employer_requests_sent")
         # No more employer checks than the configured shared budget. If an
@@ -1306,7 +1305,6 @@ def run_once(
             )
         ):
             reserved = min(direct_limit, direct_requests + len(pending_direct))
-            narrowed_direct_budget = reserved < direct_limit
             direct_limit = reserved
         max_health_checks -= reserved
 
@@ -1496,7 +1494,7 @@ def run_once(
                         "ashby_remaining_requests": remaining_direct,
                     } if teamtailor_preparation is not None else {}),
                 )
-                if narrowed_direct_budget and (
+                if ordinary_runtime_budget_seconds is not None and (
                     type(report.get("employer_requests_sent")) is not int
                     or not 0 <= report["employer_requests_sent"] <= remaining_direct
                 ):

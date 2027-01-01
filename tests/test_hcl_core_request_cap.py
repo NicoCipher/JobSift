@@ -355,6 +355,7 @@ class CoreCap(unittest.TestCase):
             ("bad-before-negative", "success", 0, False, 240, 0, 1200),
             ("bad-before-excess", "success", 0, False, 240, 0, 1200),
             ("bad-after", "success", 0, False, 294, 6, 1200),
+            ("bad-after-full", "partial", 0, False, 240, 6, 1200),
         )
         health_result = {"classification": "active", "request_count": 1, "http_status": 200,
                          "current_postings": 1, "inventory_exact": True, "error": None}
@@ -406,8 +407,8 @@ class CoreCap(unittest.TestCase):
                     result = persist_admitted_verified_leads(*args, **kwargs)
                     if verifier_calls == 1 and name in bad_counts:
                         result["employer_requests_sent"] = bad_counts[name]
-                    if verifier_calls == 2 and name == "bad-after":
-                        result["employer_requests_sent"] = 7
+                    if verifier_calls == 2 and name.startswith("bad-after"):
+                        result["employer_requests_sent"] = 61 if name == "bad-after-full" else 7
                     return result
                 with (patch("job_scout.source_discovery.httpx.Client", side_effect=lambda **kw:
                     original(transport=httpx.MockTransport(wire),trust_env=False,**kw)),
@@ -419,12 +420,12 @@ class CoreCap(unittest.TestCase):
                         "ordinary_runtime_budget_seconds": runtime,
                         "discovery_factory": lambda *a,**kw: SimpleNamespace(discover=lambda **kw: {"queries_failed":0}),
                         "headcountlabs_factory": SyntheticIndex}
-                    if name == "bad-after":
+                    if name.startswith("bad-after"):
                         with self.assertRaisesRegex(ValueError,"post-admission request count unavailable"):
                             run_once(**common)
                         self.assertEqual(verifier_calls, 2)
-                        self.assertEqual(len(self.calls),300)
-                        self.assertEqual(storage.summary(now=NOW)["health_evidence_rows"],594)
+                        self.assertEqual(len(self.calls),expected_health+expected_direct)
+                        self.assertEqual(storage.summary(now=NOW)["health_evidence_rows"],300+expected_health)
                         continue
                     report=run_once(**common)
                 self.assertEqual(report["health"]["checked"],expected_health)
