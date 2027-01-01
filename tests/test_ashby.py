@@ -379,6 +379,7 @@ def test_unlisted_skipped_without_schema_failure_and_counts_reset():
             "skipped_unlisted": 1,
             "normalized": 1,
             "quarantined": 0,
+            "ashby_health_full_200": 1,
         }
 
 

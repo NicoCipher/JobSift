@@ -16,7 +16,7 @@ from functools import partial
 from itertools import pairwise
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_serializer
 
 from job_scout import repeat_invalid_pilot
 from job_scout.collectors.greenhouse import GreenhouseCollector
@@ -231,6 +231,16 @@ class RefreshPlan(BaseModel):
     priority_greenhouse_swaps: dict[str, str] = Field(default_factory=dict, max_length=2)
     priority_greenhouse_tracked: list[str] | None = None
     matrix: dict[str, list[dict[str, str]]]
+    ashby_health_admission_sha256: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$",
+    )
+
+    @model_serializer(mode="wrap")
+    def omit_legacy_renewal_binding(self, handler):
+        payload = handler(self)
+        if self.ashby_health_admission_sha256 is None:
+            payload.pop("ashby_health_admission_sha256", None)
+        return payload
 
 
 def default_refresh_limits(
@@ -2085,6 +2095,20 @@ def main(*, guarded_schedule_authority=None) -> None:
                         **pilot_read_stats,
                     },
                 )
+            # Bind the existing health evidence only for the ordinary native
+            # schedule on main, not manual/protected single-run pilots.
+            if (
+                os.environ.get("REFRESH_MODE") == "scheduled"
+                and os.environ.get("GITHUB_REF") == "refs/heads/main"
+                and os.environ.get("GITHUB_EVENT_NAME") == "schedule"
+                and not args.cypher_ranked and not static_trial and not pilot_binding
+                and not scheduled_pin and not args.defer_repeated_invalid_targets
+                and args.registry.resolve()
+                == Path("config/source_registries/production_active_v1.json").resolve()
+            ):
+                refresh = refresh.model_copy(update={
+                    "ashby_health_admission_sha256": sha256_json(admission_overlay),
+                })
             _write_json(args.output_dir / "parent-registry.json", registry)
             _write_json(args.output_dir / "registry.json", subset)
             _write_json(args.output_dir / "manifest.json", manifest)
@@ -2345,6 +2369,33 @@ def main(*, guarded_schedule_authority=None) -> None:
                if args.incremental_checkpoint is not None else {}),
         )
         fan_in_seconds = time.perf_counter() - fan_in_started
+        ashby_health_reuse = None
+        if (
+            args.scheduled_cohort is not None
+            and os.environ.get("GITHUB_EVENT_NAME") == "schedule"
+            and refresh_plan is not None and args.refresh_plan is not None
+            and refresh_plan.ashby_health_admission_sha256 is not None
+        ):
+            # Native fan-in is already committed. Renewal is a separate,
+            # bounded use of the same evidence; it must never block delivery.
+            from job_scout.ashby_health_reuse import reuse_committed_ashby_health
+
+            try:
+                renewed = reuse_committed_ashby_health(
+                    repository, now=datetime.now(UTC), report=report,
+                    base=load_production_registry(Path("config/source_registries/production_active_v1.json")),
+                    parent=parent_registry, selected=registry, manifest=manifest,
+                    artifacts=artifacts,
+                    admission=json.loads((args.refresh_plan.parent / "admission.json").read_text(encoding="utf-8")),
+                    expected_admission_sha256=refresh_plan.ashby_health_admission_sha256,
+                    payload_retention_hours=args.retention_hours,
+                    invalidated_identities=invalidated_identities,
+                )
+                ashby_health_reuse = {"status": "checked", "renewed": renewed}
+            except Exception:  # noqa: BLE001 - optional renewal cannot strand committed inventory
+                # Optional maintenance must not strand a completed inventory.
+                # No raw errors, identifiers or credentials in run reports.
+                ashby_health_reuse = {"status": "held", "renewed": 0}
         if args.schedule_completion_output is not None:
             marked_completed = report.atomically_completed_cohort == args.scheduled_cohort
             _write_json(args.schedule_completion_output, {
@@ -2423,6 +2474,8 @@ def main(*, guarded_schedule_authority=None) -> None:
                 "retention_seconds": round(retention_seconds, 3),
             },
         }
+        if ashby_health_reuse is not None:
+            payload["ashby_health_reuse"] = ashby_health_reuse
         if refresh_plan is not None and refresh_plan.priority_greenhouse_tracked is not None:
             from job_scout.priority_greenhouse import observation_evidence
 
