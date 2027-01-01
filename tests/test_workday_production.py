@@ -951,3 +951,37 @@ def test_short_retry_after_recovers_same_listing_page_without_fallback(monkeypat
     assert result.status is CollectionStatus.SUCCESS
     assert result.raw_postings_received == 21
     assert hydrator.paths is None and not hydrator.full_called
+
+
+def test_index_first_reports_safe_detail_rejection_without_changing_candidate_result():
+    from job_scout.collectors.workday import WorkdayCollector
+
+    registry, production_target = _target()
+    path = "/job/example/Software-Engineer_R1"
+    index = _index_result(
+        production_target.target_identity,
+        [WorkdayIndexPosting(external_path=path, title="Software Engineer", posted_on="Posted Today")],
+    )
+    calls = []
+
+    def handler(request):
+        calls.append(request.method)
+        return httpx.Response(200, json={"jobPostingInfo": {"title": "Software Engineer"}})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        collector = workday_production.IndexFirstWorkdayCollector(
+            registry=registry,
+            briefs=[SearchBrief(client_id="client-a", target_roles=["Software Engineer"])],
+            detail_concurrency=1,
+            scanner_factory=lambda: FakeScanner(index),
+            hydration_factory=lambda _concurrency: WorkdayCollector(client, delay=0),
+        )
+        result = collector.collect(production_target.source_target())
+    assert calls == ["GET"]
+    assert result.status is CollectionStatus.PARTIAL
+    assert result.jobs == []
+    assert result.errors == [f"detail {path}: ValueError"]
+    assert collector.last_counts["candidate_paths"] == 1
+    assert collector.last_counts["detail_attempts"] == 1
+    assert collector.last_counts["normalized"] == 0
+    assert collector.last_counts["detail_rejected_missing_requisition_id"] == 1

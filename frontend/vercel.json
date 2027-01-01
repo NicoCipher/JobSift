@@ -69,7 +69,8 @@
       "cipher/compact-checkpoint-v2": false,
       "cipher/deterministic-month-boundary-tests": false,
       "cipher/legacy-snapshot-compat": false,
-      "cipher/ats-coverage-workable": false
+      "cipher/ats-coverage-workable": false,
+      "cipher/workday-detail-rejection-reasons": false
     }
   },
   "schedules": {
