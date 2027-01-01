@@ -1,6 +1,7 @@
 {
   "git": {
     "deploymentEnabled": {
+      "fix/ordinary-direct-reservation": false,
       "cipher/last-scheduled-run": false,
       "cipher/run-origin-label": false,
       "cipher/dashboard-status-clarity": false,

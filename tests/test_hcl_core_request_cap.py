@@ -330,3 +330,112 @@ class CoreCap(unittest.TestCase):
         self.assertEqual(report["headcountlabs"]["employer_requests_sent"], 1)
         self.assertEqual(report["headcountlabs"]["post_admission_verification"]["employer_requests_sent"], 0)
         self.assertEqual(report["headcountlabs"]["newly_admitted_verification_pending"], 1)
+
+    def test_ordinary_success_reclaims_only_unused_direct_reservation(self):
+        from job_scout.storage.source_discovery import SourceDiscoveryStore
+
+        registry = self.path / "reservation-registry.json"
+        registry.write_text(ProductionSourceRegistry(
+            registry_id="synthetic", target_universe_git_blob_sha="a"*40,
+            health_manifest_sha256="b"*64, health_evidence_updated_at=NOW.isoformat(),
+            target_counts_by_source={"greenhouse": 1}, targets=[ProductionTarget(
+                source="greenhouse", target_identity="greenhouse:fictional",
+                coordinates={"board": "fictional"}, company_hint="Synthetic",
+            )]).model_dump_json())
+        cases = (
+            ("six", "success", 0, False, 294, 6, 1200),
+            ("prior-four", "success", 4, False, 290, 10, 1200),
+            ("duplicates", "success", 0, True, 294, 1, 1200),
+            ("partial", "partial", 0, False, 240, 6, 1200),
+            ("stopped", "stopped", 0, False, 240, 6, 1200),
+            ("timeout", "timeout", 0, False, 240, 0, 1200),
+            ("nonordinary", "success", 0, False, 240, 6, None),
+            ("no-pending", "success", 4, False, 296, 4, 1200),
+            ("bad-before-bool", "success", 0, False, 240, 0, 1200),
+            ("bad-before-negative", "success", 0, False, 240, 0, 1200),
+            ("bad-before-excess", "success", 0, False, 240, 0, 1200),
+            ("bad-after", "success", 0, False, 294, 6, 1200),
+            ("bad-after-full", "partial", 0, False, 240, 6, 1200),
+        )
+        health_result = {"classification": "active", "request_count": 1, "http_status": 200,
+                         "current_postings": 1, "inventory_exact": True, "error": None}
+        original = httpx.Client
+        for name, status, prior_count, duplicate, expected_health, expected_direct, runtime in cases:
+            with self.subTest(name=name):
+                self.calls.clear()
+                database = self.path / f"reservation-{name}.sqlite"
+                storage = SourceDiscoveryStore(SQLiteRepository(database))
+                old = NOW - timedelta(hours=43)
+                for number in range(300):
+                    url = vacancy(number+100, f"known{number:03d}")
+                    candidate = candidate_from_url(url)
+                    storage.observe_candidate(**candidate, discovery_source="synthetic",
+                        crawl_id="synthetic", query_id="synthetic", captured_at="20261224000000",
+                        discovered_url=url, observed_at=old)
+                    storage.record_health(target_identity=candidate["target_identity"],
+                                          checked_at=old, result=health_result)
+                pending = [] if name == "no-pending" else [
+                    lead(99 if duplicate else 99+i,"newboard",record_id=f"pending-{i}")
+                    for i in range(6)
+                ]
+                class SyntheticIndex:
+                    def __init__(self, client, store, **kw):
+                        self.store, self.handle = store, kw["lead_handler"]
+                    def discover(self, pending=pending, prior_count=prior_count, status=status, **kw):
+                        if pending:
+                            url = vacancy(99,"newboard")
+                            self.store.observe_candidate(**candidate_from_url(url),
+                                discovery_source="synthetic",crawl_id="synthetic",query_id="synthetic",
+                                captured_at="20261226080000",discovered_url=url,observed_at=NOW)
+                        result = self.handle([lead(i+1) for i in range(prior_count)]+pending,BRIEF,NOW)
+                        if status == "timeout":
+                            raise httpx.ReadTimeout("synthetic after index page")
+                        result.pop("_retry_lead_keys", None)
+                        return {"status":status, **result}
+                def wire(request):
+                    self.calls.append(request.url.path)
+                    parts=request.url.path.split("/")
+                    if parts[-1] == "jobs":
+                        return httpx.Response(200,json={"jobs":[{"id":99}]})
+                    return employer_response(int(parts[-1]), parts[-3])
+                verifier_calls = 0
+                bad_counts = {"bad-before-bool": True, "bad-before-negative": -1,
+                              "bad-before-excess": 61}
+                def counted_verifier(*args, name=name, bad_counts=bad_counts, **kwargs):
+                    nonlocal verifier_calls
+                    verifier_calls += 1
+                    result = persist_admitted_verified_leads(*args, **kwargs)
+                    if verifier_calls == 1 and name in bad_counts:
+                        result["employer_requests_sent"] = bad_counts[name]
+                    if verifier_calls == 2 and name.startswith("bad-after"):
+                        result["employer_requests_sent"] = 61 if name == "bad-after-full" else 7
+                    return result
+                with (patch("job_scout.source_discovery.httpx.Client", side_effect=lambda **kw:
+                    original(transport=httpx.MockTransport(wire),trust_env=False,**kw)),
+                    patch("job_scout.headcountlabs_verify.persist_admitted_verified_leads",
+                          side_effect=counted_verifier)):
+                    common = {"database": database, "base_registry_path": registry,
+                        "output": self.path/f"reservation-{name}.json", "now": NOW, "max_health_checks": 300,
+                        "health_delay_seconds": 0, "enable_headcountlabs": True,
+                        "ordinary_runtime_budget_seconds": runtime,
+                        "discovery_factory": lambda *a,**kw: SimpleNamespace(discover=lambda **kw: {"queries_failed":0}),
+                        "headcountlabs_factory": SyntheticIndex}
+                    if name.startswith("bad-after"):
+                        with self.assertRaisesRegex(ValueError,"post-admission request count unavailable"):
+                            run_once(**common)
+                        self.assertEqual(verifier_calls, 2)
+                        self.assertEqual(len(self.calls),expected_health+expected_direct)
+                        self.assertEqual(storage.summary(now=NOW)["health_evidence_rows"],300+expected_health)
+                        continue
+                    report=run_once(**common)
+                self.assertEqual(report["health"]["checked"],expected_health)
+                if runtime is not None:
+                    self.assertEqual(report["health"]["selected"],expected_health)
+                self.assertEqual(sum(not path.endswith("/jobs") for path in self.calls),expected_direct)
+                self.assertLessEqual(len(self.calls),300)
+                if status != "timeout" and not name.startswith("bad-before"):
+                    self.assertEqual(report["headcountlabs"]["employer_requests_sent"],expected_direct)
+                else:
+                    self.assertEqual(report["headcountlabs"]["status"],"failed")
+                if pending and runtime is not None:
+                    self.assertEqual(report["health"]["newly_admitted"],1)

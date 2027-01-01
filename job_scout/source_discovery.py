@@ -1185,7 +1185,12 @@ def run_once(
                         if selected:
                             for provider, count in teamtailor_preparation.prepared_counts.items():
                                 result[f"{provider}_publication_prepared"] = count
-                    direct_requests += result["employer_requests_sent"]
+                    sent = result["employer_requests_sent"]
+                    if ordinary_runtime_budget_seconds is not None and (
+                        type(sent) is not int or not 0 <= sent <= remaining_direct
+                    ):
+                        raise ValueError("ordinary direct request count unavailable")
+                    direct_requests += sent
                     ashby_review_counts.update({
                         key: value for key, value in result.items() if key.startswith("ashby_review_")
                     })
@@ -1279,6 +1284,28 @@ def run_once(
             verified_requests if not pending_direct and type(verified_requests) is int
             and 0 <= verified_requests <= direct_limit else direct_limit
         )
+        # The ordinary core verifier sends at most one request per pending
+        # lead. Count duplicates as separate reservations; keep the full
+        # allocation if the index pass or request accounting was uncertain.
+        # The validated ordinary runtime mode excludes scoped publication,
+        # deferred review and separately authorized renewal work.
+        if (
+            ordinary_runtime_budget_seconds is not None and pending_direct
+            and headcountlabs_report is not None
+            and headcountlabs_report.get("status") == "success"
+            and teamtailor_preparation is None
+            and type(direct_requests) is int and type(verified_requests) is int
+            and 0 <= direct_requests == verified_requests <= direct_limit
+            and all(
+                type(lead.ats_candidate) is dict
+                and lead.ats_candidate.get("source") in {"greenhouse", "smartrecruiters", "workday", "lever"}
+                and type(lead.ats_candidate.get("target_identity")) is str
+                and not lead.rejection_reason
+                for lead, _ in pending_direct
+            )
+        ):
+            reserved = min(direct_limit, direct_requests + len(pending_direct))
+            direct_limit = reserved
         max_health_checks -= reserved
 
     reviewed_seed = None
@@ -1467,6 +1494,13 @@ def run_once(
                         "ashby_remaining_requests": remaining_direct,
                     } if teamtailor_preparation is not None else {}),
                 )
+                if ordinary_runtime_budget_seconds is not None and (
+                    type(report.get("employer_requests_sent")) is not int
+                    or not 0 <= report["employer_requests_sent"] <= remaining_direct
+                ):
+                    # Health batches are already committed. Stop rather than
+                    # reuse unaccounted verification capacity or claim success.
+                    raise ValueError("post-admission request count unavailable")
                 post_admission = headcountlabs_report.setdefault("post_admission_verification", {})
                 for key, value in report.items():
                     post_admission[key] = post_admission.get(key, 0) + value
