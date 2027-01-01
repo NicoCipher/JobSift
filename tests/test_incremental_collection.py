@@ -720,3 +720,61 @@ def test_greenhouse_offsetless_publication_remains_unknown(invalid, warm):
     assert result.status is CollectionStatus.SUCCESS
     assert [job.source_job_id for job in result.jobs] == ["1"]
     assert result.jobs[0].posted_at is None
+
+
+@pytest.mark.parametrize(
+    ("kind", "proof"),
+    [
+        ("unchanged", True), ("known_stale", True), ("string_id", False),
+        ("duplicate", False), ("missing_total", False), ("partial_range", False),
+        ("redirect", False), ("wrong_url", False), ("changed", False),
+        ("empty", False), ("206", False), ("429", False),
+    ],
+)
+def test_greenhouse_health_proof_only_from_fresh_exact_light_index(kind, proof):
+    stamp = datetime.now(UTC) - timedelta(days=5 if kind == "known_stale" else 0)
+    row = greenhouse_job(101, first_published=stamp.isoformat())
+    revision = GreenhouseCollector._revision(_GreenhouseJob.model_validate(row))
+    assert revision
+    state = IncrementalTargetState(
+        source="greenhouse", board_id="acme", known_source_job_ids=["101"],
+        active_posted_at_by_source_job_id={"101": stamp}, provider_revisions={"101": revision},
+    )
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.params.get("content"))
+        if request.url.params.get("content") == "false":
+            payload = {"jobs": [dict(row)], "meta": {"total": 1}}
+            if kind == "string_id":
+                payload["jobs"][0]["id"] = "101"
+            elif kind == "duplicate":
+                payload = {"jobs": [dict(row), dict(row)], "meta": {"total": 2}}
+            elif kind == "missing_total":
+                payload.pop("meta")
+            elif kind == "empty":
+                payload = {"jobs": [], "meta": {"total": 0}}
+            elif kind == "changed":
+                payload["jobs"][0]["updated_at"] = (stamp + timedelta(minutes=1)).isoformat()
+            if kind == "wrong_url":
+                payload["jobs"][0]["absolute_url"] = "https://boards.greenhouse.io/another/jobs/101"
+            if kind == "redirect" and request.url.host == "boards-api.greenhouse.io":
+                return httpx.Response(302, headers={"location": str(request.url).replace(
+                    "boards-api.greenhouse.io", "example.test"
+                )})
+            return httpx.Response(
+                int(kind) if kind in {"206", "429"} else 200, json=payload,
+                headers={"Content-Range": "items 0-0/1"} if kind == "partial_range" else {},
+            )
+        if request.url.params.get("content") == "true":
+            return httpx.Response(200, json={"jobs": [row], "meta": {"total": 1}})
+        return httpx.Response(200, json=row | {"updated_at": (stamp + timedelta(minutes=1)).isoformat()})
+
+    with httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True) as client:
+        collector = GreenhouseCollector(client, incremental_states=[state])
+        result = collector.collect(target())
+    assert (collector.last_counts.get("greenhouse_health_light_full_200") == 1) == proof
+    if proof:
+        assert calls == ["false"] and result.status == CollectionStatus.SUCCESS and not result.jobs
+        assert result.raw_postings_received == 1
+        assert collector.last_counts["suppressed_known_stale"] + len(collector.last_retained_revisions) == 1

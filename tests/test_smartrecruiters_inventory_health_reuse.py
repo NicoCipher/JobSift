@@ -141,7 +141,7 @@ def exercise_committed_smartrecruiters_reuse(repository):
     assert len(requests) == 4
     assert DYNAMIC in {x["target_identity"] for x in store.health_candidates(now=NOW, limit=20)}
     assert reuse_committed_inventory_health(repository, now=PERSISTED, **evidence) == {
-        "ashby": 0, "smartrecruiters": 1,
+        "ashby": 0, "smartrecruiters": 1, "greenhouse": 0,
     }
     after = _health(store, PERSISTED)
     assert datetime.fromisoformat(after[DYNAMIC]["health_checked_at"]) == NOW
@@ -161,7 +161,7 @@ def exercise_committed_smartrecruiters_reuse(repository):
         ).fetchone()
         assert witness["classification"] == "active" and witness["request_count"] == 2
     assert reuse_committed_inventory_health(repository, now=PERSISTED + timedelta(hours=1), **evidence) == {
-        "ashby": 0, "smartrecruiters": 0,
+        "ashby": 0, "smartrecruiters": 0, "greenhouse": 0,
     }
     assert len(requests) == 4
     assert DYNAMIC not in _health(store, NOW + timedelta(hours=49))
@@ -177,7 +177,7 @@ def test_unqualified_smartrecruiters_observation_held(tmp_path, age, status):
     store, _, evidence = _scenario(repository, age=age, status=status)
     before = _health(store)
     assert reuse_committed_inventory_health(repository, now=PERSISTED, **evidence) == {
-        "ashby": 0, "smartrecruiters": 0,
+        "ashby": 0, "smartrecruiters": 0, "greenhouse": 0,
     }
     assert _health(store) == before
 
@@ -191,7 +191,7 @@ def test_newer_negative_smartrecruiters_health_not_overwritten(tmp_path):
                 "current_postings": 0, "inventory_exact": True, "error": None},
     )
     assert reuse_committed_inventory_health(repository, now=PERSISTED, **evidence) == {
-        "ashby": 0, "smartrecruiters": 0,
+        "ashby": 0, "smartrecruiters": 0, "greenhouse": 0,
     }
     assert DYNAMIC not in _health(store, PERSISTED)
 
@@ -207,7 +207,7 @@ def test_mixed_providers_use_one_oldest_due_renewal_cap(tmp_path, monkeypatch, c
     monkeypatch.setattr(ashby_health_reuse, "MAX_HEALTH_CHECKS", cap)
     monkeypatch.setattr(source_discovery, "MAX_HEALTH_CHECKS", cap)
     result = reuse_committed_inventory_health(repository, now=PERSISTED, **evidence)
-    assert result == {"ashby": expected_ashby, "smartrecruiters": 1}
+    assert result == {"ashby": expected_ashby, "smartrecruiters": 1, "greenhouse": 0}
     assert sum(result.values()) == cap
     assert len(requests) == 5
     after = _health(store, PERSISTED)

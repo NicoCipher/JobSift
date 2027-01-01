@@ -2369,7 +2369,7 @@ def main(*, guarded_schedule_authority=None) -> None:
                if args.incremental_checkpoint is not None else {}),
         )
         fan_in_seconds = time.perf_counter() - fan_in_started
-        ashby_health_reuse = smartrecruiters_health_reuse = None
+        ashby_health_reuse = smartrecruiters_health_reuse = greenhouse_health_reuse = None
         if (
             args.scheduled_cohort is not None
             and os.environ.get("GITHUB_EVENT_NAME") == "schedule"
@@ -2393,11 +2393,13 @@ def main(*, guarded_schedule_authority=None) -> None:
                 )
                 ashby_health_reuse = {"status": "checked", "renewed": renewed["ashby"]}
                 smartrecruiters_health_reuse = {"status": "checked", "renewed": renewed["smartrecruiters"]}
+                greenhouse_health_reuse = {"status": "checked", "renewed": renewed["greenhouse"]}
             except Exception:  # noqa: BLE001 - optional renewal cannot strand committed inventory
                 # Optional maintenance must not strand a completed inventory.
                 # No raw errors, identifiers or credentials in run reports.
                 ashby_health_reuse = {"status": "held", "renewed": 0}
                 smartrecruiters_health_reuse = {"status": "held", "renewed": 0}
+                greenhouse_health_reuse = {"status": "held", "renewed": 0}
         if args.schedule_completion_output is not None:
             marked_completed = report.atomically_completed_cohort == args.scheduled_cohort
             _write_json(args.schedule_completion_output, {
@@ -2480,6 +2482,8 @@ def main(*, guarded_schedule_authority=None) -> None:
             payload["ashby_health_reuse"] = ashby_health_reuse
         if smartrecruiters_health_reuse is not None:
             payload["smartrecruiters_health_reuse"] = smartrecruiters_health_reuse
+        if greenhouse_health_reuse is not None:
+            payload["greenhouse_health_reuse"] = greenhouse_health_reuse
         if refresh_plan is not None and refresh_plan.priority_greenhouse_tracked is not None:
             from job_scout.priority_greenhouse import observation_evidence
 
