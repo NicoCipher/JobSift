@@ -592,3 +592,123 @@ def test_shared_slot_rejects_invalid_or_duplicate_plan_before_any_request(tmp_pa
     with repo.connect() as conn:
         assert conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == jobs_before
 
+
+def test_shared_slot_avoids_back_to_back_diagnostics_reads(tmp_path) -> None:
+    guard, store, _, _, _ = _seed_fixture(tmp_path, records=10, requests=10)
+    approved = _admit(store, (US_URL, EU_DE_URL))
+    repo = store.repository
+    us_brief = _us_brief()
+    eu_brief = _eu_brief()
+    us_query = {"q": "software engineer", "country": "US", "arrangement": "remote"}
+    us_page = YubHubFixturePage("us", "/search", tuple(us_query.items()))
+
+    diag_calls = 0
+    orig_diagnostics = guard.diagnostics
+
+    def counting_diagnostics():
+        nonlocal diag_calls
+        diag_calls += 1
+        return orig_diagnostics()
+
+    guard.diagnostics = counting_diagnostics
+
+    def yh_429(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, headers={"Retry-After": "120"})
+
+    def pg_berlin(request: httpx.Request) -> httpx.Response:
+        page_size = int(request.url.params["pageSize"])
+        rows = [
+            {
+                "id": "pg-de-201",
+                "title": "Software Engineer",
+                "company": {"name": "Fixture EU"},
+                "status": "active",
+                "remoteModeTier": "remote-only",
+                "atsUrl": EU_DE_URL,
+                "pegelUrl": "https://pegel.berlin/jobs/pg-de-201",
+            }
+        ]
+        return httpx.Response(
+            200,
+            json={
+                "data": rows,
+                "publicationEligibilityVersion": 1,
+                "pagination": {"page": 1, "pageSize": page_size, "totalCount": 1, "totalPages": 1},
+            },
+        )
+
+    def emp(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/fixture-eu/jobs/201"):
+            return _gh_response("fixture-eu", 201, "Remote, Germany")
+        return httpx.Response(404)
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(yh_429), trust_env=False) as yh_client,
+        httpx.Client(transport=httpx.MockTransport(pg_berlin), trust_env=False) as pg_client,
+        httpx.Client(transport=httpx.MockTransport(emp), trust_env=False) as e_client,
+    ):
+        res = run_yubhub_pegel_shared_slot(
+            repository=repo,
+            guard=guard,
+            now=NOW,
+            yubhub_index_client=yh_client,
+            pegel_index_client=pg_client,
+            employer_client=e_client,
+            approved_companies=approved,
+            direct_verification_state=DirectVerificationRunState(),
+            initial_ordinal=1,
+            total_employer_request_cap=2,
+            yubhub_egress_sha256=EGRESS[ProposedSource.YUBHUB],
+            pegel_egress_sha256=EGRESS[ProposedSource.PEGEL],
+            yubhub_steps=(YubHubSlotStep(us_brief, us_page, 1, search_query=us_query),),
+            pegel_steps=(PegelSlotStep(eu_brief, "berlin", 1),),
+            enabled=True,
+        )
+
+    assert res["status"] == "slot_partial_held"
+    assert res["yubhub"]["held_steps"] == 1
+    assert res["pegel"]["persisted_jobs"] == 1
+    # Initial check, post-YubHub-hold check (reused before Pegel), final post-Pegel check.
+    assert diag_calls == 3
+
+    # Halted ledger at slot start reads diagnostics exactly once and returns immediately.
+    with repo.connect() as conn:
+        row = conn.execute(
+            "SELECT crawl_id FROM source_discovery_cursors "
+            "WHERE discovery_source='shared-index-quota-v1' AND query_id='__state__'"
+        ).fetchone()
+        state = json.loads(row["crawl_id"])
+        state["halted"] = True
+        conn.execute(
+            "UPDATE source_discovery_cursors SET crawl_id=? "
+            "WHERE discovery_source='shared-index-quota-v1' AND query_id='__state__'",
+            (json.dumps(state, sort_keys=True, separators=(",", ":")),),
+        )
+    diag_calls = 0
+    with (
+        httpx.Client(transport=httpx.MockTransport(yh_429), trust_env=False) as yh_client,
+        httpx.Client(transport=httpx.MockTransport(pg_berlin), trust_env=False) as pg_client,
+        httpx.Client(transport=httpx.MockTransport(emp), trust_env=False) as e_client,
+    ):
+        halted = run_yubhub_pegel_shared_slot(
+            repository=repo,
+            guard=guard,
+            now=NOW,
+            yubhub_index_client=yh_client,
+            pegel_index_client=pg_client,
+            employer_client=e_client,
+            approved_companies=approved,
+            direct_verification_state=DirectVerificationRunState(),
+            initial_ordinal=3,
+            total_employer_request_cap=2,
+            yubhub_egress_sha256=EGRESS[ProposedSource.YUBHUB],
+            pegel_egress_sha256=EGRESS[ProposedSource.PEGEL],
+            yubhub_steps=(YubHubSlotStep(us_brief, us_page, 1, search_query=us_query),),
+            pegel_steps=(PegelSlotStep(eu_brief, "berlin", 1),),
+            enabled=True,
+        )
+    assert halted["status"] == "ledger_halted"
+    assert halted["quota_diagnostics"]["halted"] is True
+    assert diag_calls == 1
+
+

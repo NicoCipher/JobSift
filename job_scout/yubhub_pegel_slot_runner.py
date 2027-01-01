@@ -73,10 +73,6 @@ def _jeh_held_summary() -> dict[str, Any]:
     }
 
 
-def _ledger_halted(guard: FixtureSharedIndexQuotaV2) -> bool:
-    return guard.diagnostics().get("halted") is True
-
-
 def _validate_yubhub_plan(
     yubhub_steps: tuple[YubHubSlotStep, ...],
     *,
@@ -249,7 +245,9 @@ def run_yubhub_pegel_shared_slot(
     ordinal = initial_ordinal
     remaining_employer = total_employer_request_cap
     total_employer_sent = 0
-    ledger_halted = _ledger_halted(guard)
+    diagnostics = guard.diagnostics()
+    ledger_halted = diagnostics.get("halted") is True
+    state_fresh = True
 
     yub_summary: dict[str, Any] = {
         "steps": [],
@@ -272,9 +270,12 @@ def run_yubhub_pegel_shared_slot(
     if yubhub_steps and not ledger_halted:
         assert yubhub_egress_sha256 is not None
         for step in yubhub_steps:
-            if _ledger_halted(guard):
-                ledger_halted = True
-                break
+            if not state_fresh:
+                diagnostics = guard.diagnostics()
+                state_fresh = True
+                if diagnostics.get("halted") is True:
+                    ledger_halted = True
+                    break
             if remaining_employer <= 0 or ordinal >= guard.authority.scope.request_cap:
                 yub_summary["steps"].append({"status": "budget_exhausted", "index_requests": 0, "persisted_jobs": 0, "employer_requests_sent": 0})
                 yub_summary["held_steps"] += 1
@@ -308,6 +309,7 @@ def run_yubhub_pegel_shared_slot(
                 facet=step.facet,
                 enabled=True,
             )
+            state_fresh = False
             ordinal = yub_session.ordinal
             sent = int(res.get("employer_requests_sent") or 0)
             total_employer_sent += sent
@@ -319,7 +321,9 @@ def run_yubhub_pegel_shared_slot(
             yub_summary["employer_requests_sent"] += sent
             if res.get("status") != "fixture_routed":
                 yub_summary["held_steps"] += 1
-                if _ledger_halted(guard):
+                diagnostics = guard.diagnostics()
+                state_fresh = True
+                if diagnostics.get("halted") is True:
                     ledger_halted = True
                 break
 
@@ -327,9 +331,12 @@ def run_yubhub_pegel_shared_slot(
     if pegel_steps and not ledger_halted:
         assert pegel_egress_sha256 is not None
         for step in pegel_steps:
-            if _ledger_halted(guard):
-                ledger_halted = True
-                break
+            if not state_fresh:
+                diagnostics = guard.diagnostics()
+                state_fresh = True
+                if diagnostics.get("halted") is True:
+                    ledger_halted = True
+                    break
             if remaining_employer <= 0 or ordinal >= guard.authority.scope.request_cap:
                 pegel_summary["steps"].append({"market": step.market, "status": "budget_exhausted", "index_requests": 0, "persisted_jobs": 0, "employer_requests_sent": 0})
                 pegel_summary["held_steps"] += 1
@@ -365,6 +372,7 @@ def run_yubhub_pegel_shared_slot(
                 market=step.market,
                 enabled=True,
             )
+            state_fresh = False
             ordinal = pegel_session.ordinal
             sent = int(res.get("employer_requests_sent") or 0)
             total_employer_sent += sent
@@ -376,7 +384,9 @@ def run_yubhub_pegel_shared_slot(
             pegel_summary["employer_requests_sent"] += sent
             if res.get("status") != "fixture_routed":
                 pegel_summary["held_steps"] += 1
-                if _ledger_halted(guard):
+                diagnostics = guard.diagnostics()
+                state_fresh = True
+                if diagnostics.get("halted") is True:
                     ledger_halted = True
                 break
 
@@ -397,5 +407,5 @@ def run_yubhub_pegel_shared_slot(
         "yubhub": yub_summary,
         "pegel": pegel_summary,
         "jobseveryhour": _jeh_held_summary(),
-        "quota_diagnostics": guard.diagnostics(),
+        "quota_diagnostics": diagnostics if state_fresh else guard.diagnostics(),
     }
