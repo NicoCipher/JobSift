@@ -210,18 +210,18 @@ class SmartRecruitersCollector:
         total_found: int | None = None
         offset = 0
         seen_pages: set[tuple[str, ...]] = set()
+        # Proof is stricter than ordinary collection. A failed proof never
+        # changes the existing collector's job results or request count.
+        health_exact = board == target.board_id
+        health_complete = False
+        health_ids: set[str] = set()
 
         try:
             for _page in range(self.max_pages):
                 self.last_counts["list_requests"] += 1
-                response = self.client.get(
-                    f"{self.base_url}/{board}/postings",
-                    params={
-                        "destination": "PUBLIC",
-                        "limit": self.page_size,
-                        "offset": offset,
-                    },
-                )
+                list_url = f"{self.base_url}/{board}/postings"
+                params = {"destination": "PUBLIC", "limit": self.page_size, "offset": offset}
+                response = self.client.get(list_url, params=params)
                 failure = self._http_failure(target, response)
                 if failure is not None:
                     if indexed:
@@ -229,7 +229,20 @@ class SmartRecruitersCollector:
                         terminal_status = failure.status
                         break
                     return failure
-                payload = _ListResult.model_validate(response.json())
+                body = response.json()
+                payload = _ListResult.model_validate(body)
+                expected_url = httpx.URL(
+                    f"https://api.smartrecruiters.com/v1/companies/{board}/postings",
+                    params=params,
+                )
+                health_exact = health_exact and (
+                    response.status_code == 200 and not response.history
+                    and response.url == expected_url and "content-range" not in response.headers
+                    and isinstance(body, dict)
+                    and all(type(body.get(key)) is int for key in ("totalFound", "offset", "limit"))
+                    and body["totalFound"] > 0 and body["offset"] == offset
+                    and body["limit"] == self.page_size and bool(payload.content)
+                )
                 self.last_counts["raw_received"] += len(payload.content)
                 self.last_counts["provider_reported_total"] = payload.totalFound
                 consumed = payload.offset + len(payload.content)
@@ -246,6 +259,14 @@ class SmartRecruitersCollector:
                 for index, raw in enumerate(payload.content):
                     try:
                         item = _Posting.model_validate(raw)
+                        if (
+                            type(raw.get("id")) is not str or raw["id"] != item.id
+                            or not item.id.strip() or item.id in health_ids
+                            or (item.company and item.company.identifier
+                                and item.company.identifier.casefold() != board.casefold())
+                        ):
+                            health_exact = False
+                        health_ids.add(item.id)
                         page_items.append(item)
                         if raw.get("releasedDate") is not None and item.releasedDate is None:
                             invalid_index_dates.add(item.id)
@@ -266,6 +287,7 @@ class SmartRecruitersCollector:
                     break
 
                 if consumed == payload.totalFound:
+                    health_complete = True
                     break
                 if not payload.content:
                     errors.append("pagination ended before totalFound was reached")
@@ -388,6 +410,14 @@ class SmartRecruitersCollector:
 
         self.last_counts["hydrated"] = len(jobs)
         raw = self.last_counts["raw_received"]
+        if (
+            health_exact and health_complete and not errors and terminal_status is None
+            and type(total_found) is int and total_found > 0
+            and raw == len(indexed) == len(health_ids) == total_found
+            and self.last_counts["quarantined"] == 0 and self.last_counts["vanished"] == 0
+            and 1 <= self.last_counts["list_requests"] <= 50
+        ):
+            self.last_counts["smartrecruiters_health_full_200"] = 1
         return CollectionResult(
             source=self.source,
             target=target,

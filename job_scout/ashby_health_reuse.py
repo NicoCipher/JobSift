@@ -1,4 +1,4 @@
-"""Renew due, already-admitted Ashby boards from authoritative inventory.
+"""Renew due, already-admitted boards from authoritative inventory.
 
 This path consumes evidence from the existing scheduled plan and its committed
 fan-in only. It cannot admit a new board or change the collection allowance.
@@ -22,20 +22,21 @@ from job_scout.shard_fanin import FanInReport, _artifact_set_sha, inventory_fan_
 from job_scout.source_discovery import overlay_admitted_targets
 from job_scout.storage.source_discovery import (
     MAX_HEALTH_CHECKS,
-    AshbyInventoryRenewal,
     CommittedInventoryHealth,
+    InventoryHealthRenewal,
     SourceDiscoveryStore,
 )
 
 
-def committed_ashby_renewals(
+def committed_inventory_renewals(
     *, base: ProductionSourceRegistry, parent: ProductionSourceRegistry,
     selected: ProductionSourceRegistry, manifest: CollectionShardManifest,
     admission: dict, expected_admission_sha256: str,
     artifacts: list[ShardCollectionArtifact], report: FanInReport,
     payload_retention_hours: int | None = None,
     invalidated_identities: list[tuple[str, str, str]] | None = None,
-) -> list[AshbyInventoryRenewal]:
+    sources: frozenset[str] = frozenset({"ashby", "smartrecruiters"}),
+) -> list[InventoryHealthRenewal]:
     """Produce bounded renewal witnesses, never from raw archive counts alone."""
     if (
         not isinstance(admission, dict)
@@ -97,17 +98,19 @@ def committed_ashby_renewals(
         folded = target.target_identity.casefold()
         alias_counts[folded] = alias_counts.get(folded, 0) + 1
     renewals = []
+    markers = {"ashby": "ashby_health_full_200", "smartrecruiters": "smartrecruiters_health_full_200"}
     for artifact in artifacts:
-        if artifact.source != "ashby" or not any(
-            t.telemetry.get("ashby_health_full_200") == 1 for t in artifact.targets
+        marker_name = markers.get(artifact.source)
+        if artifact.source not in sources or marker_name is None or not any(
+            t.telemetry.get(marker_name) == 1 for t in artifact.targets
         ):
             continue
-        # Re-validate the candidate shard's signed content hash, including
-        # the fresh-response marker. Legacy artifacts have no such witness.
+        # Re-validate the shard content hash, including the fresh-response marker.
+        # Legacy artifacts without that provider-specific witness cannot renew.
         verified = ShardCollectionArtifact.model_validate(artifact.model_dump(mode="json"))
         for result in verified.targets:
             identity = result.target_identity
-            marker = result.telemetry.get("ashby_health_full_200")
+            marker = result.telemetry.get(marker_name)
             raw = result.raw_postings_received
             if (
                 identity not in dynamic_ids or alias_counts[identity.casefold()] != 1
@@ -115,37 +118,56 @@ def committed_ashby_renewals(
                 or result.status is not CollectionStatus.SUCCESS or result.errors
                 or result.authorization_held or result.retained_revisions
                 or result.telemetry.get("board_not_modified_etag") is not None
-                or not result.jobs or raw <= 0
-                or type(result.telemetry.get("received")) is not int
-                or result.telemetry["received"] != raw
+                or raw <= 0
                 or result.started_at.tzinfo is None or result.completed_at.tzinfo is None
                 or not report.collection_started_at <= result.started_at
                 <= result.completed_at <= report.collection_completed_at <= report.persisted_at
             ):
                 continue
+            if artifact.source == "ashby":
+                if (
+                    not result.jobs or type(result.telemetry.get("received")) is not int
+                    or result.telemetry["received"] != raw
+                ):
+                    continue
+                request_count = 1
+            else:
+                if any(
+                    type(result.telemetry.get(field)) is not int
+                    or result.telemetry[field] != raw
+                    for field in ("provider_reported_total", "raw_received", "indexed")
+                ):
+                    continue
+                request_count = result.telemetry.get("list_requests")
+                if type(request_count) is not int or not 1 <= request_count <= 50:
+                    continue
             prior, digest = health[identity]
             if not timedelta(hours=24) <= result.started_at - prior < timedelta(hours=48):
                 continue
             target = parent_targets[identity]
-            if target.source != "ashby" or any(
-                job.source != "ashby" or job.source_board_id != target.coordinates["board"]
+            board = target.coordinates["board"]
+            job_board = board.casefold() if target.source == "smartrecruiters" else board
+            if target.source != artifact.source or any(
+                job.source != target.source or job.source_board_id != job_board
                 for job in result.jobs
-            ):
+            ) or len(result.jobs) > raw:
                 continue
-            renewals.append(AshbyInventoryRenewal(
+            renewals.append(InventoryHealthRenewal(
                 target=target, prior_checked_at=prior, prior_evidence_sha256=digest,
                 observed_at=result.started_at, completed_at=result.completed_at,
                 current_postings=raw, normalized_jobs=len(result.jobs),
-                shard_artifact_sha256=verified.artifact_sha256,
+                shard_artifact_sha256=verified.artifact_sha256, request_count=request_count,
             ))
     return sorted(
         renewals, key=lambda w: (w.prior_checked_at, w.target.target_identity),
     )[:MAX_HEALTH_CHECKS]
 
 
-def reuse_committed_ashby_health(repository, *, now: datetime, report: FanInReport, **evidence) -> int:
-    witnesses = committed_ashby_renewals(report=report, **evidence)
-    return SourceDiscoveryStore.renew_committed_ashby(
+def reuse_committed_inventory_health(
+    repository, *, now: datetime, report: FanInReport, **evidence,
+) -> dict[str, int]:
+    witnesses = committed_inventory_renewals(report=report, **evidence)
+    return SourceDiscoveryStore.renew_committed_inventory_health(
         repository, witnesses=witnesses, now=now,
         receipt=CommittedInventoryHealth(
             run_id=report.run_id, plan_id=report.inventory_plan_id,
@@ -153,3 +175,10 @@ def reuse_committed_ashby_health(repository, *, now: datetime, report: FanInRepo
             status=report.status, artifact_set_sha256=report.artifact_set_sha256,
         ),
     )
+
+
+def reuse_committed_ashby_health(repository, *, now: datetime, report: FanInReport, **evidence) -> int:
+    """Preserve the existing Ashby-only replay/test entry point."""
+    return reuse_committed_inventory_health(
+        repository, now=now, report=report, sources=frozenset({"ashby"}), **evidence,
+    )["ashby"]
