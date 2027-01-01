@@ -64,6 +64,69 @@ class IndexJournalFixtureWriter:
     exact_ref: str = JOURNAL_REF
 
 
+@dataclass(frozen=True, repr=False)
+class V3ChargeFixtureBinding:
+    plan: object
+    admission: object
+
+
+@dataclass(frozen=True, repr=False)
+class V3SettlementFixtureBinding:
+    plan: object
+    admission: object
+    receipts: tuple
+    floor: object
+
+
+@dataclass(frozen=True, repr=False)
+class V3CooldownFixtureBinding:
+    plan: object
+    admission: object
+    reservation: object
+    observed_at: datetime
+    retry_after_seconds: int
+
+
+@dataclass(frozen=True)
+class IndexV3JournalFixtureWriter(IndexJournalFixtureWriter):
+    """Exact typed synthetic V3 operation; no real transport or issuer."""
+
+    payload: object = field(default=None, repr=False)
+
+
+def _v3_fixture_payload_valid(payload, operation, now):
+    from job_scout.storage.shared_index_quota import ProviderFloor, Reservation, _integer, _uuid4
+    from job_scout.storage.shared_index_slot_checkpoint import _scope
+    from job_scout.storage.shared_index_v3_slot_checkpoint import _authorize
+
+    expected = {"v3_charge": V3ChargeFixtureBinding, "v3_settle": V3SettlementFixtureBinding,
+                "v3_cooldown": V3CooldownFixtureBinding}
+    if operation not in expected or type(payload) is not expected[operation]:
+        return False
+    at = payload.observed_at if operation == "v3_cooldown" else now
+    _authorize(payload.plan, payload.admission, at)
+    scope = _scope(payload.plan, at, allow_yub=True)
+
+    def permit_matches(permit):
+        return (type(permit) is Reservation and permit.scope == scope and permit.bootstrap is False
+                and _uuid4(permit.token) and _integer(permit.ordinal, limit=len(payload.plan.attempts)-1)
+                and (permit.source,permit.max_records) ==
+                (payload.plan.attempts[permit.ordinal].source,payload.plan.attempts[permit.ordinal].maximum_records))
+
+    if operation == "v3_charge":
+        return True
+    if operation == "v3_settle":
+        return (type(payload.floor) is ProviderFloor and type(payload.receipts) is tuple
+                and 1 <= len(payload.receipts) <= len(payload.plan.attempts)
+                and all(type(item) is tuple and len(item)==2 and permit_matches(item[0]) and _integer(item[1])
+                        for item in payload.receipts)
+                and len({item[0].ordinal for item in payload.receipts})==len(payload.receipts))
+    return (type(payload.observed_at) is datetime and payload.observed_at.tzinfo is UTC
+            and payload.observed_at<=now<=payload.observed_at+timedelta(minutes=1)
+            and permit_matches(payload.reservation) and payload.reservation.source in {"yubhub","pegel"}
+            and type(payload.retry_after_seconds) is int and payload.retry_after_seconds>=0)
+
+
 def _tree_sha(blob_sha):
     return _git_sha("tree", b"100644 " + STATE_PATH.encode() + b"\0" + bytes.fromhex(blob_sha))
 
@@ -307,12 +370,16 @@ class IndexGitHubJournalFixtureTransport(_IndexGitHubJournalCore):
     def authorize_checkpoint(self, pin, *, operation):
         try:
             proof = self._proof
-            if (self._phase != "new" or type(proof) is not IndexJournalFixtureWriter
+            normal = (type(proof) is IndexJournalFixtureWriter
+                      and operation in {"charge", "settle", "bootstrap_charge", "bootstrap_settle"})
+            v3 = (type(proof) is IndexV3JournalFixtureWriter
+                  and _v3_fixture_payload_valid(proof.payload, operation, proof.verified_at))
+            if (self._phase != "new" or not (normal or v3)
                     or type(pin) is not IndexCheckpointPin or pin != proof.predecessor
                     or not _sha(pin.head, 40) or not _sha(pin.parent, 40)
                     or pin.head in {pin.parent, INITIAL_README_HEAD}
                     or not _sha(pin.ciphertext_sha256, 64)
-                    or operation not in {"charge", "settle", "bootstrap_charge", "bootstrap_settle"} or operation != proof.operation
+                    or operation != proof.operation
                     or proof.repository_id != REPOSITORY_ID or proof.app_id != APP_ID
                     or proof.installation_id != INSTALLATION_ID or proof.exact_ref != JOURNAL_REF
                     or type(self._token) is not str or not re.fullmatch(r"[!-~]{1,512}", self._token)
@@ -327,4 +394,54 @@ class IndexGitHubJournalFixtureTransport(_IndexGitHubJournalCore):
             self._phase = "authorized"
             return True
         except Exception:  # noqa: BLE001 -- static hold, no raw response or retry.
+            self._hold()
+
+
+    def validate_v3_payload(self, operation, *, now, checkpoint, **actual):
+        """One exact operation in the same synthetic Git transaction."""
+        try:
+            proof = self._proof
+            self._check_clock()
+            if (self._phase != "observed" or type(proof) is not IndexV3JournalFixtureWriter
+                    or type(now) is not datetime or now.tzinfo is not UTC or now != self._at
+                    or operation != proof.operation or not _v3_fixture_payload_valid(proof.payload,operation,now)):
+                self._hold()
+            fields = {"v3_charge":("plan","admission"),
+                      "v3_settle":("receipts","floor"),
+                      "v3_cooldown":("plan","admission","reservation","observed_at","retry_after_seconds")}
+            expected = fields[operation]
+            if set(actual) != set(expected) or any(type(actual[name]) is not type(getattr(proof.payload,name))
+                    or actual[name] != getattr(proof.payload,name) for name in expected):
+                self._hold()
+            if operation != "v3_charge":
+                from job_scout.storage.shared_index_counter_snapshot import (
+                    decode_counter_checkpoint,
+                )
+                from job_scout.storage.shared_index_quota import (
+                    _RUN_LIMIT,
+                    _RUN_PREFIX,
+                    _decode,
+                    _validate_run,
+                )
+                from job_scout.storage.shared_index_slot_checkpoint import _scope
+                from job_scout.storage.shared_index_v3_slot_checkpoint import _RestoredV2Quota
+
+                # A coincidentally equal aggregate cap and one matching receipt
+                # do not establish the original combined plan. Inspect only
+                # the existing authenticated, already-read run image.
+                at = proof.payload.observed_at if operation == "v3_cooldown" else now
+                scope = _scope(proof.payload.plan,at,allow_yub=True)
+                rows = [row for row in decode_counter_checkpoint(checkpoint)
+                        if row.query_id == _RUN_PREFIX + scope.run_id]
+                if len(rows) != 1:
+                    self._hold()
+                run = _decode(rows[0].crawl_id,_RUN_LIMIT)
+                _validate_run(run,scope,rows[0].page,sources=_RestoredV2Quota._sources)
+                if tuple((attempt[1],attempt[2]) for attempt in run["attempts"]) != tuple(
+                    (attempt.source,attempt.maximum_records) for attempt in proof.payload.plan.attempts
+                ):
+                    self._hold()
+            self._check_clock()
+            return True
+        except Exception:  # noqa: BLE001 -- generic permanent hold.
             self._hold()

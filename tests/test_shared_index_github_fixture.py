@@ -203,3 +203,108 @@ class IndexGitFixtureTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_v3_exact_bound_operations_use_same_mock_git_cas(monkeypatch):
+    from dataclasses import replace
+
+    import pytest
+    from test_shared_index_reset_migration import JAN
+    from test_shared_index_v3_slots import _admission, _setup
+
+    from job_scout.storage.shared_index_github_fixture import (
+        IndexV3JournalFixtureWriter,
+        V3ChargeFixtureBinding,
+        V3CooldownFixtureBinding,
+        V3SettlementFixtureBinding,
+    )
+
+    checkpoint, floor = _setup(monkeypatch)
+    fixture = GitFixture()
+    ciphertext = seal_counter_checkpoint(
+        decode_counter_checkpoint(checkpoint), key=KEY, repository_id=REPOSITORY_ID,
+        ref=JOURNAL_REF, parent=fixture.parent,
+    )
+    blob = _git_sha("blob", ciphertext)
+    tree = _tree_sha(blob)
+    fixture.blobs[blob] = ciphertext
+    fixture.trees[tree] = blob
+    fixture.commits[fixture.head] = (fixture.parent, tree)
+
+    plan = SlotQuotaPlan(JAN.replace(minute=0), (
+        PlannedQuotaAttempt("headcountlabs", 20),
+        PlannedQuotaAttempt("yubhub", 10),
+        PlannedQuotaAttempt("pegel", 10),
+    ))
+    admission = _admission(plan, JAN)
+
+    def transaction(operation, payload, invoke, *, old=False):
+        record = fixture.record()
+        pin = IndexCheckpointPin(record.head,record.parent,hashlib.sha256(record.ciphertext).hexdigest())
+        transport = httpx.MockTransport(fixture)
+        kwargs = ({"payload":payload} if not old else {})
+        kind = IndexJournalFixtureWriter if old else IndexV3JournalFixtureWriter
+        proof = kind(pin,operation,hashlib.sha256(TOKEN.encode()).hexdigest(),
+                     transport,JAN,JAN+timedelta(minutes=1),**kwargs)
+        with httpx.Client(transport=transport,trust_env=False) as client:
+            writer=IndexGitHubJournalFixtureTransport(proof=proof,token=TOKEN,client=client,clock=lambda:JAN)
+            return invoke(IndexQuotaJournal(writer),pin)
+
+    charge_payload=V3ChargeFixtureBinding(plan,admission)
+    altered=replace(admission,source_grants=tuple((source,"b"*64) for source,_ in admission.source_grants))
+    with pytest.raises(IndexJournalHeld):
+        transaction("v3_charge",charge_payload,lambda journal,pin:journal.charge_recurring_v3_plan(
+            pin,plan,key=KEY,now=JAN,admission=altered))
+    assert fixture.patches==0
+    with pytest.raises(IndexJournalHeld):
+        transaction("v3_charge",charge_payload,lambda journal,pin:journal.charge_recurring_v3_plan(
+            pin,plan,key=KEY,now=JAN+timedelta(seconds=1),admission=admission))
+    assert fixture.patches==0
+    with pytest.raises(IndexJournalHeld):
+        transaction("v3_charge",charge_payload,lambda journal,pin:journal.charge_recurring_v3_plan(
+            pin,plan,key=KEY,now=JAN,admission=admission),old=True)
+    assert fixture.patches==0
+    with pytest.raises(IndexJournalHeld):
+        transaction("v3_charge",charge_payload,lambda journal,pin:journal.charge_v3(
+            pin,plan,key=KEY,now=JAN,admission=admission,floor=floor))
+    assert fixture.patches==0
+
+    charge,current_floor=transaction("v3_charge",charge_payload,lambda journal,pin:journal.charge_recurring_v3_plan(
+        pin,plan,key=KEY,now=JAN,admission=admission))
+    assert fixture.patches==1 and len(charge.reservations)==3
+    receipts=((charge.reservations[1],4),)
+    settle_payload=V3SettlementFixtureBinding(plan,admission,receipts,current_floor)
+    with pytest.raises(IndexJournalHeld):
+        transaction("v3_settle",settle_payload,lambda journal,pin:journal.settle_v3(
+            pin,((charge.reservations[1],5),),key=KEY,now=JAN,floor=current_floor))
+    assert fixture.patches==1
+    altered_plan=SlotQuotaPlan(plan.original_hour,(
+        PlannedQuotaAttempt("headcountlabs",15),
+        PlannedQuotaAttempt("yubhub",10),
+        PlannedQuotaAttempt("pegel",15),
+    ))
+    # Same overall cap and the same selected YubHub receipt, but a different
+    # complete plan. The authenticated old checkpoint must rule it out.
+    wrong_plan_payload=V3SettlementFixtureBinding(altered_plan,_admission(altered_plan,JAN),receipts,current_floor)
+    with pytest.raises(IndexJournalHeld):
+        transaction("v3_settle",wrong_plan_payload,lambda journal,pin:journal.settle_v3(
+            pin,receipts,key=KEY,now=JAN,floor=current_floor))
+    assert fixture.patches==1
+    bad_floor=replace(current_floor,records=current_floor.records+1)
+    with pytest.raises(IndexJournalHeld):
+        transaction("v3_settle",settle_payload,lambda journal,pin:journal.settle_v3(
+            pin,receipts,key=KEY,now=JAN,floor=bad_floor))
+    assert fixture.patches==1
+    settlement=transaction("v3_settle",settle_payload,lambda journal,pin:journal.settle_v3(
+        pin,receipts,key=KEY,now=JAN,floor=current_floor))
+    assert settlement.settled_count==1 and fixture.patches==2
+
+    permit=charge.reservations[2]
+    cooldown_payload=V3CooldownFixtureBinding(plan,admission,permit,JAN,120)
+    with pytest.raises(IndexJournalHeld):
+        transaction("v3_cooldown",cooldown_payload,lambda journal,pin:journal.source_cooldown_v3(
+            pin,plan,permit,key=KEY,now=JAN,observed_at=JAN,retry_after_seconds=121,admission=admission))
+    assert fixture.patches==2
+    transaction("v3_cooldown",cooldown_payload,lambda journal,pin:journal.source_cooldown_v3(
+        pin,plan,permit,key=KEY,now=JAN,observed_at=JAN,retry_after_seconds=120,admission=admission))
+    assert fixture.patches==3

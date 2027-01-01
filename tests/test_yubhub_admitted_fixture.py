@@ -296,7 +296,11 @@ def test_yubhub_admitted_route_shares_v2_quota_dedupe_and_delivery(tmp_path, mon
         ),
     )
     assert len(b1.items) == 2
+    frozen_rows = batch_store.export_rows(b1.batch_id)
+    assert sum(row["Job Description"].endswith("Data by YubHub (https://yubhub.co)") for row in frozen_rows) == 1
+    assert all("YubHub" not in row["Job Platform"] for row in frozen_rows)
     finalize_daily_batch(repository=repo, batch_id=b1.batch_id)
+    assert batch_store.export_rows(b1.batch_id) == frozen_rows
     b2 = prepare_daily_batch(
         repository=repo,
         request=DailyBatchRequest(

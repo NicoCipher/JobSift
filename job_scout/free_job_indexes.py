@@ -1561,6 +1561,7 @@ def verify_free_index_leads(
                         **(observed.job.raw_metadata or {}),
                         "free_index_discovery": {
                             **observed.origin.evidence,
+                            "index_record_id": observed.origin.record_id,
                             "authoritative_publication_date": False,
                         },
                     }

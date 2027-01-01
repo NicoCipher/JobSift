@@ -26,7 +26,7 @@ from job_scout.export.batch_sheets import (
     SheetsGateway,
     parse_sheet_destination,
 )
-from job_scout.export.csv_exporter import export_row
+from job_scout.export.csv_exporter import export_row, yubhub_credit_held
 from job_scout.posting_freshness import (
     delivery_posting_freshness_disposition,
     requires_staged_employer_proof,
@@ -77,7 +77,7 @@ def _freshness_disposition(request, candidate) -> str | None:
         mandatory_only = proof.mandatory_only_verified is not None
     if candidate.lifecycle_blocks_publication:
         return "posting_closed"
-    if candidate.greenhouse_pair_held:
+    if candidate.greenhouse_pair_held or yubhub_credit_held(job):
         return "provider_publication_paused"
     if (
         (request.requires_strong_posting_proof(job.source) or requires_staged_employer_proof(job))

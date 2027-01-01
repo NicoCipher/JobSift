@@ -499,7 +499,15 @@ class IndexQuotaJournal:
                   now: datetime, floor: ProviderFloor, admission) -> ConfirmedQuotaCharge:
         """Distinct operation; no existing hosted writer grants it."""
         try:
+            from job_scout.storage.shared_index_github_fixture import (
+                IndexGitHubJournalFixtureTransport,
+            )
             from job_scout.storage.shared_index_v3_slot_checkpoint import propose_v3_slot_charge
+
+            # A bound Git fixture only rehearses authenticated recurring floor
+            # derivation. Caller-provided floors remain the pure algebra seam.
+            if type(self._transport) is IndexGitHubJournalFixtureTransport:
+                raise IndexJournalHeld("index quota checkpoint held")
             record,before=self._begin(pin,key,"v3_charge")
             proposal=propose_v3_slot_charge(before,plan,now=now,floor=floor,admission=admission)
             if proposal.reservations and proposal.checkpoint==before:
@@ -517,9 +525,14 @@ class IndexQuotaJournal:
         does not issue source grants or expand the hosted writer allowlist.
         """
         try:
+            from job_scout.storage.shared_index_github_fixture import (
+                IndexGitHubJournalFixtureTransport,
+            )
             from job_scout.storage.shared_index_v3_slot_checkpoint import propose_v3_slot_charge
 
             record, before = self._begin(pin, key, "v3_charge")
+            if type(self._transport) is IndexGitHubJournalFixtureTransport:
+                self._transport.validate_v3_payload("v3_charge",now=now,checkpoint=before,plan=plan,admission=admission)
             state, marker = _checkpoint_aggregate(before)
             if (type(now) is not datetime or now.tzinfo is not UTC or type(plan) is not SlotQuotaPlan
                     or state["version"] != 2 or state["day"] != now.date().isoformat()
@@ -538,8 +551,14 @@ class IndexQuotaJournal:
     def settle_v3(self, pin: IndexCheckpointPin, receipts, *, key: bytes,
                   now: datetime, floor: ProviderFloor) -> ConfirmedQuotaSettlement:
         try:
+            from job_scout.storage.shared_index_github_fixture import (
+                IndexGitHubJournalFixtureTransport,
+            )
             from job_scout.storage.shared_index_v3_slot_checkpoint import propose_v3_slot_settlement
+
             record,before=self._begin(pin,key,"v3_settle")
+            if type(self._transport) is IndexGitHubJournalFixtureTransport:
+                self._transport.validate_v3_payload("v3_settle",now=now,checkpoint=before,receipts=receipts,floor=floor)
             proposal=propose_v3_slot_settlement(before,receipts,now=now,floor=floor)
             head=self._commit(record,before,proposal.checkpoint,key)
             return ConfirmedQuotaSettlement(head,proposal.settled_count,proposal.held_count)
@@ -577,8 +596,15 @@ class IndexQuotaJournal:
     def source_cooldown_v3(self,pin:IndexCheckpointPin,plan:SlotQuotaPlan,reservation:Reservation,*,key:bytes,
                            now:datetime,observed_at:datetime,retry_after_seconds:int,admission)->ConfirmedQuotaCooldown:
         try:
+            from job_scout.storage.shared_index_github_fixture import (
+                IndexGitHubJournalFixtureTransport,
+            )
             from job_scout.storage.shared_index_v3_slot_checkpoint import propose_v3_source_cooldown
+
             record,before=self._begin(pin,key,"v3_cooldown")
+            if type(self._transport) is IndexGitHubJournalFixtureTransport:
+                self._transport.validate_v3_payload("v3_cooldown",now=now,checkpoint=before,plan=plan,admission=admission,
+                    reservation=reservation,observed_at=observed_at,retry_after_seconds=retry_after_seconds)
             proposal=propose_v3_source_cooldown(before,plan,reservation,now=now,
                 observed_at=observed_at,retry_after_seconds=retry_after_seconds,admission=admission)
             head=self._commit(record,before,proposal.checkpoint,key)

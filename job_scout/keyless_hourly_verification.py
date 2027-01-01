@@ -11,8 +11,8 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 
-from job_scout.application_proof import probe_application
-from job_scout.domain.models import MatchDecision, RemoteStatus, SearchBrief
+from job_scout.application_proof import ApplicationProof, probe_application
+from job_scout.domain.models import Job, JobMatch, MatchDecision, RemoteStatus, SearchBrief
 from job_scout.europe_brief_policy import approved_europe_brief
 from job_scout.exact_core_posting import (
     DiscoveryOrigin,
@@ -58,6 +58,21 @@ class KeylessVerifiedLink:
     attribution_url: str
 
 
+@dataclass(frozen=True, repr=False)
+class KeylessNativeObservation:
+    """Private same-run employer evidence, not a delivery grant or stored row."""
+
+    source: str
+    source_record_id: str
+    attribution: str
+    attribution_url: str
+    job: Job
+    match: JobMatch
+    form: ApplicationProof
+    detail_observed_at: datetime
+    form_observed_at: datetime
+
+
 @dataclass(frozen=True)
 class KeylessVerificationResult:
     observed: int
@@ -65,6 +80,9 @@ class KeylessVerificationResult:
     verified: int
     # Only a trusted caller may retain these privately and preserve attribution.
     rows: tuple[KeylessVerifiedLink, ...] = field(repr=False)
+    # The eventual shared writer must receive these original observations,
+    # not reconstruct native Jobs from public-link projections.
+    observations: tuple[KeylessNativeObservation, ...] = field(default=(), repr=False)
 
 
 def _held():
@@ -131,6 +149,7 @@ def fetch_and_verify_keyless(*,session,scope,brief,registry,client,authorize,
         approved=registry.approved_companies()
         expected_hooks=None
         selected={}
+        native_observations={}
         # Explicit conflicting source records cannot promote the same exact
         # coordinate, regardless of ordering or whichever row is selected.
         negatives=set()
@@ -199,6 +218,10 @@ def fetch_and_verify_keyless(*,session,scope,brief,registry,client,authorize,
                     if observed.status!='verified' or observed.job is None:
                         failed=True
                         break
+                    detail_seen=clock()
+                    if type(detail_seen) is not datetime or detail_seen.tzinfo is not UTC or not now<=detail_seen<scope.expires_at:
+                        failed=True
+                        break
                     if observed.freshness_status!='fresh_72h':
                         continue
                     job=observed.job
@@ -206,6 +229,11 @@ def fetch_and_verify_keyless(*,session,scope,brief,registry,client,authorize,
                             or not (job.eligible_countries & set(brief.target_market.countries))):
                         continue
                     match=match_job(job,brief)
+                    matched_at=clock()
+                    if type(matched_at) is not datetime or matched_at.tzinfo is not UTC or not detail_seen<=matched_at<scope.expires_at:
+                        failed=True
+                        break
+                    match=match.model_copy(update={"evaluated_at":matched_at})
                     if match.decision is not MatchDecision.STRONG_MATCH and not mandatory_only_match(brief,match):
                         continue
                     proof=probe_application(job,client,remaining_requests=scope.max_employer_requests-physical['accepted'],
@@ -217,13 +245,27 @@ def fetch_and_verify_keyless(*,session,scope,brief,registry,client,authorize,
                         failed=True
                         break
                     form_seen=clock()
-                    if (type(form_seen) is not datetime or form_seen.tzinfo is not UTC or not now<=form_seen<scope.expires_at):
+                    if (type(form_seen) is not datetime or form_seen.tzinfo is not UTC or not matched_at<=form_seen<scope.expires_at):
                         failed=True
                         break
                     if freshness_status(job,now=form_seen)!='fresh_72h':
                         continue
                     selected[identity]=KeylessVerifiedLink(page.source,page.region,job.source,proof.form_url,
                         spec.attribution_text,lead.attribution_url)
+                    attributed_job=job.model_copy(deep=True)
+                    attributed_job.raw_metadata={
+                        **job.raw_metadata,
+                        "free_index_discovery":{
+                            "index_source":page.source,"index_record_id":lead.record_id,
+                            "license":spec.license_id,"attribution":spec.attribution_text,
+                            "attribution_url":lead.attribution_url,
+                            "authoritative_publication_date":False,
+                        },
+                    }
+                    native_observations[identity]=KeylessNativeObservation(
+                        page.source,lead.record_id,spec.attribution_text,lead.attribution_url,
+                        attributed_job,match.model_copy(deep=True),proof,detail_seen,form_seen,
+                    )
             finally:
                 client.event_hooks['request'].remove(gate)
                 client.event_hooks['response'].remove(rate_fence)
@@ -236,7 +278,9 @@ def fetch_and_verify_keyless(*,session,scope,brief,registry,client,authorize,
                 or not finished<=final_clock<scope.expires_at or not _direct_client(client,transport)
                 or not source_only_local_environment()):
             _held()
-        rows=() if failed or physical['cookie_held'] else tuple(selected.values())
-        return KeylessVerificationResult(page.raw_records,physical['accepted'],len(rows),rows)
+        held=failed or physical['cookie_held']
+        rows=() if held else tuple(selected.values())
+        observations=() if held else tuple(native_observations.values())
+        return KeylessVerificationResult(page.raw_records,physical['accepted'],len(rows),rows,observations)
     except Exception:  # noqa: BLE001 -- no private result or raw provider error escapes.
         _held()

@@ -24,7 +24,7 @@ from job_scout.storage.shared_quota_v2_preview import ProposedSource
 
 @pytest.mark.parametrize('source', ['yubhub','pegel'])
 @pytest.mark.parametrize('case',['success','closed','stale','rate','no_form','parseable_rate','denied','unapproved','duplicate','budget','preflight_expire','reserve_expire','reserve_mutate','unknown_region','unknown_remote','aging','conflict','page_hook','page_transport'])
-def test_v3_settled_keyless_existing_native_verifier(monkeypatch,source,case):
+def test_v3_settled_keyless_existing_native_verifier(monkeypatch,tmp_path,source,case):
     fixture,key,_,witness=bootstrap(monkeypatch)
     fixture.migration_allowed=True
     IndexQuotaJournal(fixture).migrate_after_reset(fixture.pin(),key=key,now=JAN,witness=witness)
@@ -139,10 +139,87 @@ def test_v3_settled_keyless_existing_native_verifier(monkeypatch,source,case):
                 assert report.rows[0].url==canonical+'/apply'
                 assert report.rows[0].attribution==('Data by YubHub' if source=='yubhub' else 'Source: Pegel')
                 assert report.rows[0].attribution_url==('https://yubhub.co' if source=='yubhub' else 'https://pegel.berlin/jobs/fixture')
+                assert len(report.observations)==1
+                native=report.observations[0]
+                assert native.source==source and native.source_record_id
+                assert native.attribution==report.rows[0].attribution
+                assert native.attribution_url==report.rows[0].attribution_url
+                assert native.job.description_text=='Remote software engineering role'
+                from job_scout.export.csv_exporter import export_row
+                exported=export_row(native.job)
+                assert exported["Job Platform"]=="Smartrecruiters"
+                assert exported["Job Link"]==str(native.job.apply_url)
+                assert exported["Job Description"]==("Remote software engineering role\n\nData by YubHub (https://yubhub.co)" if source=="yubhub" else "Remote software engineering role")
+                assert export_row(native.job)==exported
+                if source=="yubhub":
+                    bad=native.job.model_copy(update={"raw_metadata":{"free_index_discovery":{"index_source":"yubhub"}}})
+                    with pytest.raises(ValueError,match="credit evidence"):
+                        export_row(bad)
+                    from types import SimpleNamespace
+
+                    from job_scout.orchestration.daily_batch import _freshness_disposition
+                    assert _freshness_disposition(None,SimpleNamespace(
+                        job=bad,lifecycle_blocks_publication=False,greenhouse_pair_held=False,
+                    ))=="provider_publication_paused"
+                assert native.job.raw_metadata["free_index_discovery"]["index_source"]==source
+                assert native.job.id==native.match.job_id
+                assert native.form.status=='visible_application_controls'
+                assert native.form.form_url==report.rows[0].url and native.form.body_sha256
+                assert native.detail_observed_at<=native.match.evaluated_at<=native.form_observed_at
+                assert canonical not in repr(report)
+                if source=="yubhub" and case=="success":
+                    _rehearse_shared_delivery(monkeypatch,tmp_path,native,brief)
             else:
-                assert report.verified==0 and not report.rows
+                assert report.verified==0 and not report.rows and not report.observations
                 if case=='conflict':
                     assert not employer
             before=len(employer)
             with pytest.raises(IndexJournalHeld): run()
             assert len(employer)==before and len(requests)==1
+
+def _rehearse_shared_delivery(monkeypatch,tmp_path,native,brief):
+    """Use the existing inventory and receipt writer on actual settled-page fixture evidence."""
+    from collections import Counter
+    from datetime import datetime
+
+    from job_scout.domain.daily_batch import DailyBatchRequest
+    from job_scout.headcountlabs_verify import _commit_admitted_core_jobs
+    from job_scout.orchestration.daily_batch import finalize_daily_batch, prepare_daily_batch
+    from job_scout.sourcing_plan import evaluate_recent_inventory
+    from job_scout.storage import daily_batches
+    from job_scout.storage.daily_batches import DailyBatchStore
+    from job_scout.storage.sqlite import SQLiteRepository
+
+    class FixtureDateTime(datetime):
+        @classmethod
+        def now(cls,tz=None):
+            return JAN.replace(tzinfo=None) if tz is None else JAN.astimezone(tz)
+
+    monkeypatch.setattr(daily_batches,"datetime",FixtureDateTime)
+    repo=SQLiteRepository(tmp_path/"keyless-native.sqlite")
+    job=native.job
+    identity=(job.source,job.source_board_id,job.source_job_id)
+    assert _commit_admitted_core_jobs(repo,{identity:job},Counter())==1
+    _,ids=evaluate_recent_inventory(repository=repo,brief=brief,retention_hours=72,evaluated_at=JAN)
+    assert ids==[job.id] or tuple(ids)==(job.id,)
+    store=DailyBatchStore(repo)
+    request=DailyBatchRequest(
+        client_id=brief.client_id,destination=str(tmp_path/"keyless-native.csv"),
+        idempotency_key="keyless-native",requested_quota=1,include_needs_review=False,
+        max_posting_age_hours=72,unknown_posting_age_policy="reject",
+        freshness_evaluated_at=JAN,evidence_scope_id="keyless-native",evaluation_id="keyless-native",
+        candidate_job_ids=ids,evidence_sha256=store.evidence_digest(brief.client_id,ids),
+    )
+    batch=prepare_daily_batch(repository=repo,request=request)
+    assert batch.selected_count==1
+    frozen=store.export_rows(batch.batch_id)
+    assert frozen[0]["Job Link"]==native.form.form_url
+    assert frozen[0]["Job Description"].endswith("Data by YubHub (https://yubhub.co)")
+    assert finalize_daily_batch(repository=repo,batch_id=batch.batch_id).status=="delivered"
+    assert finalize_daily_batch(repository=repo,batch_id=batch.batch_id).status=="delivered"
+    assert store.export_rows(batch.batch_id)==frozen
+    assert (tmp_path/"keyless-native.csv").read_text().count(native.form.form_url)==1
+    assert _commit_admitted_core_jobs(repo,{identity:job},Counter())==0
+    next_request=request.model_copy(update={"idempotency_key":"keyless-native-next",
+        "evidence_sha256":store.evidence_digest(brief.client_id,ids)})
+    assert prepare_daily_batch(repository=repo,request=next_request).selected_count==0
