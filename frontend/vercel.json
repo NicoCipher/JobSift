@@ -62,6 +62,7 @@
       "cipher/receipt-delivery-count": false,
       "cipher/provider-progress": false,
       "cipher/compact-checkpoint-v2": false,
+      "cipher/deterministic-month-boundary-tests": false,
       "cipher/legacy-snapshot-compat": false,
       "cipher/ats-coverage-workable": false
     }
