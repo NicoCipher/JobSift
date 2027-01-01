@@ -228,6 +228,9 @@ class CoreCap(unittest.TestCase):
                 self.store.observe_candidate(**candidate_from_url(vacancy(3, "newboard")),
                     discovery_source="synthetic", crawl_id="synthetic", query_id="synthetic",
                     captured_at="20261226080000", discovered_url=vacancy(3, "newboard"), observed_at=NOW)
+                self.store.observe_candidate(**candidate_from_url(vacancy(4, "otherboard")),
+                    discovery_source="synthetic", crawl_id="synthetic", query_id="synthetic",
+                    captured_at="20261226080000", discovered_url=vacancy(4, "otherboard"), observed_at=NOW)
                 result = self.handle([lead(1), lead(2), lead(3, "newboard")], BRIEF, NOW)
                 result.pop("_retry_lead_keys", None)
                 return {"status": "partial", **result}
@@ -235,6 +238,8 @@ class CoreCap(unittest.TestCase):
             self.calls.append(request.url.path)
             if request.url.path == "/v1/boards/newboard/jobs":
                 return httpx.Response(200, json={"jobs": [{"id": 3}]})
+            if request.url.path == "/v1/boards/otherboard/jobs":
+                return httpx.Response(200, json={"jobs": [{"id": 4}]})
             if request.url.path.endswith("/jobs/1"):
                 return employer_response(1)
             if request.url.path.endswith("/jobs/2"):
@@ -247,15 +252,20 @@ class CoreCap(unittest.TestCase):
                    side_effect=lambda **kw: original(transport=httpx.MockTransport(wire), trust_env=False, **kw)):
             report = run_once(database=self.path/"runner.sqlite", base_registry_path=registry,
                 output=self.path/"report.json", now=NOW, max_health_checks=4,
-                enable_headcountlabs=True,
+                enable_headcountlabs=True, ordinary_runtime_budget_seconds=1200,
                 discovery_factory=lambda *a, **k: SimpleNamespace(discover=lambda **kw: {"queries_failed": 0}),
                 headcountlabs_factory=SyntheticIndex)
         hcl = report["headcountlabs"]
         self.assertEqual((hcl["employer_requests_sent"], hcl["persisted_jobs"]), (1, 1))
         self.assertEqual(hcl["post_admission_verification"]["employer_requests_sent"], 0)
         self.assertEqual(hcl["newly_admitted_verification_pending"], 1)
-        self.assertEqual(report["health"]["newly_admitted"], 1)
-        self.assertEqual(self.calls, ["/v1/boards/fictional/jobs/1", "/v1/boards/newboard/jobs"])
+        self.assertEqual(report["health"]["newly_admitted"], 2)
+        self.assertEqual(report["health"]["selected"], 2)
+        self.assertEqual(report["health"]["checked"], 2)
+        self.assertEqual(report["health"]["deferred_due_to_runtime"], 0)
+        self.assertEqual(self.calls, [
+            "/v1/boards/fictional/jobs/1", "/v1/boards/newboard/jobs", "/v1/boards/otherboard/jobs",
+        ])
 
 
     def test_native_hcl_missing_cursor_cannot_refund_direct_requests(self):

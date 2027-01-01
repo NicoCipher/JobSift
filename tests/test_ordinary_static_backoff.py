@@ -238,7 +238,7 @@ def test_bounded_reader_rejects_oversize_foreign_and_excess_route_evidence():
         assert stats == {"reason": reason}
         assert len(fixture.calls) == 2
         query, params = fixture.calls[-1]
-        assert "picked AS MATERIALIZED" in query and "octet_length(body)<=?" in query
+        assert "picked AS MATERIALIZED" in query and "octet_length(body)<=cap" in query
         assert "octet_length(body) AS body_bytes" in query
         assert params[-3:] == (16, 257, 128000)
 
@@ -331,6 +331,73 @@ def test_disposable_postgres_ordinary_reader_caps_anchors_and_response(migration
             ("x" * 130000, "bounded-ordinary-0", "ashby:00"),
         )
     with repo.connect() as connection:
+        hints = bounded_ordinary_invalid_hints(connection, approved=approved, now=now)
+    # One oversized route does not erase complete evidence for other boards.
+    expected = {
+        f"{source}:{'global:' if source == 'lever' else ''}{index:02}": source
+        for source in ("ashby", "lever")
+        for index in range(16)
+    }
+    expected.pop("ashby:00")
+    assert hints == expected
+
+    # Even when no individual route is too large, a larger historical data set
+    # may overflow the aggregate cap. Each included route must be complete.
+    for index in range(20):
+        completed = now - timedelta(days=8, hours=index)
+        started = completed - timedelta(seconds=1)
+        run_id = f"bounded-ordinary-old-{index}"
+        store.create(run_id=run_id, plan_id="synthetic", started_at=started)
+        store.persist_jobs_and_finish(
+            run_id=run_id,
+            jobs=[],
+            memberships=[],
+            target_observations=[
+                (identity, source, "success", started, completed, 100, 0, 0, 0, 0)
+                for identity, source in approved.items()
+            ],
+            status="success",
+            completed_at=completed,
+        )
+
+    class Capture:
+        is_postgres = True
+
+        def __init__(self, connection):
+            self.connection = connection
+            self.body = None
+
+        def execute(self, sql, params=()):
+            self.cursor = self.connection.execute(sql, params)
+            return self
+
+        def fetchone(self):
+            row = self.cursor.fetchone()
+            self.body = row["body"]
+            return row
+
+    import json
+
+    with repo.connect() as connection:
+        capture = Capture(connection)
+        hints = bounded_ordinary_invalid_hints(capture, approved=approved, now=now)
+    rows = json.loads(capture.body)
+    counts = Counter(row["target_identity"] for row in rows)
+    assert 0 < len(counts) < len(expected)
+    assert len(capture.body.encode()) <= 128_000
+    assert set(counts.values()) == {23}
+    assert hints == {identity: expected[identity] for identity in counts}
+    assert {row["source"] for row in rows} == {"ashby", "lever"}
+
+    # A source mismatch is global integrity failure, even on the omitted giant
+    # packet; the old reader rejected foreign evidence in the same way.
+    with repo.connect() as connection:
+        connection.execute(
+            "UPDATE inventory_target_observations SET source=? "
+            "WHERE run_id=? AND target_identity=?",
+            ("lever", "bounded-ordinary-0", "ashby:00"),
+        )
+    with repo.connect() as connection:
         stats = {}
         assert bounded_ordinary_invalid_hints(connection, approved=approved, now=now, stats=stats) == {}
-        assert stats == {"reason": "oversize"}
+        assert stats == {"reason": "history_unavailable"}

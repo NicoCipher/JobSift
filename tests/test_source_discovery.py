@@ -1448,3 +1448,81 @@ def test_existing_workable_candidate_only_health_checked_by_ordinary_run(tmp_pat
     assert calls == ["workable:flosum"]
     assert ordinary["health"]["newly_admitted"] == 1
     assert store.admitted_targets(now=NOW)[0].target_identity == "workable:flosum"
+
+
+def test_ordinary_runtime_limited_saturated_health_queue_reaches_new_boards(tmp_path, monkeypatch):
+    database = tmp_path / "jobs.sqlite3"
+    store = SourceDiscoveryStore(SQLiteRepository(database))
+    old = NOW - timedelta(hours=43)
+    new_ids = set()
+    for index in range(255):
+        url = f"https://jobs.smartrecruiters.com/Board{index:03d}/744000100000001-software-engineer"
+        candidate = candidate_from_url(url)
+        assert candidate is not None
+        existing = index < 240
+        store.observe_candidate(
+            **candidate, discovery_source="commoncrawl-cdx", crawl_id="CC-MAIN-2026-39",
+            query_id="smartrecruiters", captured_at="20261003120000",
+            discovered_url=url, observed_at=old if existing else NOW,
+        )
+        if existing:
+            store.record_health(
+                target_identity=candidate["target_identity"], checked_at=old,
+                result={"classification": "active", "request_count": 1, "http_status": 200,
+                        "current_postings": 1, "inventory_exact": True, "error": None},
+            )
+        else:
+            new_ids.add(candidate["target_identity"])
+
+    strict = store.health_candidates(now=NOW, limit=240, admission_max_age_hours=48)
+    ordinary_tail = store.health_candidates(
+        now=NOW, limit=240, admission_max_age_hours=48, rotate_saturated_ordinary=True,
+    )
+    ordinary = store.health_candidates(
+        now=NOW, limit=240, admission_max_age_hours=48, rotate_saturated_ordinary=True,
+        interleave_runtime_first_probes=True,
+    )
+    assert len(strict) == len(ordinary) == len(ordinary_tail) == 240
+    assert ordinary_tail[:228] == strict[:228]
+    assert all(row["health_selection_reason"] == "new_candidate" for row in ordinary_tail[228:])
+    assert {row["target_identity"] for row in ordinary} == {
+        row["target_identity"] for row in ordinary_tail
+    }
+    assert all(row["health_selection_reason"] == "expiry_guard" for row in strict)
+    urgent = [row for row in ordinary if row["health_selection_reason"] == "expiry_guard"]
+    fresh = [row for row in ordinary if row["health_selection_reason"] == "new_candidate"]
+    assert urgent == strict[:228]
+    assert len(fresh) == 12
+    assert len({row["target_identity"] for row in ordinary}) == 240
+    assert [i for i, row in enumerate(ordinary) if row["health_selection_reason"] == "new_candidate"] == list(range(9, 240, 20))[:12]
+
+    registry_path = tmp_path / "registry.json"
+    registry_path.write_text(json.dumps(_base_registry().model_dump(mode="json")))
+    clock = 0
+    calls = []
+    monkeypatch.setattr("job_scout.source_discovery.monotonic", lambda: clock)
+
+    def probe(_self, candidate):
+        nonlocal clock
+        clock += 5
+        calls.append(candidate["target_identity"])
+        return {"classification": "active", "request_count": 1, "http_status": 200,
+                "current_postings": 1, "inventory_exact": True, "error": None}
+
+    monkeypatch.setattr(SourceAdmissionProbe, "probe", probe)
+    report = run_once(
+        database=database, base_registry_path=registry_path, output=tmp_path / "report.json",
+        max_health_checks=240, skip_discovery=True, enable_headcountlabs=False, now=NOW,
+        ordinary_runtime_budget_seconds=150,
+    )
+    assert calls == [row["target_identity"] for row in ordinary[:30]]
+    assert len(set(calls) & new_ids) == 2
+    assert report["health"]["checked"] == 30
+    assert report["health"]["selected"] == 240
+    assert report["health"]["deferred_due_to_runtime"] == 210
+    assert report["health"]["selection_reasons"] == {"expiry_guard": 28, "new_candidate": 2}
+    assert report["health"]["newly_admitted"] == 2
+    admitted = {row.target_identity for row in store.admitted_targets(now=NOW)}
+    assert admitted & new_ids == set(calls) & new_ids
+    due = store.health_candidates(now=NOW, limit=240, admission_max_age_hours=48)
+    assert not set(calls).intersection(row["target_identity"] for row in due)
