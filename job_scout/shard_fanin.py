@@ -180,6 +180,29 @@ def _artifact_set_sha(artifacts: list[ShardCollectionArtifact]) -> str:
     )
 
 
+def inventory_fan_in_run_id(
+    *, registry_id: str, manifest_sha256: str, artifact_set_sha256: str,
+    payload_retention_hours: int | None,
+    invalidated_identities: list[StorageIdentity], hpe_deferred: bool = False,
+) -> str:
+    """Exact durable receipt identity shared by fan-in and its evidence readers."""
+    retention_identity = (
+        "none" if payload_retention_hours is None else str(payload_retention_hours)
+    )
+    explicit_invalidations = sorted(set(invalidated_identities))
+    invalidation_identity = (
+        "none" if not explicit_invalidations
+        else sha256_json([list(identity) for identity in explicit_invalidations])
+    )
+    return str(uuid5(
+        NAMESPACE_URL,
+        "inventory-fanin:"
+        f"{registry_id}:{manifest_sha256}:{artifact_set_sha256}:"
+        f"retention-hours={retention_identity}:invalidations={invalidation_identity}"
+        + (":hpe-deferred-v1" if hpe_deferred else ""),
+    ))
+
+
 def _prepare_jobs(
     *,
     registry: ProductionSourceRegistry,
@@ -557,22 +580,10 @@ def persist_shard_artifacts(
     scheduled_commit = (ScheduledCommit(scheduled_cohort, registry.registry_id, hpe_deferred, local_holds)
                         if scheduled_cohort is not None else None)
     artifact_set_sha = _artifact_set_sha(ordered)
-    retention_identity = (
-        "none" if payload_retention_hours is None else str(payload_retention_hours)
-    )
-    invalidation_identity = (
-        "none"
-        if not explicit_invalidations
-        else sha256_json([list(identity) for identity in explicit_invalidations])
-    )
-    run_id = str(
-        uuid5(
-            NAMESPACE_URL,
-            "inventory-fanin:"
-            f"{registry.registry_id}:{manifest.manifest_sha256}:{artifact_set_sha}:"
-            f"retention-hours={retention_identity}:invalidations={invalidation_identity}"
-        + (":hpe-deferred-v1" if hpe_deferred else ""),
-        )
+    run_id = inventory_fan_in_run_id(
+        registry_id=registry.registry_id, manifest_sha256=manifest.manifest_sha256,
+        artifact_set_sha256=artifact_set_sha, payload_retention_hours=payload_retention_hours,
+        invalidated_identities=explicit_invalidations, hpe_deferred=hpe_deferred,
     )
     registry_sha = sha256_json(registry.model_dump(mode="json"))
     collection_started_at = min(artifact.started_at for artifact in ordered)

@@ -314,6 +314,16 @@ class AshbyCollector:
                 except ValueError as exc:
                     errors.append(f"job[{index}] rejected: {exc}")
             self.last_counts.update(normalized=len(jobs), quarantined=len(errors))
+            # Evidence for an already-admitted board's existing health renewal,
+            # not a new admission or job-publication decision. Never mark 304,
+            # failed, empty, redirected, incomplete or duplicate observations.
+            if (
+                jobs and not errors and not response.history
+                and response.url == httpx.URL(url, params=query)
+                and len({job.source_job_id for job in jobs}) == len(jobs)
+                and len(jobs) + self.last_counts["skipped_unlisted"] == len(payload.jobs)
+            ):
+                self.last_counts["ashby_health_full_200"] = 1
             current = strong_board_etag(response.headers.get("etag"))
             if (
                 current and not errors and not response.history and response.url == httpx.URL(url, params=query)

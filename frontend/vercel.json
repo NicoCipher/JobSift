@@ -74,7 +74,8 @@
       "cipher/ats-coverage-workable": false,
       "cipher/workday-detail-rejection-reasons": false,
       "fix/cooldown-proof-packing-counts": false,
-      "fix/matching-description-transfer": false
+      "fix/matching-description-transfer": false,
+      "fix/ashby-inventory-health-reuse": false
     }
   },
   "schedules": {

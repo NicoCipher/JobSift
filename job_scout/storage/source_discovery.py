@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
@@ -136,6 +137,28 @@ def _begin_write(connection) -> None:
     else:
         # SQLite provides the same protection with its immediate writer lock.
         connection.execute("BEGIN IMMEDIATE")
+
+
+@dataclass(frozen=True)
+class AshbyInventoryRenewal:
+    target: ProductionTarget
+    prior_checked_at: datetime
+    prior_evidence_sha256: str
+    observed_at: datetime
+    completed_at: datetime
+    current_postings: int
+    normalized_jobs: int
+    shard_artifact_sha256: str
+
+
+@dataclass(frozen=True)
+class CommittedInventoryHealth:
+    run_id: str
+    plan_id: str
+    started_at: datetime
+    persisted_at: datetime
+    status: str
+    artifact_set_sha256: str
 
 
 class SourceDiscoveryStore:
@@ -737,13 +760,18 @@ class SourceDiscoveryStore:
         checked_at: datetime,
         result: dict[str, Any],
         initial_state: tuple[bool, str | None, bool] | None,
+        locked_current=None,
     ) -> tuple[bool, str | None, bool]:
         checked = _aware(checked_at)
-        current = connection.execute(
-            "SELECT latest_health_checked_at,latest_health_evidence_sha256,admitted,admitted_at "
-            "FROM source_discovery_targets WHERE target_identity=?",
-            (target_identity,),
-        ).fetchone()
+        # An already-locked matching row is reusable by the inventory
+        # renewal path. Ordinary discovery still performs its existing read.
+        current = locked_current
+        if current is None:
+            current = connection.execute(
+                "SELECT latest_health_checked_at,latest_health_evidence_sha256,admitted,admitted_at "
+                "FROM source_discovery_targets WHERE target_identity=?",
+                (target_identity,),
+            ).fetchone()
         if current is None:
             raise ValueError("cannot health-check an unknown discovered target")
 
@@ -811,6 +839,121 @@ class SourceDiscoveryStore:
             ),
         )
         return before, initial_admitted_at, admitted
+
+    @classmethod
+    def renew_committed_ashby(
+        cls, repository, *, receipt: CommittedInventoryHealth,
+        witnesses: list[AshbyInventoryRenewal], now: datetime,
+    ) -> int:
+        """Reuse committed ordinary inventory evidence only for known due boards.
+
+        Recheck the exact plan's prior evidence under the existing discovery
+        writer lock. A newer decision, expired-at-observation record, or
+        unknown identity is never replaced. No new discovery request or schema.
+        """
+        if not witnesses:
+            return 0
+        if len(witnesses) > MAX_HEALTH_CHECKS or len({
+            w.target.target_identity for w in witnesses
+        }) != len(witnesses):
+            raise ValueError("invalid bounded Ashby renewal batch")
+        if (
+            receipt.status not in {"success", "partial"}
+            or receipt.started_at.tzinfo is None or receipt.persisted_at.tzinfo is None
+            or now.tzinfo is None or not receipt.started_at <= receipt.persisted_at <= now
+            or not re.fullmatch(r"[0-9a-f]{64}", receipt.artifact_set_sha256)
+        ):
+            raise ValueError("invalid committed inventory health receipt")
+        eligible = []
+        for w in witnesses:
+            if (
+                w.target.source != "ashby"
+                or w.prior_checked_at.tzinfo is None or w.observed_at.tzinfo is None
+                or w.completed_at.tzinfo is None
+                or not re.fullmatch(r"[0-9a-f]{64}", w.prior_evidence_sha256)
+                or not re.fullmatch(r"[0-9a-f]{64}", w.shard_artifact_sha256)
+                or type(w.current_postings) is not int or w.current_postings <= 0
+                or type(w.normalized_jobs) is not int
+                or not 0 < w.normalized_jobs <= w.current_postings
+                or not receipt.started_at <= w.observed_at <= w.completed_at <= receipt.persisted_at
+                or not timedelta(hours=24) <= w.observed_at - w.prior_checked_at < timedelta(hours=48)
+                or not timedelta(0) <= now - w.observed_at < timedelta(hours=48)
+            ):
+                continue
+            eligible.append(w)
+        if not eligible:
+            return 0
+        renewed = 0
+        with repository.connect() as connection:
+            _begin_write(connection)
+            persisted = connection.execute(
+                "SELECT plan_id,started_at,completed_at,status FROM inventory_runs WHERE run_id=?",
+                (receipt.run_id,),
+            ).fetchone()
+            if (
+                persisted is None or persisted["plan_id"] != receipt.plan_id
+                or persisted["status"] != receipt.status or persisted["completed_at"] is None
+                or _aware(datetime.fromisoformat(persisted["started_at"])) != receipt.started_at
+                or _aware(datetime.fromisoformat(persisted["completed_at"])) != receipt.persisted_at
+            ):
+                return 0
+            identities = [w.target.target_identity for w in eligible]
+            placeholders = ",".join("?" for _ in identities)
+            rows = {
+                row["target_identity"]: row for row in connection.execute(
+                    "SELECT t.target_identity,t.source,t.coordinates_json,t.company_hint,"
+                    "t.latest_health_classification,t.latest_health_checked_at,"
+                    "t.latest_health_evidence_sha256,t.admitted,t.admitted_at,"
+                    "o.source AS observation_source,o.status AS observation_status,"
+                    "o.started_at AS observation_started_at,o.completed_at AS observation_completed_at,"
+                    "o.raw_postings_received AS observation_raw,o.normalized_jobs AS observation_normalized "
+                    "FROM source_discovery_targets t JOIN inventory_target_observations o "
+                    "ON o.target_identity=t.target_identity AND o.run_id=? "
+                    f"WHERE t.target_identity IN ({placeholders}) AND NOT EXISTS ("
+                    "SELECT 1 FROM source_discovery_targets AS alias "
+                    "WHERE alias.source='ashby' AND alias.admitted=1 "
+                    "AND alias.latest_health_classification='active' "
+                    "AND LOWER(alias.target_identity)=LOWER(t.target_identity) "
+                    "AND alias.target_identity<>t.target_identity)",
+                    (receipt.run_id, *identities),
+                ).fetchall()
+            }
+            for w in eligible:
+                current = rows.get(w.target.target_identity)
+                if (
+                    current is None or current["source"] != "ashby"
+                    or not current["admitted"] or not current["admitted_at"]
+                    or current["latest_health_classification"] != "active"
+                    or current["latest_health_evidence_sha256"] != w.prior_evidence_sha256
+                    or current["latest_health_checked_at"] is None
+                    or _aware(datetime.fromisoformat(current["latest_health_checked_at"]))
+                    != w.prior_checked_at
+                    or _aware(datetime.fromisoformat(current["admitted_at"])) > w.observed_at
+                    or json.loads(current["coordinates_json"]) != w.target.coordinates
+                    or current["company_hint"] != w.target.company_hint
+                    or current["observation_source"] != "ashby"
+                    or current["observation_status"] != "success"
+                    or _aware(datetime.fromisoformat(current["observation_started_at"])) != w.observed_at
+                    or _aware(datetime.fromisoformat(current["observation_completed_at"])) != w.completed_at
+                    or current["observation_raw"] != w.current_postings
+                    or current["observation_normalized"] != w.normalized_jobs
+                ):
+                    continue
+                cls._record_health_one(
+                    connection, target_identity=w.target.target_identity,
+                    checked_at=w.observed_at, initial_state=None, locked_current=current,
+                    result={
+                        "classification": "active", "current_postings": w.current_postings,
+                        "inventory_exact": True, "http_status": 200, "request_count": 1,
+                        "error": None, "origin": "committed_inventory",
+                        "inventory_run_id": receipt.run_id,
+                        "artifact_set_sha256": receipt.artifact_set_sha256,
+                        "shard_artifact_sha256": w.shard_artifact_sha256,
+                        "prior_health_evidence_sha256": w.prior_evidence_sha256,
+                    },
+                )
+                renewed += 1
+        return renewed
 
     def record_health_batch(
         self,
