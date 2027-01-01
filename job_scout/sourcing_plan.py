@@ -34,6 +34,7 @@ from job_scout.funnel_diagnostics import ClientFunnelAccumulator, ClientFunnelDi
 from job_scout.greenhouse_request import GreenhouseAttemptDenied
 from job_scout.matching.matcher import match_job
 from job_scout.matching.payload_projection import postgres_match_payload
+from job_scout.normalization.core import normalize_title
 from job_scout.orchestration.pipeline import PipelineSummary, run_pipeline
 from job_scout.retention import retention_basis
 from job_scout.search_brief import load_search_brief
@@ -344,6 +345,9 @@ class RecentInventorySnapshot:
     evaluated_at: datetime
     retention_hours: int
     jobs: tuple[Job, ...]
+    # Matching-only snapshots may omit descriptions only for title misses
+    # against this exact role list. Never reuse them with another brief.
+    description_projection_roles: tuple[str, ...] | None = None
 
 
 class _ObservedCollector:
@@ -653,17 +657,7 @@ def evaluate_inventory_run(
 # for unexpected types so
 # dropping these fields cannot hide a validation failure. The safe projection
 # also falls back for valid Python JSON that jsonb cannot represent (e.g. NUL).
-_POSTGRES_MATCH_INVENTORY_SQL = f"""
-SELECT CASE
-    WHEN jsonb_typeof(payload) = 'object'
-      AND COALESCE(jsonb_typeof(payload->'description_html'), 'null') IN ('null','string')
-      AND COALESCE(jsonb_typeof(payload->'raw_metadata'), 'object') = 'object'
-    THEN ({postgres_match_payload("payload")})::text
-    ELSE j.payload_json
-END AS payload_json,
-CASE WHEN NULLIF(e.posted_at,'') IS NOT NULL THEN NULL
-     WHEN payload IS NULL THEN j.first_seen_at
-END AS fallback_first_seen_at
+_POSTGRES_MATCH_INVENTORY_RETENTION_SQL = """
 FROM jobs j
 LEFT JOIN job_retention_evidence e ON e.job_id=j.id
 CROSS JOIN LATERAL (
@@ -680,12 +674,103 @@ WHERE j.lifecycle!='closed'
 ORDER BY j.id
 """
 
+_POSTGRES_MATCH_INVENTORY_SQL = f"""
+SELECT CASE
+    WHEN jsonb_typeof(payload) = 'object'
+      AND COALESCE(jsonb_typeof(payload->'description_html'), 'null') IN ('null','string')
+      AND COALESCE(jsonb_typeof(payload->'raw_metadata'), 'object') = 'object'
+    THEN ({postgres_match_payload("payload")})::text
+    ELSE j.payload_json
+END AS payload_json,
+CASE WHEN NULLIF(e.posted_at,'') IS NOT NULL THEN NULL
+     WHEN payload IS NULL THEN j.first_seen_at
+END AS fallback_first_seen_at
+""" + _POSTGRES_MATCH_INVENTORY_RETENTION_SQL
+
+
+# The same retention query, with a separate matching-only projection for a
+# known immutable brief. Malformed JSON or description types keep the original
+# payload and its normal validation error; no unverified field is hidden.
+_MATCH_DESCRIPTION_PROJECTION_SAFE = """
+jsonb_typeof(payload) = 'object'
+  AND COALESCE(jsonb_typeof(payload->'description_html'), 'null') IN ('null','string')
+  AND COALESCE(jsonb_typeof(payload->'raw_metadata'), 'object') = 'object'
+  AND COALESCE(jsonb_typeof(payload->'description_text'), 'null') IN ('null','string')
+"""
+_POSTGRES_TITLE_MATCH_INVENTORY_SQL = f"""
+SELECT j.id AS storage_id,
+CASE WHEN {_MATCH_DESCRIPTION_PROJECTION_SAFE}
+    THEN ({postgres_match_payload("payload", omit_stale_text=True)})::text
+    ELSE j.payload_json
+END AS payload_json,
+CASE WHEN {_MATCH_DESCRIPTION_PROJECTION_SAFE}
+    THEN jsonb_typeof(payload->'description_text') = 'string'
+    ELSE false
+END AS description_omitted,
+CASE WHEN NULLIF(e.posted_at,'') IS NOT NULL THEN NULL
+     WHEN payload IS NULL THEN j.first_seen_at
+END AS fallback_first_seen_at
+""" + _POSTGRES_MATCH_INVENTORY_RETENTION_SQL
+
+
+def _typed_projection_job(row, cutoff):
+    job = Job.model_validate_json(row["payload_json"])
+    if row["fallback_first_seen_at"] is not None and retention_basis(
+        retention_posted_at=None,
+        posted_at=job.posted_at,
+        first_seen_at=datetime.fromisoformat(row["fallback_first_seen_at"]),
+    ) < cutoff:
+        return None
+    return job
+
+
+def _title_needs_description(title: str, roles: tuple[str, ...]) -> bool:
+    # This is solely a read projection of the frozen matcher's first title
+    # predicate; the matcher remains the authoritative decision. Keep exact
+    # Python normalization and prove parity rather than approximate in SQL.
+    normalized = normalize_title(title)
+    return any(normalize_title(role) in normalized for role in roles)
+
+
+def _load_title_match_jobs(connection, *, cutoff, brief: SearchBrief):
+    # Both reads refer to the same retained rows, even if a concurrent
+    # inventory updates a description between statements.
+    connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    jobs = []
+    hydrate = {}
+    roles = tuple(brief.target_roles)
+    for row in connection.execute(_POSTGRES_TITLE_MATCH_INVENTORY_SQL, (cutoff.isoformat(),)):
+        job = _typed_projection_job(row, cutoff)
+        if job is None:
+            continue
+        if row["description_omitted"] is True and _title_needs_description(job.title, roles):
+            hydrate[row["storage_id"]] = len(jobs)
+        jobs.append(job)
+    if hydrate:
+        rows = connection.execute(
+            "SELECT id,payload_json::jsonb->>'description_text' AS description_text "
+            "FROM jobs WHERE id=ANY(?)",
+            (list(hydrate),),
+        ).fetchall()
+        received = set()
+        for row in rows:
+            identity, text = row["id"], row["description_text"]
+            if identity not in hydrate or identity in received or not isinstance(text, str):
+                raise ValueError("matching description snapshot did not agree with its original rows")
+            index = hydrate[identity]
+            jobs[index] = jobs[index].model_copy(update={"description_text": text})
+            received.add(identity)
+        if received != set(hydrate):
+            raise ValueError("matching description snapshot was incomplete")
+    return jobs
+
 
 def load_recent_inventory_snapshot(
     *,
     repository: SQLiteRepository,
     retention_hours: int = 72,
     evaluated_at: datetime | None = None,
+    matching_brief: SearchBrief | None = None,
 ) -> RecentInventorySnapshot:
     """Load the recent matching snapshot once so active clients share one read."""
     if retention_hours < 1:
@@ -698,9 +783,13 @@ def load_recent_inventory_snapshot(
     )
     cutoff = evaluation_time - timedelta(hours=retention_hours)
     jobs: list[Job] = []
+    projection_roles = None
 
     with repository.connect() as connection:
-        if getattr(connection, "is_postgres", False):
+        if getattr(connection, "is_postgres", False) and matching_brief is not None:
+            projection_roles = tuple(matching_brief.target_roles)
+            jobs = _load_title_match_jobs(connection, cutoff=cutoff, brief=matching_brief)
+        elif getattr(connection, "is_postgres", False):
             # Do the retention cut inside Neon so stale JSON payloads never cross
             # the wire. TEXT timestamps are canonical ISO-8601 values in this
             # schema, so timestamptz casts preserve the existing retention rule.
@@ -709,17 +798,10 @@ def load_recent_inventory_snapshot(
                 (cutoff.isoformat(),),
             )
             for row in cursor:
-                job = Job.model_validate_json(row["payload_json"])
-                # A rare Python-compatible payload can fail JSONB decoding.
-                # If there is no independent retention evidence, apply the
-                # same typed cutoff as SQLite; never assume the job is fresh.
-                if row["fallback_first_seen_at"] is not None and retention_basis(
-                    retention_posted_at=None,
-                    posted_at=job.posted_at,
-                    first_seen_at=datetime.fromisoformat(row["fallback_first_seen_at"]),
-                ) < cutoff:
-                    continue
-                jobs.append(job)
+                # Preserve the typed cutoff for non-JSONB-compatible payloads.
+                job = _typed_projection_job(row, cutoff)
+                if job is not None:
+                    jobs.append(job)
         else:
             # Keep SQLite semantics independent of JSON SQL extensions.
             cursor = connection.execute(
@@ -747,6 +829,7 @@ def load_recent_inventory_snapshot(
         evaluated_at=evaluation_time,
         retention_hours=retention_hours,
         jobs=tuple(jobs),
+        description_projection_roles=projection_roles,
     )
 
 
@@ -779,6 +862,8 @@ def evaluate_recent_inventory(
             raise ValueError("snapshot retention window does not match evaluation")
         if snapshot.evaluated_at != evaluation_time:
             raise ValueError("snapshot time does not match evaluation time")
+        if snapshot.description_projection_roles is not None and snapshot.description_projection_roles != tuple(brief.target_roles):
+            raise ValueError("matching-only snapshot role list does not match evaluation")
 
     funnel = ClientFunnelAccumulator(evaluation_time)
     matched = 0

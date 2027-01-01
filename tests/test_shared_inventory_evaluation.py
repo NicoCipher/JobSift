@@ -284,3 +284,33 @@ def test_recent_inventory_snapshot_preserves_retention_and_matching(tmp_path, mo
     assert report.total_evaluated == 1
     assert report.total_matched == 1
     assert candidate_ids == ("recent-snapshot",)
+
+def test_title_description_read_predicate_agrees_with_frozen_matcher():
+    from job_scout.domain.models import SearchBrief
+    from job_scout.matching.matcher import match_job
+
+    brief = SearchBrief(
+        client_id="title-read-parity",
+        target_roles=["Software Engineer", "Full Stack Developer", "Straße Engineer", "C# Developer", ".NET Developer"],
+    )
+    roles = tuple(brief.target_roles)
+    for index, (title, expected) in enumerate([
+        ("Senior Software Engineer", True),
+        ("SOFTWARE–ENGINEER", True),
+        ("Full-Stack Developer", True),
+        ("STRASSE Engineer", True),
+        ("C# Developer", True),
+        (".NET Developer", True),
+        ("Account Manager", False),
+        ("Full-Stack Designer", False),
+        ("C++ Developer", False),
+        ("Software Research Scientist", False),
+    ]):
+        job = posting(f"title-parity-{index}", title)
+        hydrated = sourcing_plan._title_needs_description(job.title, roles)
+        assert hydrated is expected
+        full = match_job(job, brief)
+        assert hydrated == (full.rejection_reasons != ["title does not match a configured target role"])
+        if not hydrated:
+            lean = match_job(job.model_copy(update={"description_text": None}), brief)
+            assert full.model_copy(update={"evaluated_at": lean.evaluated_at}) == lean

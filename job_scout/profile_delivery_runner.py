@@ -14,6 +14,7 @@ from job_scout.delivery_profiles import (
     delivery_profile_control_id,
 )
 from job_scout.domain.daily_batch import RetryableDestinationConflict
+from job_scout.domain.models import SearchBrief
 from job_scout.export.batch_sheets import GoogleSheetsGateway
 from job_scout.live_runner import LiveRunnerConfig, run_once
 from job_scout.operator_clients import OperatorClientStore
@@ -181,12 +182,17 @@ def run_active_profiles(
     # immutable snapshot for every later client in this invocation.
     recent_inventory_snapshot = None
 
-    def shared_inventory_snapshot():
+    def shared_inventory_snapshot(brief: SearchBrief | None = None):
         nonlocal recent_inventory_snapshot
         if recent_inventory_snapshot is None:
             recent_inventory_snapshot = load_recent_inventory_snapshot(
                 repository=repository,
                 retention_hours=retention_hours,
+                # A single ordinary profile has the authoritative brief now.
+                # Multi-client sharing and the special ranked/manual selection
+                # still need the original full matching projection.
+                **({"matching_brief": brief} if brief is not None and len(profiles) == 1
+                   and not cypher_ranked and binding is None else {}),
             )
             if any(
                 (job.source, job.source_board_id) == ("workday", HPE_BOARD_ID)

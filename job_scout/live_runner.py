@@ -446,7 +446,7 @@ def run_once(
     brief_revision_id_override: str | None = None,
     brief_sha256_override: str | None = None,
     recent_inventory_snapshot: RecentInventorySnapshot | None = None,
-    recent_inventory_snapshot_loader: Callable[[], RecentInventorySnapshot] | None = None,
+    recent_inventory_snapshot_loader: Callable[[SearchBrief], RecentInventorySnapshot] | None = None,
     ashby_publication_proofs: tuple[AshbyPublicationProof, ...] | None = None,
     employer_publication_proofs: tuple[EmployerPublicationProof, ...] | None = None,
 ) -> dict[str, object]:
@@ -1059,7 +1059,7 @@ def run_once(
             recent_inventory_snapshot is None
             and recent_inventory_snapshot_loader is not None
         ):
-            recent_inventory_snapshot = recent_inventory_snapshot_loader()
+            recent_inventory_snapshot = recent_inventory_snapshot_loader(brief)
         evaluation, candidate_ids = evaluate_recent_inventory(
             repository=repository,
             brief=brief,

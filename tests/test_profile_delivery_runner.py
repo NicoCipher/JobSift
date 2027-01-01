@@ -195,10 +195,11 @@ def test_profile_runner_uses_durable_operator_brief_without_repo_plan(tmp_path, 
         profile_delivery_runner, "GoogleSheetsGateway", lambda: object()
     )
     snapshot = SimpleNamespace(jobs=())
+    loads = []
     monkeypatch.setattr(
         profile_delivery_runner,
         "load_recent_inventory_snapshot",
-        lambda **_kwargs: snapshot,
+        lambda **kwargs: loads.append(kwargs) or snapshot,
     )
     monkeypatch.setattr(
         profile_delivery_runner,
@@ -217,7 +218,8 @@ def test_profile_runner_uses_durable_operator_brief_without_repo_plan(tmp_path, 
         assert config.max_profile_batch_size == 50
         assert config.source_before_delivery is False
         assert repository is not None
-        assert recent_inventory_snapshot_loader() is snapshot
+        assert recent_inventory_snapshot_loader(kwargs["brief_override"]) is snapshot
+        assert loads[0]["matching_brief"] is brief
         return {"action": "prepared"}
 
     monkeypatch.setattr(profile_delivery_runner, "run_once", fake_run_once)
@@ -292,7 +294,7 @@ def test_profile_runner_loads_inventory_payloads_once_for_many_clients(
         _config, *, repository=None, recent_inventory_snapshot_loader=None, **_kwargs
     ):
         assert repository is not None
-        seen_snapshots.append(recent_inventory_snapshot_loader())
+        seen_snapshots.append(recent_inventory_snapshot_loader(SimpleNamespace(target_roles=["Software Engineer"])))
         return {"action": "prepared"}
 
     monkeypatch.setattr(profile_delivery_runner, "run_once", fake_run_once)
@@ -307,5 +309,6 @@ def test_profile_runner_loads_inventory_payloads_once_for_many_clients(
     assert len(loads) == 1
     assert loads[0]["repository"] is repository
     assert loads[0]["retention_hours"] == 72
+    assert "matching_brief" not in loads[0], "Multi-client shared snapshot must retain all descriptions"
     assert seen_snapshots == [snapshot, snapshot]
     assert [result["action"] for result in results] == ["prepared", "prepared"]
