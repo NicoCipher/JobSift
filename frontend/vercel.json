@@ -1,6 +1,7 @@
 {
   "git": {
     "deploymentEnabled": {
+      "cipher/last-scheduled-run": false,
       "cipher/run-origin-label": false,
       "cipher/dashboard-status-clarity": false,
       "cipher/provider-check-efficiency": false,

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { isOwner, ownerApiGuard, ownerAuthConfigured } from "@/lib/owner-auth";
-import { chooseRecentRun, projectActivity, type ActivityFeed, type ActivityLane } from "@/lib/workflow-activity";
+import { chooseRecentRun, projectActivity, scheduledRunInRecentHistory, type ActivityFeed, type ActivityLane } from "@/lib/workflow-activity";
 
 export const dynamic = "force-dynamic";
 const prefix = "https://api.github.com/repos/NicoCipher/JobSift/actions";
@@ -34,7 +34,7 @@ async function lane(kind: keyof typeof files, token: string): Promise<ActivityLa
     if (!run) return { state: "unavailable" };
     let jobs: unknown = null;
     try { jobs = await metadata(`/runs/${run.id}/attempts/${run.attempt}/jobs?per_page=100`, token); } catch { /* Report the run, not unobserved phases. */ }
-    return { state:"reported", run:projectActivity(kind, run, jobs) };
+    return { state:"reported", run:projectActivity(kind, run, jobs), scheduledHistory: scheduledRunInRecentHistory(list) };
   } catch {
     return { state: "unavailable" };
   }

@@ -6,7 +6,9 @@ export type ProviderBatchProgress = {provider:ProviderName;total:number;ended:nu
 export type ActivityStage = { key: string; state: ActivityState; reported?: { finished: number; total: number }; providers?: ProviderBatchProgress[] };
 export type ActivityTrigger = "schedule" | "workflow_dispatch";
 export type ActivityRun = { trigger: ActivityTrigger; number: number; state: ActivityState; startedAt: string; updatedAt: string; url: string; stages: ActivityStage[]; metadataComplete: boolean; mode: "ordinary" | "public-only" | "protected-search" | "registered-delivery" | "prepared-delivery" | "unknown" };
-export type ActivityLane = { state: "reported"; run: ActivityRun } | { state: "none" | "unavailable" };
+export type ScheduledHistory = { state: "reported"; number: number; createdAt: string; runState: ActivityState } |
+  { state: "not_in_recent"; checkedRuns: number } | { state: "unavailable" };
+export type ActivityLane = { state: "reported"; run: ActivityRun; scheduledHistory?: ScheduledHistory } | { state: "none" | "unavailable" };
 export type ActivityFeed = { checkedAt: string; discovery: ActivityLane; inventory: ActivityLane; refreshAfterSeconds: number };
 
 type RecordValue = Record<string, unknown>;
@@ -28,10 +30,10 @@ function stateOf(status: unknown, conclusion: unknown): ActivityState {
 }
 
 type RunIdentity = { trigger: ActivityTrigger; id: number; attempt: number; number: number; state: ActivityState; startedAt: string; updatedAt: string };
-export function chooseRecentRun(payload: unknown): RunIdentity | "none" | null {
+function parseRecentRuns(payload: unknown): { runs: RunIdentity[]; checkedRuns: number } | null {
   const body = record(payload);
   if (!body || !Array.isArray(body.workflow_runs) || body.workflow_runs.length > 5) return null;
-  if (body.workflow_runs.length === 0) return body.total_count === 0 ? "none" : null;
+  if (body.workflow_runs.length === 0 && body.total_count !== 0) return null;
   const runs: RunIdentity[] = [];
   const seen = new Set<number>();
   for (const value of body.workflow_runs) {
@@ -43,7 +45,25 @@ export function chooseRecentRun(payload: unknown): RunIdentity | "none" | null {
     runs.push({ trigger: row.event, id: row.id, attempt: row.run_attempt, number: row.run_number, state: stateOf(row.status, row.conclusion), startedAt: row.created_at, updatedAt: row.updated_at });
   }
   runs.sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt) || b.id - a.id);
+  return { runs, checkedRuns: body.workflow_runs.length };
+}
+
+export function chooseRecentRun(payload: unknown): RunIdentity | "none" | null {
+  const history = parseRecentRuns(payload);
+  if (!history) return null;
+  if (history.checkedRuns === 0) return "none";
+  const { runs } = history;
   return runs.find(r => r.state === "running") ?? runs.find(r => r.state === "queued") ?? runs[0] ?? null;
+}
+
+// Only the recent metadata already fetched; never infer the scheduler state
+// or a successful run from a manual request or from missing history.
+export function scheduledRunInRecentHistory(payload: unknown): ScheduledHistory {
+  const history = parseRecentRuns(payload);
+  if (!history) return { state: "unavailable" };
+  const latest = history.runs.find(run => run.trigger === "schedule");
+  return latest ? { state: "reported", number: latest.number, createdAt: latest.startedAt, runState: latest.state } :
+    { state: "not_in_recent", checkedRuns: history.checkedRuns };
 }
 
 function exactJob(jobs: RecordValue[], name: string): RecordValue | null {
