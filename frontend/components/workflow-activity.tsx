@@ -57,6 +57,8 @@ function Lane({title,lane,checkedAt}:{title:string;lane:ActivityLane;checkedAt?:
     <div className="js-activity-lane-head"><div><h3>{title}</h3><span className="metadata">Run #{run.number} · {dateLabel(run.updatedAt)}</span></div>
       <ExternalLink href={run.url} className="js-activity-link">Details</ExternalLink></div>
     <p className="js-activity-summary" data-tone={tone(run.state)}>{summary(run)}</p>
+    {run.trigger === "schedule" ? <p className="metadata">Scheduled run</p> :
+      run.trigger === "workflow_dispatch" ? <p className="metadata">Requested separately</p> : null}
     {age ? <p className="metadata">Run created {age} before last check. No active run reported then.</p> : null}
     {run.mode === "public-only" ? <p className="metadata">Public board search only; this run does not save boards to the database.</p> : null}
     {!run.metadataComplete ? <p className="metadata">The run is reported, but its stage details are unavailable.</p> : null}

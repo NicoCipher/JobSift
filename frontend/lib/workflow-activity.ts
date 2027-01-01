@@ -4,7 +4,8 @@ export const providerNames = {ashby:"Ashby",greenhouse:"Greenhouse",lever:"Lever
 export type ProviderName = keyof typeof providerNames;
 export type ProviderBatchProgress = {provider:ProviderName;total:number;ended:number;failed:number;stopped:number;skipped:number;unknown:number};
 export type ActivityStage = { key: string; state: ActivityState; reported?: { finished: number; total: number }; providers?: ProviderBatchProgress[] };
-export type ActivityRun = { number: number; state: ActivityState; startedAt: string; updatedAt: string; url: string; stages: ActivityStage[]; metadataComplete: boolean; mode: "ordinary" | "public-only" | "protected-search" | "registered-delivery" | "prepared-delivery" | "unknown" };
+export type ActivityTrigger = "schedule" | "workflow_dispatch";
+export type ActivityRun = { trigger: ActivityTrigger; number: number; state: ActivityState; startedAt: string; updatedAt: string; url: string; stages: ActivityStage[]; metadataComplete: boolean; mode: "ordinary" | "public-only" | "protected-search" | "registered-delivery" | "prepared-delivery" | "unknown" };
 export type ActivityLane = { state: "reported"; run: ActivityRun } | { state: "none" | "unavailable" };
 export type ActivityFeed = { checkedAt: string; discovery: ActivityLane; inventory: ActivityLane; refreshAfterSeconds: number };
 
@@ -26,7 +27,7 @@ function stateOf(status: unknown, conclusion: unknown): ActivityState {
   return "unknown";
 }
 
-type RunIdentity = { id: number; attempt: number; number: number; state: ActivityState; startedAt: string; updatedAt: string };
+type RunIdentity = { trigger: ActivityTrigger; id: number; attempt: number; number: number; state: ActivityState; startedAt: string; updatedAt: string };
 export function chooseRecentRun(payload: unknown): RunIdentity | "none" | null {
   const body = record(payload);
   if (!body || !Array.isArray(body.workflow_runs) || body.workflow_runs.length > 5) return null;
@@ -39,7 +40,7 @@ export function chooseRecentRun(payload: unknown): RunIdentity | "none" | null {
       row.head_branch !== "main" || !stamp(row.created_at) || !stamp(row.updated_at)) return null;
     seen.add(row.id);
     if (row.event !== "schedule" && row.event !== "workflow_dispatch") continue;
-    runs.push({ id: row.id, attempt: row.run_attempt, number: row.run_number, state: stateOf(row.status, row.conclusion), startedAt: row.created_at, updatedAt: row.updated_at });
+    runs.push({ trigger: row.event, id: row.id, attempt: row.run_attempt, number: row.run_number, state: stateOf(row.status, row.conclusion), startedAt: row.created_at, updatedAt: row.updated_at });
   }
   runs.sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt) || b.id - a.id);
   return runs.find(r => r.state === "running") ?? runs.find(r => r.state === "queued") ?? runs[0] ?? null;
@@ -132,7 +133,7 @@ export function projectActivity(kind: "discovery" | "inventory", run: RunIdentit
   const body = record(payload);
   const jobs = body && Array.isArray(body.jobs) && body.jobs.length <= 100 && body.total_count === body.jobs.length ? body.jobs.map(record) : null;
   const complete = jobs !== null && jobs.every(job => job && id(job.id) && job.run_id === run.id && job.run_attempt === run.attempt && typeof job.name === "string") && new Set(jobs.map(job => job!.id)).size === jobs.length && new Set(jobs.map(job => job!.name)).size === jobs.length;
-  const base = { number: run.number, state: run.state, startedAt: run.startedAt, updatedAt: run.updatedAt, url: `https://github.com/NicoCipher/JobSift/actions/runs/${run.id}/attempts/${run.attempt}`, metadataComplete: complete };
+  const base = { trigger: run.trigger, number: run.number, state: run.state, startedAt: run.startedAt, updatedAt: run.updatedAt, url: `https://github.com/NicoCipher/JobSift/actions/runs/${run.id}/attempts/${run.attempt}`, metadataComplete: complete };
   if (!complete) return { ...base, mode: "unknown", stages: stageKeys[kind].map(key => ({key, state: "unknown"})) };
   const safeJobs = jobs as RecordValue[];
   if (kind === "discovery") {
