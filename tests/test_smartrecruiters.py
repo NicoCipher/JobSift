@@ -428,3 +428,64 @@ def test_smartrecruiters_mismatched_detail_identity_is_quarantined() -> None:
     assert result.jobs == []
     assert collector.last_counts["quarantined"] == 1
     assert "does not match indexed posting" in result.errors[0]
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected_marker"),
+    [
+        ("single", 1), ("multiple", 1), ("http206", None),
+        ("coerced_total", None), ("coerced_offset", None), ("coerced_limit", None),
+        ("duplicate", None), ("wrong_company", None), ("empty", None),
+        ("changing_total", None), ("early_end", None), ("cap", None), ("redirect", None),
+    ],
+)
+def test_health_proof_requires_complete_exact_public_list(kind, expected_marker):
+    requests = []
+
+    def handler(request):
+        requests.append(str(request.url))
+        offset = int(request.url.params["offset"])
+        assert request.url.params["destination"] == "PUBLIC"
+        total = 1 if kind == "single" else 3
+        rows = [posting("1")] if kind == "single" else (
+            [posting("1"), posting("2")] if offset == 0 else [posting("3")]
+        )
+        body = {"limit": 2, "offset": offset, "totalFound": total, "content": rows}
+        if kind == "coerced_total":
+            body["totalFound"] = str(total)
+        if kind == "coerced_offset":
+            body["offset"] = str(offset)
+        if kind == "coerced_limit":
+            body["limit"] = "2"
+        if kind == "duplicate" and offset:
+            body["content"] = [posting("1")]
+        if kind == "wrong_company":
+            body["content"][0]["company"] = {"identifier": "other", "name": "Other"}
+        if kind == "empty":
+            body.update(totalFound=0, content=[])
+        if kind == "changing_total" and offset:
+            body["totalFound"] = 4
+        if kind == "early_end" and offset:
+            body["content"] = []
+        if kind == "redirect" and request.url.host == "api.smartrecruiters.com":
+            return httpx.Response(302, headers={"location": str(request.url).replace(
+                "api.smartrecruiters.com", "example.test"
+            )})
+        return httpx.Response(206 if kind == "http206" else 200, json=body)
+
+    with httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True) as client:
+        collector = SmartRecruitersCollector(client, title_filter=lambda _: False)
+        collector.page_size = 2
+        if kind == "cap":
+            collector.max_postings = 2
+        result = collector.collect(target())
+    assert collector.last_counts.get("smartrecruiters_health_full_200") == expected_marker
+    if expected_marker:
+        assert result.status is CollectionStatus.SUCCESS and not result.jobs
+        assert collector.last_counts["raw_received"] == collector.last_counts["indexed"] == (
+            collector.last_counts["provider_reported_total"]
+        )
+        assert len(requests) == collector.last_counts["list_requests"] == (
+            1 if kind == "single" else 2
+        )
+        assert collector.last_counts["detail_requests"] == 0

@@ -1867,6 +1867,12 @@ def test_postgres_committed_ashby_inventory_health_reuse(migration_database):
     exercise_committed_ashby_reuse(PostgresRepository(migration_database))
 
 
+def test_postgres_committed_smartrecruiters_inventory_health_reuse(migration_database):
+    from test_smartrecruiters_inventory_health_reuse import exercise_committed_smartrecruiters_reuse
+
+    exercise_committed_smartrecruiters_reuse(PostgresRepository(migration_database))
+
+
 def test_postgres_health_admission_observations_are_monotonic(migration_database):
     from test_source_discovery import exercise_monotonic_health
 

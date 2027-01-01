@@ -140,7 +140,7 @@ def _begin_write(connection) -> None:
 
 
 @dataclass(frozen=True)
-class AshbyInventoryRenewal:
+class InventoryHealthRenewal:
     target: ProductionTarget
     prior_checked_at: datetime
     prior_evidence_sha256: str
@@ -149,6 +149,7 @@ class AshbyInventoryRenewal:
     current_postings: int
     normalized_jobs: int
     shard_artifact_sha256: str
+    request_count: int
 
 
 @dataclass(frozen=True)
@@ -841,22 +842,23 @@ class SourceDiscoveryStore:
         return before, initial_admitted_at, admitted
 
     @classmethod
-    def renew_committed_ashby(
+    def renew_committed_inventory_health(
         cls, repository, *, receipt: CommittedInventoryHealth,
-        witnesses: list[AshbyInventoryRenewal], now: datetime,
-    ) -> int:
+        witnesses: list[InventoryHealthRenewal], now: datetime,
+    ) -> dict[str, int]:
         """Reuse committed ordinary inventory evidence only for known due boards.
 
         Recheck the exact plan's prior evidence under the existing discovery
         writer lock. A newer decision, expired-at-observation record, or
         unknown identity is never replaced. No new discovery request or schema.
         """
+        renewed = {"ashby": 0, "smartrecruiters": 0}
         if not witnesses:
-            return 0
+            return renewed
         if len(witnesses) > MAX_HEALTH_CHECKS or len({
             w.target.target_identity for w in witnesses
         }) != len(witnesses):
-            raise ValueError("invalid bounded Ashby renewal batch")
+            raise ValueError("invalid bounded inventory health renewal batch")
         if (
             receipt.status not in {"success", "partial"}
             or receipt.started_at.tzinfo is None or receipt.persisted_at.tzinfo is None
@@ -867,14 +869,19 @@ class SourceDiscoveryStore:
         eligible = []
         for w in witnesses:
             if (
-                w.target.source != "ashby"
+                w.target.source not in renewed
                 or w.prior_checked_at.tzinfo is None or w.observed_at.tzinfo is None
                 or w.completed_at.tzinfo is None
                 or not re.fullmatch(r"[0-9a-f]{64}", w.prior_evidence_sha256)
                 or not re.fullmatch(r"[0-9a-f]{64}", w.shard_artifact_sha256)
                 or type(w.current_postings) is not int or w.current_postings <= 0
                 or type(w.normalized_jobs) is not int
-                or not 0 < w.normalized_jobs <= w.current_postings
+                or not 0 <= w.normalized_jobs <= w.current_postings
+                or type(w.request_count) is not int
+                or (w.target.source == "ashby" and (
+                    w.normalized_jobs == 0 or w.request_count != 1
+                ))
+                or (w.target.source == "smartrecruiters" and not 1 <= w.request_count <= 50)
                 or not receipt.started_at <= w.observed_at <= w.completed_at <= receipt.persisted_at
                 or not timedelta(hours=24) <= w.observed_at - w.prior_checked_at < timedelta(hours=48)
                 or not timedelta(0) <= now - w.observed_at < timedelta(hours=48)
@@ -882,8 +889,7 @@ class SourceDiscoveryStore:
                 continue
             eligible.append(w)
         if not eligible:
-            return 0
-        renewed = 0
+            return renewed
         with repository.connect() as connection:
             _begin_write(connection)
             persisted = connection.execute(
@@ -896,7 +902,7 @@ class SourceDiscoveryStore:
                 or _aware(datetime.fromisoformat(persisted["started_at"])) != receipt.started_at
                 or _aware(datetime.fromisoformat(persisted["completed_at"])) != receipt.persisted_at
             ):
-                return 0
+                return renewed
             identities = [w.target.target_identity for w in eligible]
             placeholders = ",".join("?" for _ in identities)
             rows = {
@@ -911,7 +917,7 @@ class SourceDiscoveryStore:
                     "ON o.target_identity=t.target_identity AND o.run_id=? "
                     f"WHERE t.target_identity IN ({placeholders}) AND NOT EXISTS ("
                     "SELECT 1 FROM source_discovery_targets AS alias "
-                    "WHERE alias.source='ashby' AND alias.admitted=1 "
+                    "WHERE alias.source=t.source AND alias.admitted=1 "
                     "AND alias.latest_health_classification='active' "
                     "AND LOWER(alias.target_identity)=LOWER(t.target_identity) "
                     "AND alias.target_identity<>t.target_identity)",
@@ -921,7 +927,7 @@ class SourceDiscoveryStore:
             for w in eligible:
                 current = rows.get(w.target.target_identity)
                 if (
-                    current is None or current["source"] != "ashby"
+                    current is None or current["source"] != w.target.source
                     or not current["admitted"] or not current["admitted_at"]
                     or current["latest_health_classification"] != "active"
                     or current["latest_health_evidence_sha256"] != w.prior_evidence_sha256
@@ -931,7 +937,7 @@ class SourceDiscoveryStore:
                     or _aware(datetime.fromisoformat(current["admitted_at"])) > w.observed_at
                     or json.loads(current["coordinates_json"]) != w.target.coordinates
                     or current["company_hint"] != w.target.company_hint
-                    or current["observation_source"] != "ashby"
+                    or current["observation_source"] != w.target.source
                     or current["observation_status"] != "success"
                     or _aware(datetime.fromisoformat(current["observation_started_at"])) != w.observed_at
                     or _aware(datetime.fromisoformat(current["observation_completed_at"])) != w.completed_at
@@ -944,7 +950,7 @@ class SourceDiscoveryStore:
                     checked_at=w.observed_at, initial_state=None, locked_current=current,
                     result={
                         "classification": "active", "current_postings": w.current_postings,
-                        "inventory_exact": True, "http_status": 200, "request_count": 1,
+                        "inventory_exact": True, "http_status": 200, "request_count": w.request_count,
                         "error": None, "origin": "committed_inventory",
                         "inventory_run_id": receipt.run_id,
                         "artifact_set_sha256": receipt.artifact_set_sha256,
@@ -952,7 +958,7 @@ class SourceDiscoveryStore:
                         "prior_health_evidence_sha256": w.prior_evidence_sha256,
                     },
                 )
-                renewed += 1
+                renewed[w.target.source] += 1
         return renewed
 
     def record_health_batch(
