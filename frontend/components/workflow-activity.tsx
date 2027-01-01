@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ExternalLink } from "@/components/external-link";
 import { UiIcon } from "@/components/ui-icon";
-import { providerNames, type ActivityFeed, type ActivityLane, type ActivityRun, type ActivityStage, type ActivityState, type ProviderBatchProgress } from "@/lib/workflow-activity";
+import { providerNames, terminalRunAge, type ActivityFeed, type ActivityLane, type ActivityRun, type ActivityStage, type ActivityState, type ProviderBatchProgress } from "@/lib/workflow-activity";
 
 const labels: Record<string, string> = {
   discover: "Find & check job boards", plan: "Choose boards to search", search: "Search employer boards",
@@ -49,13 +49,15 @@ function Stage({stage}:{stage:ActivityStage}) {
     {stage.providers?.length ? <ProviderBreakdown providers={stage.providers}/> : null}
   </li>;
 }
-function Lane({title,lane}:{title:string;lane:ActivityLane}) {
+function Lane({title,lane,checkedAt}:{title:string;lane:ActivityLane;checkedAt?:string}) {
   if (lane.state !== "reported") return <div className="js-activity-lane"><h3>{title}</h3><p className="metadata">{lane.state === "none" ? "No recent runs reported." : "Activity is temporarily unavailable."}</p></div>;
   const {run} = lane;
+  const age = terminalRunAge(run,checkedAt);
   return <div className="js-activity-lane">
     <div className="js-activity-lane-head"><div><h3>{title}</h3><span className="metadata">Run #{run.number} · {dateLabel(run.updatedAt)}</span></div>
       <ExternalLink href={run.url} className="js-activity-link">Details</ExternalLink></div>
     <p className="js-activity-summary" data-tone={tone(run.state)}>{summary(run)}</p>
+    {age ? <p className="metadata">Run created {age} before last check. No active run reported then.</p> : null}
     {run.mode === "public-only" ? <p className="metadata">Public board search only; this run does not save boards to the database.</p> : null}
     {!run.metadataComplete ? <p className="metadata">The run is reported, but its stage details are unavailable.</p> : null}
     <ol className="js-activity-stages" aria-label={`${title} stages`}>{run.stages.map(stage=><Stage key={stage.key} stage={stage}/>)}</ol>
@@ -107,7 +109,7 @@ export function WorkflowActivity() {
     <div className="js-activity-header"><h2 id="jobsift-activity-title"><UiIcon name="activity" size={21}/> JobSift activity</h2>
       <button className="secondary-action js-activity-refresh" type="button" disabled={loading} onClick={()=>void refresh()} aria-label="Refresh activity"><UiIcon name="refresh" size={16}/><span>{loading ? "Checking…" : "Refresh"}</span></button></div>
     <p className="metadata js-activity-check" role="status" aria-live="polite">{error ? activity ? `Refresh failed. Showing the report checked ${dateLabel(activity.checkedAt)}.` : "Could not load activity. Try Refresh again." : activity ? `Checked ${dateLabel(activity.checkedAt)} · Auto-updates` : "Checking activity…"}</p>
-    {activity ? <><Lane title="Board discovery" lane={activity.discovery}/><Lane title="Job search to delivery" lane={activity.inventory}/></> : null}
+    {activity ? <><Lane title="Board discovery" lane={activity.discovery} checkedAt={!error&&!loading?activity.checkedAt:undefined}/><Lane title="Job search to delivery" lane={activity.inventory} checkedAt={!error&&!loading?activity.checkedAt:undefined}/></> : null}
     <p className="metadata js-activity-note">Finished steps do not confirm new rows in your Sheet.</p>
   </section>;
 }

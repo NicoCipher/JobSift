@@ -1,6 +1,7 @@
 {
   "git": {
     "deploymentEnabled": {
+      "cipher/dashboard-status-clarity": false,
       "cipher/provider-check-efficiency": false,
       "astra/ats-application-evidence": false,
       "astra/ashby-route27": false,
