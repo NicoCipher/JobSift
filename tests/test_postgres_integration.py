@@ -1873,6 +1873,12 @@ def test_postgres_committed_smartrecruiters_inventory_health_reuse(migration_dat
     exercise_committed_smartrecruiters_reuse(PostgresRepository(migration_database))
 
 
+def test_postgres_committed_greenhouse_inventory_health_reuse(migration_database):
+    from test_greenhouse_inventory_health_reuse import exercise_committed_greenhouse_reuse
+
+    exercise_committed_greenhouse_reuse(PostgresRepository(migration_database))
+
+
 def test_postgres_health_admission_observations_are_monotonic(migration_database):
     from test_source_discovery import exercise_monotonic_health
 

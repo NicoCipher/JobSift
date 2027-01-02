@@ -852,7 +852,7 @@ class SourceDiscoveryStore:
         writer lock. A newer decision, expired-at-observation record, or
         unknown identity is never replaced. No new discovery request or schema.
         """
-        renewed = {"ashby": 0, "smartrecruiters": 0}
+        renewed = {"ashby": 0, "smartrecruiters": 0, "greenhouse": 0}
         if not witnesses:
             return renewed
         if len(witnesses) > MAX_HEALTH_CHECKS or len({
@@ -882,6 +882,9 @@ class SourceDiscoveryStore:
                     w.normalized_jobs == 0 or w.request_count != 1
                 ))
                 or (w.target.source == "smartrecruiters" and not 1 <= w.request_count <= 50)
+                or (w.target.source == "greenhouse" and (
+                    w.normalized_jobs != 0 or w.request_count != 1
+                ))
                 or not receipt.started_at <= w.observed_at <= w.completed_at <= receipt.persisted_at
                 or not timedelta(hours=24) <= w.observed_at - w.prior_checked_at < timedelta(hours=48)
                 or not timedelta(0) <= now - w.observed_at < timedelta(hours=48)

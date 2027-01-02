@@ -35,7 +35,7 @@ def committed_inventory_renewals(
     artifacts: list[ShardCollectionArtifact], report: FanInReport,
     payload_retention_hours: int | None = None,
     invalidated_identities: list[tuple[str, str, str]] | None = None,
-    sources: frozenset[str] = frozenset({"ashby", "smartrecruiters"}),
+    sources: frozenset[str] = frozenset({"ashby", "smartrecruiters", "greenhouse"}),
 ) -> list[InventoryHealthRenewal]:
     """Produce bounded renewal witnesses, never from raw archive counts alone."""
     if (
@@ -98,7 +98,11 @@ def committed_inventory_renewals(
         folded = target.target_identity.casefold()
         alias_counts[folded] = alias_counts.get(folded, 0) + 1
     renewals = []
-    markers = {"ashby": "ashby_health_full_200", "smartrecruiters": "smartrecruiters_health_full_200"}
+    markers = {
+        "ashby": "ashby_health_full_200",
+        "smartrecruiters": "smartrecruiters_health_full_200",
+        "greenhouse": "greenhouse_health_light_full_200",
+    }
     for artifact in artifacts:
         marker_name = markers.get(artifact.source)
         if artifact.source not in sources or marker_name is None or not any(
@@ -116,7 +120,8 @@ def committed_inventory_renewals(
                 identity not in dynamic_ids or alias_counts[identity.casefold()] != 1
                 or type(marker) is not int or marker != 1
                 or result.status is not CollectionStatus.SUCCESS or result.errors
-                or result.authorization_held or result.retained_revisions
+                or result.authorization_held
+                or (artifact.source != "greenhouse" and result.retained_revisions)
                 or result.telemetry.get("board_not_modified_etag") is not None
                 or raw <= 0
                 or result.started_at.tzinfo is None or result.completed_at.tzinfo is None
@@ -131,7 +136,7 @@ def committed_inventory_renewals(
                 ):
                     continue
                 request_count = 1
-            else:
+            elif artifact.source == "smartrecruiters":
                 if any(
                     type(result.telemetry.get(field)) is not int
                     or result.telemetry[field] != raw
@@ -141,6 +146,23 @@ def committed_inventory_renewals(
                 request_count = result.telemetry.get("list_requests")
                 if type(request_count) is not int or not 1 <= request_count <= 50:
                     continue
+            else:
+                stale = result.telemetry.get("suppressed_known_stale")
+                if (
+                    result.jobs or type(stale) is not int or stale < 0
+                    or raw != len(result.retained_revisions) + stale
+                    or any(
+                        type(result.telemetry.get(field)) is not int
+                        or result.telemetry[field] != expected
+                        for field, expected in (
+                            ("raw_received", raw), ("normalized", 0),
+                            ("lightweight_index", 1), ("http_requests", 1),
+                            ("detail_requests", 0),
+                        )
+                    )
+                ):
+                    continue
+                request_count = 1
             prior, digest = health[identity]
             if not timedelta(hours=24) <= result.started_at - prior < timedelta(hours=48):
                 continue

@@ -416,6 +416,19 @@ class GreenhouseCollector:
                 self._validate_hosted_coordinates(item, target.board_id.strip())
         except ValueError as exc:
             return self._failure(target, CollectionStatus.PARSE_FAILURE, f"lightweight index rejected: {exc}")
+        board = target.board_id
+        # A fresh exact light index may be used as board-health evidence.
+        # This marker never changes collection, retention or closure behavior.
+        health_exact = (
+            _BOARD_TOKEN.fullmatch(board) is not None
+            and response.request.method == "GET"
+            and response.url == httpx.URL(
+                f"https://boards-api.greenhouse.io/v1/boards/{board}/jobs", params={"content": "false"},
+            )
+            and not response.history and "content-range" not in response.headers
+            and total > 0
+            and all(type(row.get("id")) is int and row["id"] > 0 for row in payload.jobs)
+        )
         known = set(state.known_source_job_ids)
         stale = {
             str(pid) for pid, item in indexed.items()
@@ -508,6 +521,12 @@ class GreenhouseCollector:
             raw_received=total, normalized=len(jobs), lightweight_index=1,
             suppressed_known_stale=len(stale),
         )
+        if (
+            health_exact and self.last_counts["http_requests"] == 1
+            and self.last_counts["detail_requests"] == 0
+            and not details and not jobs and total == len(retained) + len(stale)
+        ):
+            self.last_counts["greenhouse_health_light_full_200"] = 1
         return CollectionResult(
             source=self.source, target=target, status=CollectionStatus.SUCCESS,
             raw_postings_received=total, jobs=jobs,

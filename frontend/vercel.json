@@ -76,7 +76,8 @@
       "fix/cooldown-proof-packing-counts": false,
       "fix/matching-description-transfer": false,
       "fix/ashby-inventory-health-reuse": false,
-      "fix/smartrecruiters-inventory-health-reuse": false
+      "fix/smartrecruiters-inventory-health-reuse": false,
+      "fix/greenhouse-inventory-health-reuse": false
     }
   },
   "schedules": {
