@@ -1757,6 +1757,7 @@ def test_common_crawl_runtime_stream_decoding_preserves_complete_page(tmp_path, 
 ])
 def test_ordinary_common_crawl_bounds_raw_and_decoded_stream(monkeypatch, encoding, body, expected):
     import gzip
+
     from job_scout import source_discovery
 
     monkeypatch.setattr(source_discovery, "COMMON_CRAWL_MAX_BODY_BYTES", 128)
