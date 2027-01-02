@@ -49,8 +49,15 @@ function Stage({stage}:{stage:ActivityStage}) {
     {stage.providers?.length ? <ProviderBreakdown providers={stage.providers}/> : null}
   </li>;
 }
-function Lane({title,lane,checkedAt}:{title:string;lane:ActivityLane;checkedAt?:string}) {
-  if (lane.state !== "reported") return <div className="js-activity-lane"><h3>{title}</h3><p className="metadata">{lane.state === "none" ? "No recent runs reported." : "Activity is temporarily unavailable."}</p></div>;
+const workflowHistory = {
+  discovery: {href:"https://github.com/NicoCipher/JobSift/actions/workflows/live-source-discovery.yml",label:"Discovery history"},
+  inventory: {href:"https://github.com/NicoCipher/JobSift/actions/workflows/refresh-live-inventory.yml",label:"Inventory history"},
+} as const;
+
+function Lane({title,kind,lane,checkedAt}:{title:string;kind:keyof typeof workflowHistory;lane:ActivityLane;checkedAt?:string}) {
+  const history=workflowHistory[kind];
+  const historyLink=<ExternalLink href={history.href} className="js-activity-link">{history.label}</ExternalLink>;
+  if (lane.state !== "reported") return <div className="js-activity-lane"><h3>{title}</h3><p className="metadata">{lane.state === "none" ? "No recent runs reported." : "Activity is temporarily unavailable."}</p>{historyLink}</div>;
   const {run} = lane;
   const age = terminalRunAge(run,checkedAt);
   return <div className="js-activity-lane">
@@ -68,6 +75,7 @@ function Lane({title,lane,checkedAt}:{title:string;lane:ActivityLane;checkedAt?:
     {!run.metadataComplete ? <p className="metadata">The run is reported, but its stage details are unavailable.</p> : null}
     <ol className="js-activity-stages" aria-label={`${title} stages`}>{run.stages.map(stage=><Stage key={stage.key} stage={stage}/>)}</ol>
     {run.mode === "protected-search" ? <p className="metadata">This search does not write to Sheets.</p> : null}
+    {historyLink}
   </div>;
 }
 
@@ -115,7 +123,7 @@ export function WorkflowActivity() {
     <div className="js-activity-header"><h2 id="jobsift-activity-title"><UiIcon name="activity" size={21}/> JobSift activity</h2>
       <button className="secondary-action js-activity-refresh" type="button" disabled={loading} onClick={()=>void refresh()} aria-label="Refresh activity"><UiIcon name="refresh" size={16}/><span>{loading ? "Checking…" : "Refresh"}</span></button></div>
     <p className="metadata js-activity-check" role="status" aria-live="polite">{error ? activity ? `Refresh failed. Showing the report checked ${dateLabel(activity.checkedAt)}.` : "Could not load activity. Try Refresh again." : activity ? `Checked ${dateLabel(activity.checkedAt)} · Auto-updates` : "Checking activity…"}</p>
-    {activity ? <><Lane title="Board discovery" lane={activity.discovery} checkedAt={!error&&!loading?activity.checkedAt:undefined}/><Lane title="Job search to delivery" lane={activity.inventory} checkedAt={!error&&!loading?activity.checkedAt:undefined}/></> : null}
+    {activity ? <><Lane title="Board discovery" kind="discovery" lane={activity.discovery} checkedAt={!error&&!loading?activity.checkedAt:undefined}/><Lane title="Job search to delivery" kind="inventory" lane={activity.inventory} checkedAt={!error&&!loading?activity.checkedAt:undefined}/></> : null}
     <p className="metadata js-activity-note">Finished steps do not confirm new rows in your Sheet.</p>
   </section>;
 }

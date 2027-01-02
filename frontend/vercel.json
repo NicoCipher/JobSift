@@ -80,7 +80,8 @@
       "fix/greenhouse-inventory-health-reuse": false,
       "fix/workable-ordinary-reviewed-discovery": false,
       "fix/common-crawl-runtime-allocation": false,
-      "fix/common-crawl-response-bound": false
+      "fix/common-crawl-response-bound": false,
+      "fix/activity-history-links": false
     }
   },
   "schedules": {
