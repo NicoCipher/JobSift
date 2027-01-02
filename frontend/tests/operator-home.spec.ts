@@ -562,7 +562,7 @@ test("owner client settings target exactly the chosen verified client and never 
   }}}));
   await page.route("**/api/control/dispatch", route => {
     payloads.push(route.request().postDataJSON());
-    return route.fulfill({status:400,json:{error:{code:"VALIDATION_ERROR",message:"Fictional operation held"}}});
+    return route.fulfill({status:503,json:{error:{code:"CONTROL_ADMISSION_HELD",message:"Read-only canonical client display is active. Live controls stay locked."}}});
   });
   await page.goto("/clients");
   await page.getByLabel("Owner access key").fill(key!);
@@ -578,8 +578,13 @@ test("owner client settings target exactly the chosen verified client and never 
   await card.getByRole("button",{name:"Save limit"}).click();
   await expect.poll(()=>payloads.length).toBe(1);
   expect(payloads[0]).toMatchObject({command:"client-control",operation:"set-quota",profile_id:profile.profile_id,profile_capability:profile.control_capability,daily_quota:"30"});
-  await expect(page.getByText("Fictional operation held")).toBeVisible();
+  await expect(page.getByText("Read-only canonical client display is active. Live controls stay locked.", { exact: true })).toBeVisible();
+  const rejectedId = payloads[0].control_request_id;
+  expect(rejectedId).toMatch(/^[0-9a-f-]{36}$/i);
+  await expect.poll(() => page.evaluate(id => localStorage.getItem("jobsift:unconfirmed-dispatch:v1:" + id), rejectedId)).toBeNull();
+  expect(payloads.length).toBe(1);
   await card.getByLabel("Delivery mode").selectOption("auto");
+  await expect(card.getByRole("button", {name:"Save mode"})).toBeEnabled();
   await card.getByRole("button",{name:"Save mode"}).click();
   await expect(page.getByRole("dialog").getByText("Enable automatic delivery?",{exact:true})).toBeVisible();
   expect(payloads.length).toBe(1);
