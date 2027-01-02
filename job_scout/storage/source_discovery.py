@@ -17,7 +17,9 @@ from job_scout.reviewed_greenhouse_seeds import (
     REVIEWED_GREENHOUSE_MAX_AGE,
 )
 from job_scout.reviewed_workable_seeds import (
+    REVIEWED_WORKABLE_BOARDS,
     REVIEWED_WORKABLE_DISCOVERY_SOURCE,
+    review_is_current as workable_review_is_current,
     reviewed_candidate_values,
 )
 from job_scout.storage.discovery_renewal_budget import (
@@ -670,14 +672,34 @@ class SourceDiscoveryStore:
             unchecked_limit = (
                 limit if budget is not None else max(remaining_after_urgent, rotation_slots)
             )
+            # The four reviewed public Workable identities have a finite
+            # first-probe opportunity. Give them a turn inside the existing
+            # ordinary unchecked allocation; do not take renewal slots or
+            # prioritize routine retries, stale evidence, aliases or other boards.
+            unchecked_order = "ORDER BY first_discovered_at,target_identity LIMIT ?"
+            unchecked_order_params: tuple[Any, ...] = ()
+            if (
+                rotate_saturated_ordinary is True
+                and interleave_runtime_first_probes is True
+                and renewal_budget is None
+                and budget is None
+                and workable_review_is_current(reviewed_authority_as_of or current_dt)
+            ):
+                reviewed_ids = tuple(f"workable:{board}" for board in REVIEWED_WORKABLE_BOARDS)
+                unchecked_order = (
+                    "ORDER BY CASE WHEN last_discovery_source=? AND source='workable' "
+                    "AND target_identity IN (" + ",".join("?" for _ in reviewed_ids)
+                    + ") THEN 0 ELSE 1 END,first_discovered_at,target_identity LIMIT ?"
+                )
+                unchecked_order_params = (REVIEWED_WORKABLE_DISCOVERY_SOURCE, *reviewed_ids)
             unchecked = connection.execute(
                 select_columns
                 + due_clause
                 + "AND latest_health_checked_at IS NULL "
                 + reviewed_eligibility
-                + "ORDER BY first_discovered_at,target_identity LIMIT ?",
+                + unchecked_order,
                 (current, REVIEWED_GREENHOUSE_DISCOVERY_SOURCE, REVIEWED_WORKABLE_DISCOVERY_SOURCE, reviewed_cutoff,
-                 *baseline_matches, unchecked_limit),
+                 *baseline_matches, *unchecked_order_params, unchecked_limit),
             ).fetchall() if unchecked_limit else []
             reserved_unchecked = min(remaining_after_urgent, limit // 2, len(unchecked))
             routine_limit = limit if budget is not None else remaining_after_urgent - reserved_unchecked
