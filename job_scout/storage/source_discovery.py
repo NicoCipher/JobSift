@@ -19,9 +19,9 @@ from job_scout.reviewed_greenhouse_seeds import (
 from job_scout.reviewed_workable_seeds import (
     REVIEWED_WORKABLE_BOARDS,
     REVIEWED_WORKABLE_DISCOVERY_SOURCE,
-    review_is_current as workable_review_is_current,
     reviewed_candidate_values,
 )
+from job_scout.reviewed_workable_seeds import review_is_current as workable_review_is_current
 from job_scout.storage.discovery_renewal_budget import (
     RenewalBudgetEvidence,
     validated_evidence,
