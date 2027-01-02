@@ -100,6 +100,13 @@ test("signed Home and Search distinguish caps, schedule, and protected search on
   await expect(page).toHaveURL(/\/dashboard\/?$/);
   await expect(page.getByRole("heading", { name: "No batches waiting" })).toBeVisible();
   await expect(page.locator(".operator-driving-home").getByRole("progressbar",{name:"Reported cap usage"})).toHaveAttribute("aria-valuetext","42 links counted toward a cap of 100");
+  const neonTransfer = page.locator(".js-budget-list .js-row").filter({ hasText: "Monthly Neon transfer" });
+  await expect(neonTransfer.getByText("Unknown", { exact: true })).toBeVisible();
+  await expect(neonTransfer.getByText(/not live-measured here/)).toBeVisible();
+  const neonLink = neonTransfer.getByRole("link", { name: "Open Neon usage" });
+  await expect(neonLink).toHaveAttribute("href", "https://console.neon.tech/app/projects");
+  await expect(neonLink).toHaveAttribute("target", "_blank");
+  await expect(neonLink).toHaveAttribute("rel", "noopener noreferrer");
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(361);
   if (process.env.JOBSIFT_UI_EVIDENCE === "1") await page.screenshot({ path: testInfo.outputPath("home-phone.png") });
   await page.getByRole("navigation", { name: "Primary navigation" }).getByRole("link", { name: "Search" }).click();
@@ -620,6 +627,12 @@ test("signed connection guidance explains unavailable commands and retries read-
   await expect(connection.getByText("Unavailable", { exact: true })).toBeVisible();
   await expect(connection.getByText(/Do not create duplicate Sheets or clients/)).toBeVisible();
   await expect(connection.getByRole("button", { name: "Request client snapshot" })).toHaveCount(0);
+  const resourceProtection = page.locator("#source-readiness .section-block").filter({ has: page.getByRole("heading", { name: "Resource protection", exact: true }) });
+  await expect(resourceProtection.getByText(/cannot verify current usage or readiness/)).toBeVisible();
+  const neonLink = resourceProtection.getByRole("link", { name: "Open Neon usage" });
+  await expect(neonLink).toHaveAttribute("href", "https://console.neon.tech/app/projects");
+  await expect(neonLink).toHaveAttribute("target", "_blank");
+  await expect(neonLink).toHaveAttribute("rel", "noopener noreferrer");
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(361);
   if (process.env.JOBSIFT_UI_EVIDENCE === "1") await connection.screenshot({ path: testInfo.outputPath("connection-mobile.png") });
   const readsBefore = statusReads;
