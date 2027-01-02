@@ -149,6 +149,90 @@ def test_failed_reviewed_workable_stays_held_after_expiry_unless_independently_d
     assert {row["target_identity"] for row in picked} == {"workable:flosum", "workable:lawnstarter"}
 
 
+def test_current_reviewed_workable_gets_first_probe_turn_without_more_checks(tmp_path):
+    _, store = _store(tmp_path)
+    current = NOW + timedelta(hours=12)
+    urgent_at = current - timedelta(hours=43)
+    ordinary_at = NOW - timedelta(hours=1)
+    urgent_ids, ordinary_ids = [], []
+    values, results = [], []
+    for index in range(319):
+        board = f"Fixture{index:03d}"
+        url = f"https://jobs.smartrecruiters.com/{board}/744000100000001-software-engineer"
+        candidate = source_discovery.candidate_from_url(url)
+        assert candidate is not None
+        identity = candidate["target_identity"]
+        urgent = index < 299
+        values.append({
+            **candidate,
+            "discovery_source": "commoncrawl-cdx", "crawl_id": "fixture",
+            "query_id": "smartrecruiters", "captured_at": "20270101000000",
+            "discovered_url": url, "observed_at": urgent_at if urgent else ordinary_at,
+        })
+        if urgent:
+            urgent_ids.append(identity)
+            results.append((identity, urgent_at, {
+                "classification": "active", "request_count": 1, "http_status": 200,
+                "current_postings": 1, "inventory_exact": True,
+            }))
+        else:
+            ordinary_ids.append(identity)
+    store.observe_candidates(values)
+    store.record_health_batch(results)
+    assert _queue(store, current)["queued_candidates"] == 4
+
+    strict = store.health_candidates(now=current, limit=299)
+    tail = store.health_candidates(
+        now=current, limit=299, rotate_saturated_ordinary=True,
+    )
+    ordinary = store.health_candidates(
+        now=current, limit=299, rotate_saturated_ordinary=True,
+        interleave_runtime_first_probes=True,
+    )
+    assert len(strict) == len(tail) == len(ordinary) == 299
+    assert [row["target_identity"] for row in strict] == urgent_ids
+    assert [row["target_identity"] for row in tail if row["health_selection_reason"] == "new_candidate"] == ordinary_ids[:14]
+    assert [row["target_identity"] for row in ordinary if row["health_selection_reason"] == "expiry_guard"] == urgent_ids[:285]
+    fresh = [row["target_identity"] for row in ordinary if row["health_selection_reason"] == "new_candidate"]
+    assert fresh == sorted(IDENTITIES) + ordinary_ids[:10]
+    assert len({row["target_identity"] for row in ordinary}) == 299
+    assert IDENTITIES <= {row["target_identity"] for row in ordinary[:80]}
+
+    # Smaller allowances still cap selection at the existing first-probe share.
+    small = store.health_candidates(
+        now=current, limit=3, rotate_saturated_ordinary=True,
+        interleave_runtime_first_probes=True,
+    )
+    assert len(small) == 3
+    assert [row["target_identity"] for row in small if row["health_selection_reason"] == "new_candidate"] == sorted(IDENTITIES)[:1]
+
+    # The source gate cannot be bypassed through the priority order.
+    baseline_held = store.health_candidates(
+        now=current, limit=299, rotate_saturated_ordinary=True,
+        interleave_runtime_first_probes=True, reviewed_baseline_matches={"workable:methods"},
+    )
+    assert "workable:methods" not in {row["target_identity"] for row in baseline_held}
+    assert len(baseline_held) == 299
+    store.observe_candidates([{
+        **reviewed_candidate_values()[1], "target_identity": "workable:LawnStarter",
+        "coordinates": {"board": "LawnStarter"}, "discovery_source": "fixture-independent",
+        "observed_at": current,
+    }])
+    aliased = store.health_candidates(
+        now=current, limit=299, rotate_saturated_ordinary=True,
+        interleave_runtime_first_probes=True,
+    )
+    assert "workable:lawnstarter" not in {row["target_identity"] for row in aliased}
+    assert len(aliased) == 299
+    expired = store.health_candidates(
+        now=NOW + timedelta(hours=48), limit=299, rotate_saturated_ordinary=True,
+        interleave_runtime_first_probes=True,
+    )
+    assert len(expired) == 299
+    assert not IDENTITIES.intersection(row["target_identity"] for row in expired)
+    assert not any(target.target_identity in IDENTITIES for target in store.admitted_targets(now=current))
+
+
 def test_ordinary_run_probes_only_existing_budget_and_requires_real_health(tmp_path, monkeypatch):
     _, store = _store(tmp_path)
     base = ProductionSourceRegistry(
