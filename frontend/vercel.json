@@ -82,7 +82,8 @@
       "fix/common-crawl-runtime-allocation": false,
       "fix/common-crawl-response-bound": false,
       "fix/activity-history-links": false,
-      "fix/neon-usage-link": false
+      "fix/neon-usage-link": false,
+      "fix/definite-control-admission-hold": false
     }
   },
   "schedules": {

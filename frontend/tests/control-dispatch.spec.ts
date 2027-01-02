@@ -86,6 +86,29 @@ test("dispatch route rejects malformed caller correlation before any upstream ca
   }
 });
 
+test("canonical read-only admission rejects before any worker request", async () => {
+  test.skip(process.env.NEXT_PUBLIC_JOBSIFT_OPERATOR === "1", "Runs with isolated route authorization.");
+  const oldFetch = globalThis.fetch;
+  const oldPin = process.env.JOBSIFT_CANONICAL_PROFILE_DISPLAY_PIN;
+  process.env.JOBSIFT_CANONICAL_PROFILE_DISPLAY_PIN = "fixture-display-only";
+  let calls = 0;
+  globalThis.fetch = async () => { calls++; throw new Error("must not dispatch"); };
+  try {
+    const response = await dispatchControl(new NextRequest("http://localhost:3000/api/control/dispatch", {
+      method: "POST", headers: { host: "localhost:3000", origin: "http://localhost:3000", "Content-Type": "application/json" },
+      body: JSON.stringify({ ...inventoryCommand, control_request_id: "11111111-1111-4111-8111-111111111111" }),
+    }));
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ error: { code: "CONTROL_ADMISSION_HELD",
+      message: "Read-only canonical client display is active. Live controls stay locked." } });
+    expect(calls).toBe(0);
+  } finally {
+    globalThis.fetch = oldFetch;
+    if (oldPin === undefined) delete process.env.JOBSIFT_CANONICAL_PROFILE_DISPLAY_PIN;
+    else process.env.JOBSIFT_CANONICAL_PROFILE_DISPLAY_PIN = oldPin;
+  }
+});
+
 test("dispatch reader persists the original before POST and releases only explicit rejection", async () => {
   const originalFetch = globalThis.fetch;
   const windowDescriptor = Object.getOwnPropertyDescriptor(globalThis, "window");
@@ -117,11 +140,15 @@ test("dispatch reader persists the original before POST and releases only explic
     () => Response.json({ error: { code: "CONTROL_DISPATCH_FAILED", stage: "workflow_dispatch",
       control_request_id: "11111111-1111-4111-8111-111111111111" } }, { status: 502 }),
     (id) => Response.json({ data: { accepted: true, control_request_id: id } }, { status: 200 }),
+    () => new Response("<html>service unavailable</html>", { status: 503 }),
+    () => Response.json({ error: { code: "UNKNOWN_SERVICE_FAILURE" } }, { status: 503 }),
+    () => Response.json({ error: { code: "CONTROL_ADMISSION_HELD" } }, { status: 502 }),
     () => Response.json({ error: { code: "VALIDATION_ERROR", message: "Invalid request." } }, { status: 400 }),
     () => Response.json({ error: { code: "OWNER_AUTH_REQUIRED", message: "Sign in as the owner." } }, { status: 401 }),
     () => Response.json({ error: { code: "FORBIDDEN", message: "This client is not authorized." } }, { status: 403 }),
     () => Response.json({ error: { code: "OWNER_AUTH_NOT_CONFIGURED", message: "Owner authentication is not configured." } }, { status: 503 }),
     () => Response.json({ error: { code: "CONTROL_NOT_CONFIGURED", message: "Production controls are not configured." } }, { status: 503 }),
+    () => Response.json({ error: { code: "CONTROL_ADMISSION_HELD", message: "Read-only canonical client display is active. Live controls stay locked." } }, { status: 503 }),
     (id) => Response.json({ error: { code: "CONTROL_DISPATCH_FAILED", message: "GitHub did not accept the JobSift command.",
       stage: "workflow_dispatch", control_request_id: id } }, { status: 502 }),
   ];
@@ -133,7 +160,7 @@ test("dispatch reader persists the original before POST and releases only explic
     return outcomes[calls++](sentId);
   };
   try {
-    for (let i = 0; i < 10; i++) {
+    for (let i = 0; i < 13; i++) {
       const error = await sendWorkflowCommand(inventoryCommand).catch((value) => value);
       expect(error).toBeInstanceOf(ControlDispatchUnconfirmed);
       expect(error.controlRequestId).toBe(sentId);
@@ -146,14 +173,15 @@ test("dispatch reader persists the original before POST and releases only explic
     }
     for (const message of [
       "Invalid request.", "Sign in as the owner.", "This client is not authorized.",
-      "Owner authentication is not configured.", "Production controls are not configured.", "GitHub did not accept",
+      "Owner authentication is not configured.", "Production controls are not configured.",
+      "Read-only canonical client display is active. Live controls stay locked.", "GitHub did not accept",
     ]) {
       await expect(sendWorkflowCommand(inventoryCommand)).rejects.toThrow(message);
       expect(readUnconfirmedDispatch()).toBeNull();
     }
     storageBlocked = true;
     await expect(sendWorkflowCommand(inventoryCommand)).rejects.toThrow("No command was sent.");
-    expect(calls).toBe(16);
+    expect(calls).toBe(20);
   } finally {
     globalThis.fetch = originalFetch;
     if (windowDescriptor) Object.defineProperty(globalThis, "window", windowDescriptor);

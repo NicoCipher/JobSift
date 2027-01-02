@@ -122,7 +122,7 @@ export async function sendWorkflowCommand(payload: Record<string, string>) {
     (response.status === 409 && code === "SOURCE_HOUR_ALREADY_STARTED") ||
     (response.status === 401 && code === "OWNER_AUTH_REQUIRED") ||
     (response.status === 403 && code === "FORBIDDEN") ||
-    (response.status === 503 && (code === "CONTROL_NOT_CONFIGURED" || code === "OWNER_AUTH_NOT_CONFIGURED" || code === "SOURCE_ADMISSION_HELD")) ||
+    (response.status === 503 && (code === "CONTROL_NOT_CONFIGURED" || code === "OWNER_AUTH_NOT_CONFIGURED" || code === "SOURCE_ADMISSION_HELD" || code === "CONTROL_ADMISSION_HELD")) ||
     (response.status === 502 && code === "CONTROL_DISPATCH_FAILED" &&
       error?.stage === "workflow_dispatch" && error.control_request_id === requestId);
   if (!knownRejection) throw new ControlDispatchUnconfirmed(requestId);
