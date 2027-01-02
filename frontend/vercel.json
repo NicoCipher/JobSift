@@ -79,7 +79,8 @@
       "fix/smartrecruiters-inventory-health-reuse": false,
       "fix/greenhouse-inventory-health-reuse": false,
       "fix/workable-ordinary-reviewed-discovery": false,
-      "fix/common-crawl-runtime-allocation": false
+      "fix/common-crawl-runtime-allocation": false,
+      "fix/common-crawl-response-bound": false
     }
   },
   "schedules": {
