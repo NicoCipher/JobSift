@@ -100,3 +100,23 @@ def test_missing_final_report_uses_safe_aggregate_progress(tmp_path, monkeypatch
     assert "Last recorded phase: health" in result
     assert "committed: 100" in result
     assert "PRIVATE_PROVIDER_COORDINATE" not in result
+
+
+def test_missing_report_records_bounded_common_crawl_subphase(tmp_path, monkeypatch, capsys):
+    import json
+    import sys
+
+    from scripts.source_discovery_run_summary import main
+
+    output = tmp_path / "report.json"
+    output.with_suffix(".progress.json").write_text(json.dumps({
+        "stage": "cc_observe", "elapsed_seconds": 220, "completed_queries": 2,
+        "unsafe_provider_url": "PRIVATE_CANARY",
+    }))
+    monkeypatch.setattr(sys, "argv", ["summary", str(output)])
+    main()
+    result = capsys.readouterr().out
+    assert "New admissions are unknown" in result
+    assert "Last recorded phase: cc_observe" in result
+    assert "completed_queries: 2" in result
+    assert "PRIVATE_CANARY" not in result

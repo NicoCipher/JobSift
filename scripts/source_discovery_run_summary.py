@@ -96,10 +96,12 @@ def main() -> None:
         except (OSError, UnicodeError, ValueError):
             return
         stages = {"initializing", "common_crawl", "headcountlabs", "selecting_health", "health",
-                  "finalizing_health", "post_admission_verification", "complete"}
+                  "finalizing_health", "post_admission_verification", "complete",
+                  "cc_collection", "cc_cursor_read", "cc_page_count", "cc_page_fetch",
+                  "cc_observe", "cc_cursor_commit"}
         if isinstance(progress, dict) and isinstance(progress.get("stage"), str) and progress["stage"] in stages:
             print(f"Last recorded phase: {progress['stage']}.")
-            for key in ("elapsed_seconds", "selected", "committed", "deferred_due_to_runtime"):
+            for key in ("elapsed_seconds", "completed_queries", "selected", "committed", "deferred_due_to_runtime"):
                 value = progress.get(key)
                 if type(value) is int and value >= 0:
                     print(f"- {key}: {value}")

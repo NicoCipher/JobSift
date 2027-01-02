@@ -172,6 +172,10 @@ def overlay_admitted_targets(
     }
 
 
+class CommonCrawlBudgetExhausted(RuntimeError):
+    """Ordinary stage time elapsed; do not advance any unfinished page."""
+
+
 class CommonCrawlDiscovery:
     """Read bounded, distributed pages from the latest Common Crawl CDX index."""
 
@@ -185,6 +189,8 @@ class CommonCrawlDiscovery:
         queries: tuple[DiscoveryQuery, ...] = DISCOVERY_QUERIES,
         initial_pass: int = 0,
         rotate_query_order: bool = False,
+        deadline: float | None = None,
+        stage_progress: Callable[[str, int], None] | None = None,
     ) -> None:
         self.client = client
         self.store = store
@@ -193,10 +199,56 @@ class CommonCrawlDiscovery:
         self.queries = queries
         self.initial_pass = initial_pass
         self.rotate_query_order = rotate_query_order
+        self.deadline = deadline
+        self.stage_progress = stage_progress
+
+    def _check_runtime(self) -> None:
+        if self.deadline is not None and monotonic() >= self.deadline:
+            raise CommonCrawlBudgetExhausted("Common Crawl runtime allocation exhausted")
+
+    def _phase(self, stage: str, completed_queries: int) -> None:
+        if self.stage_progress is not None:
+            self.stage_progress(stage, completed_queries)
 
     def _pause(self, multiplier: int = 1) -> None:
+        self._check_runtime()
         if self.delay_seconds:
-            time.sleep(self.delay_seconds * multiplier)
+            delay = self.delay_seconds * multiplier
+            if self.deadline is not None:
+                delay = min(delay, max(0, self.deadline - monotonic()))
+            if delay:
+                time.sleep(delay)
+        self._check_runtime()
+
+    def _get_once(self, url: str, *, params: Any) -> httpx.Response:
+        if self.deadline is None:
+            return self.client.get(url, params=params)
+        self._check_runtime()
+        # The HTTP timeout is per I/O operation, not a wall-clock deadline.
+        # Check raw streaming chunks as well, before accepting a full page.
+        remaining = self.deadline - monotonic()
+        if remaining <= 0:
+            self._check_runtime()
+        timeout = httpx.Timeout(min(30.0, remaining))
+        with self.client.stream("GET", url, params=params, timeout=timeout) as response:
+            self._check_runtime()
+            # Error/empty status needs no response body. No retry behavior changes.
+            if not 200 <= response.status_code < 300:
+                return response
+            if response.is_stream_consumed:
+                # Buffered transports (e.g. MockTransport) already decoded it.
+                return response
+            chunks = []
+            for chunk in response.iter_raw():
+                self._check_runtime()
+                chunks.append(chunk)
+            self._check_runtime()
+            # Rebuild a detached response from the full raw body so HTTPX
+            # decodes Content-Encoding exactly as in its ordinary get().
+            return httpx.Response(
+                response.status_code, headers=response.headers,
+                content=b"".join(chunks), request=response.request,
+            )
 
     def _get(
         self,
@@ -208,9 +260,11 @@ class CommonCrawlDiscovery:
         last_error: str | None = None
         response: httpx.Response | None = None
         for attempt in range(1, self.retries + 2):
+            self._check_runtime()
             try:
-                response = self.client.get(url, params=params)
+                response = self._get_once(url, params=params)
             except httpx.RequestError as exc:
+                self._check_runtime()
                 last_error = f"{type(exc).__name__}: {exc}"
                 if attempt <= self.retries:
                     self._pause(attempt)
@@ -219,6 +273,7 @@ class CommonCrawlDiscovery:
                     f"Common Crawl index unavailable: {last_error}"
                 ) from exc
 
+            self._check_runtime()
             if response.status_code == 404 and allow_not_found:
                 self._pause()
                 return response
@@ -311,6 +366,7 @@ class CommonCrawlDiscovery:
             return []
         values: list[dict[str, Any]] = []
         for line in response.text.splitlines():
+            self._check_runtime()
             line = line.strip()
             if not line:
                 continue
@@ -333,8 +389,9 @@ class CommonCrawlDiscovery:
         base_target_identities: set[str],
         observed_at: datetime,
     ) -> dict[str, Any]:
-        crawl_id, endpoint = self.latest_collection()
         totals = Counter()
+        if self.deadline is not None:
+            totals.update(queries_succeeded=0, queries_failed=0, queries_skipped=0)
         source_counts = Counter()
         query_reports: list[dict[str, Any]] = []
         unique_run_targets: set[str] = set()
@@ -350,13 +407,39 @@ class CommonCrawlDiscovery:
             offset = (slot + instant.date().toordinal()) % len(queries)
             queries = queries[offset:] + queries[:offset]
 
+        def defer_tail(start_index: int, *, page_committed: bool = False) -> None:
+            for offset, deferred_query in enumerate(queries[start_index:]):
+                query_reports.append({
+                    "query_id": deferred_query.query_id, "status": "skipped",
+                    "reason": "runtime_budget_after_page_commit"
+                    if page_committed and offset == 0 else "runtime_budget",
+                })
+                totals["queries_skipped"] += 1
+
+        self._phase("cc_collection", 0)
+        try:
+            crawl_id, endpoint = self.latest_collection()
+        except CommonCrawlBudgetExhausted:
+            defer_tail(0)
+            return {
+                "source": DISCOVERY_SOURCE,
+                **dict(totals),
+                "unique_supported_targets_seen": 0,
+                "supported_urls_by_source": {},
+                "queries": query_reports,
+            }
+
         for query_index, query in enumerate(queries):
             try:
+                self._check_runtime()
+                self._phase("cc_cursor_read", totals["queries_succeeded"])
                 cursor = self.store.get_cursor(
                     discovery_source=DISCOVERY_SOURCE,
                     query_id=query.query_id,
                 )
+                self._check_runtime()
                 if cursor is None or cursor["crawl_id"] != crawl_id:
+                    self._phase("cc_page_count", totals["queries_succeeded"])
                     pages = self._page_count(endpoint, query)
                     page = self._initial_page(
                         crawl_id=crawl_id,
@@ -371,7 +454,12 @@ class CommonCrawlDiscovery:
                 else:
                     pages = int(cursor["pages"])
                     page = int(cursor["page"])
+                self._phase("cc_page_fetch", totals["queries_succeeded"])
                 records = self._page(endpoint, query, page)
+                self._check_runtime()
+            except CommonCrawlBudgetExhausted:
+                defer_tail(query_index)
+                break
             except (httpx.HTTPError, RuntimeError, TypeError, ValueError) as exc:
                 query_reports.append(
                     {
@@ -408,6 +496,8 @@ class CommonCrawlDiscovery:
             query_base = 0
             pending_observations: list[dict[str, Any]] = []
             for record in records:
+                if self.deadline is not None and monotonic() >= self.deadline:
+                    break
                 totals["index_records"] += 1
                 candidate = candidate_from_url(record["url"])
                 if candidate is None:
@@ -432,14 +522,33 @@ class CommonCrawlDiscovery:
                     }
                 )
 
-            query_new, evidence_rows = self.store.observe_candidates(
-                pending_observations
-            )
+            self._phase("cc_observe", totals["queries_succeeded"])
+            try:
+                self._check_runtime()
+                query_new, evidence_rows = self.store.observe_candidates(
+                    pending_observations,
+                    **({"check_runtime": self._check_runtime} if self.deadline is not None else {}),
+                )
+            except CommonCrawlBudgetExhausted:
+                # The current page transaction rolled back; its cursor stays due.
+                defer_tail(query_index)
+                break
+
+            totals["new_targets"] += query_new
+            totals["evidence_rows_inserted"] += evidence_rows
+            try:
+                self._check_runtime()
+            except CommonCrawlBudgetExhausted:
+                # A committed page is safe to replay if its cursor was not
+                # advanced. Existing evidence identities deduplicate replay.
+                defer_tail(query_index, page_committed=True)
+                break
 
             next_page = (
                 page
                 + self._page_stride(query_id=query.query_id, pages=pages)
             ) % pages
+            self._phase("cc_cursor_commit", totals["queries_succeeded"])
             self.store.set_cursor(
                 discovery_source=DISCOVERY_SOURCE,
                 query_id=query.query_id,
@@ -451,8 +560,6 @@ class CommonCrawlDiscovery:
             totals["queries_succeeded"] += 1
             totals["supported_urls"] += query_supported
             totals["already_in_frozen_registry"] += query_base
-            totals["new_targets"] += query_new
-            totals["evidence_rows_inserted"] += evidence_rows
             query_reports.append(
                 {
                     "query_id": query.query_id,
@@ -1048,6 +1155,15 @@ def run_once(
                     ))
                 ):
                     query_options["rotate_query_order"] = True
+                    if health_deadline is not None:
+                        # Use at most a quarter of the ordinary time allocation
+                        # for Common Crawl, preserving time for other sources.
+                        query_options.update(
+                            deadline=started + min(300, ordinary_runtime_budget_seconds / 4),
+                            stage_progress=lambda stage, count: progress(
+                                stage, completed_queries=count,
+                            ),
+                        )
                 discovery = (discovery_factory or CommonCrawlDiscovery)(
                     client,
                     store,
@@ -1058,7 +1174,7 @@ def run_once(
                     observed_at=current,
                 )
                 discovery["status"] = (
-                    "partial" if discovery.get("queries_failed") else "success"
+                    "partial" if discovery.get("queries_failed") or discovery.get("queries_skipped") else "success"
                 )
             except (httpx.HTTPError, RuntimeError, TypeError, ValueError) as exc:
                 # Common Crawl is discovery-only. Its outage must not discard the

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -445,8 +446,15 @@ class SourceDiscoveryStore:
         )
         return inserted_target, inserted_evidence
 
-    def observe_candidates(self, values: list[dict[str, Any]]) -> tuple[int, int]:
-        """Persist a discovery page in one transaction and one remote sync."""
+    def observe_candidates(
+        self,
+        values: list[dict[str, Any]],
+        *,
+        check_runtime: Callable[[], None] | None = None,
+    ) -> tuple[int, int]:
+        """Persist one complete discovery page, or roll it back on a local deadline."""
+        if check_runtime is not None:
+            check_runtime()
         if not values:
             return 0, 0
         inserted_targets = 0
@@ -454,9 +462,15 @@ class SourceDiscoveryStore:
         with self.repository.connect() as connection:
             _begin_write(connection)
             for value in values:
+                if check_runtime is not None:
+                    check_runtime()
                 target_added, evidence_added = self._observe_one(connection, value)
                 inserted_targets += int(target_added)
                 inserted_evidence += int(evidence_added)
+            # The callback must raise out of the transaction, never be caught
+            # here. Prior committed pages survive; this one must not advance.
+            if check_runtime is not None:
+                check_runtime()
         return inserted_targets, inserted_evidence
 
     def observe_reviewed_greenhouse_candidates(

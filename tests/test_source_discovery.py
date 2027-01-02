@@ -1526,3 +1526,221 @@ def test_ordinary_runtime_limited_saturated_health_queue_reaches_new_boards(tmp_
     assert admitted & new_ids == set(calls) & new_ids
     due = store.health_candidates(now=NOW, limit=240, admission_max_age_hours=48)
     assert not set(calls).intersection(row["target_identity"] for row in due)
+
+
+def test_common_crawl_runtime_defer_preserves_cursor_and_rolls_back_page(tmp_path, monkeypatch):
+    exercise_common_crawl_budget_rollback(
+        SourceDiscoveryStore(SQLiteRepository(tmp_path / "budget.sqlite3")), monkeypatch,
+    )
+
+
+def exercise_common_crawl_budget_rollback(store, monkeypatch):
+    clock = 0
+    calls = []
+    phases = []
+    monkeypatch.setattr("job_scout.source_discovery.monotonic", lambda: clock)
+    queries = (
+        DiscoveryQuery("first", "job-boards.greenhouse.io/*"),
+        DiscoveryQuery("second", "jobs.lever.co/*"),
+        DiscoveryQuery("third", "jobs.ashbyhq.com/*"),
+    )
+    def handler(request):
+        calls.append(request.url)
+        if request.url.path == "/collinfo.json":
+            return httpx.Response(200, json=[{"id": "CC-fixture", "cdx-api": "https://index.commoncrawl.org/fixture-index"}])
+        if request.url.params.get("showNumPages"):
+            return httpx.Response(200, json={"pages": 2})
+        pattern = request.url.params["url"]
+        urls = {
+            queries[0].pattern: ["https://job-boards.greenhouse.io/first/jobs/1"],
+            queries[1].pattern: ["https://jobs.lever.co/a/12345678-1234-1234-1234-123456789abc",
+                                 "https://jobs.lever.co/b/12345678-1234-1234-1234-123456789abd"],
+            queries[2].pattern: ["https://jobs.ashbyhq.com/c/12345678-1234-1234-1234-123456789abc"],
+        }[pattern]
+        return httpx.Response(200, text="\n".join(json.dumps({"url": url}) for url in urls))
+    observe = store._observe_one
+    def timed_observe(connection, value):
+        nonlocal clock
+        result = observe(connection, value)
+        if value["query_id"] == "second":
+            clock = 11
+        return result
+    monkeypatch.setattr(store, "_observe_one", timed_observe)
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        report = CommonCrawlDiscovery(client, store, queries=queries, delay_seconds=0,
+            deadline=10, stage_progress=lambda phase, count: phases.append((phase, count))).discover(
+                base_target_identities=set(), observed_at=NOW)
+        assert report["queries_succeeded"] == 1
+        assert report["queries_skipped"] == 2
+        assert report["new_targets"] == report["evidence_rows_inserted"] == 1
+        assert report["queries"][1]["reason"] == "runtime_budget"
+        assert phases[-1] == ("cc_observe", 1)
+        first = store.get_cursor(discovery_source="commoncrawl-cdx", query_id="first")
+        assert first is not None
+        for query in queries[1:]:
+            assert store.get_cursor(discovery_source="commoncrawl-cdx", query_id=query.query_id) is None
+        assert store.summary(now=NOW)["discovered_targets"] == 1
+        assert all(request.params.get("url") != queries[2].pattern for request in calls)
+        monkeypatch.setattr(store, "_observe_one", observe)
+        clock = 0
+        resumed = CommonCrawlDiscovery(client, store, queries=queries[1:], delay_seconds=0,
+            deadline=10).discover(base_target_identities=set(), observed_at=NOW)
+        assert resumed["queries_succeeded"] == 2
+        assert resumed["new_targets"] == resumed["evidence_rows_inserted"] == 3
+        assert store.summary(now=NOW)["discovered_targets"] == 4
+
+
+def test_common_crawl_stream_runtime_stops_before_page_observation(tmp_path, monkeypatch):
+    clock = 0
+    calls = []
+    closed = []
+    monkeypatch.setattr("job_scout.source_discovery.monotonic", lambda: clock)
+    store = SourceDiscoveryStore(SQLiteRepository(tmp_path / "stream.sqlite3"))
+    queries = (
+        DiscoveryQuery("slow", "job-boards.greenhouse.io/*"),
+        DiscoveryQuery("next", "jobs.lever.co/*"),
+    )
+    class SlowStream(httpx.SyncByteStream):
+        def __iter__(self):
+            nonlocal clock
+            yield b'{"url":"https://job-boards.greenhouse.io/slow/jobs/1"}\n'
+            clock = 11
+            yield b'{"url":"https://job-boards.greenhouse.io/slow/jobs/2"}\n'
+            pytest.fail("stream read continued after deadline")
+        def close(self):
+            closed.append(True)
+    def handler(request):
+        calls.append(request.url)
+        if request.url.path == "/collinfo.json":
+            return httpx.Response(200, json=[{"id": "CC-fixture", "cdx-api": "https://index.commoncrawl.org/fixture-index"}])
+        if request.url.params.get("showNumPages"):
+            return httpx.Response(200, json={"pages": 1})
+        return httpx.Response(200, stream=SlowStream())
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        report = CommonCrawlDiscovery(client, store, queries=queries, delay_seconds=0,
+            deadline=10).discover(base_target_identities=set(), observed_at=NOW)
+    assert closed
+    assert len(calls) == 3
+    assert report["queries_skipped"] == 2
+    assert all(q["reason"] == "runtime_budget" for q in report["queries"])
+    assert store.summary(now=NOW)["discovered_targets"] == 0
+    assert store.get_cursor(discovery_source="commoncrawl-cdx", query_id="slow") is None
+
+
+def test_ordinary_common_crawl_deadline_leaves_workable_health_time(tmp_path, monkeypatch):
+    from job_scout import source_discovery
+    from job_scout.reviewed_workable_seeds import REVIEWED_WORKABLE_BOARDS
+    clock = 0
+    attempts = []
+    probes = []
+    reviewed_at = datetime(2027, 1, 2, 8, 0, tzinfo=UTC)
+    monkeypatch.setattr(source_discovery, "monotonic", lambda: clock)
+    registry = tmp_path / "registry.json"
+    registry.write_text(_base_registry().model_dump_json())
+    real_client = httpx.Client
+    def handler(request):
+        nonlocal clock
+        attempts.append(str(request.url))
+        assert request.url.path == "/collinfo.json"
+        clock = 301
+        return httpx.Response(503)
+    def client_factory(**kwargs):
+        return real_client(transport=httpx.MockTransport(handler), **kwargs)
+    monkeypatch.setattr(source_discovery.httpx, "Client", client_factory)
+    def probe(_self, candidate, *, request_guard=None):
+        assert request_guard is not None and request_guard()
+        probes.append(candidate["target_identity"])
+        return {"classification": "active", "request_count": 1, "http_status": 200,
+                "current_postings": 1, "inventory_exact": True, "error": None}
+    monkeypatch.setattr(SourceAdmissionProbe, "probe", probe)
+    report = run_once(database=tmp_path / "db.sqlite", base_registry_path=registry,
+        output=tmp_path / "report.json", max_health_checks=4, enable_headcountlabs=False,
+        now=reviewed_at, ordinary_runtime_budget_seconds=1200)
+    assert len(attempts) == 1
+    assert report["discovery"]["status"] == "partial"
+    assert report["discovery"]["queries_skipped"] == len(DISCOVERY_QUERIES)
+    assert report["health"]["newly_admitted"] == 4
+    assert set(probes) == {f"workable:{board}" for board in REVIEWED_WORKABLE_BOARDS}
+
+
+def test_common_crawl_committed_page_is_replayable_without_cursor_on_deadline(tmp_path, monkeypatch):
+    clock = 0
+    monkeypatch.setattr("job_scout.source_discovery.monotonic", lambda: clock)
+    store = SourceDiscoveryStore(SQLiteRepository(tmp_path / "commit.sqlite3"))
+    query = DiscoveryQuery("gh", "job-boards.greenhouse.io/*")
+    observe = store.observe_candidates
+    def commit_then_elapsed(values, **kwargs):
+        nonlocal clock
+        result = observe(values, **kwargs)
+        clock = 10
+        return result
+    monkeypatch.setattr(store, "observe_candidates", commit_then_elapsed)
+    def handler(request):
+        if request.url.path == "/collinfo.json":
+            return httpx.Response(200, json=[{"id": "CC-fixture", "cdx-api": "https://index.commoncrawl.org/fixture-index"}])
+        if request.url.params.get("showNumPages"):
+            return httpx.Response(200, json={"pages": 2})
+        return httpx.Response(200, text='{"url":"https://job-boards.greenhouse.io/replay/jobs/1"}\n')
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        report = CommonCrawlDiscovery(client, store, queries=(query,), delay_seconds=0,
+            deadline=10).discover(base_target_identities=set(), observed_at=NOW)
+        assert report["queries"][0]["reason"] == "runtime_budget_after_page_commit"
+        assert report["new_targets"] == report["evidence_rows_inserted"] == 1
+        assert store.get_cursor(discovery_source="commoncrawl-cdx", query_id="gh") is None
+        monkeypatch.setattr(store, "observe_candidates", observe)
+        clock = 0
+        replay = CommonCrawlDiscovery(client, store, queries=(query,), delay_seconds=0,
+            deadline=10).discover(base_target_identities=set(), observed_at=NOW)
+        assert replay["queries_succeeded"] == 1
+        assert replay["new_targets"] == replay["evidence_rows_inserted"] == 0
+        assert store.get_cursor(discovery_source="commoncrawl-cdx", query_id="gh") is not None
+
+
+def test_common_crawl_runtime_expiry_during_retry_pause_never_retries(tmp_path, monkeypatch):
+    from job_scout import source_discovery
+    clock = 0
+    attempted = []
+    monkeypatch.setattr(source_discovery, "monotonic", lambda: clock)
+    def sleep(seconds):
+        nonlocal clock
+        clock += seconds
+    monkeypatch.setattr(source_discovery.time, "sleep", sleep)
+    store = SourceDiscoveryStore(SQLiteRepository(tmp_path / "retry.sqlite3"))
+    query = DiscoveryQuery("gh", "job-boards.greenhouse.io/*")
+    def handler(request):
+        nonlocal clock
+        attempted.append(request.url)
+        if request.url.path == "/collinfo.json":
+            return httpx.Response(200, json=[{"id": "CC-fixture", "cdx-api": "https://index.commoncrawl.org/fixture-index"}])
+        clock = 9
+        return httpx.Response(503)
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        report = CommonCrawlDiscovery(client, store, queries=(query,), delay_seconds=2,
+            deadline=10).discover(base_target_identities=set(), observed_at=NOW)
+    assert clock == 10  # Sleep was capped, not followed by a new request.
+    assert len(attempted) == 2
+    assert report["queries_skipped"] == 1 and report["queries_failed"] == 0
+    assert store.get_cursor(discovery_source="commoncrawl-cdx", query_id="gh") is None
+
+
+def test_common_crawl_runtime_stream_decoding_preserves_complete_page(tmp_path, monkeypatch):
+    import gzip
+    monkeypatch.setattr("job_scout.source_discovery.monotonic", lambda: 0)
+    store = SourceDiscoveryStore(SQLiteRepository(tmp_path / "gzip.sqlite3"))
+    query = DiscoveryQuery("gh", "job-boards.greenhouse.io/*")
+    packed = gzip.compress(b'{"url":"https://job-boards.greenhouse.io/compressed/jobs/123456"}\n')
+    class CompressedStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield packed[:12]
+            yield packed[12:]
+    def handler(request):
+        if request.url.path == "/collinfo.json":
+            return httpx.Response(200, json=[{"id": "CC-fixture", "cdx-api": "https://index.commoncrawl.org/fixture-index"}])
+        if request.url.params.get("showNumPages"):
+            return httpx.Response(200, json={"pages": 1})
+        return httpx.Response(200, headers={"Content-Encoding": "gzip"}, stream=CompressedStream())
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        report = CommonCrawlDiscovery(client, store, queries=(query,), delay_seconds=0,
+            deadline=10).discover(base_target_identities=set(), observed_at=NOW)
+    assert report["queries_succeeded"] == 1 and report["new_targets"] == 1
+    assert store.get_cursor(discovery_source="commoncrawl-cdx", query_id="gh") is not None

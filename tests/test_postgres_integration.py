@@ -2001,3 +2001,11 @@ def test_postgres_equivalent_file_plan_update_is_exact_and_idempotent(migration_
     assert prepared.update_equivalent_file_plan(after, new_plan_id="fixture-v4") == after
     with pytest.raises(BatchConflict, match="changed"):
         prepared.update_equivalent_file_plan(profile, new_plan_id="fixture-v3")
+
+
+def test_postgres_common_crawl_budget_rolls_back_only_current_page(migration_database, monkeypatch):
+    from test_source_discovery import exercise_common_crawl_budget_rollback
+
+    exercise_common_crawl_budget_rollback(
+        SourceDiscoveryStore(PostgresRepository(migration_database)), monkeypatch,
+    )
