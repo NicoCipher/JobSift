@@ -34,6 +34,13 @@ from job_scout.reviewed_greenhouse_seeds import (
     REVIEWED_GREENHOUSE_SEEDS,
     review_is_current,
 )
+from job_scout.reviewed_workable_seeds import (
+    REVIEWED_WORKABLE_BATCH,
+    REVIEWED_WORKABLE_BOARDS,
+    REVIEWED_WORKABLE_CHECKED_AT,
+    reviewed_candidate_values,
+)
+from job_scout.reviewed_workable_seeds import review_is_current as workable_review_is_current
 from job_scout.storage.discovery_renewal_budget import RenewalBudgetEvidence, validated_evidence
 from job_scout.storage.factory import create_repository
 from job_scout.storage.source_discovery import (
@@ -776,6 +783,44 @@ def _queue_reviewed_greenhouse(
     }
 
 
+def _queue_reviewed_workable(
+    store: SourceDiscoveryStore,
+    *,
+    base_target_identities: set[str],
+    current: datetime,
+) -> dict[str, Any]:
+    """Insert current public board evidence once, not a fresh provider observation."""
+    summary: dict[str, Any] = {
+        "batch_id": REVIEWED_WORKABLE_BATCH,
+        "reviewed_at": REVIEWED_WORKABLE_CHECKED_AT.isoformat(),
+        "reviewed_coordinates": len(REVIEWED_WORKABLE_BOARDS),
+        "already_static": 0,
+        "already_known": 0,
+        "case_alias_held": 0,
+        "queued_candidates": 0,
+    }
+    if not workable_review_is_current(current):
+        return {**summary, "status": "review_not_current"}
+    base_folded = {identity.casefold() for identity in base_target_identities}
+    values = []
+    for value in reviewed_candidate_values():
+        identity = value["target_identity"]
+        if identity in base_target_identities:
+            summary["already_static"] += 1
+        elif identity.casefold() in base_folded:
+            summary["case_alias_held"] += 1
+        else:
+            values.append(value)
+    queued, dynamic_aliases = store.observe_reviewed_workable_candidates(values)
+    return {
+        **summary,
+        "status": "processed",
+        "already_known": len(values) - queued - dynamic_aliases,
+        "case_alias_held": summary["case_alias_held"] + dynamic_aliases,
+        "queued_candidates": queued,
+    }
+
+
 def _reviewed_first_probe_is_current(raw_checked_at: object, now: datetime) -> bool:
     if not isinstance(raw_checked_at, str):
         return False
@@ -1336,6 +1381,12 @@ def run_once(
             current=reviewed_authority_as_of,
         )
 
+    reviewed_workable = None
+    if ordinary_runtime_budget_seconds is not None and not skip_discovery:
+        reviewed_workable = _queue_reviewed_workable(
+            store, base_target_identities=base_identities, current=reviewed_authority_as_of,
+        )
+
     progress("selecting_health")
     base_folded = {identity.casefold() for identity in base_identities}
     candidates = store.health_candidates(
@@ -1346,6 +1397,9 @@ def run_once(
         reviewed_baseline_matches={
             seed.identity for seed in REVIEWED_GREENHOUSE_SEEDS
             if seed.identity.casefold() in base_folded
+        } | {
+            f"workable:{board}" for board in REVIEWED_WORKABLE_BOARDS
+            if f"workable:{board}".casefold() in base_folded
         },
         rotate_saturated_ordinary=(
             renewal_budget is None and include_reviewed_greenhouse_v1 is not True
@@ -1548,6 +1602,8 @@ def run_once(
                 reviewed_expected & {target.target_identity for target in admitted}
             ),
         }
+    if reviewed_workable is not None:
+        payload["reviewed_workable"] = reviewed_workable
     if headcountlabs_report is not None:
         payload["headcountlabs"] = headcountlabs_report
     if expired_reviewed_before_probe:

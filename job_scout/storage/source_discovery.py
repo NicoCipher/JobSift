@@ -15,6 +15,10 @@ from job_scout.reviewed_greenhouse_seeds import (
     REVIEWED_GREENHOUSE_DISCOVERY_SOURCE,
     REVIEWED_GREENHOUSE_MAX_AGE,
 )
+from job_scout.reviewed_workable_seeds import (
+    REVIEWED_WORKABLE_DISCOVERY_SOURCE,
+    reviewed_candidate_values,
+)
 from job_scout.storage.discovery_renewal_budget import (
     RenewalBudgetEvidence,
     validated_evidence,
@@ -459,17 +463,38 @@ class SourceDiscoveryStore:
         self, values: list[dict[str, Any]]
     ) -> tuple[int, int]:
         """Atomically insert only new reviewed routes and count case-alias holds."""
+        if any(
+            value["source"] != "greenhouse"
+            or value["discovery_source"] != REVIEWED_GREENHOUSE_DISCOVERY_SOURCE
+            for value in values
+        ):
+            raise ValueError("reviewed Greenhouse queue requires reviewed source evidence")
+        return self._observe_new_reviewed_candidates(values)
+
+    def observe_reviewed_workable_candidates(
+        self, values: list[dict[str, Any]]
+    ) -> tuple[int, int]:
+        """Reuse the insert-only reviewed queue for only the four exact board witnesses."""
+        expected = {
+            value["target_identity"]: value for value in reviewed_candidate_values()
+        }
+        seen = set()
+        for value in values:
+            identity = value.get("target_identity")
+            if identity in seen or value != expected.get(identity):
+                raise ValueError("reviewed Workable queue requires the exact public board witness")
+            seen.add(identity)
+        return self._observe_new_reviewed_candidates(values)
+
+    def _observe_new_reviewed_candidates(
+        self, values: list[dict[str, Any]]
+    ) -> tuple[int, int]:
         if not values:
             return 0, 0
         added = held = 0
         with self.repository.connect() as connection:
             _begin_write(connection)
             for value in values:
-                if (
-                    value["source"] != "greenhouse"
-                    or value["discovery_source"] != REVIEWED_GREENHOUSE_DISCOVERY_SOURCE
-                ):
-                    raise ValueError("reviewed Greenhouse queue requires reviewed source evidence")
                 identity = value["target_identity"]
                 alias = connection.execute(
                     "SELECT 1 FROM source_discovery_targets WHERE "
@@ -577,7 +602,19 @@ class SourceDiscoveryStore:
             if baseline_matches else ""
         )
         reviewed_eligibility = (
-            "AND (last_discovery_source IS NULL OR last_discovery_source<>? OR (first_discovered_at>? "
+            "AND (last_discovery_source IS NULL OR last_discovery_source NOT IN (?,?) OR (first_discovered_at>? "
+            "AND NOT EXISTS (SELECT 1 FROM source_discovery_targets AS case_alias "
+            "WHERE LOWER(case_alias.target_identity)=LOWER(source_discovery_targets.target_identity) "
+            "AND case_alias.target_identity<>source_discovery_targets.target_identity) "
+            + baseline_hold + ")) "
+        )
+        # A failed Workable probe proves neither admission nor renewed review
+        # authority. Never-admitted reviewed-only rows may retry only while
+        # their original public review is current. Established admitted rows
+        # and independently discovered rows retain the existing routine lane.
+        workable_routine_eligibility = (
+            "AND (last_discovery_source IS NULL OR last_discovery_source<>? "
+            "OR admitted=1 OR admitted_at IS NOT NULL OR (first_discovered_at>? "
             "AND NOT EXISTS (SELECT 1 FROM source_discovery_targets AS case_alias "
             "WHERE LOWER(case_alias.target_identity)=LOWER(source_discovery_targets.target_identity) "
             "AND case_alias.target_identity<>source_discovery_targets.target_identity) "
@@ -625,7 +662,7 @@ class SourceDiscoveryStore:
                 + "AND latest_health_checked_at IS NULL "
                 + reviewed_eligibility
                 + "ORDER BY first_discovered_at,target_identity LIMIT ?",
-                (current, REVIEWED_GREENHOUSE_DISCOVERY_SOURCE, reviewed_cutoff,
+                (current, REVIEWED_GREENHOUSE_DISCOVERY_SOURCE, REVIEWED_WORKABLE_DISCOVERY_SOURCE, reviewed_cutoff,
                  *baseline_matches, unchecked_limit),
             ).fetchall() if unchecked_limit else []
             reserved_unchecked = min(remaining_after_urgent, limit // 2, len(unchecked))
@@ -639,10 +676,12 @@ class SourceDiscoveryStore:
                 "AND latest_health_classification='active' "
                 "AND latest_health_checked_at<=?"
                 ") "
-                "ORDER BY "
+                + workable_routine_eligibility
+                + "ORDER BY "
                 "CASE WHEN admitted=1 OR admitted_at IS NOT NULL THEN 0 ELSE 1 END,"
                 "COALESCE(next_health_check_at,''),target_identity LIMIT ?",
-                (current, urgent_cutoff, routine_limit),
+                (current, urgent_cutoff, REVIEWED_WORKABLE_DISCOVERY_SOURCE, reviewed_cutoff,
+                 *baseline_matches, routine_limit),
             ).fetchall() if routine_limit else []
             if budget is not None:
                 previously_active = connection.execute(
@@ -708,8 +747,12 @@ class SourceDiscoveryStore:
                 "health_selection_reason": reason,
                 **(
                     {"reviewed_first_discovered_at": row["first_discovered_at"]}
-                    if row["last_discovery_source"] == REVIEWED_GREENHOUSE_DISCOVERY_SOURCE
-                    and row["latest_health_checked_at"] is None
+                    if (
+                        row["last_discovery_source"] == REVIEWED_GREENHOUSE_DISCOVERY_SOURCE
+                        and row["latest_health_checked_at"] is None
+                        or row["last_discovery_source"] == REVIEWED_WORKABLE_DISCOVERY_SOURCE
+                        and not row["admitted"] and row["admitted_at"] is None
+                    )
                     else {}
                 ),
             }

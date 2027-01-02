@@ -96,3 +96,23 @@ The optional detail budget remains eight. A ninth fresh lead is explicitly
 reported as budget exhaustion and defers the whole board; no database is
 opened for that incomplete observation. Do not treat this as zero available
 vacancies or silently raise the budget.
+
+
+## Reviewed public board intake
+
+The existing four account identities are visible on their employer-hosted
+Workable career pages: [Flosum](https://apply.workable.com/flosum/),
+[LawnStarter](https://apply.workable.com/lawnstarter/),
+[Methods](https://apply.workable.com/methods/), and
+[Moneyfarm](https://apply.workable.com/moneyfarm/). The review records the
+identity and actual review window; it did not query the employer API or
+establish a fresh job, current health, or permission to publish.
+
+Ordinary discovery can queue this fixed, independently reviewed set once.
+It does not overwrite known candidates or their evidence, resolve case aliases
+by guessing, or directly admit boards. The same capped health selector and
+Workable widget response checks decide admission. A never-admitted reviewed
+board remains eligible only while its 48-hour review is current; independently
+discovered or previously admitted boards retain the ordinary health policy.
+The inventory workflow already skips its standalone one-board canary when the
+ordinary plan selects Workable. Publication scope and matching are unchanged.
