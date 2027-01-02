@@ -1744,3 +1744,91 @@ def test_common_crawl_runtime_stream_decoding_preserves_complete_page(tmp_path, 
             deadline=10).discover(base_target_identities=set(), observed_at=NOW)
     assert report["queries_succeeded"] == 1 and report["new_targets"] == 1
     assert store.get_cursor(discovery_source="commoncrawl-cdx", query_id="gh") is not None
+
+@pytest.mark.parametrize("encoding,body,expected", [
+    ("identity", b"a" * 128, "ok"),
+    ("identity", b"a" * 129, "exceeds byte limit"),
+    ("gzip", b"a" * 128, "ok"),
+    ("gzip", b"a" * 129, "exceeds byte limit"),
+    ("gzip", b"truncated", "encoding incomplete"),
+    ("gzip", bytes(range(128)), "exceeds byte limit"),
+    ("gzip", b"first", "encoding invalid"),
+    ("br", b"unknown", "encoding unsupported"),
+])
+def test_ordinary_common_crawl_bounds_raw_and_decoded_stream(monkeypatch, encoding, body, expected):
+    import gzip
+    from job_scout import source_discovery
+
+    monkeypatch.setattr(source_discovery, "COMMON_CRAWL_MAX_BODY_BYTES", 128)
+    monkeypatch.setattr(source_discovery, "monotonic", lambda: 0)
+    wire = gzip.compress(body) if encoding == "gzip" else body
+    if expected == "encoding incomplete":
+        wire = wire[:-4]
+    if expected == "encoding invalid":
+        # Never accept only the first member of a multi-member gzip page.
+        wire += gzip.compress(b"second")
+    closed = []
+    class Stream(httpx.SyncByteStream):
+        def __iter__(self):
+            for offset in range(0, len(wire), 11):
+                yield wire[offset:offset + 11]
+        def close(self):
+            closed.append(True)
+
+    def handler(request):
+        assert request.headers["Accept-Encoding"] == "gzip, identity"
+        return httpx.Response(200, headers={"Content-Encoding": encoding}, stream=Stream())
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        discovery = CommonCrawlDiscovery(client, None, delay_seconds=0, deadline=10)
+        if expected == "ok":
+            response = discovery._get_once("https://index.commoncrawl.org/fixture-index", params=None)
+            assert response.content == body
+        else:
+            with pytest.raises(ValueError, match=expected):
+                discovery._get_once("https://index.commoncrawl.org/fixture-index", params=None)
+    assert closed
+
+
+def test_common_crawl_buffered_bound_is_ordinary_only(monkeypatch):
+    from job_scout import source_discovery
+    monkeypatch.setattr(source_discovery, "COMMON_CRAWL_MAX_BODY_BYTES", 128)
+    monkeypatch.setattr(source_discovery, "monotonic", lambda: 0)
+    with httpx.Client(transport=httpx.MockTransport(
+        lambda _request: httpx.Response(200, content=b"a" * 129)
+    )) as client:
+        ordinary = CommonCrawlDiscovery(client, None, delay_seconds=0, deadline=10)
+        with pytest.raises(ValueError, match="exceeds byte limit"):
+            ordinary._get_once("https://index.commoncrawl.org/fixture-index", params=None)
+        legacy = CommonCrawlDiscovery(client, None, delay_seconds=0)
+        assert legacy._get_once("https://index.commoncrawl.org/fixture-index", params=None).content == b"a" * 129
+
+
+def test_ordinary_common_crawl_rejects_entire_oversized_page_and_keeps_other_queries(tmp_path, monkeypatch):
+    from job_scout import source_discovery
+    monkeypatch.setattr(source_discovery, "COMMON_CRAWL_MAX_PAGE_RECORDS", 2)
+    monkeypatch.setattr(source_discovery, "monotonic", lambda: 0)
+    store = SourceDiscoveryStore(SQLiteRepository(tmp_path / "bounded.sqlite3"))
+    queries = tuple(DiscoveryQuery(name, name) for name in ("first", "oversize", "last"))
+    calls = []
+    def handler(request):
+        calls.append(request.url)
+        if request.url.path == "/collinfo.json":
+            return httpx.Response(200, json=[{"id": "CC-fixture", "cdx-api": "https://index.commoncrawl.org/fixture-index"}])
+        if request.url.params.get("showNumPages"):
+            return httpx.Response(200, json={"pages": 1})
+        query = request.url.params["url"]
+        total = 3 if query == "oversize" else 1
+        return httpx.Response(200, text="\n".join(json.dumps({
+            "url": f"https://job-boards.greenhouse.io/{query}{i}/jobs/{i+1}",
+        }) for i in range(total)))
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        report = CommonCrawlDiscovery(client, store, queries=queries, delay_seconds=0,
+            deadline=10).discover(base_target_identities=set(), observed_at=NOW)
+    assert [q["status"] for q in report["queries"]] == ["success", "failed", "success"]
+    assert report["new_targets"] == report["evidence_rows_inserted"] == 2
+    assert len(calls) == 7
+    assert store.get_cursor(discovery_source="commoncrawl-cdx", query_id="first") is not None
+    assert store.get_cursor(discovery_source="commoncrawl-cdx", query_id="oversize") is None
+    assert store.get_cursor(discovery_source="commoncrawl-cdx", query_id="last") is not None

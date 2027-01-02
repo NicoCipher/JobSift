@@ -8,6 +8,7 @@ import json
 import math
 import os
 import time
+import zlib
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -61,6 +62,9 @@ if TYPE_CHECKING:
 
 COMMON_CRAWL_COLLECTIONS = "https://index.commoncrawl.org/collinfo.json"
 DISCOVERY_SOURCE = "commoncrawl-cdx"
+# Ordinary CDX responses must fit within a bounded raw and decoded page.
+COMMON_CRAWL_MAX_BODY_BYTES = 16 * 1024 * 1024
+COMMON_CRAWL_MAX_PAGE_RECORDS = 50_000
 DISCOVERY_USER_AGENT = "JobSift-SourceDiscovery/1.0 (+https://github.com/NicoCipher/JobSift)"
 HEALTH_USER_AGENT = "JobSift-SourceAdmission/1.0 (+https://github.com/NicoCipher/JobSift)"
 
@@ -230,24 +234,49 @@ class CommonCrawlDiscovery:
         if remaining <= 0:
             self._check_runtime()
         timeout = httpx.Timeout(min(30.0, remaining))
-        with self.client.stream("GET", url, params=params, timeout=timeout) as response:
+        with self.client.stream(
+            "GET", url, params=params, timeout=timeout,
+            headers={"Accept-Encoding": "gzip, identity"},
+        ) as response:
             self._check_runtime()
             # Error/empty status needs no response body. No retry behavior changes.
             if not 200 <= response.status_code < 300:
                 return response
+            limit = COMMON_CRAWL_MAX_BODY_BYTES
             if response.is_stream_consumed:
-                # Buffered transports (e.g. MockTransport) already decoded it.
+                # Buffered test transports may already have decoded the body.
+                if len(response.content) > limit:
+                    raise ValueError("Common Crawl response exceeds byte limit")
                 return response
-            chunks = []
+            encoding = response.headers.get("Content-Encoding", "identity").strip().lower()
+            if encoding not in {"identity", "gzip"}:
+                raise ValueError("Common Crawl response encoding unsupported")
+            decoder = zlib.decompressobj(16 + zlib.MAX_WBITS) if encoding == "gzip" else None
+            raw_size = 0
+            body = bytearray()
             for chunk in response.iter_raw():
                 self._check_runtime()
-                chunks.append(chunk)
+                raw_size += len(chunk)
+                if raw_size > limit:
+                    raise ValueError("Common Crawl response exceeds byte limit")
+                try:
+                    decoded = decoder.decompress(chunk, limit - len(body) + 1) if decoder else chunk
+                except zlib.error:
+                    raise ValueError("Common Crawl response encoding invalid") from None
+                if len(body) + len(decoded) > limit or (decoder and decoder.unconsumed_tail):
+                    raise ValueError("Common Crawl response exceeds byte limit")
+                if decoder and decoder.unused_data:
+                    raise ValueError("Common Crawl response encoding invalid")
+                body.extend(decoded)
             self._check_runtime()
-            # Rebuild a detached response from the full raw body so HTTPX
-            # decodes Content-Encoding exactly as in its ordinary get().
+            if decoder and not decoder.eof:
+                raise ValueError("Common Crawl response encoding incomplete")
+            headers = httpx.Headers(response.headers)
+            headers.pop("content-encoding", None)
+            headers.pop("content-length", None)
             return httpx.Response(
-                response.status_code, headers=response.headers,
-                content=b"".join(chunks), request=response.request,
+                response.status_code, headers=headers,
+                content=bytes(body), request=response.request,
             )
 
     def _get(
@@ -380,6 +409,8 @@ class CommonCrawlDiscovery:
                 raise TypeError(
                     f"Common Crawl returned malformed record for {query.query_id}"
                 )
+            if self.deadline is not None and len(values) >= COMMON_CRAWL_MAX_PAGE_RECORDS:
+                raise ValueError("Common Crawl page exceeds record limit")
             values.append(value)
         return values
 
