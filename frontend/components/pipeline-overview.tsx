@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { UiIcon } from "@/components/ui-icon";
+import { ExternalLink } from "@/components/external-link";
 import {
   ATS_PROVIDERS,
   DISCOVERY_INDEXES,
@@ -137,6 +138,15 @@ export function HeroDailyProgress({
   );
 }
 
+export function NeonUsageLink() {
+  return (
+    <div>
+      <ExternalLink href="https://console.neon.tech/app/projects">Open Neon usage</ExternalLink>
+      <p className="metadata">Choose your JobSift project, then Usage.</p>
+    </div>
+  );
+}
+
 export function BudgetGuardrailsPanel({
   deliveredToday,
   dailyTarget,
@@ -205,6 +215,7 @@ export function BudgetGuardrailsPanel({
             <span className="js-row-sub">
               {NEON_MONTHLY_CEILING_GB.toFixed(1)} GB ceiling · {NEON_MONTHLY_RESERVE_GB.toFixed(1)} GB reserve of {NEON_MONTHLY_ALLOWANCE_GB} GB · not live-measured here
             </span>
+            <NeonUsageLink />
           </div>
           <span className="js-pill">
             <span className="js-pill-dot" aria-hidden="true" />

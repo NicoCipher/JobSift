@@ -16,6 +16,7 @@ import { readRememberedFailure, rememberFailedOperation, clearRememberedFailure,
 import {
   BudgetGuardrailsPanel,
   HeroDailyProgress,
+  NeonUsageLink,
   PipelineStrip,
   SourceCoveragePanel,
   type PipelineStage,
@@ -1935,7 +1936,7 @@ export function OperationsControl({
       </section>
 
       ) : null}
-      {surface === "settings" ? <section className="js-readiness-section" id="source-readiness"><WorkflowDefinitionPanel /><SourceCoveragePanel inventoryState={statusError ? null : status?.inventory.state ?? null} /><div className="section-block"><h2>Resource protection</h2><p>Neon transfer and the shared index quota are not reported by this console yet. Protected backend admission is required; this view cannot verify current usage or readiness. No unverified amount or switch is shown here.</p></div></section> : null}
+      {surface === "settings" ? <section className="js-readiness-section" id="source-readiness"><WorkflowDefinitionPanel /><SourceCoveragePanel inventoryState={statusError ? null : status?.inventory.state ?? null} /><div className="section-block"><h2>Resource protection</h2><p>Neon transfer and the shared index quota are not reported by this console yet. Protected backend admission is required; this view cannot verify current usage or readiness. No unverified amount or switch is shown here.</p><NeonUsageLink /></div></section> : null}
       {surface === "search" && verifiedSnapshot && latestProfile?.client_funnel ? (
         <section className="section-block operations-section"><h2>Matching results</h2><p>Latest measured counts from the reported client. No estimate is shown.</p><FunnelSummary funnel={latestProfile.client_funnel} /><div className="operator-age-grid"><span>0–24h matches <strong>{countLabel(latestProfile.client_funnel.age_buckets.age_0_24h)}</strong></span><span>24–48h matches <strong>{countLabel(latestProfile.client_funnel.age_buckets.age_24_48h)}</strong></span><span>48–72h matches <strong>{countLabel(latestProfile.client_funnel.age_buckets.age_48_72h)}</strong></span></div></section>
       ) : null}
